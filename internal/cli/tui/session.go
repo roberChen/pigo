@@ -137,6 +137,11 @@ type runSession struct {
 	// confirm seam so risky tool calls route to the paired browser while connected.
 	remote *remoteSession
 
+	// queue holds user input submitted while a run is active. The UI goroutine
+	// enqueues; buildConfig's runtime seams drain on the run goroutine, so the
+	// AgentContext is never mutated concurrently by the UI.
+	queue promptQueue
+
 	// opts is the launch configuration, retained so a config reload can rebuild the
 	// slash registry (skills, prompt templates, plugins) against the same sources.
 	opts Options
@@ -443,6 +448,22 @@ func (s *runSession) buildConfig() runtime.RunConfig {
 	// scheduler (no schedule_* tools) leaves the seam unwired.
 	// Background sub-agent reports and due reminders ride the follow-up seam.
 	cfg.GetFollowUpMessages = run.FollowUps(s.jobs, s.schedule)
+	// Human input wins over background follow-ups at both boundaries: immediately
+	// after a tool batch, and before the run would settle. Queue drains happen on
+	// the run goroutine, keeping AgentContext ownership unchanged.
+	cfg.GetSteeringMessages = func(context.Context) []agentcore.AgentMessage {
+		return s.drainQueuedPrompts()
+	}
+	previousFollowUps := cfg.GetFollowUpMessages
+	cfg.GetFollowUpMessages = func(ctx context.Context, agentCtx *agentcore.AgentContext) []agentcore.AgentMessage {
+		if msgs := s.drainQueuedPrompts(); len(msgs) > 0 {
+			return msgs
+		}
+		if previousFollowUps != nil {
+			return previousFollowUps(ctx, agentCtx)
+		}
+		return nil
+	}
 	run.AttachMCP(&cfg, s.mcp)
 	// When remote control is active, route side-effect tool-call confirmations to
 	// the paired browser (no-op when no client is connected or the cwd is trusted,
@@ -454,6 +475,24 @@ func (s *runSession) buildConfig() runtime.RunConfig {
 		}
 	}
 	return cfg
+}
+
+// drainQueuedPrompts converts accepted UI inputs into ordinary user messages.
+// It runs on the loop goroutine; queuedPrompt strings are immutable values.
+func (s *runSession) drainQueuedPrompts() []agentcore.AgentMessage {
+	items := s.queue.drain()
+	if len(items) == 0 {
+		return nil
+	}
+	msgs := make([]agentcore.AgentMessage, 0, len(items))
+	for _, item := range items {
+		content, err := ui.BuildUserContent(item.prompt)
+		if err != nil {
+			content = agentcore.ContentList{agentcore.NewTextContent(item.prompt)}
+		}
+		msgs = append(msgs, agentcore.UserMessage{RoleField: agentcore.RoleUser, Content: content})
+	}
+	return msgs
 }
 
 // rebuildDoneMsg reports the outcome of a manual /rebuild to the model: summary

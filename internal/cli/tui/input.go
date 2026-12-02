@@ -406,7 +406,7 @@ func (in *input) leaveFullscreen() {
 // Focus enables editing and returns the cursor-blink Cmd.
 func (in *input) Focus() tea.Cmd { return in.ta.Focus() }
 
-// Blur disables editing (used while a run is in flight).
+// Blur disables editing for modal surfaces that temporarily own the composer.
 func (in *input) Blur() { in.ta.Blur() }
 
 // Focused reports whether the editor currently accepts input.

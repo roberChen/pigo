@@ -48,8 +48,13 @@ type Model struct {
 
 	// input is the multi-line prompt editor (#390). It wraps a bubbles textarea
 	// so CJK / emoji are edited by rune (no dropped-byte bug), Enter submits and
-	// Shift+Enter inserts a newline. It is blurred while a run is in flight.
+	// Shift+Enter inserts a newline. It stays editable while a run is in flight;
+	// submitted prompts enter the steering queue instead of a concurrent run.
 	input input
+
+	// queue is the session's thread-safe prompt FIFO. A session-less model gets a
+	// local queue so its keyboard/test path has the same behavior.
+	queue *promptQueue
 
 	// history holds previously submitted inputs (prompts and slash commands, in
 	// order), and histIdx is the browse cursor into it: len(history) means "not
@@ -61,8 +66,8 @@ type Model struct {
 	histIdx   int
 	histDraft string
 
-	// running is true while an agent run is draining through runCh. Input submit
-	// is gated on it so a new run cannot start mid-run.
+	// running is true while an agent run is draining through runCh. Additional
+	// prompts are queued for steering/follow-up rather than starting another run.
 	running bool
 	// runCh is the bridge channel for the in-flight run, or nil when idle. Update
 	// re-issues waitForEvent(runCh) after every bridged msg except runEndMsg.
@@ -264,6 +269,7 @@ func NewModel(opts Options) Model {
 		theme:        theme,
 		transcript:   newTranscript(theme),
 		input:        newInput(),
+		queue:        &promptQueue{},
 		cwd:          cwd,
 		statusBar:    newStatusBar(theme, opts, cwd),
 		toolCards:    make(map[string]*toolCard),
@@ -294,6 +300,7 @@ func NewModel(opts Options) Model {
 // session-less constructor path (tests, pure construction) leaves startRunFn nil.
 func (m Model) withSession(s *runSession, history []agentcore.Message) Model {
 	m.session = s
+	m.queue = &s.queue
 	m.startRunFn = s.startRun
 	m.interruptFn = s.interrupt
 	// Rebind the registry to the session's own one (assembled against s.live, the
@@ -519,31 +526,22 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Bracketed paste (e.g. Cmd+V / right-click paste): the terminal delivers
 		// the whole clipboard payload as one message. A multi-line paste is
 		// collapsed to a compact placeholder (expanded at submit); a single-line
-		// paste is inserted verbatim. See handlePaste.
-		if !m.running {
-			return m.handlePaste(msg.Content)
-		}
-		return m, nil
+		// paste is inserted verbatim. The composer remains editable during a run.
+		return m.handlePaste(msg.Content)
 
 	case tea.ClipboardMsg:
 		// OSC52 clipboard read reply (from tea.ReadClipboard on Ctrl+V / Cmd+V).
 		// Route through the same collapse-or-insert path as bracketed paste.
-		if !m.running {
-			return m.handlePaste(msg.Content)
-		}
-		return m, nil
+		return m.handlePaste(msg.Content)
 
 	case clipboardImageMsg:
 		// Reply to a Ctrl+V / Cmd+V image-read attempt. With an image, drop an
 		// "[Image #N]" placeholder (expanded to an @image reference at submit); with
 		// none, fall back to a normal OSC52 text read so plain-text paste still works.
-		if !m.running {
-			if msg.ok {
-				return m.handleImagePaste(msg.path)
-			}
-			return m, tea.ReadClipboard
+		if msg.ok {
+			return m.handleImagePaste(msg.path)
 		}
-		return m, nil
+		return m, tea.ReadClipboard
 
 	case tea.KeyPressMsg:
 		return m.handleKey(msg)
@@ -575,6 +573,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.spinner.advance()
+		// Queue drains happen on the run goroutine; refresh the visible pending
+		// preview on the UI clock without sharing mutable queue storage.
+		m.relayout()
 		return m, m.tickSpinner()
 
 	case thinkingDeltaMsg:
@@ -935,23 +936,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// (it also covers runs whose provider never reported usage).
 			m.seedContextMeter()
 		}
-		// The editor was blurred at submit; re-enable it so the next prompt can be
-		// typed, and re-probe git since a run may have changed the working tree.
-		focus := m.input.Focus()
-		return m, tea.Batch(focus, fetchGitCmd(m.cwd))
+		// Re-probe git since a run may have changed the working tree. If input
+		// arrived after the runtime's final follow-up poll, continue immediately.
+		if next, cmd, ok := m.startNextQueuedPrompt(); ok {
+			return next, tea.Batch(cmd, fetchGitCmd(m.cwd))
+		}
+		return m, fetchGitCmd(m.cwd)
 
 	case remoteInputMsg:
-		// A prompt arrived from the paired browser (remote-control). Always re-issue
-		// the listener so successive remote prompts keep arriving. While a run is in
-		// flight the prompt is refused with a note (mirroring the local single-run
-		// gate); when idle it is echoed as a user block and run — as a slash command
-		// if it starts with "/", else a normal prompt.
+		// Remote input follows the same FIFO as local input. Slash commands retain
+		// their control behavior; ordinary prompts are steered at the next boundary.
 		text := strings.TrimSpace(msg.text)
-		if m.running || text == "" {
-			if m.running && text != "" {
-				m.transcript.addSystem("(remote input ignored: a run is in progress)")
-				m.relayout()
-			}
+		if text == "" {
 			return m, m.waitRemoteInput()
 		}
 		var cmd tea.Cmd
@@ -961,8 +957,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			m.transcript.addUser(text)
 			m.remoteEcho("\n> " + text + "\n")
+			if m.running && m.runCh != nil {
+				m.enqueuePrompt(text, text)
+			} else if !m.running {
+				next, cmd = m.startPrompt(text)
+			}
 			m.relayout()
-			next, cmd = m.startPrompt(text)
 		}
 		m = next.(Model)
 		return m, tea.Batch(cmd, m.waitRemoteInput())
@@ -1184,12 +1184,11 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.handleAskKey(msg)
 	}
 
-	// While idle with the autocomplete popup open, the arrow / Tab / Esc keys
-	// drive the menu instead of the transcript or textarea (FR-15). Enter is left
-	// to the main switch below, which routes through submit → runSlash so the
-	// selected/typed command runs. These are matched via KeyPressMsg.String() so
-	// the mapping is terminal-independent.
-	if !m.running && m.menu.active {
+	// With the autocomplete popup open, the arrow / Tab / Esc keys drive the
+	// menu instead of the transcript or textarea (FR-15). Enter is left to the
+	// main switch below, which routes through submit → runSlash so the selected/
+	// typed command runs. The composer remains available during a run.
+	if m.menu.active {
 		switch msg.String() {
 		case "up":
 			m.menu.moveUp()
@@ -1302,10 +1301,8 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
-		if !m.running {
-			if v := m.input.Value(); v != "" {
-				return m, tea.SetClipboard(v)
-			}
+		if v := m.input.Value(); v != "" {
+			return m, tea.SetClipboard(v)
 		}
 		return m, nil
 	case "esc":
@@ -1319,7 +1316,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		// In the full-screen composer Esc belongs to the editor: insert → normal,
 		// and in normal mode it cancels a pending count/operator. It must not
 		// quit, or a vim user's habitual Esc would kill the program. While a run
-		// is in flight the composer is blurred and Esc keeps its interrupt role.
+		// is in flight inline Esc keeps its interrupt role.
 		if !m.running && m.input.Fullscreen() {
 			var cmd tea.Cmd
 			m.input, cmd = m.input.Update(msg)
@@ -1359,8 +1356,8 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "ctrl+e":
 		// Toggle the full-screen composer: the long-form editing layout where the
 		// editor takes over the terminal, modal (vim) editing is always on, and a
-		// hint bar lists the commands. Ignored mid-run, when the composer is blurred
-		// and its rows belong to the transcript.
+		// hint bar lists the commands. The layout toggle stays disabled mid-run so
+		// an in-flight answer cannot unexpectedly replace the visible transcript.
 		if m.running {
 			return m, nil
 		}
@@ -1390,20 +1387,17 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		// in normal mode. Sending from there is a deliberate two-step — Ctrl+E (or
 		// :q) back to the inline composer, then Enter — which keeps a vim user's
 		// habitual Enter from firing a half-written prompt.
-		if !m.running {
-			if m.input.Fullscreen() {
-				var cmd tea.Cmd
-				m.input, cmd = m.input.Update(msg)
-				if !m.input.Fullscreen() {
-					// :q left the layout; fall back to the ordinary relayout path.
-					m.menu.close()
-				}
-				m.relayout()
-				return m, cmd
+		if m.input.Fullscreen() {
+			var cmd tea.Cmd
+			m.input, cmd = m.input.Update(msg)
+			if !m.input.Fullscreen() {
+				// :q left the layout; fall back to the ordinary relayout path.
+				m.menu.close()
 			}
-			return m.submit()
+			m.relayout()
+			return m, cmd
 		}
-		return m, nil
+		return m.submit()
 	case "pgup", "pgdown":
 		// Page scrolling reaches the transcript viewport whether idle or running,
 		// so history stays readable while a run streams. Scrolling shifts the
@@ -1421,65 +1415,55 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		// via an external process and returns an unexported message the model can't
 		// route — is bypassed. The common Cmd+V path does not reach here; it arrives
 		// as a bracketed tea.PasteMsg handled in Update.
-		if !m.running {
-			return m, readClipboardImage
-		}
-		return m, nil
+		return m, readClipboardImage
 	case "super+v":
 		// Cmd+V on macOS is the platform-standard paste. Most terminals turn it
 		// into a bracketed paste (tea.PasteMsg, handled in Update); this branch
 		// covers terminals that instead forward the Super modifier as a key. Try an
 		// image read first, falling back to an OSC52 text read when none is present.
-		if !m.running {
-			return m, readClipboardImage
-		}
-		return m, nil
+		return m, readClipboardImage
 	case "ctrl+y":
 		// Copy: the editor has no text selection, so this copies the whole buffer
 		// to the system clipboard over OSC52. A no-op on an empty buffer.
-		if !m.running {
-			if v := m.input.Value(); v != "" {
-				return m, tea.SetClipboard(v)
-			}
+		if v := m.input.Value(); v != "" {
+			return m, tea.SetClipboard(v)
 		}
 		return m, nil
 	}
 
-	// Everything else is editing input; gated on idle so keystrokes never corrupt
-	// an in-flight prompt. textarea handles CJK / emoji by rune and Shift+Enter as
-	// a newline. After the buffer changes, refresh the autocomplete popup so it
-	// opens/filters/closes as the user types a "/name" prefix.
-	if !m.running {
-		// ↑/↓ walk the submitted-prompt history when the caret is at the top / bottom
-		// edge of the composer; otherwise they move the caret within a multi-line
-		// draft (handled by the textarea below). In vim normal mode they are the
-		// k/j motions instead: normal mode owns every editing key.
-		if !(m.input.Fullscreen() && m.input.Mode() == vimNormal) {
-			switch msg.String() {
-			case "up":
-				return m.historyPrev(msg)
-			case "down":
-				return m.historyNext(msg)
-			}
+	// Everything else edits the composer, including during a run. textarea handles
+	// CJK / emoji by rune and Shift+Enter as a newline. After the buffer changes,
+	// refresh the autocomplete popup so it opens/filters/closes as the user types.
+	// ↑/↓ walk the submitted-prompt history when the caret is at the top / bottom
+	// edge of the composer; otherwise they move the caret within a multi-line draft.
+	if !(m.input.Fullscreen() && m.input.Mode() == vimNormal) {
+		switch msg.String() {
+		case "up":
+			return m.historyPrev(msg)
+		case "down":
+			return m.historyNext(msg)
 		}
-		var cmd tea.Cmd
-		m.input, cmd = m.input.Update(msg)
-		m.refreshMenu()
-		m.relayout()
-		return m, cmd
 	}
-	return m, nil
+	var cmd tea.Cmd
+	m.input, cmd = m.input.Update(msg)
+	m.refreshMenu()
+	m.relayout()
+	return m, cmd
 }
 
-// submit starts a run for the current buffer: it appends the user block, clears
-// and blurs the editor, flips to running, and — when a run starter is wired —
-// returns the first pump Cmd. With no starter (pre-#392) it records the prompt
-// and a system note without launching anything, and leaves the editor ready for
-// the next line.
+// submit accepts the current buffer. Idle input starts a run; during a run it
+// enters the session FIFO and is injected after the next tool batch, or before
+// the current run settles. The editor is cleared but never locked.
 func (m Model) submit() (tea.Model, tea.Cmd) {
 	raw := strings.TrimSpace(m.input.Value())
 	prompt := strings.TrimSpace(m.expandImages(m.expandPastes(m.input.Value())))
 	if prompt == "" {
+		return m, nil
+	}
+	// Control operations (MCP switching, reload, manual compaction) also use the
+	// running flag, but have no run channel. Keep their existing busy guard; only
+	// an actual agent run accepts queued input.
+	if m.running && m.runCh == nil {
 		return m, nil
 	}
 	// Submitting anything dismisses an open status-bar drawer: what the user wants
@@ -1507,8 +1491,45 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 	m.clearSelectedSkills()
 	m.input.Clear()
 	m.menu.close()
+	if m.running {
+		m.enqueuePrompt(composed, display)
+		m.relayout()
+		return m, nil
+	}
 	m.relayout()
 	return m.startPrompt(composed)
+}
+
+// enqueuePrompt accepts input without touching AgentContext. The run goroutine
+// drains it at a steering/follow-up boundary; runEnd is the final race-safe
+// fallback when the run settled just before this enqueue.
+func (m *Model) enqueuePrompt(prompt, display string) {
+	if m.queue == nil {
+		m.queue = &promptQueue{}
+	}
+	m.queue.add(prompt, display)
+}
+
+func (m Model) queuedPrompts() []queuedPrompt {
+	if m.queue == nil {
+		return nil
+	}
+	return m.queue.snapshot()
+}
+
+// startNextQueuedPrompt bridges the small race between the runtime's last
+// follow-up poll and a UI enqueue. It runs only after the old run has fully
+// drained and persisted, so starting the next run cannot overlap context writes.
+func (m Model) startNextQueuedPrompt() (tea.Model, tea.Cmd, bool) {
+	if m.compacting.active || m.queue == nil || m.startRunFn == nil {
+		return m, nil, false
+	}
+	item, ok := m.queue.pop()
+	if !ok {
+		return m, nil, false
+	}
+	next, cmd := m.startPrompt(item.prompt)
+	return next, cmd, true
 }
 
 // completeSlash fills the buffer with the highlighted candidate's "/name " so the
@@ -1541,6 +1562,19 @@ func (m Model) submitSlashSelected() (tea.Model, tea.Cmd) {
 // renders as a system block; a prompt/skill command's expanded text starts a
 // run; a hybrid (plugin) command shows its notifications then runs its prompt.
 // An unknown command surfaces the resolver error as a system block.
+func slashNeedsIdleContext(line string) bool {
+	fields := strings.Fields(strings.TrimSpace(line))
+	if len(fields) == 0 {
+		return false
+	}
+	switch strings.ToLower(strings.TrimPrefix(fields[0], "/")) {
+	case "mcp", "memory", "status", "perf", "session", "compact", "rebuild", "reload", "resume", "new":
+		return true
+	default:
+		return false
+	}
+}
+
 func (m Model) runSlash(line string) (tea.Model, tea.Cmd) {
 	// /exit and /quit terminate the TUI, mirroring the REPL loop which intercepts
 	// them before slash resolution. They register only as no-op /help builtins, so
@@ -1549,6 +1583,17 @@ func (m Model) runSlash(line string) (tea.Model, tea.Cmd) {
 		m.shutdownRemote()
 		m.quitting = true
 		return m, tea.Quit
+	}
+	// The run goroutine owns the live context and tool registry. Commands that
+	// read or replace those objects remain unavailable until runEnd; prompt-
+	// producing commands are still allowed and startPrompt queues their output.
+	if m.running && m.runCh != nil && slashNeedsIdleContext(line) {
+		m.transcript.addUser(line)
+		m.input.Clear()
+		m.menu.close()
+		m.transcript.addSystem("(command unavailable while a run is in progress)")
+		m.relayout()
+		return m, nil
 	}
 	// A bare /model or /models opens the interactive chooser instead of printing
 	// the status / preset listing: this is the TUI counterpart of the REPL's text
@@ -1695,9 +1740,8 @@ func (m Model) runSlash(line string) (tea.Model, tea.Cmd) {
 	//
 	// A mid-run request is refused rather than queued: during a run the pump
 	// goroutine owns agentCtx.Messages, so compacting it from here would race the
-	// loop. The check cannot be reached by typing (the composer is blurred while
-	// running) but a drawer click or a remote-control line can, so it is not
-	// decorative.
+	// loop. A typed command, drawer click or remote-control line can reach this
+	// check while the run owns the context, so it is not decorative.
 	if line == "/compact" || strings.HasPrefix(line, "/compact ") {
 		m.transcript.addUser(line)
 		m.input.Clear()
@@ -1876,11 +1920,19 @@ func (m Model) historyNext(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// startPrompt launches an agent run for prompt, blurring the editor and flipping
-// to running when a run starter is wired. With no starter (pre-session model /
+// startPrompt launches an agent run for prompt and flips to running when a run
+// starter is wired. The editor remains focused for queued follow-up input. With
+// no starter (pre-session model /
 // tests) it records the pre-#392 system note and stays idle. It is shared by a
 // plain submit and by a slash prompt/skill command.
 func (m Model) startPrompt(prompt string) (tea.Model, tea.Cmd) {
+	// Registry-generated prompts (templates, plugins and skills) use the same
+	// queue as directly typed input. The caller has already rendered its command.
+	if m.running && m.runCh != nil {
+		m.enqueuePrompt(prompt, prompt)
+		m.relayout()
+		return m, nil
+	}
 	// A run takes the screen back: any open status-bar drawer is dismissed so the
 	// answer streams into a full-height transcript.
 	m.statusPanel.close()
@@ -1899,7 +1951,6 @@ func (m Model) startPrompt(prompt string) (tea.Model, tea.Cmd) {
 		m.relayout()
 		return m, tea.Batch(m.session.reloadCmd(prompt), m.tickSpinner())
 	}
-	m.input.Blur()
 	// Count the prompt as it enters the conversation so the readout moves on
 	// submit, before the first turn has been generated.
 	m.ctxMeter.addUserPrompt(prompt)
@@ -2211,6 +2262,11 @@ func (m Model) renderContent() string {
 		b.WriteString(menu)
 		b.WriteByte('\n')
 	}
+	// Pending input stays visible until the runtime actually drains it.
+	if queue := promptQueueView(m.queuedPrompts(), width, m.compacting.active); queue != "" {
+		b.WriteString(m.theme.System.Render(queue))
+		b.WriteByte('\n')
+	}
 	// The selected-skills strip sits directly above the composer (relayout
 	// reserves its row), so the user sees what the next message will carry.
 	if chips := m.skillChips(width); chips != "" {
@@ -2326,7 +2382,7 @@ func (m *Model) relayout() {
 		m.input.SetWidth(m.width)
 		m.input.SetFullHeight(m.fullscreenRows())
 	}
-	rows := m.height - 1 - m.input.Height() - m.menu.rows() - m.picker.rows() - m.modelPicker.rows() - m.skillPicker.rows() - m.skillArgForm.rows() - m.mcpPicker.rows() - m.skillChipsRows() - m.statusPanelHeight() - m.ask.rows(m.theme, m.width, m.height)
+	rows := m.height - 1 - m.input.Height() - m.menu.rows() - m.picker.rows() - m.modelPicker.rows() - m.skillPicker.rows() - m.skillArgForm.rows() - m.mcpPicker.rows() - m.skillChipsRows() - m.statusPanelHeight() - m.ask.rows(m.theme, m.width, m.height) - promptQueueRows(m.queuedPrompts())
 	if m.running || m.compacting.active {
 		// The working spinner — or, between compaction attempts, the row explaining
 		// the stuck compacting state — occupies the row just above the input.

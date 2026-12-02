@@ -292,6 +292,7 @@ func (m Model) swapToSession(s *runSession, history []agentcore.Message, saveErr
 	m.runCh = nil
 	m.spinner.stop()
 	m.session = s
+	m.queue = &s.queue
 	m.startRunFn = s.startRun
 	m.interruptFn = s.interrupt
 	m.live = s.live

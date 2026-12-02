@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 
+	tea "charm.land/bubbletea/v2"
+
 	"github.com/roberChen/pigo/internal/agentcore"
 )
 
@@ -106,11 +108,9 @@ func TestRemoteConfirmSeamAllowsWhenNoClient(t *testing.T) {
 	}
 }
 
-// TestRemoteInputIgnoredWhileRunning routes a remoteInputMsg into an idle vs a
-// running Model: while a run is in flight the prompt is not started (a busy note
-// is shown instead), and the listener is always re-issued so later submissions
-// keep arriving.
-func TestRemoteInputIgnoredWhileRunning(t *testing.T) {
+// TestRemoteInputQueuesWhileRunning verifies browser input shares the local
+// steering FIFO: it neither starts a concurrent run nor gets discarded.
+func TestRemoteInputQueuesWhileRunning(t *testing.T) {
 	s := newRemoteTestSession(t)
 	if _, err := s.startRemote(); err != nil {
 		t.Fatalf("startRemote: %v", err)
@@ -119,17 +119,21 @@ func TestRemoteInputIgnoredWhileRunning(t *testing.T) {
 
 	m := NewModel(Options{})
 	m.session = s
+	m.queue = &s.queue
 	m.running = true
+	m.runCh = make(chan tea.Msg)
 
 	updated, _ := m.Update(remoteInputMsg{text: "do something"})
 	got := updated.(Model)
-	if !hasSystemBlockContaining(got.transcript, "a run is in progress") {
-		t.Errorf("expected a busy note in the transcript while running, blocks=%v",
-			blockTexts(got.transcript))
-	}
-	// A run in progress must not consume the remote prompt as a new turn.
 	if !got.running {
-		t.Error("model should still be running; the remote prompt must not start a turn")
+		t.Fatal("model should still be running")
+	}
+	items := got.queuedPrompts()
+	if len(items) != 1 || items[0].prompt != "do something" {
+		t.Fatalf("remote queue = %+v", items)
+	}
+	if !strings.Contains(stripANSI(got.View().Content), "Queued messages (1)") {
+		t.Fatal("remote queued prompt is not visible")
 	}
 }
 
