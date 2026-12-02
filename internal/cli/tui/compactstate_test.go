@@ -1,11 +1,8 @@
 package tui
 
-// Tests for the sticky compacting state (compactstate.go): once a compaction
-// starts, a failed or aborted attempt does not end it — the session may only
-// retry, run a read-only command, or exit. The composer must not accept a prompt
-// (the context cannot fit one), the retry key must start a fresh attempt that
-// discards the previous partial output, and the escape hatches must stay open so
-// a summarizer that is down for good cannot pin the program.
+// Tests for the sticky compacting state: failed or aborted attempts keep the
+// session gated, ordinary input waits in the prompt FIFO, and only a successful
+// compaction (or resolved no-op) releases it. Retry and exit keys remain live.
 
 import (
 	"context"
@@ -40,30 +37,18 @@ func typeKey(r rune) tea.KeyPressMsg {
 	return tea.KeyPressMsg{Code: r, Text: string(r)}
 }
 
-// TestCompactingStateBlocksPrompts pins the core rule: while the session is
-// compacting, an ordinary message cannot even be composed. The keystroke is
-// dropped at the source, so there is no buffer to submit and nothing can reach a
-// context that is still over budget.
-func TestCompactingStateBlocksPrompts(t *testing.T) {
+func TestCompactingStateAcceptsPromptDraftAndRetriesWhenEmpty(t *testing.T) {
 	m, _ := compactingModel(t)
-
 	m = apply(t, m, typeKey('h'))
 	m = apply(t, m, typeKey('i'))
-	if got := m.input.Value(); got != "" {
-		t.Errorf("composer took a prompt while compacting: %q", got)
+	if got := m.input.Value(); got != "hi" {
+		t.Fatalf("waiting composer = %q, want editable draft", got)
 	}
-	// Enter on an empty composer is the retry key, not a submit: with no typed
-	// text it must start an attempt rather than send an empty message.
+	m.input.Clear()
 	next, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m = next.(Model)
-	if !m.running {
-		t.Error("Enter on the waiting screen should retry the compaction")
-	}
-	if m.compacting.attempt != 2 {
-		t.Errorf("attempt = %d, want 2 after a retry", m.compacting.attempt)
-	}
-	if cmd == nil {
-		t.Error("the retry should return the compaction Cmd")
+	if !m.running || m.compacting.attempt != 2 || cmd == nil {
+		t.Fatalf("empty Enter should retry compaction: running=%v state=%+v cmd=%v", m.running, m.compacting, cmd != nil)
 	}
 }
 
@@ -106,25 +91,101 @@ func TestCompactingStateAllowsReadOnlyCommands(t *testing.T) {
 	}
 }
 
-// TestCompactingStateRefusesPromptSubmission covers the path that does not come
-// from typing: a drawer click or a remote-control line can put text in the
-// composer. A prompt smuggled that way is still refused, with a note saying why.
-func TestCompactingStateRefusesPromptSubmission(t *testing.T) {
+// TestCompactingStateQueuesPromptSubmission verifies waiting input is accepted
+// without touching the over-budget context or starting a run.
+func TestCompactingStateQueuesPromptSubmission(t *testing.T) {
 	m, s := compactingModel(t)
 	before := len(s.agentCtx.Messages)
+	starts := 0
+	m.startRunFn = func(string) (chan tea.Msg, tea.Cmd) {
+		starts++
+		return make(chan tea.Msg), nil
+	}
 
 	m = m.withInputValue("please keep going")
 	next, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m = next.(Model)
-	if cmd != nil {
-		t.Error("a prompt must not start a run while compacting")
+	if cmd != nil || starts != 0 || m.running {
+		t.Fatal("a queued prompt must not start a run while compacting")
 	}
 	if len(s.agentCtx.Messages) != before {
-		t.Error("a refused prompt must not touch the context")
+		t.Fatal("a queued prompt must not touch the context")
 	}
-	if !strings.Contains(transcriptText(m.transcript), "a message cannot be sent") {
-		t.Errorf("the refusal should explain itself:\n%s", transcriptText(m.transcript))
+	items := m.queuedPrompts()
+	if len(items) != 1 || items[0].prompt != "please keep going" {
+		t.Fatalf("queued prompts = %+v", items)
 	}
+	if !strings.Contains(stripANSI(m.View().Content), "held until compaction succeeds") {
+		t.Fatal("queue should explain that compaction holds delivery")
+	}
+}
+
+func TestAutoCompactionInterruptStaysStickyAndHoldsQueue(t *testing.T) {
+	m, s := compactingModel(t)
+	m.endCompact()
+	m.running = true
+	m.runCh = make(chan tea.Msg)
+	m.spinner.begin(time.Now(), "")
+
+	m = apply(t, m, compactionStartMsg{attempt: 1})
+	if !m.compacting.active || !m.compacting.automatic {
+		t.Fatalf("automatic compaction did not enter sticky state: %+v", m.compacting)
+	}
+	m = apply(t, m, compactionMsg{ev: agentcore.CompactionEvent{
+		Attempt: 1, ErrorMessage: context.Canceled.Error(), Retrying: false,
+	}})
+	m = apply(t, m, runEndMsg{err: context.Canceled})
+	if m.running || !m.compacting.active {
+		t.Fatalf("interrupted compaction should wait for retry: running=%v state=%+v", m.running, m.compacting)
+	}
+
+	starts := 0
+	m.startRunFn = func(string) (chan tea.Msg, tea.Cmd) {
+		starts++
+		return make(chan tea.Msg), nil
+	}
+	m = m.withInputValue("after compaction")
+	next, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = next.(Model)
+	if starts != 0 || m.queue.len() != 1 {
+		t.Fatalf("interrupted compaction released input: starts=%d queue=%d", starts, m.queue.len())
+	}
+
+	// A failed retry preserves both the gate and queued input.
+	m = apply(t, m, compactDoneMsg{err: errCompact("still unavailable")})
+	if !m.compacting.active || m.queue.len() != 1 || starts != 0 {
+		t.Fatal("failed retry released the queued prompt")
+	}
+	// Success releases exactly the first queued prompt.
+	m = apply(t, m, compactDoneMsg{summary: "nothing to compact", noop: true})
+	if m.compacting.active || starts != 1 || m.queue.len() != 0 || !m.running {
+		t.Fatalf("successful retry did not continue queue: active=%v starts=%d queued=%d running=%v",
+			m.compacting.active, starts, m.queue.len(), m.running)
+	}
+	if len(s.agentCtx.Messages) == 0 {
+		t.Fatal("test session context unexpectedly empty")
+	}
+}
+
+func TestAutoCompactionSuccessAndNoOpResolveState(t *testing.T) {
+	t.Run("success", func(t *testing.T) {
+		m := NewModel(Options{})
+		m.running = true
+		m = apply(t, m, compactionStartMsg{attempt: 1})
+		m = apply(t, m, compactionMsg{ev: agentcore.CompactionEvent{Summary: "checkpoint", Attempt: 1}})
+		if m.compacting.active {
+			t.Fatal("successful automatic compaction stayed sticky")
+		}
+	})
+	t.Run("no-op", func(t *testing.T) {
+		m := NewModel(Options{})
+		m.running = true
+		m = apply(t, m, compactionStartMsg{attempt: 1})
+		m = apply(t, m, runEndMsg{})
+		if m.compacting.active {
+			t.Fatal("clean run end should resolve automatic compaction no-op")
+		}
+	})
 }
 
 // TestCompactingStateRetryDiscardsFailedAttempt pins "start over, do not

@@ -277,6 +277,7 @@ func (m Model) resumeSession(id string) (tea.Model, tea.Cmd) {
 // blocking the switch.
 func (m Model) swapToSession(s *runSession, history []agentcore.Message, saveErr error) Model {
 	m.shutdownRemote()
+	m.endCompact()
 	m.transcript = newTranscript(m.theme)
 	m.transcript.addBanner(renderBanner(m.theme, m.opts, m.cwd))
 	m.toolCards = make(map[string]*toolCard)

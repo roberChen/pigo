@@ -722,6 +722,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.pumpNext()
 
 	case compactionStartMsg:
+		m.beginAutomaticCompact(msg.attempt)
 		// The loop is summarizing again. It re-emits this per attempt, so the label
 		// carries the counter rather than restarting at "compacting" each time: a
 		// summarizer that is failing shows a climbing attempt number, which is the
@@ -735,6 +736,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case compactionMsg:
 		if msg.ev.Retrying {
+			m.failAutomaticCompact(msg.ev.Attempt, msg.ev.ErrorMessage)
 			// An intermediate failure: the loop will retry on its own, so the
 			// compacting state stays up and nothing is filed in the transcript. A
 			// card per attempt would bury the conversation under identical failures
@@ -744,6 +746,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.spinner.unpin()
 		if msg.ev.ErrorMessage != "" {
+			m.failAutomaticCompact(msg.ev.Attempt, msg.ev.ErrorMessage)
 			// A final failure (the run was interrupted before a retry could land).
 			// The loop is done trying, so the failure is reported once, in the same
 			// warn-card shape a manual attempt uses.
@@ -751,6 +754,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.addCompactionCard(msg.ev)
 			return m, m.pumpNext()
 		}
+		m.endCompact()
 		if m.session != nil {
 			m.session.compacted = true
 		}
@@ -874,6 +878,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		m.relayout()
+		if next, cmd, ok := m.startNextQueuedPrompt(); ok {
+			return next, cmd
+		}
 		return m, nil
 
 	case rebuildDoneMsg:
@@ -917,6 +924,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// The run is over: any still-open sub-agent rows are stale (their tasks ended
 		// with the run), so clear the panel to reclaim its height.
 		m.subagents = subagentPanel{}
+		// Auto-compaction's no-op path emits start but no completion event. A
+		// clean run end resolves that no-op; an interrupted/failed attempt remains
+		// sticky and holds every queued prompt until a manual retry succeeds.
+		if m.compacting.active && m.compacting.automatic && m.compacting.lastErr == "" {
+			if msg.err == nil {
+				m.endCompact()
+			} else {
+				m.compacting.lastErr = "compaction interrupted before completion"
+				if m.compacting.attempt < 1 {
+					m.compacting.attempt = 1
+				}
+			}
+		}
 		m.relayout()
 		if msg.err != nil {
 			m.transcript.addSystem("Run ended: " + msg.err.Error())
@@ -957,7 +977,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			m.transcript.addUser(text)
 			m.remoteEcho("\n> " + text + "\n")
-			if m.running && m.runCh != nil {
+			if (m.running && m.runCh != nil) || m.compacting.active {
 				m.enqueuePrompt(text, text)
 			} else if !m.running {
 				next, cmd = m.startPrompt(text)
@@ -982,7 +1002,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	// before every overlay because a failed attempt leaves the operator sitting in
 	// this state rather than idle, and forwarding its keys to the editor is how a
 	// prompt would sneak into a conversation that cannot hold one.
-	if m.compacting.active {
+	if m.compactingOwnsKeyboard() {
 		return m.handleCompactingKey(msg)
 	}
 	// The /resume picker is modal: while it is open the arrows move the
@@ -1491,7 +1511,7 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 	m.clearSelectedSkills()
 	m.input.Clear()
 	m.menu.close()
-	if m.running {
+	if m.running || m.compacting.active {
 		m.enqueuePrompt(composed, display)
 		m.relayout()
 		return m, nil

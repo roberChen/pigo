@@ -14,8 +14,9 @@
 //     runtime/compaction_retry.go), so the TUI only has to keep the indicator up
 //     and suppress the per-attempt noise until the loop settles.
 //
-// The escape hatch is deliberately intact: this state may refuse a prompt, but
-// it must never trap the operator. Ctrl+D and /exit //quit always work, and
+// The escape hatch is deliberately intact: this state queues prompts without
+// releasing them, but it must never trap the operator. Ctrl+D and /exit /quit
+// always work, and
 // Ctrl+C (or Esc) aborts the in-flight attempt first and quits on the next
 // press, so a summarizer that is down for good cannot pin the program.
 package tui
@@ -33,13 +34,16 @@ import (
 // compactState tracks the sticky compacting state of one session.
 //
 // It is separate from Model.running on purpose: running means "something is in
-// flight and the composer is blurred", while active means "this session may not
-// do anything but compact". Between two attempts nothing is in flight (the
+// flight", while active means prompts remain queued until compaction resolves.
+// Between two attempts nothing is in flight (the
 // spinner stops, the composer wakes up for commands) yet the state is still
 // active, which is exactly the window in which the operator retries.
 type compactState struct {
 	// active is true from the moment a compaction starts until one succeeds.
 	active bool
+	// automatic distinguishes loop-owned auto-compaction from a manual /compact
+	// attempt. Auto-compaction keeps normal run key handling until the run ends.
+	automatic bool
 	// attempt is the 1-based number of the attempt currently in flight, or of
 	// the last one that failed while waiting for a retry.
 	attempt int
@@ -54,7 +58,34 @@ func (m *Model) beginCompact() {
 	m.compacting = compactState{active: true, attempt: 1}
 }
 
-// endCompact leaves the sticky state, whichever way it ended.
+// beginAutomaticCompact adopts the loop's attempt into the sticky UI state.
+// While the run is alive normal run key handling remains in charge; after an
+// interrupted run the same state becomes the waiting-for-retry screen.
+func (m *Model) beginAutomaticCompact(attempt int) {
+	if !m.compacting.active {
+		m.compacting.active = true
+	}
+	m.compacting.automatic = true
+	if attempt < 1 {
+		attempt = 1
+	}
+	m.compacting.attempt = attempt
+	m.compacting.lastErr = ""
+}
+
+// failAutomaticCompact records a failed attempt without releasing the gate.
+func (m *Model) failAutomaticCompact(attempt int, errText string) {
+	m.beginAutomaticCompact(attempt)
+	m.compacting.lastErr = errText
+}
+
+// compactingOwnsKeyboard is false for loop-owned auto-compaction while its run
+// is active, so scrolling, cards, queued input and Esc retain normal behavior.
+func (m Model) compactingOwnsKeyboard() bool {
+	return m.compacting.active && (!m.compacting.automatic || !m.running)
+}
+
+// endCompact leaves the sticky state after success or a resolved no-op.
 func (m *Model) endCompact() {
 	m.compacting = compactState{}
 }
@@ -115,10 +146,8 @@ func compactingCommandAllows(line string, attemptInFlight bool) bool {
 	return false
 }
 
-// handleCompactingKey owns the keyboard while the session is compacting. It is
-// the reason the composer cannot accept a prompt here: everything that is not an
-// allowlisted command, a retry, or an exit is swallowed with an explanation
-// rather than forwarded to the editor.
+// handleCompactingKey owns the keyboard for a manual attempt or the waiting
+// state. Waiting accepts commands and ordinary prompts; prompts only enqueue.
 func (m Model) handleCompactingKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "ctrl+d":
@@ -138,18 +167,9 @@ func (m Model) handleCompactingKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "enter":
 		return m.compactingEnter()
 	}
-	// Editing: a command may be composed, a prompt may not. The buffer must start
-	// with "/" for any editing to be accepted, so a stray character is refused
-	// instead of silently becoming a message that then has to be rejected.
 	if m.compactAttemptInFlight() {
-		// Nothing edits the composer mid-attempt: the attempt goroutine owns the
-		// context a command would read, and the spinner already says it is working.
-		return m, nil
-	}
-	if !m.compactingBufferIsCommand() && !isSlashStartKey(msg) {
-		// A prompt cannot be composed here at all. The waiting row directly above
-		// the composer already says why and what is allowed, so this is silent
-		// rather than one system line per keystroke.
+		// A manual attempt owns the context. Once it is interrupted the waiting
+		// state accepts ordinary text and queues it instead of rejecting it.
 		return m, nil
 	}
 	var cmd tea.Cmd
@@ -157,21 +177,6 @@ func (m Model) handleCompactingKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	m.refreshMenu()
 	m.relayout()
 	return m, cmd
-}
-
-// compactingBufferIsCommand reports whether the composer already holds a command
-// in progress, which is what makes further editing (appending a name, backspace
-// correcting it) legal while compacting.
-func (m Model) compactingBufferIsCommand() bool {
-	return strings.HasPrefix(strings.TrimSpace(m.input.Value()), "/")
-}
-
-// isSlashStartKey reports whether msg is the keystroke that opens a command: "/"
-// itself. Only that one character may enter an empty composer here, which keeps
-// the "message box does not take input" rule enforceable at the keystroke level
-// instead of after the fact.
-func isSlashStartKey(msg tea.KeyPressMsg) bool {
-	return msg.Text == "/"
 }
 
 // compactingEnter is Enter while compacting: retry when an attempt has failed,
@@ -189,9 +194,9 @@ func (m Model) compactingEnter() (tea.Model, tea.Cmd) {
 		return m.retryCompaction()
 	}
 	if !strings.HasPrefix(line, "/") {
-		m.transcript.addSystem("(compacting: a message cannot be sent until the context is compacted · Enter retries)")
-		m.relayout()
-		return m, nil
+		// Accept the input into the same FIFO used during an agent run. The
+		// compacting gate prevents it from reaching the model until success.
+		return m.submit()
 	}
 	if line == "/compact" {
 		// The command spelling of the retry key: reaching for /compact again while
@@ -242,6 +247,7 @@ func (m Model) retryCompaction() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	m.compacting.active = true
+	m.compacting.automatic = false
 	m.compacting.attempt++
 	m.compacting.lastErr = ""
 	m.running = true
