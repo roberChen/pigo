@@ -263,12 +263,14 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 		}
 	}()
 
-	// Kill any still-running background bash jobs on exit so long-running
-	// commands (dev servers, watchers) launched with run_in_background are not
-	// orphaned when the REPL quits. No-op when the shell tool is disabled.
+	// Stop background work only when the session exits. Interrupting one answer
+	// leaves async sub-agents alive; reload preserves this same registry.
 	defer func() {
 		if deps.jobs != nil {
 			deps.jobs.KillAll()
+		}
+		if deps.subagentJobs != nil {
+			deps.subagentJobs.Shutdown()
 		}
 	}()
 

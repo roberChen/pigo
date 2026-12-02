@@ -285,9 +285,8 @@ func (t *SubAgentTool) ExecutionMode() agentcore.ToolExecutionMode {
 // a background job (async mode). The required `mode` argument makes that choice
 // explicit on every call. In sync mode it blocks until the child settles and
 // returns its final assistant text as the tool result. The parent's ctx governs
-// the child, so cancelling the parent run cancels in-flight sub-agents (in
-// goroutine mode via ctx; in process mode via ctx cancelling the JSON-RPC call
-// and Close killing the child).
+// synchronous children. Async goroutine children are detached from the answer's
+// cancellation and remain owned by their session job registry.
 func (t *SubAgentTool) Execute(ctx context.Context, id string, args json.RawMessage, onUpdate agentcore.ToolUpdateFunc) (agentcore.AgentToolResult, error) {
 	// Goroutine mode requires NewRunConfig (it supplies the in-process provider
 	// stream). Process mode does not - the subprocess resolves its own provider
@@ -363,13 +362,15 @@ func (t *SubAgentTool) executeGoroutine(ctx context.Context, id, prompt, descrip
 // startBackground launches the child run as a background job and returns at once
 // with the job id. The report is delivered later as a follow-up user turn (see
 // SubAgentJobs.FollowUpMessages) and can be collected explicitly with task_output.
-// The job runs on the parent RUN's context: it survives this tool call and dies
-// with the run.
+// The job belongs to the session registry: interrupting the foreground answer
+// does not cancel it; session shutdown still does.
 func (t *SubAgentTool) startBackground(ctx context.Context, prompt, description, continueID string) (agentcore.AgentToolResult, error) {
 	if t.spec.Jobs == nil {
 		return agentcore.AgentToolResult{}, fmt.Errorf("sub-agent %q: mode %q is not configured for this run (no job registry wired)", t.spec.Name, SubAgentModeAsync)
 	}
-	job := t.spec.Jobs.Start(t.spec.Name, description, prompt, ctx, func(jctx context.Context, jobID string) (string, string, error) {
+	jobCtx, cleanup := t.spec.Jobs.detach(ctx)
+	job := t.spec.Jobs.Start(t.spec.Name, description, prompt, jobCtx, func(jctx context.Context, jobID string) (string, string, error) {
+		defer cleanup()
 		onActivity := func(activity string) {
 			if j, ok := t.spec.Jobs.Get(jobID); ok {
 				j.setActivity(activity)
@@ -504,6 +505,11 @@ func (t *SubAgentTool) runChild(ctx context.Context, emitID, prompt, description
 		}
 	}
 	final, err := DrainStream(ctx, stream, h)
+	if err == nil && ctx.Err() != nil {
+		// A provider may acknowledge cancellation by closing its stream without an
+		// error event. The child is still cancelled, not a successful empty report.
+		err = ctx.Err()
+	}
 	if err != nil {
 		// Persist whatever the child produced before failing, so the transcript on
 		// disk matches what the parent was told.

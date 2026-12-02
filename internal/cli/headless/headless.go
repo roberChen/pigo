@@ -91,6 +91,9 @@ func Run(ctx context.Context, p RunParams, out, errOut io.Writer) int {
 	run.AttachImageCapability(env.Tools, func() bool {
 		return provider.ModelSupportsImages(env.ProviderName, p.Model)
 	})
+	if env.SubAgentJobs != nil {
+		defer env.SubAgentJobs.Shutdown()
+	}
 	runCfg := run.NewConfig(p.Model, env.ProviderName, thinking, env.Provider, creds, run.ToolRegistry(env.Tools), run.TodoReminders(env.Tools), env.Schedule, env.SubAgentJobs, env.MCP)
 	runCfg.SessionID = hs.header.ID
 	// Route auto-compaction checkpoints to the shared memory root so a rebuild can

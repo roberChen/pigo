@@ -969,7 +969,7 @@ agent remove researcher      # 取消（例如在项目文件里屏蔽全局定�
 
 - **`sync`**：父 turn 等子 agent 跑完再继续；同一消息里的多个 `sync` 调用会被工具执行器并发跑、一起等待（仍受 `PIGO_MAX_SUBAGENTS` 排队约束）。
 - **`async`**：工具调用马上拿到 job 句柄（`job-1`…），父 agent 继续做自己的事；同一消息里的多个 job 会并发启动。
-- **完成回灌**：job 结束后，报告作为一条 **follow-up 用户消息**注入（含 job id、agent、耗时、报告正文与子会话 id）。只要还有后台 job 在跑，run 就不会自然结束——但到下一个 turn 边界时最多等“下一个完成”，不会阻塞多轮对话；被 Esc/Ctrl+C 中断时等待立即结束（job 随 run 一起取消）。
+- **完成回灌**：job 结束后，报告作为一条 **follow-up 用户消息**注入（含 job id、agent、耗时、报告正文与子会话 id）。当前 run 只等待自己启动的后台 job，到 turn 边界最多等“下一个完成”；Esc/Ctrl+C 只中断当前回答，**不会取消异步子 agent**，其报告可在后续 run 投递。旧 run 仍在执行的后台任务也不会阻塞新回答收尾；会话退出时注册表统一清理所有后台任务。
 - **显式收取**：工具 `task_output`
   - `{"job_id":"job-1"}` → 已完成返回报告，仍在跑返回状态（activity/耗时）；
   - `{"job_id":"job-1","wait":true}` → 等到完成再返回（父 agent 想“等这个结果”时用）；

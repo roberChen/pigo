@@ -387,6 +387,9 @@ func (a *envAgent) SetModel(model string) (ModelSwitch, error) {
 // objects, so closing here is enough, and every field is nil-checked because a
 // session may have been assembled with --no-tools.
 func (a *envAgent) Close() {
+	if a.env.SubAgentJobs != nil {
+		a.env.SubAgentJobs.Shutdown()
+	}
 	if a.env.Plugins != nil {
 		a.env.Plugins.Close()
 	}

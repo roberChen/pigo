@@ -4,12 +4,11 @@
 // it finishes (RunConfig.GetFollowUpMessages). The model can also poll, or wait for
 // one job or a whole batch, explicitly with the task_output tool.
 //
-// Lifetime: a job runs on the parent RUN's context, not the tool call's. It keeps
-// running while the parent does other work, and is cancelled when the run is
-// (Esc / Ctrl+C / a cancelled run). Because the follow-up seam waits for the next
-// pending completion before letting the run settle, work the model started is
-// never silently dropped: the run ends only once every background job has been
-// reported (or the run is cancelled).
+// Lifetime: an async job belongs to the session registry, not the foreground
+// answer that launched it. Esc/Ctrl+C cancels that answer without cancelling the
+// child; explicit job cancellation and SubAgentJobs.Shutdown still stop it. A run
+// waits only for jobs it started, while completed reports from older runs remain
+// deliverable to the next run.
 //
 // Persistence is unchanged: an async child still writes its own session (parented
 // to this conversation), and its report carries the session id so the parent can
@@ -43,6 +42,7 @@ type subAgentJob struct {
 	description string
 	prompt      string
 	runCtx      context.Context
+	marker      *subAgentRunMarker
 	startedAt   time.Time
 
 	mu        sync.Mutex
@@ -56,25 +56,63 @@ type subAgentJob struct {
 	done chan struct{}
 }
 
-// SubAgentJobs is the per-run registry of background sub-agent jobs. It is created
-// by the tool assembly and shared by every sub-agent tool plus the follow-up seam.
+// SubAgentJobs is the session-scoped registry of background sub-agent jobs. It
+// is shared by every sub-agent tool plus the follow-up seam and survives reload.
 type SubAgentJobs struct {
 	mu      sync.Mutex
 	seq     int
 	jobs    map[string]*subAgentJob
 	order   []string
 	changed chan struct{} // closed and replaced on every state change (broadcast)
+	base    context.Context
+	stop    context.CancelFunc
 }
 
-// NewSubAgentJobs returns an empty registry.
+// NewSubAgentJobs returns an empty session-scoped registry.
 func NewSubAgentJobs() *SubAgentJobs {
-	return &SubAgentJobs{jobs: make(map[string]*subAgentJob), changed: make(chan struct{})}
+	base, stop := context.WithCancel(context.Background())
+	return &SubAgentJobs{jobs: make(map[string]*subAgentJob), changed: make(chan struct{}), base: base, stop: stop}
 }
 
-// Start launches run on its own goroutine and returns the job handle. ctx is the
-// parent RUN's context (not the tool call's), so the job survives the tool call and
-// dies with the run. run receives the job id (used as the progress-event id) and
-// must return the child's report text, its session id ("") and an error.
+// Shutdown cancels every background job belonging to this session. It is a
+// terminal operation: reload reuses the registry and must not call it.
+func (r *SubAgentJobs) Shutdown() {
+	if r != nil && r.stop != nil {
+		r.stop()
+	}
+}
+
+// detach keeps session/progress values but removes the foreground run's cancel
+// signal. The returned cleanup only unlinks the registry shutdown hook; normal
+// job completion must not mark its context cancelled or its report would be
+// mistaken for an explicitly cancelled job and suppressed.
+func (r *SubAgentJobs) detach(ctx context.Context) (context.Context, func()) {
+	jobCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	if r.base == nil {
+		return jobCtx, cancel
+	}
+	unlink := context.AfterFunc(r.base, cancel)
+	return jobCtx, func() { unlink() }
+}
+
+// subAgentRunMarker identifies the foreground run that launched a job. Keep a
+// non-zero size: Go permits pointers to distinct zero-sized variables to compare
+// equal, which would make unrelated runs share a marker.
+type subAgentRunMarker struct{ _ byte }
+type subAgentRunMarkerKey struct{}
+
+func withSubAgentRunMarker(ctx context.Context) context.Context {
+	return context.WithValue(ctx, subAgentRunMarkerKey{}, &subAgentRunMarker{})
+}
+
+func subAgentRunMarkerFrom(ctx context.Context) *subAgentRunMarker {
+	marker, _ := ctx.Value(subAgentRunMarkerKey{}).(*subAgentRunMarker)
+	return marker
+}
+
+// Start launches run on its own goroutine and returns the job handle. Callers
+// choose the lifetime through ctx; startBackground passes a detached context.
+// run receives the job id and returns its report, session id and error.
 func (r *SubAgentJobs) Start(agent, description, prompt string, ctx context.Context, run func(ctx context.Context, jobID string) (text, sessionID string, err error)) *subAgentJob {
 	r.mu.Lock()
 	r.seq++
@@ -84,6 +122,7 @@ func (r *SubAgentJobs) Start(agent, description, prompt string, ctx context.Cont
 		description: strings.TrimSpace(description),
 		prompt:      prompt,
 		runCtx:      ctx,
+		marker:      subAgentRunMarkerFrom(ctx),
 		startedAt:   time.Now(),
 		status:      JobRunning,
 		activity:    "Starting",
@@ -271,8 +310,8 @@ func (r *SubAgentJobs) deliverCompleted() []agentcore.AgentMessage {
 		}
 		job.mu.Lock()
 		if job.runCtx != nil && job.runCtx.Err() != nil {
-			// A cancelled run's history stays queryable through task_output, but its
-			// report belongs to that run and must not leak into the next one.
+			// Explicitly cancelled jobs remain queryable through task_output but
+			// are not injected into a later conversation turn.
 			if job.status != JobRunning {
 				job.delivered = true
 			}
@@ -317,11 +356,16 @@ func (j *subAgentJob) describeMessageLocked() agentcore.AgentMessage {
 	}
 }
 
-// pending reports whether any job is still running.
-func (r *SubAgentJobs) pending() bool {
+// pending reports whether jobs from the selected foreground run are still
+// active. A nil marker preserves the registry-wide behavior for direct tests and
+// tools; a real run does not wait for jobs launched by an earlier run.
+func (r *SubAgentJobs) pending(marker *subAgentRunMarker) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, job := range r.jobs {
+		if marker != nil && job.marker != marker {
+			continue
+		}
 		job.mu.Lock()
 		running := job.status == JobRunning && (job.runCtx == nil || job.runCtx.Err() == nil)
 		job.mu.Unlock()
@@ -343,7 +387,7 @@ func (r *SubAgentJobs) FollowUpMessages(ctx context.Context, _ *agentcore.AgentC
 	if msgs := r.deliverCompleted(); len(msgs) > 0 {
 		return msgs
 	}
-	if !r.pending() {
+	if !r.pending(subAgentRunMarkerFrom(ctx)) {
 		return nil
 	}
 	// Wait for the next state change (a completion), bounded by the run's ctx.

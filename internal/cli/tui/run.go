@@ -51,6 +51,9 @@ func Run(opts Options) error {
 		}
 		return err
 	}
+	if s.jobs != nil {
+		defer s.jobs.Shutdown()
+	}
 	p := tea.NewProgram(NewModel(opts).withSession(s, history).withDiag(collector))
 	final, err := p.Run()
 	// The alt screen is gone by now, so the terminal is back in cooked mode and

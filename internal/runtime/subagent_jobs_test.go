@@ -228,6 +228,93 @@ func TestBackgroundJobFailureDelivered(t *testing.T) {
 	}
 }
 
+// TestAsyncJobSurvivesForegroundCancel pins the user-facing Esc/Ctrl+C rule:
+// cancelling the answer does not cancel an async child or discard its report.
+func TestAsyncJobSurvivesForegroundCancel(t *testing.T) {
+	child := newGatedProvider("survived interrupt")
+	tool, jobs, ctx := backgroundTool(t, child)
+	runCtx, cancel := context.WithCancel(ctx)
+	if _, err := tool.Execute(runCtx, "call-1", json.RawMessage(`{"prompt":"keep working","mode":"async"}`), nil); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	<-child.started
+	cancel()
+
+	job := mustJob(t, jobs, "job-1")
+	select {
+	case <-job.done:
+		t.Fatal("foreground cancellation stopped the background child")
+	case <-time.After(100 * time.Millisecond):
+	}
+	status, _, _, _, _ := job.Snapshot()
+	if status != JobRunning {
+		t.Fatalf("job status after foreground cancel = %s", status)
+	}
+
+	closeReleased(child)
+	select {
+	case <-job.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("background child did not finish")
+	}
+	msgs := jobs.FollowUpMessages(context.Background(), nil)
+	if len(msgs) != 1 || !strings.Contains(agentcore.ContentToText(msgs[0].(agentcore.UserMessage).Content), "survived interrupt") {
+		t.Fatalf("completed background report was not delivered: %+v", msgs)
+	}
+}
+
+// TestFollowUpDoesNotWaitForPreviousRun verifies old background work remains
+// observable without keeping an unrelated later answer artificially busy.
+func TestFollowUpDoesNotWaitForPreviousRun(t *testing.T) {
+	jobs := NewSubAgentJobs()
+	oldRun := withSubAgentRunMarker(context.Background())
+	release := make(chan struct{})
+	job := jobs.Start("task", "old", "old", oldRun, func(context.Context, string) (string, string, error) {
+		<-release
+		return "old report", "", nil
+	})
+	newRun := withSubAgentRunMarker(context.Background())
+	returned := make(chan []agentcore.AgentMessage, 1)
+	go func() { returned <- jobs.FollowUpMessages(newRun, nil) }()
+	select {
+	case msgs := <-returned:
+		if len(msgs) != 0 {
+			t.Fatalf("running old job produced a premature report: %+v", msgs)
+		}
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("new run waited for a previous run's background job")
+	}
+	close(release)
+	<-job.done
+	msgs := jobs.FollowUpMessages(newRun, nil)
+	if len(msgs) != 1 || !strings.Contains(agentcore.ContentToText(msgs[0].(agentcore.UserMessage).Content), "old report") {
+		t.Fatalf("old completed report was not deliverable: %+v", msgs)
+	}
+}
+
+func TestSubAgentJobsShutdownCancelsDetachedJob(t *testing.T) {
+	child := newGatedProvider("too late")
+	tool, jobs, ctx := backgroundTool(t, child)
+	if _, err := tool.Execute(ctx, "call-1", json.RawMessage(`{"prompt":"shutdown","mode":"async"}`), nil); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	<-child.started
+	jobs.Shutdown()
+	job := mustJob(t, jobs, "job-1")
+	select {
+	case <-job.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("session shutdown did not cancel the background child")
+	}
+	status, _, _, _, err := job.Snapshot()
+	if status != JobFailed || err == nil {
+		t.Fatalf("shutdown job = %s, %v", status, err)
+	}
+	if msgs := jobs.FollowUpMessages(context.Background(), nil); len(msgs) != 0 {
+		t.Fatalf("shutdown job leaked into a later run: %+v", msgs)
+	}
+}
+
 func TestCancelledJobNotDeliveredToNextRun(t *testing.T) {
 	jobs := NewSubAgentJobs()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -239,7 +326,7 @@ func TestCancelledJobNotDeliveredToNextRun(t *testing.T) {
 	})
 	<-started
 	cancel()
-	if jobs.pending() {
+	if jobs.pending(nil) {
 		t.Fatal("a cancelled job keeps the next run alive")
 	}
 	<-job.done
