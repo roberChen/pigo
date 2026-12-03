@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -23,9 +22,6 @@ func runBash(t *testing.T, tool *BashTool, args map[string]any, onUpdate agentco
 }
 
 func TestBashToolSuccess(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("bash not available on windows")
-	}
 	tool := &BashTool{}
 	res, gerr := runBash(t, tool, map[string]any{"command": "echo hello"}, nil)
 	if gerr != nil {
@@ -41,9 +37,6 @@ func TestBashToolSuccess(t *testing.T) {
 }
 
 func TestBashToolNonZeroExitIsError(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("bash not available on windows")
-	}
 	tool := &BashTool{}
 	res, gerr := runBash(t, tool, map[string]any{"command": "echo oops >&2; exit 3"}, nil)
 	// A non-zero exit must surface as a Go error so the executor flags isError.
@@ -64,9 +57,6 @@ func TestBashToolNonZeroExitIsError(t *testing.T) {
 }
 
 func TestBashToolStreaming(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("bash not available on windows")
-	}
 	tool := &BashTool{}
 	var mu sync.Mutex
 	var updates []string
@@ -91,9 +81,6 @@ func TestBashToolStreaming(t *testing.T) {
 }
 
 func TestBashToolTimeout(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("bash not available on windows")
-	}
 	tool := &BashTool{}
 	start := time.Now()
 	res, gerr := runBash(t, tool, map[string]any{"command": "sleep 5", "timeout_ms": 100}, nil)
@@ -110,9 +97,6 @@ func TestBashToolTimeout(t *testing.T) {
 }
 
 func TestBashToolCancel(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("bash not available on windows")
-	}
 	tool := &BashTool{}
 	ctx, cancel := context.WithCancel(context.Background())
 	raw, _ := json.Marshal(map[string]any{"command": "sleep 5"})
@@ -156,9 +140,6 @@ func TestBashToolMode(t *testing.T) {
 }
 
 func TestBashToolSmallOutputNotTruncated(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("bash not available on windows")
-	}
 	tool := &BashTool{}
 	res, gerr := runBash(t, tool, map[string]any{"command": "echo hello world"}, nil)
 	if gerr != nil {
@@ -174,9 +155,6 @@ func TestBashToolSmallOutputNotTruncated(t *testing.T) {
 }
 
 func TestBashToolLargeOutputTruncatedHeadTail(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("bash not available on windows")
-	}
 	tool := &BashTool{}
 	// Emit a marker at the very start and very end, with a large filler between,
 	// so we can prove both the head and the tail survive truncation.
@@ -226,46 +204,5 @@ func TestTruncateBashOutputByteCount(t *testing.T) {
 	small := strings.Repeat("b", bashMaxOutputBytes)
 	if got := truncateBashOutput(small); got != small {
 		t.Errorf("input at cap should be unchanged")
-	}
-}
-
-// TestResolveShell covers the platform-aware interpreter selection (issue #518).
-// It injects goos + a lookPath stub so every branch runs regardless of the host.
-func TestResolveShell(t *testing.T) {
-	found := func(name string) func(string) (string, error) {
-		return func(s string) (string, error) {
-			if s == name {
-				return `C:\bin\` + s, nil
-			}
-			return "", fmt.Errorf("not found")
-		}
-	}
-	none := func(string) (string, error) { return "", fmt.Errorf("not found") }
-
-	tests := []struct {
-		name           string
-		explicit, goos string
-		lookPath       func(string) (string, error)
-		wantFlag       string
-		wantShellHas   string // substring the resolved shell must contain
-	}{
-		{"explicit honored on windows", "zsh", "windows", none, "-c", "zsh"},
-		{"explicit honored on linux", "fish", "linux", none, "-c", "fish"},
-		{"non-windows always bash", "", "linux", none, "-c", "bash"},
-		{"darwin always bash", "", "darwin", none, "-c", "bash"},
-		{"windows with bash", "", "windows", found("bash"), "-c", "bash"},
-		{"windows falls back to powershell", "", "windows", found("powershell"), "-Command", "powershell"},
-		{"windows falls back to cmd", "", "windows", none, "/C", "cmd"},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			shell, flag := resolveShell(tc.explicit, tc.goos, tc.lookPath)
-			if flag != tc.wantFlag {
-				t.Errorf("flag = %q, want %q", flag, tc.wantFlag)
-			}
-			if !strings.Contains(shell, tc.wantShellHas) {
-				t.Errorf("shell = %q, want to contain %q", shell, tc.wantShellHas)
-			}
-		})
 	}
 }

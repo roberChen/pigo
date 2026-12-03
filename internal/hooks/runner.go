@@ -1,8 +1,9 @@
-// This file implements Runner.Run: executing a single hook command via the
-// system shell with the event payload on stdin, a per-hook timeout, bounded
-// output capture, and exit-code classification. It is the one place that forks
-// a process, so all isolation guarantees (timeout kill, output cap, error
-// containment) live here.
+// This file implements Runner.Run: executing a single hook command with the
+// event payload on stdin, a per-hook timeout, bounded output capture, and
+// exit-code classification. Commands run in the built-in Bash interpreter
+// (internal/shellrun) unless an explicit Shell is configured, so hooks need no
+// system sh or coreutils. All isolation guarantees (timeout stop, output cap,
+// error containment) live here.
 package hooks
 
 import (
@@ -16,6 +17,8 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+
+	"github.com/roberChen/pigo/internal/shellrun"
 )
 
 // MaxOutputBytes caps the bytes captured from a hook's stdout and stderr each
@@ -28,10 +31,10 @@ const MaxOutputBytes = 1 << 20 // 1 MB
 // the command exited 2, stderr carries the reason.
 const blockExitCode = 2
 
-// Runner executes hook commands. Shell defaults to "sh" with a "-c" flag; it is
-// a field so tests can substitute a shell and future platforms can override it.
-// ProjectDir is the working directory hook commands run in (the project root).
-// ExtraEnv is appended to the process environment (PIGO_* variables).
+// Runner executes hook commands. Shell optionally names a system shell; empty
+// (the default) runs the command in the built-in interpreter. ProjectDir is the
+// working directory hook commands run in (the project root). ExtraEnv is
+// appended to the process environment (PIGO_* variables).
 type Runner struct {
 	Shell      string
 	ProjectDir string
@@ -54,48 +57,48 @@ func (r *Runner) Run(ctx context.Context, h HookConfig, input HookInput) (HookOu
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	shell := r.Shell
-	if shell == "" {
-		shell = "sh"
-	}
-	cmd := exec.CommandContext(runCtx, shell, "-c", h.Command)
-	cmd.Dir = r.ProjectDir
-	cmd.Env = r.env(input)
-	cmd.Stdin = bytes.NewReader(payload)
-	// On timeout, CommandContext kills the shell, but a grandchild it spawned
-	// (e.g. `sh -c "sleep 5"` forking sleep) can inherit the stdout/stderr pipes
-	// and keep them open, blocking cmd.Run until that grandchild exits on its own
-	// — so Run would return only after the full command duration, not the timeout.
-	// WaitDelay bounds that wait: after the process is killed, Go force-closes the
-	// I/O pipes so Run returns promptly.
-	cmd.WaitDelay = time.Second
-
 	var stdout, stderr cappedBuffer
 	stdout.limit = MaxOutputBytes
 	stderr.limit = MaxOutputBytes
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
 
-	runErr := cmd.Run()
+	var exitCode int
+	if r.Shell != "" {
+		// An explicit shell is an operator override: run it as a subprocess.
+		cmd := exec.CommandContext(runCtx, r.Shell, "-c", h.Command)
+		cmd.Dir = r.ProjectDir
+		cmd.Env = r.env(input)
+		cmd.Stdin = bytes.NewReader(payload)
+		// On timeout a grandchild can inherit the output pipes and keep them open;
+		// WaitDelay force-closes them so Run returns promptly.
+		cmd.WaitDelay = time.Second
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		runErr := cmd.Run()
+		if runErr != nil {
+			var ee *exec.ExitError
+			if errors.As(runErr, &ee) {
+				exitCode = ee.ExitCode()
+			} else {
+				return HookOutput{}, fmt.Errorf("hook failed to run: %w", runErr)
+			}
+		}
+	} else {
+		exitCode = shellrun.Run(runCtx, h.Command, shellrun.Options{
+			Dir:    r.ProjectDir,
+			Env:    r.env(input),
+			Stdin:  bytes.NewReader(payload),
+			Stdout: &stdout,
+			Stderr: &stderr,
+		})
+	}
 
 	if stdout.truncated() || stderr.truncated() {
 		warnf(r.WarnLog, "pigo: hooks: output from command %q exceeded %d bytes and was truncated\n", h.Command, MaxOutputBytes)
 	}
 
-	// Timeout: the context deadline fired and the process was killed.
+	// Timeout: the context deadline fired and the script was stopped.
 	if runCtx.Err() == context.DeadlineExceeded {
 		return HookOutput{}, fmt.Errorf("hook timed out after %s", timeout)
-	}
-
-	exitCode := 0
-	if runErr != nil {
-		var ee *exec.ExitError
-		if errors.As(runErr, &ee) {
-			exitCode = ee.ExitCode()
-		} else {
-			// Could not start (ENOENT etc.) or was killed.
-			return HookOutput{}, fmt.Errorf("hook failed to run: %w", runErr)
-		}
 	}
 
 	switch exitCode {

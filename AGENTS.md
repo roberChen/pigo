@@ -38,6 +38,7 @@ products; `book/README.md` documents the pipeline and its known engine issues.
 | `internal/runtime` | The agent loop (`loop.go`: inner turn loop + outer follow-up loop, all exits through `finish()`), system-prompt assembly (`prompt.go`), layered config (`config.go`), compaction wiring, sub-agents (`subagent.go`), skills, slash commands, telemetry. |
 | `internal/agentcore` | Core types shared by every layer: messages, content blocks, events, `AgentTool`, `AgentContext`, tool execution modes. Leaf-ish; keep it dependency-light. |
 | `internal/agenttool` | Built-in tools + the registry/executor (three-phase execution, JSON-Schema validation, batching, retries, output clipping). |
+| `internal/shellrun` | In-process Bash interpreter (`mvdan/sh`) with pure-Go coreutils (`charm.land/turtle`), so `bash`, hooks, pigorc and command triggers need no system shell. |
 | `internal/provider` | Provider interface, OpenAI and Anthropic wire protocols, SSE transport, auth, preset catalog, model-id → provider inference. |
 | `internal/compaction` | Cut-point selection, summarization, token budget. |
 | `internal/session` | Append-only JSONL session persistence (schema v3, id/parentId tree), export, share. |
@@ -104,7 +105,7 @@ results are appended and the inner loop repeats until no tool calls, then
   the pi SDK) skip cleanly instead of failing; keep that pattern for anything
   needing network, credentials or an optional binary. The only `//go:build`
   tags are the `process_unix.go` / `process_windows.go` pair in
-  `internal/agenttool` (process-group kill), and there are no network-dependent
+  `internal/shellrun` (process-group kill), and there are no network-dependent
   tests in the suite.
 - Hook tests execute real shell commands in temp dirs; keep hook tests hermetic
   the same way.

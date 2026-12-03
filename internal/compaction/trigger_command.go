@@ -20,11 +20,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os/exec"
 	"strings"
 	"time"
 
 	"github.com/roberChen/pigo/internal/agentcore"
+	"github.com/roberChen/pigo/internal/shellrun"
 )
 
 // DefaultTriggerTimeout bounds one policy invocation. It is short on purpose:
@@ -37,7 +39,9 @@ const DefaultTriggerTimeout = 10 * time.Second
 // decision is a few hundred bytes; anything beyond this is a runaway script.
 const MaxTriggerOutputBytes = 64 << 10 // 64 KiB
 
-// CommandTrigger runs a shell command as a trigger policy. The zero value is
+// CommandTrigger runs a shell command as a trigger policy. The command is
+// interpreted in-process (bash syntax with pure-Go coreutils); setting Shell to
+// a system interpreter runs it as a subprocess instead. The zero value is
 // unusable (its command is empty); build one with NewCommandTrigger.
 type CommandTrigger struct {
 	// Command is handed to the shell with "-c".
@@ -45,7 +49,8 @@ type CommandTrigger struct {
 	// Dir is the working directory (usually the project root). Empty means the
 	// process's current directory.
 	Dir string
-	// Shell defaults to "sh".
+	// Shell optionally names a system shell ("sh", "bash", ...); empty runs the
+	// built-in interpreter.
 	Shell string
 	// Timeout defaults to DefaultTriggerTimeout.
 	Timeout time.Duration
@@ -91,33 +96,44 @@ func (c *CommandTrigger) decide(ctx context.Context, in TriggerInput) TriggerDec
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	shell := c.Shell
-	if shell == "" {
-		shell = "sh"
-	}
-	cmd := exec.CommandContext(runCtx, shell, "-c", c.Command)
-	cmd.Dir = c.Dir
-	cmd.Stdin = bytes.NewReader(payload)
-	// WaitDelay bounds how long Run waits for a grandchild that inherited the
-	// output pipes after the shell was killed on timeout (same reason as the
-	// hook runner).
-	cmd.WaitDelay = time.Second
-
 	var stdout, stderr boundedBuffer
 	stdout.limit = MaxTriggerOutputBytes
 	stderr.limit = 4 << 10
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
 
-	runErr := cmd.Run()
+	var (
+		exitCode int
+		runErr   error
+	)
+	if c.Shell != "" {
+		// An explicit shell is an operator override: run it as a subprocess.
+		cmd := exec.CommandContext(runCtx, c.Shell, "-c", c.Command)
+		cmd.Dir = c.Dir
+		cmd.Stdin = bytes.NewReader(payload)
+		// WaitDelay bounds how long Run waits for a grandchild that inherited the
+		// output pipes after the shell was killed on timeout.
+		cmd.WaitDelay = time.Second
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		runErr = cmd.Run()
+		if ee, ok := runErr.(*exec.ExitError); ok {
+			exitCode = ee.ExitCode()
+		}
+	} else {
+		exitCode = shellrun.Run(runCtx, c.Command, shellrun.Options{
+			Dir: c.Dir, Stdin: bytes.NewReader(payload), Stdout: &stdout, Stderr: &stderr,
+		})
+	}
+
 	if runCtx.Err() == context.DeadlineExceeded {
 		c.warnf("compaction trigger: command timed out after %s", timeout)
 		return TriggerDecision{}
 	}
-	if runErr != nil {
+	if exitCode != 0 {
 		detail := strings.TrimSpace(stderr.String())
-		if detail == "" {
+		if detail == "" && runErr != nil {
 			detail = runErr.Error()
+		} else if detail == "" {
+			detail = fmt.Sprintf("exit status %d", exitCode)
 		}
 		c.warnf("compaction trigger: command failed: %s", detail)
 		return TriggerDecision{}

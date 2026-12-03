@@ -1,6 +1,8 @@
-// This file implements the bash tool (US-018): run a shell command, streaming
-// stdout/stderr back as tool_execution_update partials, honoring a timeout and
-// context cancellation (which kills the child's process group). A command that
+// This file implements the bash tool (US-018): run a Bash-syntax command,
+// streaming stdout/stderr back as tool_execution_update partials, honoring a
+// timeout and context cancellation. The command is interpreted in-process by
+// internal/shellrun (mvdan/sh plus charm.land/turtle's pure-Go coreutils), so no
+// system bash, sh or coreutils is required on any platform. A command that
 // exceeds its timeout is moved to the background by the job store rather than
 // killed. A non-zero exit is surfaced as an error (isError) whose message
 // carries the captured output.
@@ -9,15 +11,13 @@ package agenttool
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"os/exec"
-	"runtime"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/roberChen/pigo/internal/agentcore"
+	"github.com/roberChen/pigo/internal/shellrun"
 )
 
 // bashDefaultTimeout bounds a command that does not specify one.
@@ -69,13 +69,11 @@ func trimUTF8Suffix(s string) string {
 	return s
 }
 
-// BashTool runs shell commands. Dir bounds the working directory (empty = the
-// process CWD). Shell selects the interpreter (empty = "bash -c").
+// BashTool runs shell commands with the built-in interpreter. Dir bounds the
+// working directory (empty = the process CWD).
 type BashTool struct {
 	// Dir is the working directory for commands. Empty uses the process CWD.
 	Dir string
-	// Shell is the interpreter path. Empty defaults to "bash".
-	Shell string
 	// Jobs holds background jobs launched with run_in_background. When nil,
 	// run_in_background is rejected (the front-end did not wire a store).
 	Jobs *BashJobStore
@@ -106,8 +104,9 @@ func (t *BashTool) Description() string {
 		"bash_output and stop with kill_bash. A foreground command that exceeds " +
 		"its timeout is automatically moved to the background instead of killed, " +
 		"so you can keep draining its output and decide whether to stop it. " +
-		"On Windows the command runs under bash if available (Git Bash/WSL), " +
-		"else PowerShell, else cmd — prefer portable commands."
+		"Commands are interpreted in-process (bash syntax with pure-Go " +
+		"coreutils), so echo/cat/grep/sed/find/ls and pipelines work without a " +
+		"system shell; other programs such as git or go still run from PATH."
 }
 
 // Schema implements AgentTool.
@@ -127,35 +126,6 @@ func (t *BashTool) Schema() json.RawMessage {
 // ExecutionMode implements AgentTool. Commands can have side effects → sequential.
 func (t *BashTool) ExecutionMode() agentcore.ToolExecutionMode {
 	return agentcore.ToolExecutionSequential
-}
-
-// shellLookPath resolves a program on PATH. It is a package var so tests can
-// simulate a Windows box with or without bash installed.
-var shellLookPath = exec.LookPath
-
-// resolveShell picks the interpreter and the flag that makes it read the command
-// from the next argument. An explicit shell (BashTool.Shell) is always honored as
-// a POSIX-style "<shell> -c <command>".
-//
-// On Windows with no explicit shell, the naive "bash -c" hardcode fails on stock
-// machines that have no bash on PATH — the model then retries bash blindly and
-// every call errors (issue #518). So we prefer a real bash when one is present
-// (Git Bash / WSL / MSYS), since commands are authored in bash syntax, and fall
-// back to PowerShell, then cmd, so a command still runs on a bare Windows box.
-func resolveShell(explicit, goos string, lookPath func(string) (string, error)) (shell, flag string) {
-	if explicit != "" {
-		return explicit, "-c"
-	}
-	if goos == "windows" {
-		if p, err := lookPath("bash"); err == nil {
-			return p, "-c"
-		}
-		if p, err := lookPath("powershell"); err == nil {
-			return p, "-Command"
-		}
-		return "cmd", "/C"
-	}
-	return "bash", "-c"
 }
 
 // Execute implements AgentTool. It streams combined stdout/stderr via onUpdate,
@@ -191,77 +161,52 @@ func (t *BashTool) Execute(ctx context.Context, id string, args json.RawMessage,
 	return t.runForeground(ctx, a, timeout, onUpdate)
 }
 
-// foregroundCommand builds a command that is deliberately NOT bound to ctx: a
-// timeout hands the still-running process to the job store, and the turn context
-// is canceled when that turn ends, which would kill a background job immediately.
-// Cancellation is therefore handled explicitly in runForeground.
-func (t *BashTool) foregroundCommand(command string) *exec.Cmd {
-	shell, flag := resolveShell(t.Shell, runtime.GOOS, shellLookPath)
-	cmd := exec.Command(shell, flag, command)
-	if t.Dir != "" {
-		cmd.Dir = t.Dir
-	}
-	// Own process group so a Ctrl-C/timeout kill takes the whole tree.
-	configureProcessGroup(cmd)
-	return cmd
-}
-
-// runForeground runs command and waits for it, a timeout, or cancellation.
+// runForeground runs command and waits for it, a timeout, or cancellation. The
+// process is deliberately NOT bound to ctx: a timeout hands the still-running
+// command to the job store, and the turn context is canceled when that turn ends,
+// which would otherwise kill the adopted job immediately. Cancellation is
+// therefore handled explicitly here.
 func (t *BashTool) runForeground(ctx context.Context, a bashToolArgs, timeout time.Duration, onUpdate agentcore.ToolUpdateFunc) (agentcore.AgentToolResult, error) {
-	cmd := t.foregroundCommand(a.Command)
-
 	job := newBashJob(a.Command)
 	job.setOnUpdate(onUpdate)
 	w := job.writer()
-	cmd.Stdout = w
-	cmd.Stderr = w
 
-	if err := cmd.Start(); err != nil {
-		job.finish(-1, err.Error())
-		var execErr *exec.Error
-		if errors.As(err, &execErr) {
-			return agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent("")}},
-				fmt.Errorf("bash: could not start shell %q: %v. On Windows install Git Bash or WSL (or configure a shell); commands are bash syntax", cmd.Args[0], execErr.Err)
-		}
-		return errorResult(fmt.Sprintf("bash: could not start command: %v", err)), nil
-	}
-
-	waitCh := make(chan error, 1)
-	go func() { waitCh <- cmd.Wait() }()
-
+	proc := shellrun.Start(context.Background(), a.Command, shellrun.Options{
+		Dir: t.Dir, Stdout: w, Stderr: w,
+	})
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 
 	select {
-	case err := <-waitCh:
-		return finishForegroundJob(job, err)
+	case <-proc.Done():
+		return finishForegroundJob(job, proc.ExitCode())
 	case <-ctx.Done():
 		// A command that finished at the same moment wins the race: report its
 		// real result instead of a cancellation it did not suffer.
 		select {
-		case err := <-waitCh:
-			return finishForegroundJob(job, err)
+		case <-proc.Done():
+			return finishForegroundJob(job, proc.ExitCode())
 		default:
 		}
-		return cancelForeground(cmd, job, waitCh)
+		return cancelForeground(proc, job)
 	case <-timer.C:
 		select {
-		case err := <-waitCh:
-			return finishForegroundJob(job, err)
+		case <-proc.Done():
+			return finishForegroundJob(job, proc.ExitCode())
 		default:
 		}
-		return t.backgroundAfterTimeout(cmd, job, waitCh, timeout)
+		return t.backgroundAfterTimeout(proc, job, timeout)
 	}
 }
 
 // finishForegroundJob records the terminal state and shapes the ordinary
 // success/failure result.
-func finishForegroundJob(job *BashJob, err error) (agentcore.AgentToolResult, error) {
-	code, msg := bashExitInfo(err)
+func finishForegroundJob(job *BashJob, code int) (agentcore.AgentToolResult, error) {
+	msg := shellExitMessage(code)
 	job.finish(code, msg)
 	output := truncateBashOutput(job.fullOutput())
 
-	if err != nil {
+	if code != 0 {
 		return agentcore.AgentToolResult{
 				Content: agentcore.ContentList{agentcore.NewTextContent(output)},
 				Details: map[string]any{"exitCode": code},
@@ -275,15 +220,15 @@ func finishForegroundJob(job *BashJob, err error) (agentcore.AgentToolResult, er
 	}, nil
 }
 
-// cancelForeground stops a foreground command because its context was canceled
-// (Ctrl-C, or the run being torn down) and reports the captured output. The whole
-// process group is killed so a helper the shell spawned does not keep running
-// after the tool call has failed.
-func cancelForeground(cmd *exec.Cmd, job *BashJob, waitCh <-chan error) (agentcore.AgentToolResult, error) {
+// cancelForeground stops a script because its context was canceled (Ctrl-C, or
+// the run being torn down) and reports the captured output. Cancelling the
+// process also tears down every program the script started.
+func cancelForeground(proc *shellrun.Process, job *BashJob) (agentcore.AgentToolResult, error) {
 	job.setOnUpdate(nil)
-	killProcessTree(cmd)
-	code, msg := bashExitInfo(<-waitCh)
-	job.finish(code, msg)
+	proc.Cancel()
+	<-proc.Done()
+	code := proc.ExitCode()
+	job.finish(code, shellExitMessage(code))
 	output := truncateBashOutput(job.fullOutput())
 	return agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent(output)}},
 		fmt.Errorf("bash: command canceled\n%s", output)
@@ -291,24 +236,26 @@ func cancelForeground(cmd *exec.Cmd, job *BashJob, waitCh <-chan error) (agentco
 
 // backgroundAfterTimeout keeps a foreground command that outlived timeout alive:
 // it moves the job into the store so bash_output can drain it and kill_bash can
-// stop it. Without a store there is nothing to address it by, so it is killed
+// stop it. Without a store there is nothing to address it by, so it is stopped
 // and reported as a timeout exactly as before.
-func (t *BashTool) backgroundAfterTimeout(cmd *exec.Cmd, job *BashJob, waitCh <-chan error, timeout time.Duration) (agentcore.AgentToolResult, error) {
+func (t *BashTool) backgroundAfterTimeout(proc *shellrun.Process, job *BashJob, timeout time.Duration) (agentcore.AgentToolResult, error) {
 	job.setOnUpdate(nil)
 
 	if t.Jobs == nil {
-		killProcessTree(cmd)
-		code, msg := bashExitInfo(<-waitCh)
-		job.finish(code, msg)
+		proc.Cancel()
+		<-proc.Done()
+		code := proc.ExitCode()
+		job.finish(code, shellExitMessage(code))
 		output := truncateBashOutput(job.fullOutput())
 		return agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent(output)}},
 			fmt.Errorf("bash: command timed out after %s\n%s", timeout, output)
 	}
 
-	t.Jobs.register(job, func() { killProcessTree(cmd) })
+	t.Jobs.register(job, proc.Cancel)
 	go func() {
-		code, msg := bashExitInfo(<-waitCh)
-		job.finish(code, msg)
+		<-proc.Done()
+		code := proc.ExitCode()
+		job.finish(code, shellExitMessage(code))
 	}()
 
 	reason := fmt.Sprintf("bash: TIMEOUT — the command was still running after %s, so it was moved to the background instead of being killed (it keeps running).", timeout)
@@ -341,17 +288,13 @@ func backgroundNotice(reason string, job *BashJob) string {
 	return b.String()
 }
 
-// bashExitInfo maps the error from cmd.Wait to an exit code and message.
-func bashExitInfo(err error) (code int, msg string) {
-	if err == nil {
-		return 0, ""
+// shellExitMessage describes a non-zero exit status the way a shell's caller
+// expects to see it ("" for success).
+func shellExitMessage(code int) string {
+	if code == 0 {
+		return ""
 	}
-	code = -1
-	var ee *exec.ExitError
-	if errors.As(err, &ee) {
-		code = ee.ExitCode()
-	}
-	return code, err.Error()
+	return fmt.Sprintf("exit status %d", code)
 }
 
 // startBackground launches the command detached from the turn context and
@@ -378,40 +321,20 @@ func (t *BashTool) startBackground(a bashToolArgs) (agentcore.AgentToolResult, e
 		jobCtx, cancelCtx = context.WithCancel(context.Background())
 	}
 
-	shell, flag := resolveShell(t.Shell, runtime.GOOS, shellLookPath)
-	cmd := exec.CommandContext(jobCtx, shell, flag, a.Command)
-	if t.Dir != "" {
-		cmd.Dir = t.Dir
-	}
-	configureProcessGroup(cmd)
-	// CommandContext's default Cancel kills only the shell; kill the group too so
-	// an explicit timeout_ms does not leave helpers behind.
-	cmd.Cancel = func() error {
-		killProcessTree(cmd)
-		return nil
-	}
-
 	// kill_bash/KillAll go through this func so stopping a job takes the whole
 	// process tree with it.
-	job := t.Jobs.create(a.Command, func() {
-		cancelCtx()
-		killProcessTree(cmd)
-	})
+	job := t.Jobs.create(a.Command, cancelCtx)
 	w := job.writer()
-	cmd.Stdout = w
-	cmd.Stderr = w
 
-	if err := cmd.Start(); err != nil {
-		cancelCtx()
-		job.finish(-1, err.Error())
-		return errorResult(fmt.Sprintf("bash: could not start background command: %v", err)), nil
-	}
+	proc := shellrun.Start(jobCtx, a.Command, shellrun.Options{
+		Dir: t.Dir, Stdout: w, Stderr: w,
+	})
 
 	go func() {
-		err := cmd.Wait()
+		<-proc.Done()
 		cancelCtx()
-		code, msg := bashExitInfo(err)
-		job.finish(code, msg)
+		code := proc.ExitCode()
+		job.finish(code, shellExitMessage(code))
 	}()
 
 	reason := fmt.Sprintf("bash: started in the background (no default timeout; it keeps running until it exits or kill_bash stops it): %s", a.Command)

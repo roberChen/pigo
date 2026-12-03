@@ -5,24 +5,17 @@ package config
 // function hooks), exported-variable capture, and the best-effort failure modes.
 
 import (
+	"bytes"
+	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/roberChen/pigo/internal/mcp"
-	"time"
+	"github.com/roberChen/pigo/internal/shellrun"
 )
-
-// requireBash skips a test when no bash is available (the layer degrades to a
-// warning in that case, which has its own test).
-func requireBash(t *testing.T) {
-	t.Helper()
-	if _, err := exec.LookPath("bash"); err != nil {
-		t.Skip("bash not available")
-	}
-}
 
 // writeFile writes path with mode 0600, creating parent dirs.
 func writeFile(t *testing.T, path, content string) {
@@ -55,20 +48,21 @@ func TestPigorcPathsToggleProjectFile(t *testing.T) {
 	}
 }
 
-// TestLoadPigorcWithoutBash verifies a missing bash degrades to a warning rather
-// than a failed launch.
-func TestLoadPigorcWithoutBash(t *testing.T) {
+// TestLoadPigorcWithoutSystemShell verifies the layer no longer depends on a
+// system bash/sh: with an empty PATH the built-in interpreter still evaluates
+// the script and applies its options.
+func TestLoadPigorcWithoutSystemShell(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("PIGO_HOME", home)
 	writeFile(t, filepath.Join(home, "pigorc"), "option model m\n")
-	t.Setenv("PATH", "") // exec.LookPath("bash") now fails
+	t.Setenv("PATH", "")
 
 	p := LoadPigorc(t.TempDir(), false, "test")
-	if len(p.Warnings) == 0 || !strings.Contains(p.Warnings[0], "bash not found") {
-		t.Fatalf("warnings = %v, want a bash-not-found warning", p.Warnings)
+	if len(p.Warnings) != 0 {
+		t.Fatalf("warnings = %v, want none without a system shell", p.Warnings)
 	}
-	if len(p.Options) != 0 {
-		t.Errorf("options = %v, want none without bash", p.Options)
+	if got := p.Options["model"]; got != "m" {
+		t.Errorf("model = %q, want m (script ran on the built-in interpreter)", got)
 	}
 }
 
@@ -76,7 +70,6 @@ func TestLoadPigorcWithoutBash(t *testing.T) {
 // nested, list), a command hook, a shell-function hook, and exported/unset
 // variables.
 func TestEvaluatePigorc(t *testing.T) {
-	requireBash(t)
 	dir := t.TempDir()
 	rc := filepath.Join(dir, ".pigorc")
 	writeFile(t, rc, `
@@ -153,25 +146,26 @@ unset PIGO_TEST_UNSET
 		t.Errorf("timeout = %d, want 5", got)
 	}
 	fnCmd := matchers[1].Hooks[0].Command
-	if !strings.HasPrefix(fnCmd, "bash '") {
-		t.Fatalf("function hook command = %q, want a bash wrapper", fnCmd)
+	if !strings.HasPrefix(fnCmd, ". '") {
+		t.Fatalf("function hook command = %q, want a sourced wrapper", fnCmd)
 	}
-	wrapper := strings.TrimSuffix(strings.TrimPrefix(fnCmd, "bash '"), "'")
+	wrapper := strings.TrimSuffix(strings.TrimPrefix(fnCmd, ". '"), "'")
 	body, err := os.ReadFile(wrapper)
 	if err != nil {
 		t.Fatalf("generated hook wrapper not readable: %v", err)
 	}
-	if !strings.Contains(string(body), "PreToolUse ()") || !strings.Contains(string(body), `"from function"`) {
+	if !strings.Contains(string(body), "PreToolUse()") || !strings.Contains(string(body), `"from function"`) {
 		t.Errorf("wrapper does not carry the function:\n%s", body)
 	}
 
-	// The wrapper runs like any command hook: stdout JSON, exit code decides.
-	out, err := exec.Command("bash", wrapper).CombinedOutput()
-	if err != nil {
-		t.Fatalf("wrapper failed: %v\n%s", err, out)
+	// The wrapper runs like any command hook, in the built-in interpreter:
+	// stdout JSON, exit code decides.
+	var out bytes.Buffer
+	if code := shellrun.Run(context.Background(), fnCmd, shellrun.Options{Stdout: &out, Stderr: &out}); code != 0 {
+		t.Fatalf("wrapper failed: exit %d\n%s", code, out.String())
 	}
-	if !strings.Contains(string(out), `"decision":"block"`) {
-		t.Errorf("wrapper output = %q, want the function's JSON", out)
+	if !strings.Contains(out.String(), `"decision":"block"`) {
+		t.Errorf("wrapper output = %q, want the function's JSON", out.String())
 	}
 
 	// The snake_case function name resolves to the canonical event.
@@ -325,7 +319,6 @@ func TestPigorcInvalidOptionWarns(t *testing.T) {
 // TestPigorcOptionResetClearsLists verifies `option reset` wipes a list gathered
 // earlier (including one pulled in via a sourced helper file).
 func TestPigorcOptionResetClearsLists(t *testing.T) {
-	requireBash(t)
 	dir := t.TempDir()
 	rc := filepath.Join(dir, ".pigorc")
 	writeFile(t, rc, `
@@ -346,7 +339,6 @@ option allowed-tools find
 // TestPigorcScriptFailureKeepsEarlierOptions verifies a script that fails midway
 // keeps what it already emitted and reports a warning instead of aborting.
 func TestPigorcScriptFailureKeepsEarlierOptions(t *testing.T) {
-	requireBash(t)
 	dir := t.TempDir()
 	rc := filepath.Join(dir, ".pigorc")
 	writeFile(t, rc, "option model before\nfalse\noption model after\n")
@@ -372,7 +364,6 @@ func TestPigorcScriptFailureKeepsEarlierOptions(t *testing.T) {
 // the credentials the rest of the launch needed, and the symptom appeared as an
 // unrelated "missing API key" / "cannot resolve the default store directory".
 func TestPigorcAbortKeepsInheritedEnvironment(t *testing.T) {
-	requireBash(t)
 	dir := t.TempDir()
 	rc := filepath.Join(dir, ".pigorc")
 	writeFile(t, rc, "export PIGO_TEST_BEFORE=1\noption model before\nfalse\noption model after\n")
@@ -401,7 +392,6 @@ func TestPigorcAbortKeepsInheritedEnvironment(t *testing.T) {
 // a variable, and finishes, is still reported — the abort fix must not disable the
 // feature.
 func TestPigorcUnsetStillRecorded(t *testing.T) {
-	requireBash(t)
 	dir := t.TempDir()
 	rc := filepath.Join(dir, ".pigorc")
 	writeFile(t, rc, "unset PIGO_TEST_GONE\noption model kept\n")
@@ -419,7 +409,6 @@ func TestPigorcUnsetStillRecorded(t *testing.T) {
 // TestPigorcTimeout verifies a hanging script is cut off with a warning instead of
 // blocking startup.
 func TestPigorcTimeout(t *testing.T) {
-	requireBash(t)
 	dir := t.TempDir()
 	rc := filepath.Join(dir, ".pigorc")
 	writeFile(t, rc, "sleep 5\n")
@@ -454,7 +443,6 @@ func TestPigorcPreludeRegistersEveryEvent(t *testing.T) {
 // TestLoadPigorcProjectOverridesGlobal verifies both files are sourced in order,
 // so the project script wins on conflicts.
 func TestLoadPigorcProjectOverridesGlobal(t *testing.T) {
-	requireBash(t)
 	home := t.TempDir()
 	cwd := t.TempDir()
 	t.Setenv("PIGO_HOME", home)
@@ -482,7 +470,6 @@ func TestLoadPigorcProjectOverridesGlobal(t *testing.T) {
 // DSL: flags become a ProviderConfig, repeated --model accumulates, and applying
 // the script to a FileConfig replaces same-name definitions and drops removed ones.
 func TestPigorcProviderDefinitions(t *testing.T) {
-	requireBash(t)
 	dir := t.TempDir()
 	rc := filepath.Join(dir, ".pigorc")
 	writeFile(t, rc, `
@@ -546,7 +533,6 @@ provider remove legacy
 // survive a re-declaration), an agent's hooks are independent by default, and
 // `agent remove` cancels a definition gathered from an earlier file.
 func TestPigorcAgentDefinitions(t *testing.T) {
-	requireBash(t)
 	dir := t.TempDir()
 	promptFile := filepath.Join(dir, "researcher.md")
 	writeFile(t, promptFile, "Research the repository.\nCite file:line.\n")
@@ -622,7 +608,6 @@ func writeNamed(t *testing.T, dir, content string) string {
 // re-declaration keeps them, and applying the script replaces same-name definitions
 // and drops removed ones.
 func TestPigorcMCPDefinitions(t *testing.T) {
-	requireBash(t)
 	dir := t.TempDir()
 	// The script expands $GH_PAT; with `set -u` an unset variable aborts the load.
 	t.Setenv("GH_PAT", "test-pat")
@@ -701,7 +686,6 @@ mcp remove legacy
 // is tri-state (declared true, declared false, or absent to inherit), and the
 // overlay merges by id without disturbing the provider table.
 func TestPigorcModelDeclarations(t *testing.T) {
-	requireBash(t)
 	dir := t.TempDir()
 	rc := filepath.Join(dir, ".pigorc")
 	writeFile(t, rc, `
@@ -757,7 +741,6 @@ model remove legacy-model
 // can be corrected without waiting for a preset update, so a typo must be reported
 // against the declaring line rather than dropped.
 func TestPigorcModelTokenLimits(t *testing.T) {
-	requireBash(t)
 	dir := t.TempDir()
 	rc := filepath.Join(dir, ".pigorc")
 	writeFile(t, rc, `
@@ -824,7 +807,6 @@ model add mycorp-bad --provider mycorp --max-input "not-a-size"
 // config.toml [[models]] set by id: the script wins, a partial re-declaration
 // keeps the fields it did not set, and `model remove` drops a lower-layer entry.
 func TestPigorcModelOverlay(t *testing.T) {
-	requireBash(t)
 	dir := t.TempDir()
 	rc := filepath.Join(dir, ".pigorc")
 	writeFile(t, rc, `
@@ -877,7 +859,6 @@ model remove stale-model
 // depends on: `jq -e` fails on empty input, so the pipeline carries curl's failure
 // instead of reporting jq's success.
 func TestPigorcCatalogueDiscoveryFallback(t *testing.T) {
-	requireBash(t)
 	dir := t.TempDir()
 	cache := filepath.Join(dir, "mycorp-models.txt")
 	pigorc := filepath.Join(dir, ".pigorc")

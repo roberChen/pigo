@@ -1,15 +1,18 @@
 // This file implements pigorc, pigo's Bash-script configuration layer, in the
-// spirit of a shell rc file: a real Bash script (not a data format) that builds
+// spirit of a shell rc file: a real Bash-script (not a data format) that builds
 // config by calling tiny builtins, so includes, conditionals, variables, command
-// substitution and secrets handling come for free.
+// substitution and secrets handling come for free. It is evaluated by the
+// built-in interpreter (internal/shellrun), so no system bash or coreutils is
+// required.
 //
 // Discovery, lowest precedence first (a later file wins on conflicts):
 //
 //	$PIGO_HOME/pigorc        (default ~/.pigo/pigorc) — always evaluated
 //	<cwd>/.pigorc            — evaluated only when the directory is trusted
 //
-// Both files are sourced in that order by one Bash process, so a project file can
-// override or extend the global one, `source` helpers, and read the environment.
+// Both files are sourced in that order by one interpreter run, so a project file
+// can override or extend the global one, `source` helpers, and read the
+// environment.
 // The DSL is deliberately small:
 //
 //	option <key> <value>     set a config option (config.toml keys; last wins)
@@ -46,8 +49,8 @@
 // including the nested memory/checkpoint/compaction/dream tables, is reachable),
 // hooks are returned as a hooks.HookSet that run.ResolveHookSet appends, and
 // exported variables are diffed against the launching environment. Evaluation is
-// best-effort: a missing `bash`, a failing script or an unknown option produces a
-// warning, never a failed launch.
+// best-effort: a failing script or an unknown option produces a warning, never a
+// failed launch.
 package config
 
 import (
@@ -56,7 +59,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -67,6 +69,7 @@ import (
 
 	"github.com/roberChen/pigo/internal/hooks"
 	"github.com/roberChen/pigo/internal/mcp"
+	"github.com/roberChen/pigo/internal/shellrun"
 )
 
 // pigorcTimeout bounds the whole evaluation so a script waiting on input cannot
@@ -197,17 +200,12 @@ func LoadPigorc(cwd string, trusted bool, version string) *Pigorc {
 	return p
 }
 
-// EvaluatePigorc sources the given scripts, in order, in one Bash process and
+// EvaluatePigorc sources the given scripts, in order, in one interpreter run and
 // returns what they configured. cwd is the working directory the script sees.
 func EvaluatePigorc(cwd string, paths []string, version string) (*Pigorc, error) {
 	if len(paths) == 0 {
 		return &Pigorc{}, nil
 	}
-	bash, err := exec.LookPath("bash")
-	if err != nil {
-		return nil, fmt.Errorf("pigorc: bash not found, skipping %s", strings.Join(paths, ", "))
-	}
-
 	dir, err := os.MkdirTemp("", "pigo-pigorc-")
 	if err != nil {
 		return nil, fmt.Errorf("pigorc: temp dir: %w", err)
@@ -228,11 +226,7 @@ func EvaluatePigorc(cwd string, paths []string, version string) (*Pigorc, error)
 	timeout, timeoutWarn := resolvePigorcTimeout()
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, bash, "--noprofile", "--norc", "-c", script)
-	if cwd != "" {
-		cmd.Dir = cwd
-	}
-	cmd.Env = append(os.Environ(),
+	env := append(os.Environ(),
 		"PIGO_VERSION="+version,
 		"PIGO_RC_RECORDS="+recordsPath,
 		"PIGO_RC_HOOKS="+hooksDir,
@@ -240,11 +234,6 @@ func EvaluatePigorc(cwd string, paths []string, version string) (*Pigorc, error)
 		"PIGO_RC_ENV_AFTER="+envAfter,
 	)
 	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
-	// A killed script can leave a grandchild holding the output pipe open; without
-	// this Wait would block until that child exits, defeating the timeout.
-	cmd.WaitDelay = time.Second
 
 	p := &Pigorc{Sources: paths}
 	// A bad PIGO_PIGORC_TIMEOUT is reported alongside the script's own diagnostics
@@ -252,7 +241,9 @@ func EvaluatePigorc(cwd string, paths []string, version string) (*Pigorc, error)
 	if timeoutWarn != "" {
 		p.Warnings = append(p.Warnings, timeoutWarn)
 	}
-	err = cmd.Run()
+	exitCode := shellrun.Run(ctx, script, shellrun.Options{
+		Dir: cwd, Env: env, Stdout: &out, Stderr: &out,
+	})
 	if out.Len() > 0 {
 		p.Output = strings.TrimRight(out.String(), "\n")
 	}
@@ -260,10 +251,10 @@ func EvaluatePigorc(cwd string, paths []string, version string) (*Pigorc, error)
 		p.Warnings = append(p.Warnings, fmt.Sprintf("pigorc: evaluation timed out after %s (raise PIGO_PIGORC_TIMEOUT for scripts that call the network)", timeout))
 		return p, nil
 	}
-	if err != nil {
+	if exitCode != 0 && ctx.Err() == nil {
 		// A failing script does not abort the launch: whatever it emitted before
 		// failing is still applied, matching how a sourcing shell behaves.
-		p.Warnings = append(p.Warnings, fmt.Sprintf("pigorc: %v", err))
+		p.Warnings = append(p.Warnings, fmt.Sprintf("pigorc: script exited with status %d", exitCode))
 	}
 
 	records, readErr := os.ReadFile(recordsPath)
@@ -276,8 +267,9 @@ func EvaluatePigorc(cwd string, paths []string, version string) (*Pigorc, error)
 }
 
 // buildPigorcScript assembles the Bash program that sources the prelude and then
-// each rc file. Paths are single-quoted for the shell; the prelude opens the
-// record channel itself.
+// each rc file. Paths are single-quoted; the prelude appends records to
+// $PIGO_RC_RECORDS itself, so no extra file descriptor is needed (the built-in
+// interpreter supports the common shell features, not arbitrary fd redirection).
 func buildPigorcScript(prelude string, paths []string) string {
 	var b strings.Builder
 	// errtrace off, but exit-on-error on: a failing statement aborts the load
@@ -285,19 +277,17 @@ func buildPigorcScript(prelude string, paths []string) string {
 	// configuration applied and look like it succeeded.
 	b.WriteString("set -eu\n")
 	// The environment dump also runs from an EXIT trap, so a script that aborts
-	// (`set -e`) still reports the variables it exported before failing — the same
+	// (set -e) still reports the variables it exported before failing — the same
 	// "what it already did is kept" rule the records follow. parseEnv still treats a
-	// completely absent dump as "no evidence" (a timeout SIGKILLs bash, so the trap
-	// cannot run).
+	// completely absent dump as "no evidence" (a stopped script cannot run its trap).
 	b.WriteString("trap '__pigo_env > \"$PIGO_RC_ENV_AFTER\"' EXIT\n")
-	b.WriteString("exec 3>\"$PIGO_RC_RECORDS\"\n")
+	b.WriteString(": > \"$PIGO_RC_RECORDS\"\n")
 	fmt.Fprintf(&b, "source %s\n", shellQuote(prelude))
 	for _, p := range paths {
 		fmt.Fprintf(&b, "source %s\n", shellQuote(p))
 	}
 	b.WriteString("__pigo_emit_hook_functions\n")
 	b.WriteString("__pigo_env > \"$PIGO_RC_ENV_AFTER\"\n")
-	b.WriteString("exec 3>&-\n")
 	return b.String()
 }
 
@@ -395,8 +385,9 @@ func (p *Pigorc) parseRecords(records string) {
 			}
 			// The generated wrapper defines the function and calls it, so the
 			// existing command-hook pipeline (stdin JSON, exit codes, timeout)
-			// handles a shell-function hook unchanged.
-			p.addHook(fields[1], "", "", "bash "+shellQuote(fields[3]))
+			// handles a shell-function hook unchanged. Sourcing it runs in the
+			// built-in interpreter, like every other hook command.
+			p.addHook(fields[1], "", "", ". "+shellQuote(fields[3]))
 		default:
 			p.warnf("unknown record %q", fields[0])
 		}

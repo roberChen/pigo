@@ -7,20 +7,10 @@ package compaction
 
 import (
 	"context"
-	"os/exec"
 	"strings"
 	"testing"
 	"time"
 )
-
-// requireShell skips a test that shells out when no POSIX shell is available, so
-// the command-trigger contract does not turn into a platform failure.
-func requireShell(t *testing.T) {
-	t.Helper()
-	if _, err := exec.LookPath("sh"); err != nil {
-		t.Skip("sh not available")
-	}
-}
 
 func TestInputBudgetPrefersTheInputCeiling(t *testing.T) {
 	tests := []struct {
@@ -209,11 +199,9 @@ func TestDecideCompactPassesThePolicyItsInput(t *testing.T) {
 // the form users configure: one JSON document in on stdin, one decision out on
 // stdout, with diagnostics around it tolerated.
 func TestCommandTriggerShellsOut(t *testing.T) {
-	requireShell(t)
 	trig := &CommandTrigger{
 		// Echo the input back as diagnostics, and print a decision after it.
 		Command: `in=$(cat); echo "saw: $in" >&2; printf '{"compact":true,"reason":"from %s"}\n' "$(echo "$in" | sed -n 's/.*"model":"\([^"]*\)".*/\1/p')"`,
-		Shell:   "sh",
 		Timeout: 5 * time.Second,
 	}
 	in := TriggerInput{ContextTokens: 150_000, InputBudget: 200_000, Model: "gpt-x", Provider: "openai"}
@@ -227,8 +215,7 @@ func TestCommandTriggerShellsOut(t *testing.T) {
 }
 
 func TestCommandTriggerNoOpinionFallsBack(t *testing.T) {
-	requireShell(t)
-	trig := &CommandTrigger{Command: `cat >/dev/null; echo '{"decide":false}'`, Shell: "sh", Timeout: 5 * time.Second}
+	trig := &CommandTrigger{Command: `cat >/dev/null; echo '{"decide":false}'`, Timeout: 5 * time.Second}
 	s := CompactionSettings{Enabled: true, ReserveTokens: 1000, TriggerFraction: 0.80}
 	// 170K is past the 160K ladder, so the fixed policy has a firm answer.
 	in := TriggerInput{ContextTokens: 170_000, ContextWindow: 200_000, InputBudget: 200_000}
@@ -242,7 +229,6 @@ func TestCommandTriggerNoOpinionFallsBack(t *testing.T) {
 // never stop an over-budget context from compacting: no decision, a crash, and a
 // timeout all mean "no opinion".
 func TestCommandTriggerFailureIsFailOpen(t *testing.T) {
-	requireShell(t)
 	s := CompactionSettings{Enabled: true, ReserveTokens: 1000, TriggerFraction: 0.80}
 	over := TriggerInput{ContextTokens: 170_000, ContextWindow: 200_000, InputBudget: 200_000}
 
@@ -260,7 +246,6 @@ func TestCommandTriggerFailureIsFailOpen(t *testing.T) {
 			var warned []string
 			trig := &CommandTrigger{
 				Command: tc.command,
-				Shell:   "sh",
 				Timeout: tc.timeout,
 				Warn:    func(f string, a ...any) { warned = append(warned, f) },
 			}

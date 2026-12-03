@@ -384,7 +384,7 @@ pigo -P anthropic -m claude-3-5-sonnet-20241022 -p "..."
 | `edit` | 精确字符串替换（`old_string` 需唯一，除非 `replace_all`），返回 diff |
 | `grep` | 正则检索文件内容，支持 glob 过滤，跳过 `.gitignore` 路径 |
 | `find` | 按文件名 glob 查找文件，跳过 `.gitignore` 路径 |
-| `bash` | 执行 shell 命令，流式 stdout/stderr；`run_in_background` 直接创建后台任务；前台命令超时（默认 2 分钟）后自动转入后台，结果里会明确提示"超时转后台"并给出 `bash_id` 与后续 `bash_output` / `kill_bash` 调用示例；Ctrl-C 会终止前台命令的整个进程组 |
+| `bash` | 执行 Bash 语法命令，流式 stdout/stderr；**不依赖系统 bash/sh/coreutils**——命令由内置解释器（`mvdan/sh`）在进程内执行，`echo`/`cat`/`grep`/`sed`/`find`/`ls`/`sort`/`head`/`mkdir`/`rm` 等常用命令由纯 Go 的 `charm.land/turtle` 实现，管道、重定向、循环、函数与 `&&` 均可用，Windows 裸机同样能跑；`git`/`go`/`npm` 这类外部程序仍按 PATH 解析执行（独立进程组，Ctrl-C 连同子进程一起终止）。`run_in_background` 直接创建后台任务；前台命令超时（默认 2 分钟）后自动转入后台，结果里会明确提示"超时转后台"并给出 `bash_id` 与后续 `bash_output` / `kill_bash` 调用示例 |
 | `bash_output` | 读取后台 bash 任务的增量输出；`wait_ms` 可短暂等待新输出，`wait_for_exit` 等到任务结束（默认最多 30s） |
 | `kill_bash` | 终止后台 bash 任务（连同其子进程） |
 | `bash_jobs` | 列出本会话的后台 bash 任务：`bash_id`、运行中/已退出、耗时、退出码、未读输出字节数与命令行；`running_only` 只看仍在运行的。用于找回已滑出上下文的 `bash_id` 后再 `bash_output` / `kill_bash` |
@@ -683,7 +683,7 @@ DeepSeek 的 616K 不是猜的：官方只公布"输入 + 输出受上下文长�
 
 ## pigorc：用 shell 脚本配置
 
-除了 `config.toml` 与 `config.json`，pigo 还支持 **pigorc**——一个真正的 Bash 脚本，用最小的 DSL 构建配置（对标 crushrc）。因为它是 Bash，`source` 复用、条件判断、变量、`$(command)` 取密钥都是免费的。
+除了 `config.toml` 与 `config.json`，pigo 还支持 **pigorc**——一个真正的 Bash 脚本，用最小的 DSL 构建配置（对标 crushrc）。因为它是 Bash，`source` 复用、条件判断、变量、`$(command)` 取密钥都是免费的。脚本由 pigo 内置的解释器（`mvdan/sh` + 纯 Go coreutils）执行，**不要求系统安装 bash/sh**；需要 `curl`/`jq`/`git` 等外部程序时仍按 PATH 调用。
 
 ### 查找与优先级
 
@@ -925,7 +925,7 @@ pigo 内置一个 `pigorc` 技能（不落盘，位于只读虚拟路径 `pigo:/
 
 ### 安全须知
 
-pigorc 是**可信代码**：它由 `bash` 完整执行，拥有你本人的权限，在 UI 出现之前运行。项目级 `.pigorc` 与项目级 hook 一样**只在目录受信任时加载**（fail-closed），但全局文件始终执行——不要把它指向不受你控制的路径。
+pigorc 是**可信代码**：它被完整执行，拥有你本人的权限，在 UI 出现之前运行。项目级 `.pigorc` 与项目级 hook 一样**只在目录受信任时加载**（fail-closed），但全局文件始终执行——不要把它指向不受你控制的路径。
 
 ## 自定义 sub-agent（Agent 定义）
 
@@ -1187,7 +1187,7 @@ override_builtin = ["pigorc"]
 
 ## Hooks
 
-Hooks 让你在 Agent 生命周期的关键节点运行**自定义 shell 命令**，无需写 Go 或编译插件即可拦截、注入或观察 Agent 行为（对标 Claude Code 的 hooks）。命令以你**当前用户身份**执行，通过 stdin 收到一份 JSON、通过退出码与 stdout JSON 影响 Agent。
+Hooks 让你在 Agent 生命周期的关键节点运行**自定义 shell 命令**，无需写 Go 或编译插件即可拦截、注入或观察 Agent 行为（对标 Claude Code 的 hooks）。命令以你**当前用户身份**执行，默认由 pigo 内置的 Bash 解释器运行（不要求系统安装 bash/sh；`git`、`curl` 等外部程序仍按 PATH 调用），通过 stdin 收到一份 JSON、通过退出码与 stdout JSON 影响 Agent。
 
 ### Hook 点一览（9 个）
 

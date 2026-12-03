@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -31,7 +32,6 @@ import (
 // The per-model calls set only --model, so they must refine the definition, not
 // replace it: a repeat that dropped base_url made the provider unusable.
 func TestPigorcProviderRefinementAcrossCalls(t *testing.T) {
-	requireBash(t)
 	dir := t.TempDir()
 	rc := filepath.Join(dir, ".pigorc")
 	writeFile(t, rc, `
@@ -80,7 +80,6 @@ done
 // way: a later call that names a field overrides it, so a project script can
 // retarget or re-key a provider the global script declared.
 func TestPigorcRefinementDoesNotClobberExplicitChanges(t *testing.T) {
-	requireBash(t)
 	dir := t.TempDir()
 	rc := filepath.Join(dir, ".pigorc")
 	writeFile(t, rc, `
@@ -108,7 +107,6 @@ provider add cat --env-var NEW_KEY --model beta-2
 // needs — if/case/while/for, arithmetic, arrays and command substitution from an
 // external command — all run inside the pigorc and can drive the DSL.
 func TestPigorcShellControlFlow(t *testing.T) {
-	requireBash(t)
 	dir := t.TempDir()
 	rc := filepath.Join(dir, ".pigorc")
 	writeFile(t, rc, `
@@ -187,19 +185,21 @@ option thinking-level "$([ "$i" -ge 2 ] && echo high || echo low)"
 // and every advertised id ends up registered. It skips when curl or jq is absent,
 // following the repository's optional-binary pattern.
 func TestPigorcDiscoversModelsOverHTTP(t *testing.T) {
-	requireBash(t)
 	for _, bin := range []string{"curl", "jq"} {
 		if _, err := exec.LookPath(bin); err != nil {
 			t.Skipf("%s not available", bin)
 		}
 	}
+	var authMu sync.Mutex
 	var gotAuth string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/models" {
 			http.NotFound(w, r)
 			return
 		}
+		authMu.Lock()
 		gotAuth = r.Header.Get("Authorization")
+		authMu.Unlock()
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"data": []map[string]any{
 				{"id": "cat-large"},
@@ -236,8 +236,11 @@ option model cat/cat-large
 	if got.BaseURL != srv.URL+"/v1" || got.Protocol != "openai" {
 		t.Errorf("provider = %+v, want the endpoint kept by the loop", got)
 	}
-	if gotAuth != "Bearer test-key" {
-		t.Errorf("Authorization = %q, want the key exported by the script", gotAuth)
+	authMu.Lock()
+	auth := gotAuth
+	authMu.Unlock()
+	if auth != "Bearer test-key" {
+		t.Errorf("Authorization = %q, want the key exported by the script", auth)
 	}
 	// The vision id was declared, not added to the provider's shorthand list.
 	if len(p.Models) != 1 || p.Models[0].ID != "cat-vl" {
@@ -252,7 +255,6 @@ option model cat/cat-large
 // so a script that talks to a slow API is not cut off at the 15s default, and
 // that a malformed value warns instead of aborting the load.
 func TestPigorcTimeoutIsConfigurable(t *testing.T) {
-	requireBash(t)
 	old := pigorcTimeout
 	t.Cleanup(func() { pigorcTimeout = old })
 
@@ -289,7 +291,6 @@ func TestPigorcTimeoutIsConfigurable(t *testing.T) {
 // TestPigorcSlowScriptHonoursTimeout proves the configured timeout is actually
 // applied to the process, not just parsed.
 func TestPigorcSlowScriptHonoursTimeout(t *testing.T) {
-	requireBash(t)
 	old := pigorcTimeout
 	t.Cleanup(func() { pigorcTimeout = old })
 

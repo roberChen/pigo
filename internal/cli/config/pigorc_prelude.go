@@ -17,9 +17,13 @@ var pigorcPrelude = buildPigorcPrelude()
 
 // buildPigorcPrelude renders the prelude with the canonical event list baked in.
 func buildPigorcPrelude() string {
+	// The event list is interpolated twice (matching and hook-function probing),
+	// so it is materialised once and passed to both %s verbs.
+	eventList := strings.Join(hooks.AllEvents, " ")
 	return fmt.Sprintf(`# pigo pigorc prelude (generated; do not edit)
-# Records are one per line, fields separated by US (0x1f), written to fd 3 so a
-# script's own stdout stays free for the user.
+# Records are one per line, fields separated by US (0x1f), appended to
+# $PIGO_RC_RECORDS so a script's own stdout stays free for the user. The file
+# path (rather than fd 3) keeps the prelude portable across interpreters.
 __pigo_emit() {
   local out="" arg
   for arg in "$@"; do
@@ -31,7 +35,7 @@ __pigo_emit() {
       out="$out"$'\x1f'"$arg"
     fi
   done
-  printf '%%s\n' "$out" >&3
+  printf '%%s\n' "$out" >> "$PIGO_RC_RECORDS"
 }
 
 # option <key> <value>   set a config option; option reset <key> clears a list
@@ -311,12 +315,17 @@ mcp() {
 }
 
 # __pigo_env dumps the exported environment as NUL-separated name/value pairs so
-# pigo can diff it and apply whatever the script exported.
+# pigo can diff it and apply whatever the script exported. env lists exported
+# names and eval reads each value, both of which any interpreter supports.
 __pigo_env() {
-  local name
-  for name in $(compgen -e); do
-    printf '%%s\0%%s\0' "$name" "${!name}"
-  done
+  local name value
+  while IFS= read -r name; do
+    [ -z "$name" ] && continue
+    eval "value=\$$name"
+    printf '%%s\0%%s\0' "$name" "$value"
+  done <<PIGO_ENV_NAMES
+$(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p')
+PIGO_ENV_NAMES
 }
 
 # __pigo_match_event prints the canonical event name for a function name, or
@@ -338,23 +347,24 @@ __pigo_match_event() {
 # it receives the same stdin JSON and its exit code decides the outcome.
 __pigo_emit_hook_functions() {
   local fn ev path
-  for fn in $(compgen -A function); do
-    case "$fn" in
-      __pigo_*|option|hook) continue ;;
-    esac
-    if ! ev=$(__pigo_match_event "$fn"); then
-      continue
-    fi
-    path="$PIGO_RC_HOOKS/$ev.$fn.sh"
-    {
-      printf '#!/usr/bin/env bash\n'
-      declare -f "$fn"
-      printf '%%s\n' "$fn"
-    } > "$path"
-    __pigo_emit hookfn "$ev" "$fn" "$path"
+  # Candidate names come from the canonical event list: an event function may be
+  # spelled exactly as the event, or in any case/separator variant, so both
+  # spellings are probed with declare -f.
+  for ev in %s; do
+    for fn in "$ev" "$(printf '%%s' "$ev" | sed -e 's/\([a-z0-9]\)\([A-Z]\)/\1_\2/g' | tr '[:upper:]' '[:lower:]')"; do
+      if ! declare -f "$fn" >/dev/null 2>&1; then
+        continue
+      fi
+      path="$PIGO_RC_HOOKS/$ev.$fn.sh"
+      {
+        printf '%%s\n' "$(declare -f "$fn")"
+        printf '%%s\n' "$fn"
+      } > "$path"
+      __pigo_emit hookfn "$ev" "$fn" "$path"
+    done
   done
 }
 
 __pigo_env > "$PIGO_RC_ENV_BEFORE"
-`, strings.Join(hooks.AllEvents, " "))
+`, eventList, eventList)
 }
