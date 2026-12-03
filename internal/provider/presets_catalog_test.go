@@ -63,7 +63,7 @@ func TestPresetCatalogCountsPerProvider(t *testing.T) {
 		"zai":        3,
 		"fireworks":  3,
 		"together":   3,
-		"minimax":    2,
+		"minimax":    3,
 		"xiaomi":     3,
 	}
 	for provider, min := range wantAtLeast {
@@ -116,6 +116,8 @@ func TestLookupPresetNewEntries(t *testing.T) {
 		{"gemini-flash-latest", "google"},
 		{"accounts/fireworks/models/gpt-oss-120b", "fireworks"},
 		{"deepseek-ai/DeepSeek-V4-Pro", "together"},
+		{"MiniMax-M4", "minimax"},
+		{"MiniMax-M3.1-Flash", "minimax"},
 		{"MiniMax-M3", "minimax"},
 		{"mimo-v2.5-pro", "xiaomi"},
 	}

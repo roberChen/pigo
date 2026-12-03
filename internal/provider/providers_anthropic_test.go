@@ -26,8 +26,8 @@ func TestAnthropicProtocolProviderRegistrySpecs(t *testing.T) {
 		wantEnv     string
 	}{
 		{"anthropic", "https://api.anthropic.com/v1", "ANTHROPIC_API_KEY"},
-		{"minimax", "https://api.minimax.io/anthropic", "MINIMAX_API_KEY"},
-		{"minimax-cn", "https://api.minimaxi.com/anthropic", "MINIMAX_CN_API_KEY"},
+		{"minimax", "https://api.minimax.io/anthropic/v1", "MINIMAX_API_KEY"},
+		{"minimax-cn", "https://api.minimaxi.com/anthropic/v1", "MINIMAX_CN_API_KEY"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -62,7 +62,7 @@ func TestAnthropicProtocolProviderAuthHeader(t *testing.T) {
 			if !ok {
 				t.Fatalf("provider %q not found in registry", name)
 			}
-			p := NewAnthropicProtocolProvider(spec.Name, spec.DefaultBaseURL, spec.AuthScheme, nil)
+			p := NewAnthropicProtocolProvider(spec.Name, spec.DefaultBaseURL, spec.AuthScheme, spec.ThinkingDialect, nil)
 			d, ok := p.(*anthropicCompatDriver)
 			if !ok {
 				t.Fatalf("provider %q is not an *anthropicCompatDriver", name)
@@ -89,7 +89,7 @@ func TestAnthropicProtocolProviderAuthHeader(t *testing.T) {
 // select either header shape from its registry AuthScheme.
 func TestAnthropicAuthSchemeSelection(t *testing.T) {
 	t.Run("bearer", func(t *testing.T) {
-		p := NewAnthropicProtocolProvider("gw", "https://example.test/anthropic", AuthBearer, nil)
+		p := NewAnthropicProtocolProvider("gw", "https://example.test/anthropic", AuthBearer, ThinkingDialectBudget, nil)
 		req := newDummyReq(t)
 		p.(*anthropicCompatDriver).authHeader(req, "SEKRET")
 		if got := req.Header.Get("Authorization"); got != "Bearer SEKRET" {
@@ -100,7 +100,7 @@ func TestAnthropicAuthSchemeSelection(t *testing.T) {
 		}
 	})
 	t.Run("x-api-key", func(t *testing.T) {
-		p := NewAnthropicProtocolProvider("anthropic", "", AuthXAPIKey, nil)
+		p := NewAnthropicProtocolProvider("anthropic", "", AuthXAPIKey, ThinkingDialectBudget, nil)
 		req := newDummyReq(t)
 		p.(*anthropicCompatDriver).authHeader(req, "SEKRET")
 		if got := req.Header.Get("x-api-key"); got != "SEKRET" {
@@ -113,7 +113,7 @@ func TestAnthropicAuthSchemeSelection(t *testing.T) {
 	// A non-crashing fallback for unwired schemes (e.g. Bedrock's AuthAWS): must
 	// not panic and defaults to the x-api-key convention.
 	t.Run("fallback", func(t *testing.T) {
-		p := NewAnthropicProtocolProvider("bedrock", "", AuthAWS, nil)
+		p := NewAnthropicProtocolProvider("bedrock", "", AuthAWS, ThinkingDialectBudget, nil)
 		req := newDummyReq(t)
 		p.(*anthropicCompatDriver).authHeader(req, "SEKRET")
 		if got := req.Header.Get("x-api-key"); got != "SEKRET" {
@@ -177,7 +177,7 @@ func TestEncodeAnthropicRequestIncludesModel(t *testing.T) {
 	req := CompletionRequest{
 		Model: "claude-opus-4-8",
 	}
-	body, err := encodeAnthropicRequest(req, nil)
+	body, err := encodeAnthropicRequest(req, nil, ThinkingDialectBudget)
 	if err != nil {
 		t.Fatalf("encodeAnthropicRequest: %v", err)
 	}

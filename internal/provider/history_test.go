@@ -54,7 +54,7 @@ func encodeHistoryAsOpenAI(msgs agentcore.MessageList) ([]byte, error) {
 }
 
 func encodeHistoryAsAnthropic(msgs agentcore.MessageList) ([]byte, error) {
-	return encodeAnthropicRequest(CompletionRequest{Model: "claude-test", Context: LlmContext{Messages: msgs}}, nil)
+	return encodeAnthropicRequest(CompletionRequest{Model: "claude-test", Context: LlmContext{Messages: msgs}}, nil, ThinkingDialectBudget)
 }
 
 func encodeHistoryAsResponses(msgs agentcore.MessageList) ([]byte, error) {

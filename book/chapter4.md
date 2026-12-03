@@ -825,15 +825,16 @@ type ProviderSpec struct {
 	AuthScheme:     AuthBearer,
 },
 {
-	Name:           "minimax",
-	EnvVars:        []string{"MINIMAX_API_KEY"},
-	DefaultBaseURL: "https://api.minimax.io/anthropic",
-	Protocol:       ProtocolAnthropic,
-	AuthScheme:     AuthXAPIKey,
+	Name:            "minimax",
+	EnvVars:         []string{"MINIMAX_API_KEY"},
+	DefaultBaseURL:  "https://api.minimax.io/anthropic/v1",
+	Protocol:        ProtocolAnthropic,
+	AuthScheme:      AuthXAPIKey,
+	ThinkingDialect: ThinkingDialectEffort,
 },
 ```
 
-这张表的信息密度值得停一下。`anthropic` 的 `EnvVars` 有三个，按优先级排列——OAuth token 优先于静态 API key，且兼容 `CLAUDE_API_KEY` 这个别名。`minimax` 是个有意思的例子：它是国产网关，却说 **Anthropic 协议**（端点 `/anthropic` 结尾）、用 `x-api-key` 鉴权——这说明"协议"和"厂商"是正交的两个维度，一个国产模型完全可以用 Anthropic 的线上格式。注册表把这些差异全部数据化，下游的鉴权、`--provider` 解析、base-URL 覆盖全都**读**这张表，而不是各自硬编码。
+这张表的信息密度值得停一下。`anthropic` 的 `EnvVars` 有三个，按优先级排列——OAuth token 优先于静态 API key，且兼容 `CLAUDE_API_KEY` 这个别名。`minimax` 是个有意思的例子：它是国产网关，却说 **Anthropic 协议**（端点 `/anthropic/v1` 结尾）、用 `x-api-key` 鉴权——这说明"协议"和"厂商"是正交的两个维度，一个国产模型完全可以用 Anthropic 的线上格式。注册表把这些差异全部数据化，下游的鉴权、`--provider` 解析、base-URL 覆盖全都**读**这张表，而不是各自硬编码。
 
 注册表刻意只存环境变量的**名字**，从不存密钥值——安全边界从数据结构层面就划清了。它对外暴露三个查询：`LookupProviderSpec`（按名查，O(1)，用 init 期建好的索引 map）、`ProviderSpecs`（按显示序列全部）、`ProviderNames`（全部名字）。第 1 章 `--help` 里那段 "Supported providers" 列表就由 `ProviderNames` 实时生成，所以永远不会和代码漂移。
 

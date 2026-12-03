@@ -50,12 +50,31 @@ type ProviderSpec struct {
 	// variables (e.g. AZURE_OPENAI_BASE_URL), in precedence order. May be empty;
 	// the generic <PROVIDER>_BASE_URL convention is handled by callers.
 	BaseURLEnvVars []string
+	// ThinkingDialect names how an anthropic-protocol provider takes the
+	// reasoning switch. Empty means the Anthropic Messages shape
+	// ({"type":"enabled","budget_tokens":N}); ThinkingDialectEffort means the
+	// OpenAI-derived shape some Anthropic-compatible gateways copied
+	// ({"type":"adaptive"} + output_config.effort). Sending the wrong one is a
+	// hard 400 — MiniMax rejects budget_tokens outright.
+	ThinkingDialect string
 }
 
 // Protocol values.
 const (
 	ProtocolOpenAI    = "openai"
 	ProtocolAnthropic = "anthropic"
+)
+
+// ThinkingReasoningDialect values. The zero value is the Anthropic Messages
+// shape, so specs that do not name a dialect need no change.
+const (
+	// ThinkingDialectBudget is the Anthropic Messages extended-thinking shape:
+	// thinking.type="enabled" with a token budget. Zero value.
+	ThinkingDialectBudget = ""
+	// ThinkingDialectEffort is the shape Anthropic-compatible gateways derived
+	// from OpenAI's reasoning_effort: thinking.type="adaptive" plus
+	// output_config.effort. MiniMax is the one built-in using it.
+	ThinkingDialectEffort = "effort"
 )
 
 // AuthScheme values.
@@ -170,18 +189,27 @@ var providerRegistry = []ProviderSpec{
 		AuthScheme:     AuthBearer,
 	},
 	{
+		// The Anthropic-compatible endpoint lives under /anthropic/v1 (the SDK's
+		// ANTHROPIC_BASE_URL is https://api.minimax.io/anthropic and the SDK itself
+		// appends /v1/messages). The driver posts {base}/messages, so the version
+		// segment belongs in the base — without it requests land on
+		// /anthropic/messages and the gateway answers 404.
 		Name:           "minimax",
 		EnvVars:        []string{"MINIMAX_API_KEY"},
-		DefaultBaseURL: "https://api.minimax.io/anthropic",
+		DefaultBaseURL: "https://api.minimax.io/anthropic/v1",
 		Protocol:       ProtocolAnthropic,
 		AuthScheme:     AuthXAPIKey,
+		// MiniMax takes the reasoning channel as {"type":"adaptive"} plus
+		// output_config.effort, not Anthropic's enabled/budget_tokens.
+		ThinkingDialect: ThinkingDialectEffort,
 	},
 	{
-		Name:           "minimax-cn",
-		EnvVars:        []string{"MINIMAX_CN_API_KEY"},
-		DefaultBaseURL: "https://api.minimaxi.com/anthropic",
-		Protocol:       ProtocolAnthropic,
-		AuthScheme:     AuthXAPIKey,
+		Name:            "minimax-cn",
+		EnvVars:         []string{"MINIMAX_CN_API_KEY"},
+		DefaultBaseURL:  "https://api.minimaxi.com/anthropic/v1",
+		Protocol:        ProtocolAnthropic,
+		AuthScheme:      AuthXAPIKey,
+		ThinkingDialect: ThinkingDialectEffort,
 	},
 	{
 		Name:           "moonshotai",

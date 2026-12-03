@@ -65,13 +65,13 @@ func TestAnthropicThinkingEncoding(t *testing.T) {
 	base := CompletionRequest{Model: "claude-x", Context: LlmContext{}}
 
 	base.Config.ThinkingLevel = agentcore.ThinkingOff
-	b, _ := encodeAnthropicRequest(base, nil)
+	b, _ := encodeAnthropicRequest(base, nil, ThinkingDialectBudget)
 	if _, ok := decodeBody(t, b)["thinking"]; ok {
 		t.Error("off: thinking block should be omitted")
 	}
 
 	base.Config.ThinkingLevel = agentcore.ThinkingMedium
-	b, _ = encodeAnthropicRequest(base, nil)
+	b, _ = encodeAnthropicRequest(base, nil, ThinkingDialectBudget)
 	th, ok := decodeBody(t, b)["thinking"].(map[string]any)
 	if !ok {
 		t.Fatal("medium: thinking block missing")
@@ -90,21 +90,21 @@ func TestAnthropicMaxTokensFallback(t *testing.T) {
 	req := CompletionRequest{Model: "claude-x", Context: LlmContext{}}
 
 	// No model metadata → 8192 default.
-	b, _ := encodeAnthropicRequest(req, nil)
+	b, _ := encodeAnthropicRequest(req, nil, ThinkingDialectBudget)
 	if got := decodeBody(t, b)["max_tokens"].(float64); got != 8192 {
 		t.Errorf("default max_tokens = %v, want 8192", got)
 	}
 
 	// Model with a declared cap → that cap.
 	models := []Model{{ID: "claude-x", MaxOutputTokens: 12000}}
-	b, _ = encodeAnthropicRequest(req, models)
+	b, _ = encodeAnthropicRequest(req, models, ThinkingDialectBudget)
 	if got := decodeBody(t, b)["max_tokens"].(float64); got != 12000 {
 		t.Errorf("model-cap max_tokens = %v, want 12000", got)
 	}
 
 	// Explicit Extra hint still wins.
 	req.Config.Extra = map[string]any{"max_tokens": 2000}
-	b, _ = encodeAnthropicRequest(req, models)
+	b, _ = encodeAnthropicRequest(req, models, ThinkingDialectBudget)
 	if got := decodeBody(t, b)["max_tokens"].(float64); got != 2000 {
 		t.Errorf("explicit max_tokens = %v, want 2000", got)
 	}
@@ -197,7 +197,7 @@ func TestAnthropicThinkingRaisesMaxTokens(t *testing.T) {
 	req.Config.ThinkingLevel = agentcore.ThinkingXHigh // budget 32768
 
 	// Default cap (8192) is below the budget → must be raised above it.
-	b, _ := encodeAnthropicRequest(req, nil)
+	b, _ := encodeAnthropicRequest(req, nil, ThinkingDialectBudget)
 	body := decodeBody(t, b)
 	budget := body["thinking"].(map[string]any)["budget_tokens"].(float64)
 	maxTok := body["max_tokens"].(float64)
@@ -207,7 +207,7 @@ func TestAnthropicThinkingRaisesMaxTokens(t *testing.T) {
 
 	// A caller cap already above budget+headroom is left untouched.
 	req.Config.Extra = map[string]any{"max_tokens": 100000}
-	b, _ = encodeAnthropicRequest(req, nil)
+	b, _ = encodeAnthropicRequest(req, nil, ThinkingDialectBudget)
 	if got := decodeBody(t, b)["max_tokens"].(float64); got != 100000 {
 		t.Errorf("max_tokens = %v, want caller value 100000", got)
 	}

@@ -226,7 +226,7 @@ func TestReplayOfRecoveredTurnIsAcceptedByEveryWire(t *testing.T) {
 		body, err := encodeAnthropicRequest(CompletionRequest{
 			Model:   "claude-test",
 			Context: LlmContext{Messages: history},
-		}, nil)
+		}, nil, ThinkingDialectBudget)
 		if err != nil {
 			t.Fatalf("encode: %v", err)
 		}

@@ -346,6 +346,9 @@ type anthropicCompatDriver struct {
 	pathFor func(model string) string
 	// authHeader sets provider auth on the request (never logs the value).
 	authHeader func(req *http.Request, apiKey string)
+	// thinkingDialect selects how a requested ThinkingLevel reaches the wire
+	// (see ThinkingDialect* constants). Empty is the Anthropic Messages shape.
+	thinkingDialect string
 }
 
 func (d *anthropicCompatDriver) Name() string    { return d.name }
@@ -360,7 +363,7 @@ func (d *anthropicCompatDriver) StreamCompletion(ctx context.Context, req Comple
 	if err := checkImageSupport(d.name, req.Model, d.models, req.Context.Messages); err != nil {
 		return nil, err
 	}
-	body, err := encodeAnthropicRequest(req, d.models)
+	body, err := encodeAnthropicRequest(req, d.models, d.thinkingDialect)
 	if err != nil {
 		return nil, fmt.Errorf("%s: build request body: %w", d.name, err)
 	}
@@ -386,7 +389,13 @@ func (d *anthropicCompatDriver) StreamCompletion(ctx context.Context, req Comple
 // encodeAnthropicRequest serializes a CompletionRequest into an Anthropic
 // Messages JSON body with streaming enabled. The system prompt is a top-level
 // field; tool results and tool calls follow the Messages content-block shape.
-func encodeAnthropicRequest(req CompletionRequest, models []Model) ([]byte, error) {
+//
+// thinkingDialect decides how the requested reasoning level is expressed (see
+// ThinkingDialect* constants): the Anthropic shape sets
+// thinking.budget_tokens, while the effort shape sets thinking.type="adaptive"
+// plus output_config.effort. Gateways that only speak one of the two reject the
+// other with a 400, so the dialect travels with the provider spec.
+func encodeAnthropicRequest(req CompletionRequest, models []Model, thinkingDialect string) ([]byte, error) {
 	msgs := make([]map[string]any, 0, len(req.Context.Messages))
 	for _, m := range repairToolCallHistory(req.Context.Messages) {
 		if enc := encodeAnthropicMessage(m); enc != nil {
@@ -402,16 +411,35 @@ func encodeAnthropicRequest(req CompletionRequest, models []Model) ([]byte, erro
 		body["system"] = sp
 	}
 	maxTok := maxOutputTokensFor(req)
+	explicitCap := maxTok > 0
 	if maxTok <= 0 {
 		// Anthropic requires max_tokens. Prefer the model's declared cap; fall
 		// back to a coding-friendly default (4096 was too low and caused
 		// truncation/retry loops on longer edits).
 		maxTok = anthropicDefaultMaxTokens(req.Model, models)
 	}
-	// Extended thinking: when a thinking level is requested, enable the Anthropic
-	// thinking block with a budget derived from the level. Omitted for off/unset
-	// so non-thinking requests keep their prior shape.
-	if budget := anthropicThinkingBudget(req.Config.ThinkingLevel); budget > 0 {
+	// Extended thinking. Omitted for off/unset so non-thinking requests keep
+	// their prior shape.
+	if thinkingDialect == ThinkingDialectEffort {
+		// The OpenAI-derived dialect: {"type":"adaptive"} opens the channel and
+		// output_config.effort tunes its depth. It has no token budget, so
+		// max_tokens needs no headroom adjustment. "adaptive" is the only value
+		// the always-thinking models accept; leaving the field out lets them use
+		// their own default, so an off level sends nothing at all.
+		//
+		// The floor applies even when no level is requested: these models think by
+		// default, thinking tokens count toward max_tokens, and the generic 8192
+		// fallback can otherwise be spent entirely on reasoning and return
+		// stop_reason=max_tokens with no text. An explicit caller cap wins: there
+		// is no hard budget_tokens < max_tokens requirement to satisfy here.
+		if !explicitCap && maxTok < anthropicEffortThinkingFloor {
+			maxTok = anthropicEffortThinkingFloor
+		}
+		if effort := anthropicEffortLevel(req.Config.ThinkingLevel); effort != "" {
+			body["thinking"] = map[string]any{"type": "adaptive"}
+			body["output_config"] = map[string]any{"effort": effort}
+		}
+	} else if budget := anthropicThinkingBudget(req.Config.ThinkingLevel); budget > 0 {
 		// Anthropic counts thinking tokens toward max_tokens and requires
 		// budget_tokens < max_tokens (else a 400). Guarantee headroom for the
 		// visible reply by lifting max_tokens above the budget when the caller's
@@ -432,6 +460,14 @@ func encodeAnthropicRequest(req CompletionRequest, models []Model) ([]byte, erro
 // on top of the thinking budget, so max_tokens always exceeds budget_tokens (an
 // Anthropic hard requirement) with room left for a real answer.
 const anthropicResponseHeadroom = 4096
+
+// anthropicEffortThinkingFloor is the max_tokens floor used by the effort
+// dialect. There is no budget_tokens to derive a size from, but MiniMax counts
+// thinking toward max_tokens and its always-thinking models default to the
+// deepest effort (recommended max_completion_tokens is 131072), so the generic
+// 8192 default can truncate to zero visible output. The floor stays far below
+// the smallest published cap (262144 on M4).
+const anthropicEffortThinkingFloor = 32_768
 
 // anthropicDefaultMaxTokens picks the max_tokens fallback when no explicit hint
 // is given: the model's declared MaxOutputTokens if present in the driver's
@@ -464,6 +500,27 @@ func anthropicThinkingBudget(level agentcore.ThinkingLevel) int {
 		return 65536
 	default: // off or unset
 		return 0
+	}
+}
+
+// anthropicEffortLevel maps a unified ThinkingLevel onto the output_config.effort
+// ladder that Anthropic-compatible gateways accept (low|medium|high|xhigh|max).
+// off/unset yields "" so the field is omitted and the model keeps its default;
+// minimal has no equivalent rung and maps to the lowest one.
+func anthropicEffortLevel(level agentcore.ThinkingLevel) string {
+	switch level {
+	case agentcore.ThinkingMinimal, agentcore.ThinkingLow:
+		return "low"
+	case agentcore.ThinkingMedium:
+		return "medium"
+	case agentcore.ThinkingHigh:
+		return "high"
+	case agentcore.ThinkingXHigh:
+		return "xhigh"
+	case agentcore.ThinkingMax:
+		return "max"
+	default: // off or unset
+		return ""
 	}
 }
 
@@ -867,17 +924,18 @@ func newNamedOpenAICompatProvider(name, baseURL string, models []Model) Provider
 
 // newAnthropicCompat builds an Anthropic-Messages driver, falling back to
 // defaultURL when baseURL is empty. It is the shared body of the two
-// Anthropic-wire constructors, which differ only in name, default endpoint, and
-// auth header.
-func newAnthropicCompat(name, defaultURL, baseURL string, models []Model, authHeader func(*http.Request, string)) Provider {
+// Anthropic-wire constructors, which differ only in name, default endpoint,
+// auth header, and reasoning dialect.
+func newAnthropicCompat(name, defaultURL, baseURL string, models []Model, authHeader func(*http.Request, string), thinkingDialect string) Provider {
 	if baseURL == "" {
 		baseURL = defaultURL
 	}
 	return &anthropicCompatDriver{
-		name:       name,
-		baseURL:    baseURL,
-		models:     models,
-		authHeader: authHeader,
+		name:            name,
+		baseURL:         baseURL,
+		models:          models,
+		authHeader:      authHeader,
+		thinkingDialect: thinkingDialect,
 	}
 }
 
@@ -917,7 +975,7 @@ func anthropicAuthHeaderFor(authScheme string) func(*http.Request, string) {
 // secret values are never logged.
 func NewAnthropicProvider(baseURL string, models []Model) Provider {
 	return newAnthropicCompat("anthropic", anthropicBaseURL, baseURL, models,
-		anthropicAuthHeaderFor(AuthXAPIKey))
+		anthropicAuthHeaderFor(AuthXAPIKey), ThinkingDialectBudget)
 }
 
 // NewAnthropicProtocolProvider builds a named Anthropic-Messages provider whose
@@ -926,11 +984,13 @@ func NewAnthropicProvider(baseURL string, models []Model) Provider {
 // minimax, minimax-cn, and — routed generically for now — bedrock/
 // cloudflare-ai-gateway): the driver identity is the provider's own name (so
 // errors reference it), baseURL is the already-resolved endpoint (spec default
-// or override), and authScheme selects the header shape (see
-// anthropicAuthHeaderFor). Secret values are never logged.
-func NewAnthropicProtocolProvider(name, baseURL, authScheme string, models []Model) Provider {
+// or override), authScheme selects the header shape (see
+// anthropicAuthHeaderFor), and thinkingDialect selects how the reasoning level is
+// expressed (see ThinkingDialect* constants; empty = Anthropic extended
+// thinking). Secret values are never logged.
+func NewAnthropicProtocolProvider(name, baseURL, authScheme, thinkingDialect string, models []Model) Provider {
 	return newAnthropicCompat(name, anthropicBaseURL, baseURL, models,
-		anthropicAuthHeaderFor(authScheme))
+		anthropicAuthHeaderFor(authScheme), thinkingDialect)
 }
 
 // NewBedrockProvider builds the Bedrock provider, reusing the Anthropic Messages
@@ -942,5 +1002,5 @@ func NewBedrockProvider(baseURL string, models []Model) Provider {
 	return newAnthropicCompat("bedrock", bedrockBaseURL, baseURL, models,
 		func(req *http.Request, apiKey string) {
 			req.Header.Set("Authorization", "Bearer "+apiKey)
-		})
+		}, ThinkingDialectBudget)
 }

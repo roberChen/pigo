@@ -1442,8 +1442,8 @@ git push origin v0.2.0
 | `zai` | `ZAI_API_KEY` | `https://api.z.ai/api/coding/paas/v4` | openai |
 | `zai-coding-cn` | `ZAI_CODING_CN_API_KEY` | `https://open.bigmodel.cn/api/coding/paas/v4` | openai |
 | `mistral` | `MISTRAL_API_KEY` | `https://api.mistral.ai` | openai |
-| `minimax` | `MINIMAX_API_KEY` | `https://api.minimax.io/anthropic` | anthropic |
-| `minimax-cn` | `MINIMAX_CN_API_KEY` | `https://api.minimaxi.com/anthropic` | anthropic |
+| `minimax` | `MINIMAX_API_KEY` | `https://api.minimax.io/anthropic/v1` | anthropic |
+| `minimax-cn` | `MINIMAX_CN_API_KEY` | `https://api.minimaxi.com/anthropic/v1` | anthropic |
 | `moonshotai` | `MOONSHOT_API_KEY` | `https://api.moonshot.ai/v1` | openai |
 | `moonshotai-cn` | `MOONSHOT_API_KEY` | `https://api.moonshot.cn/v1` | openai |
 | `huggingface` | `HF_TOKEN` | `https://router.huggingface.co/v1` | openai |

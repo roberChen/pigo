@@ -39,6 +39,7 @@ func TestInferProviderFromModelKnown(t *testing.T) {
 		{"devstral-medium-latest", "mistral"},
 		{"hunyuan-turbos-latest", "hunyuan"},
 		{"minimax-m2.7", "minimax"},
+		{"MiniMax-M4", "minimax"},
 		{"mimo-v2-pro", "xiaomi"},
 	}
 	for _, c := range cases {

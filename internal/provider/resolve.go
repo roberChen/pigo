@@ -235,7 +235,7 @@ func ResolveNamedProvider(name, model, baseURL, protocol string, env func(string
 		// for anthropic/minimax/minimax-cn; Bearer for any anthropic-protocol
 		// gateway that authenticates with a plain bearer token). The driver name is
 		// the spec name so errors reference the selected provider.
-		return NewAnthropicProtocolProvider(spec.Name, url, spec.AuthScheme, models), spec.Name, nil
+		return NewAnthropicProtocolProvider(spec.Name, url, spec.AuthScheme, spec.ThinkingDialect, models), spec.Name, nil
 	case ProtocolOpenAI:
 		// Name the driver after the selected provider so a missing-key error and
 		// image-support rejection reference its own env var (custom providers

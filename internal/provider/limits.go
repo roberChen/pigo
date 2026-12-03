@@ -132,16 +132,20 @@ var providerLimits = map[string]ModelLimits{
 	// figure and the 1M ids are named by a rule.
 	"kimi-coding": {ContextWindow: kimiK2Window},
 	"moonshotai":  {ContextWindow: kimiK2Window},
-	"minimax":     {ContextWindow: 200_000},
-	"xiaomi":      {ContextWindow: 128_000},
-	"nvidia":      {ContextWindow: 128_000},
-	"fireworks":   {ContextWindow: 128_000},
-	"together":    {ContextWindow: 128_000},
-	"novita":      {ContextWindow: 128_000},
-	"qianfan":     {ContextWindow: 128_000},
-	"volcengine":  {ContextWindow: 128_000},
-	"dashscope":   {ContextWindow: 128_000},
-	"hunyuan":     {ContextWindow: 128_000},
+	// MiniMax's whole current lineup (M4, M3.1-Flash, M3) publishes a 1M
+	// context window; the older M2.x ids it replaced were 200K, which is why
+	// this used to be the conservative figure.
+	"minimax":    {ContextWindow: 1_000_000},
+	"minimax-cn": {ContextWindow: 1_000_000},
+	"xiaomi":     {ContextWindow: 128_000},
+	"nvidia":     {ContextWindow: 128_000},
+	"fireworks":  {ContextWindow: 128_000},
+	"together":   {ContextWindow: 128_000},
+	"novita":     {ContextWindow: 128_000},
+	"qianfan":    {ContextWindow: 128_000},
+	"volcengine": {ContextWindow: 128_000},
+	"dashscope":  {ContextWindow: 128_000},
+	"hunyuan":    {ContextWindow: 128_000},
 	// A local runner's window depends on the loaded model and the host's memory;
 	// the safe assumption is the conservative default.
 	"ollama": {ContextWindow: 128_000},

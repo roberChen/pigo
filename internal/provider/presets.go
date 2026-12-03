@@ -219,8 +219,15 @@ var PresetCatalog = []PresetModel{
 	{Provider: "novita", ID: "zai-org/glm-5.2", DisplayName: "GLM 5.2 (Novita)"},
 	{Provider: "novita", ID: "moonshotai/kimi-k3", DisplayName: "Kimi K3 (Novita)"},
 
-	// --- MiniMax (Anthropic-protocol; ids from pi minimax.models.ts) ---
-	{Provider: "minimax", ID: "MiniMax-M2.7", DisplayName: "MiniMax-M2.7"},
+	// --- MiniMax (Anthropic-protocol; ids and the 1M window from
+	// https://platform.minimax.io/docs/api-reference/text-anthropic-api, 2026-12).
+	// The current lineup is exactly these three: M4 is the flagship, M3.1-Flash
+	// the cheaper coding tier, and M3 the previous generation. Newest first, so
+	// "minimax" as a bare model name canonicalizes to M4. Thinking is always on
+	// for M4/M3.1-Flash; ThinkingDialectEffort encodes the level as
+	// adaptive/effort, because this gateway rejects budget_tokens. ---
+	{Provider: "minimax", ID: "MiniMax-M4", DisplayName: "MiniMax-M4"},
+	{Provider: "minimax", ID: "MiniMax-M3.1-Flash", DisplayName: "MiniMax-M3.1-Flash"},
 	{Provider: "minimax", ID: "MiniMax-M3", DisplayName: "MiniMax-M3"},
 
 	// --- Xiaomi MiMo (ids from pi xiaomi.models.ts) ---
