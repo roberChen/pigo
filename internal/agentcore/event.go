@@ -1,5 +1,7 @@
 package agentcore
 
+import "time"
+
 // AgentEvent is the sealed interface implemented by every event the loop emits.
 // Consumers dispatch with a type switch, consistent with Content. pigo covers
 // all 10 of pi's event types (PRD FR-24).
@@ -153,11 +155,9 @@ type CompactionStartEvent struct {
 }
 
 // SubAgentProgressEvent carries structured progress from a running sub-agent
-// (dispatched by the task tool). It is reported at the sub-agent's tool
-// execution / turn boundaries so a TUI (multi-line status panel) or headless
-// mode (stderr line) can display live progress. Elapsed time is intentionally
-// omitted: consumers compute it themselves (TUI from tool-start time, headless
-// from when the id was first seen) to avoid emitting an event per frame.
+// (dispatched by the task tool). Child message deltas refresh Tokens and Blocks;
+// Activity retains the last meaningful phase between tool/turn boundaries.
+// Elapsed time is intentionally omitted: consumers compute it from first sight.
 type SubAgentProgressEvent struct {
 	// ToolCallID is the parent task call's tool-call id, used as the key for
 	// the status line.
@@ -167,9 +167,37 @@ type SubAgentProgressEvent struct {
 	// Activity is the current activity: tool name / phase, e.g. "Editing",
 	// "Running bash", "Thinking".
 	Activity string
-	// Tokens is the estimated sub-agent output token count (0 = unknown).
+	// Tokens is the child session's current context size, using the same
+	// provider-usage-plus-estimate accounting as the parent context meter.
 	Tokens int
+	// Blocks is a metadata-only snapshot of the child message/content chain.
+	// It never carries message text, thinking, arguments or tool output.
+	Blocks []SubAgentBlock
+	// StartedAt is when the child run began (zero when unknown), so a UI that
+	// first sees it late still reports the true elapsed time.
+	StartedAt time.Time
 }
+
+// SubAgentBlock describes one user/assistant/tool content block for the live
+// sub-agent inspector. Seq identifies a block across streaming updates.
+type SubAgentBlock struct {
+	Seq        int
+	Kind       string
+	ToolCallID string
+	ToolName   string
+	Tokens     int
+	Done       bool
+}
+
+const (
+	SubAgentBlockUser       = "user"
+	SubAgentBlockText       = "text"
+	SubAgentBlockThinking   = "thinking"
+	SubAgentBlockToolCall   = "tool_call"
+	SubAgentBlockToolResult = "tool_result"
+	SubAgentBlockImage      = "image"
+	SubAgentBlockCompaction = "compaction"
+)
 
 // SubAgentEndEvent signals that a sub-agent settled (completed, failed, timed
 // out or was cancelled). It is the terminal counterpart of

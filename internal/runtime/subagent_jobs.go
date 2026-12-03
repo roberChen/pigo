@@ -66,12 +66,29 @@ type SubAgentJobs struct {
 	changed chan struct{} // closed and replaced on every state change (broadcast)
 	base    context.Context
 	stop    context.CancelFunc
+
+	// live holds the inspector view of every running child, sync or async. It is
+	// keyed by the id the child's progress events use (the parent call id for a
+	// sync child, the job id for a background child). The digest is owned by the
+	// child's drain goroutine; a UI snapshots it on its own frame clock, so the
+	// child never pays for per-delta copies or wire events.
+	live      map[string]*liveChild
+	liveOrder []string
+}
+
+// liveChild is one running child's inspector metadata.
+type liveChild struct {
+	id       string
+	desc     string
+	started  time.Time
+	activity string
+	digest   *subAgentDigest
 }
 
 // NewSubAgentJobs returns an empty session-scoped registry.
 func NewSubAgentJobs() *SubAgentJobs {
 	base, stop := context.WithCancel(context.Background())
-	return &SubAgentJobs{jobs: make(map[string]*subAgentJob), changed: make(chan struct{}), base: base, stop: stop}
+	return &SubAgentJobs{jobs: make(map[string]*subAgentJob), live: make(map[string]*liveChild), changed: make(chan struct{}), base: base, stop: stop}
 }
 
 // Shutdown cancels every background job belonging to this session. It is a
@@ -215,15 +232,8 @@ func (j *subAgentJob) Description() string {
 	return j.prompt
 }
 
-// Snapshot returns the job's current status, activity, report and error.
-func (j *subAgentJob) Snapshot() (status JobStatus, activity, result, sessionID string, err error) {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	return j.status, j.activity, j.result, j.sessionID, j.err
-}
-
-// setActivity records what the child is doing, for the status panel and
-// task_output.
+// setActivity records the child's current phase for task_output. The inspector
+// keeps its own copy so it can outlive the job's terminal state.
 func (j *subAgentJob) setActivity(activity string) {
 	if activity == "" {
 		return
@@ -231,6 +241,85 @@ func (j *subAgentJob) setActivity(activity string) {
 	j.mu.Lock()
 	j.activity = activity
 	j.mu.Unlock()
+}
+
+// Snapshot returns the job's current status, activity, report and error.
+func (j *subAgentJob) Snapshot() (status JobStatus, activity, result, sessionID string, err error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.status, j.activity, j.result, j.sessionID, j.err
+}
+
+// watchChild registers a running child's digest for live inspection. It is
+// deliberately silent: the registry's broadcast wakes the follow-up seam, and a
+// token delta must not make a parent run look ready to finish.
+func (r *SubAgentJobs) watchChild(id, desc string, started time.Time, digest *subAgentDigest) {
+	if r == nil || digest == nil {
+		return
+	}
+	r.mu.Lock()
+	if _, exists := r.live[id]; !exists {
+		r.liveOrder = append(r.liveOrder, id)
+	}
+	r.live[id] = &liveChild{id: id, desc: desc, started: started, activity: "Starting", digest: digest}
+	r.mu.Unlock()
+}
+
+// setChildActivity records the last meaningful phase for the inspector and the
+// activity-boundary event the child emits alongside it.
+func (r *SubAgentJobs) setChildActivity(id, activity string) {
+	if r == nil || activity == "" {
+		return
+	}
+	r.mu.Lock()
+	if c := r.live[id]; c != nil {
+		c.activity = activity
+	}
+	r.mu.Unlock()
+}
+
+// unwatchChild removes a settled child so the next UI refresh retires its row.
+func (r *SubAgentJobs) unwatchChild(id string) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	if _, ok := r.live[id]; ok {
+		delete(r.live, id)
+		for i, v := range r.liveOrder {
+			if v == id {
+				r.liveOrder = append(r.liveOrder[:i], r.liveOrder[i+1:]...)
+				break
+			}
+		}
+	}
+	r.mu.Unlock()
+}
+
+// LiveSnapshot returns one immutable inspector snapshot of every running child,
+// sync and async alike. Digests are copied here, at the caller's frame rate, not
+// on the child's event path.
+func (r *SubAgentJobs) LiveSnapshot() []agentcore.SubAgentProgressEvent {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	children := make([]liveChild, 0, len(r.liveOrder))
+	for _, id := range r.liveOrder {
+		if c := r.live[id]; c != nil {
+			children = append(children, *c)
+		}
+	}
+	r.mu.Unlock()
+	out := make([]agentcore.SubAgentProgressEvent, 0, len(children))
+	for _, c := range children {
+		tokens, blocks := c.digest.snapshot()
+		out = append(out, agentcore.SubAgentProgressEvent{
+			ToolCallID: c.id, Description: c.desc, Activity: c.activity,
+			Tokens: tokens, Blocks: blocks, StartedAt: c.started,
+		})
+	}
+	return out
 }
 
 // wait blocks until the job settles or ctx is done. It reports whether the job

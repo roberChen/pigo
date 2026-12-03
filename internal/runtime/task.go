@@ -116,12 +116,9 @@ func NewSubagentSemaphore() chan struct{} {
 }
 
 // activityOf maps a child sub-agent event to the display verb surfaced in a
-// SubAgentProgressEvent (D-8: tool name / phase, no argument summary). A child
-// ToolExecutionStartEvent maps by tool name; a TurnStartEvent (a fresh turn with
-// no tool in progress) maps to "Thinking". Every other event maps to "" so the
-// caller emits nothing — progress is reported only at these activity boundaries,
-// keeping event volume proportional to the child's tool calls rather than its
-// text deltas (D-7).
+// SubAgentProgressEvent (tool name / phase, no argument summary). Other events
+// return ""; the child runner retains the previous verb while their digest
+// updates live token and block metadata.
 func activityOf(ev agentcore.AgentEvent) string {
 	switch e := ev.(type) {
 	case agentcore.ToolExecutionStartEvent:
@@ -144,15 +141,4 @@ func activityOf(ev agentcore.AgentEvent) string {
 	default:
 		return ""
 	}
-}
-
-// estimateTokens gives a coarse output-token estimate from a running character
-// count of the child's streamed text (~4 chars per token). It rides along on
-// each progress event as a rough "↓ tokens" figure; 0 means unknown (no text
-// streamed yet).
-func estimateTokens(chars int) int {
-	if chars <= 0 {
-		return 0
-	}
-	return chars / 4
 }

@@ -99,6 +99,13 @@ func contentListChars(content agentcore.ContentList) int {
 	return chars
 }
 
+// EstimateContentTokens estimates one content block with the same heuristic as
+// EstimateTokens. Live metadata views use this shared seam rather than copying
+// the character, image and rounding rules.
+func EstimateContentTokens(content agentcore.Content) int {
+	return ceilDiv(contentListChars(agentcore.ContentList{content}), charsPerToken)
+}
+
 // EstimateTokens returns a conservative token estimate for one message using
 // the same character heuristic as pi's estimateTokens (ceil(chars / 4)).
 func EstimateTokens(msg agentcore.Message) int {

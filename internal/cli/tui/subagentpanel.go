@@ -1,76 +1,63 @@
+// This file implements the live sub-agent inspector. Rows show elapsed time and
+// current child-context tokens; expansion exposes a metadata-only message chain,
+// never the child's message, thinking, arguments or tool output contents.
 package tui
 
 import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/roberChen/pigo/internal/agentcore"
 )
 
-// This file renders the multi-line sub-agent status panel (SPEC 4.4, US-006): a
-// block shown just above the working spinner while one or more sub-agents
-// dispatched by the `task` tool are running. Each active sub-agent contributes
-// exactly one status line of the form:
-//
-//	⏺ {desc} · {activity} ({elapsed} · ↓{tokens})
-//
-// The panel is also interactive: while the input box is empty, ↑/↓ move a
-// selection cursor over the rows and Enter expands the selected row to show that
-// sub-agent's accumulated text output inline (below its status line), Esc
-// collapses. The panel is a pure function of the model's ordered active-subagent
-// set plus its selection state; it is re-rendered every spinner tick so the
-// elapsed clock stays live without a dedicated timer. When there are no active
-// sub-agents it renders nothing (zero lines, zero height), leaving the existing
-// single-run layout untouched.
+const (
+	maxExpandedLines = 12
+)
 
-// maxExpandedLines caps how many wrapped output lines an expanded row shows. The
-// output can grow without bound, so only the most recent lines are kept visible;
-// older content scrolls off the top of the inline pane.
-const maxExpandedLines = 12
-
-// subagentRow is one live sub-agent's status, keyed by the parent task tool-call
-// id. start is recorded when the row is added so elapsed can be computed at
-// render time; activity/tokens are refreshed by subagentProgressMsg; output
-// accumulates the sub-agent's forwarded text (toolUpdate deltas + final result)
-// for the inline expanded view.
+// subagentRow is keyed by the parent call id (sync) or job id (async).
 type subagentRow struct {
 	id       string
 	desc     string
 	activity string
 	tokens   int
 	start    time.Time
-	output   string
+	blocks   []agentcore.SubAgentBlock
 }
 
-// subagentPanel is the ordered set of live sub-agents. order preserves insertion
-// order (so rows render stably, oldest first) while byID gives O(1) lookup for
-// progress updates and removal. selecting reports whether a row is cursored;
-// selected is that row's index into order (meaningful only while selecting is
-// true); expanded reports whether the selected row shows its output inline. The
-// zero value is a valid empty, unselected panel — selecting defaults false so the
-// selected int's zero value never spuriously marks row 0.
 type subagentPanel struct {
 	order []string
 	byID  map[string]*subagentRow
-	// retired records ids whose row has settled. A progress event for a retired
-	// id is ignored: a background child's terminal event can race a late progress
-	// emit, and update() creates rows for unknown ids, so without this tombstone a
-	// finished sub-agent would reappear as a doomed-to-live row.
+	// retired prevents late events from resurrecting a settled child.
 	retired   map[string]struct{}
 	selecting bool
 	selected  int
 	expanded  bool
 }
 
-// add records a newly dispatched sub-agent (a toolStartMsg with name=="task").
-// It is idempotent on the id: a duplicate start refreshes the description and
-// resets the start clock rather than adding a second row.
+// sanitizeRowText makes a description or activity safe to paint on exactly one
+// line. Background descriptions fall back to the raw prompt, which routinely
+// contains newlines and control bytes; letting either through would paint extra
+// rows the layout never reserved and desynchronise the click map from the frame.
+func sanitizeRowText(s string) string {
+	s = strings.Map(func(r rune) rune {
+		switch {
+		case r == '\n' || r == '\r' || r == '\t':
+			return ' '
+		case r < 0x20 || r == 0x7f:
+			return -1
+		}
+		return r
+	}, s)
+	return strings.Join(strings.Fields(s), " ")
+}
+
 func (p *subagentPanel) add(id, desc string, now time.Time) {
 	if p.byID == nil {
 		p.byID = make(map[string]*subagentRow)
 	}
-	// An explicit start is authoritative: it revives an id retired earlier (e.g. a
-	// retried task call reusing the same tool-call id).
 	delete(p.retired, id)
+	desc = sanitizeRowText(desc)
 	if row, ok := p.byID[id]; ok {
 		row.desc = desc
 		row.start = now
@@ -80,51 +67,77 @@ func (p *subagentPanel) add(id, desc string, now time.Time) {
 	p.order = append(p.order, id)
 }
 
-// update folds a progress event into the row for id, refreshing its activity and
-// token estimate. A progress for an unknown id (late/out-of-order, arriving
-// before or without a start) adds the row so no update is lost; now seeds its
-// start clock in that case.
-func (p *subagentPanel) update(id, desc, activity string, tokens int, now time.Time) {
-	// A settled id never comes back: the row was retired (tool end or terminal
-	// event) and any progress still in flight is stale.
+// observe folds one metadata snapshot into the panel and reports whether
+// anything visible changed, so the caller relayouts only on a real change.
+// StartedAt is authoritative when present, so a row first discovered late (after
+// Resume, reload or a tick) still reports the child's true elapsed time.
+func (p *subagentPanel) observe(ev agentcore.SubAgentProgressEvent, now time.Time) bool {
+	id := ev.ToolCallID
+	if id == "" {
+		return false
+	}
 	if _, gone := p.retired[id]; gone {
-		return
+		return false
 	}
 	if p.byID == nil {
 		p.byID = make(map[string]*subagentRow)
 	}
-	row, ok := p.byID[id]
-	if !ok {
-		row = &subagentRow{id: id, desc: desc, start: now}
+	row, exists := p.byID[id]
+	changed := false
+	if !exists {
+		row = &subagentRow{id: id}
 		p.byID[id] = row
 		p.order = append(p.order, id)
+		changed = true
 	}
-	if activity != "" {
-		row.activity = activity
+	start := ev.StartedAt
+	if start.IsZero() {
+		start = now
 	}
-	if desc != "" {
+	if !exists || !row.start.Equal(start) {
+		row.start = start
+		changed = true
+	}
+	if desc := sanitizeRowText(ev.Description); desc != "" && desc != row.desc {
 		row.desc = desc
+		changed = true
 	}
-	row.tokens = tokens
+	if activity := sanitizeRowText(ev.Activity); activity != "" && activity != row.activity {
+		row.activity = activity
+		changed = true
+	}
+	if ev.Tokens != row.tokens {
+		row.tokens = ev.Tokens
+		changed = true
+	}
+	if ev.Blocks != nil && !blocksEqual(row.blocks, ev.Blocks) {
+		row.blocks = append(row.blocks[:0], ev.Blocks...)
+		changed = true
+	}
+	return changed
 }
 
-// appendOutput accumulates a forwarded text delta into the row for id, so the
-// expanded view can show the sub-agent's running output. Deltas for an unknown id
-// are ignored (the row's start/end brackets its output; nothing to attach to).
-func (p *subagentPanel) appendOutput(id, delta string) {
-	if delta == "" {
-		return
-	}
-	if row, ok := p.byID[id]; ok {
-		row.output += delta
-	}
+// update is the non-reporting form of observe, kept for callers that do not
+// track layout impact.
+func (p *subagentPanel) update(id, desc, activity string, tokens int, blocks []agentcore.SubAgentBlock, now time.Time) {
+	p.observe(agentcore.SubAgentProgressEvent{
+		ToolCallID: id, Description: desc, Activity: activity, Tokens: tokens, Blocks: blocks,
+	}, now)
 }
 
-// remove drops the row for id (the task's toolEndMsg) and tombstones it, so a
-// later progress event cannot resurrect the row. It reports whether a row was
-// actually dropped. The selection is clamped to the shrunken order so the cursor
-// never dangles past the end; removing the last row clears the selection
-// entirely.
+// blocksEqual reports whether two metadata chains render identically.
+func blocksEqual(a, b []agentcore.SubAgentBlock) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func (p *subagentPanel) remove(id string) bool {
 	p.markRetired(id)
 	if _, ok := p.byID[id]; !ok {
@@ -139,24 +152,14 @@ func (p *subagentPanel) remove(id string) bool {
 	}
 	if len(p.order) == 0 {
 		p.clearSelection()
-		return true
-	}
-	if p.selected >= len(p.order) {
+	} else if p.selected >= len(p.order) {
 		p.selected = len(p.order) - 1
 	}
 	return true
 }
 
-// retire settles id unconditionally: it drops the row (if any) and tombstones
-// the id even when no row exists, so a child whose first observed event is its
-// completion never grows a phantom row later. It reports whether a row was
-// dropped, letting the caller skip a relayout for a no-op.
-func (p *subagentPanel) retire(id string) bool {
-	return p.remove(id)
-}
+func (p *subagentPanel) retire(id string) bool { return p.remove(id) }
 
-// markRetired records that id has settled. The map is created lazily: the zero
-// panel is valid and the common case never retires an id.
 func (p *subagentPanel) markRetired(id string) {
 	if p.retired == nil {
 		p.retired = make(map[string]struct{})
@@ -164,25 +167,18 @@ func (p *subagentPanel) markRetired(id string) {
 	p.retired[id] = struct{}{}
 }
 
-// active reports the number of live sub-agents (status rows the panel would
-// render), ignoring any extra rows an expanded row contributes.
 func (p *subagentPanel) active() int { return len(p.order) }
 
-// hasSelection reports whether a row is currently cursored.
 func (p *subagentPanel) hasSelection() bool {
 	return p.selecting && p.selected >= 0 && p.selected < len(p.order)
 }
 
-// clearSelection drops the cursor and collapses any expansion.
 func (p *subagentPanel) clearSelection() {
 	p.selecting = false
 	p.selected = 0
 	p.expanded = false
 }
 
-// selectUp moves the cursor to the previous row. With no current selection the
-// first press lands on the last (bottom-most) row; moving up collapses any open
-// expansion so it re-anchors to the newly selected row.
 func (p *subagentPanel) selectUp() {
 	if len(p.order) == 0 {
 		return
@@ -196,9 +192,6 @@ func (p *subagentPanel) selectUp() {
 	p.expanded = false
 }
 
-// selectDown moves the cursor to the next row. With no current selection the
-// first press lands on the first (top-most) row; moving down collapses any open
-// expansion so it re-anchors to the newly selected row.
 func (p *subagentPanel) selectDown() {
 	if len(p.order) == 0 {
 		return
@@ -212,17 +205,30 @@ func (p *subagentPanel) selectDown() {
 	p.expanded = false
 }
 
-// toggleExpand flips the expanded state of the selected row. It is a no-op when
-// nothing is selected.
 func (p *subagentPanel) toggleExpand() {
 	if p.hasSelection() {
 		p.expanded = !p.expanded
 	}
 }
 
-// expandedID returns the id of the currently expanded row, or "" when no row is
-// expanded. It lets the model relayout only when a streamed delta lands on the
-// row whose inline output pane is on screen.
+// toggleID implements mouse expansion and preserves the keyboard selection.
+func (p *subagentPanel) toggleID(id string) bool {
+	for i, candidate := range p.order {
+		if candidate != id {
+			continue
+		}
+		if p.selecting && p.selected == i && p.expanded {
+			p.expanded = false
+			return true
+		}
+		p.selecting = true
+		p.selected = i
+		p.expanded = true
+		return true
+	}
+	return false
+}
+
 func (p *subagentPanel) expandedID() string {
 	if p.expanded && p.hasSelection() {
 		return p.order[p.selected]
@@ -230,10 +236,6 @@ func (p *subagentPanel) expandedID() string {
 	return ""
 }
 
-// lineCount reports how many terminal rows the panel occupies at the given width:
-// one status line per active sub-agent, plus the wrapped output lines when the
-// selected row is expanded. relayout uses this to reserve exactly the right
-// height so the transcript never overlaps the panel.
 func (p subagentPanel) lineCount(width int) int {
 	if len(p.order) == 0 || width <= 0 {
 		return 0
@@ -247,13 +249,6 @@ func (p subagentPanel) lineCount(width int) int {
 	return n
 }
 
-// view renders the panel to a string, one status line per active sub-agent in
-// insertion order, each truncated to width display columns. The selected row is
-// marked with a leading cursor and, when expanded, its accumulated output is
-// rendered on the following (indented, wrapped) lines. It returns "" when there
-// are no active sub-agents or width is non-positive, so an empty panel
-// contributes zero rows and zero height. now is the reference time elapsed is
-// measured from (the spinner tick's time) so the clock advances each frame.
 func (p subagentPanel) view(theme Theme, width int, now time.Time) string {
 	if len(p.order) == 0 || width <= 0 {
 		return ""
@@ -265,81 +260,102 @@ func (p subagentPanel) view(theme Theme, width int, now time.Time) string {
 			continue
 		}
 		cursored := p.selecting && i == p.selected
-		lines = append(lines, TruncateToWidth(row.render(theme, now, cursored), width))
+		lines = append(lines, TruncateToWidth(row.render(theme, now, cursored, cursored && p.expanded), width))
 		if cursored && p.expanded {
-			for _, out := range p.expandedLines(row, width) {
-				lines = append(lines, theme.System.Render(out))
+			for _, line := range p.expandedLines(row, width) {
+				lines = append(lines, theme.System.Render(line))
 			}
 		}
 	}
 	return strings.Join(lines, "\n")
 }
 
-// expandedLines builds the wrapped, indented, tail-capped output lines shown
-// under an expanded row. An empty output yields a single placeholder line so the
-// pane is never blank. Lines are already truncated to width (as plain text); the
-// caller styles them.
+// expandedLines returns exactly one line per visible block, plus an omission
+// marker. Metadata is deliberately short enough to avoid wrapping content.
 func (p subagentPanel) expandedLines(row *subagentRow, width int) []string {
 	const indent = "  "
-	out := strings.TrimRight(row.output, "\n")
-	if out == "" {
-		return []string{indent + "(no output yet)"}
+	if len(row.blocks) == 0 {
+		return []string{indent + "(no message blocks yet)"}
 	}
-	var wrapped []string
-	for _, para := range strings.Split(out, "\n") {
-		for _, seg := range wrapToWidth(para, width-len(indent)) {
-			wrapped = append(wrapped, indent+seg)
-		}
+	lines := make([]string, 0, min(len(row.blocks), maxExpandedLines)+1)
+	omitted := 0
+	start := 0
+	if len(row.blocks) > maxExpandedLines {
+		// Reserve one of the capped rows for the omission marker itself.
+		start = len(row.blocks) - maxExpandedLines + 1
+		omitted = start
 	}
-	if len(wrapped) > maxExpandedLines {
-		wrapped = wrapped[len(wrapped)-maxExpandedLines:]
+	if omitted > 0 {
+		lines = append(lines, fmt.Sprintf("%s… %d earlier blocks", indent, omitted))
 	}
-	return wrapped
+	for _, block := range row.blocks[start:] {
+		lines = append(lines, indent+formatSubAgentBlock(block))
+	}
+	for i := range lines {
+		lines[i] = TruncateToWidth(lines[i], width)
+	}
+	return lines
 }
 
-// wrapToWidth breaks s into segments no wider than width display columns, cutting
-// on the column boundary (there is no word-aware wrapping here — sub-agent output
-// is arbitrary text/code). An empty line yields one empty segment so blank lines
-// in the output are preserved.
-func wrapToWidth(s string, width int) []string {
-	if width <= 0 {
-		return []string{s}
+func formatSubAgentBlock(block agentcore.SubAgentBlock) string {
+	label := block.Kind
+	switch block.Kind {
+	case agentcore.SubAgentBlockToolCall:
+		label = "tool " + block.ToolName
+	case agentcore.SubAgentBlockToolResult:
+		label = "result " + block.ToolName
+	default:
+		label = strings.ReplaceAll(block.Kind, "_", " ")
 	}
-	if s == "" {
-		return []string{""}
+	if !block.Done && block.Kind != agentcore.SubAgentBlockUser {
+		label += " …"
 	}
-	var segs []string
-	for s != "" {
-		seg := TruncateToWidth(s, width)
-		if seg == "" { // guard against no forward progress on odd-width runes
-			segs = append(segs, s)
-			break
-		}
-		segs = append(segs, seg)
-		s = s[len(seg):]
+	if block.Tokens > 0 && block.Kind != agentcore.SubAgentBlockToolCall {
+		label += " · " + humanizeInt(block.Tokens) + " tok"
 	}
-	return segs
+	return fmt.Sprintf("%03d %s", block.Seq, label)
 }
 
-// render builds one status line for a row: "{cursor}⏺ {desc} · {activity}
-// ({elapsed} · ↓{tokens})". A blank description is omitted (the line leads with
-// the glyph and activity); a zero token estimate drops the "↓" stat. When
-// selected, the line leads with a "❯ " cursor and the head takes the accent color
-// to stand out; otherwise the glyph + head take the spinner color and the
-// parenthetical stats are dim, mirroring the spinner line.
-func (r subagentRow) render(theme Theme, now time.Time, selected bool) string {
+// statusRowAt maps a painted panel screen row back to its child id.
+func (p subagentPanel) statusRowAt(row, width int) (string, bool) {
+	if row < 0 {
+		return "", false
+	}
+	for i, id := range p.order {
+		if row == 0 {
+			return id, true
+		}
+		row--
+		if p.selecting && p.selected == i && p.expanded {
+			r := p.byID[id]
+			if r == nil {
+				continue
+			}
+			n := len(p.expandedLines(r, width))
+			if row < n {
+				return id, true
+			}
+			row -= n
+		}
+	}
+	return "", false
+}
+
+func (r subagentRow) render(theme Theme, now time.Time, selected, expanded bool) string {
 	var head strings.Builder
-	head.WriteString("⏺")
-	if r.desc != "" {
-		fmt.Fprintf(&head, " %s ·", r.desc)
+	if expanded {
+		head.WriteString("▾")
+	} else {
+		head.WriteString("▸")
 	}
-	fmt.Fprintf(&head, " %s", r.activity)
-
+	if desc := sanitizeRowText(r.desc); desc != "" {
+		fmt.Fprintf(&head, " %s ·", desc)
+	}
+	fmt.Fprintf(&head, " %s", sanitizeRowText(r.activity))
 	stats := formatElapsed(now.Sub(r.start))
 	if r.tokens > 0 {
-		stats += " · ↓" + humanizeInt(r.tokens)
+		stats += " · " + humanizeInt(r.tokens) + " tok"
 	}
-
 	headStyle := theme.Spinner
 	cursor := "  "
 	if selected {

@@ -289,7 +289,7 @@ func TestModelSuperVPastes(t *testing.T) {
 // above the input, and the task's toolEndMsg retires it (empty panel → no rows).
 func TestModelSubagentPanelLifecycle(t *testing.T) {
 	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 80, Height: 20})
-	m.running = true // the panel only renders while a run is in flight
+	m.running = true
 	m.spinner.begin(time.Now(), "")
 
 	m = apply(t, m, toolStartMsg{id: "task-1", name: "task", input: map[string]any{"description": "build parser"}})
@@ -301,9 +301,8 @@ func TestModelSubagentPanelLifecycle(t *testing.T) {
 	if row := m.subagents.byID["task-1"]; row == nil || row.activity != "Editing" {
 		t.Fatalf("row after progress = %+v, want activity=Editing", row)
 	}
-	// The panel line is identified by its ⏺ glyph (distinct from the tool card,
-	// which also mentions the description) plus the live activity.
-	if view := m.View().Content; !strings.Contains(view, "⏺") || !strings.Contains(view, "Editing") {
+	// The collapsed inspector uses a disclosure triangle and live activity.
+	if view := m.View().Content; !strings.Contains(view, "▸ build parser") || !strings.Contains(view, "Editing") {
 		t.Errorf("view missing panel line: %q", view)
 	}
 
@@ -317,7 +316,7 @@ func TestModelSubagentPanelLifecycle(t *testing.T) {
 	if got := m.subagents.active(); got != 0 {
 		t.Errorf("active after task end = %d, want 0", got)
 	}
-	if view := m.View().Content; strings.Contains(view, "⏺") {
+	if view := m.View().Content; strings.Contains(view, "▸ build parser") {
 		t.Errorf("view still shows retired panel line: %q", view)
 	}
 }
@@ -397,8 +396,9 @@ func TestModelSubagentPanelNavigation(t *testing.T) {
 	m.spinner.begin(time.Now(), "")
 	m = apply(t, m, toolStartMsg{id: "a", name: "task", input: map[string]any{"description": "task A"}})
 	m = apply(t, m, toolStartMsg{id: "b", name: "task", input: map[string]any{"description": "task B"}})
-	// A sub-agent's forwarded text arrives as an incremental tool-update delta.
-	m = apply(t, m, toolUpdateMsg{id: "b", partial: "output of B"})
+	// The inspector receives metadata snapshots, not forwarded message bodies.
+	m = apply(t, m, subagentProgressMsg{id: "b", desc: "task B", activity: "Thinking", tokens: 120, blocks: inspectorBlocks()})
+	m = apply(t, m, toolUpdateMsg{id: "b", partial: "secret child output"})
 
 	// ↓ selects the top row, a second ↓ moves to row b.
 	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyDown})
@@ -407,13 +407,17 @@ func TestModelSubagentPanelNavigation(t *testing.T) {
 	}
 	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyDown})
 
-	// Enter expands the selected row; its accumulated output shows in the render.
+	// Enter expands the selected row into one metadata line per block.
 	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
 	if got := m.subagents.expandedID(); got != "b" {
 		t.Fatalf("expandedID after enter = %q, want b", got)
 	}
-	if !strings.Contains(m.renderContent(), "output of B") {
-		t.Errorf("expanded render missing sub-agent output:\n%s", m.renderContent())
+	content := stripANSI(m.renderContent())
+	if !strings.Contains(content, "002 thinking") || !strings.Contains(content, "003 tool read") {
+		t.Errorf("expanded render missing block metadata:\n%s", content)
+	}
+	if strings.Contains(content, "secret child output") {
+		t.Errorf("expanded render leaked child output:\n%s", content)
 	}
 
 	// Esc collapses/clears the selection and does NOT quit (no quit command).
@@ -429,16 +433,13 @@ func TestModelSubagentPanelNavigation(t *testing.T) {
 	}
 }
 
-// TestModelSubagentEscReturnsToInput verifies the one-key escape ("escape hatch: one key back to the input box"):
-// while a sub-agent runs the composer is blurred (no typing), and after arrowing
-// into the panel a single Esc both clears the selection and re-focuses the input
-// box — so returning to the composer never requires more than one press and never
-// interrupts the run.
+// TestModelSubagentEscReturnsToInput verifies that Esc clears panel selection
+// without interrupting the run or requiring another key to return to the composer.
 func TestModelSubagentEscReturnsToInput(t *testing.T) {
 	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 80, Height: 24})
 	m.running = true
 	m.spinner.begin(time.Now(), "")
-	m.input.Blur() // the composer is blurred for the duration of a run (startPrompt)
+	m.input.Blur() // exercise restoration even if another surface blurred it
 	m = apply(t, m, toolStartMsg{id: "a", name: "task", input: map[string]any{"description": "task A"}})
 
 	// Arrow into the panel: a selection is now active while the input stays blurred.
@@ -565,8 +566,8 @@ func TestModelSubagentBackgroundJobRetires(t *testing.T) {
 	if got := m.subagents.active(); got != 0 {
 		t.Fatalf("active after the background child settled = %d, want 0", got)
 	}
-	if view := m.View().Content; strings.Contains(view, "⏺") {
-		t.Errorf("view still shows the settled sub-agent row: %q", view)
+	if view := stripANSI(m.View().Content); strings.Contains(view, "▸ bg work") {
+		t.Errorf("view still paints the settled sub-agent row:\n%s", view)
 	}
 
 	// A progress event still in flight after the terminal event must not bring the

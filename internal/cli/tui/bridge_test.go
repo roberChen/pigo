@@ -147,7 +147,7 @@ func TestArgsToMap(t *testing.T) {
 
 // TestSubAgentProgressConversion verifies a SubAgentProgressEvent maps to a
 // subagentProgressMsg carrying the id (parent task tool-call id), description,
-// activity, and token estimate.
+// activity, current child-context token count and metadata-only block snapshot.
 func TestSubAgentProgressConversion(t *testing.T) {
 	ch := newEventChan()
 	h := newStreamHandler(ch, nil)
@@ -156,6 +156,7 @@ func TestSubAgentProgressConversion(t *testing.T) {
 		Description: "build parser",
 		Activity:    "Editing",
 		Tokens:      256,
+		Blocks:      []agentcore.SubAgentBlock{{Seq: 1, Kind: agentcore.SubAgentBlockThinking, Tokens: 12}},
 	})
 	got := drain(ch)
 	if len(got) != 1 {
@@ -167,6 +168,9 @@ func TestSubAgentProgressConversion(t *testing.T) {
 	}
 	if m.id != "task-1" || m.desc != "build parser" || m.activity != "Editing" || m.tokens != 256 {
 		t.Errorf("got %#v, want {id:task-1 desc:build parser activity:Editing tokens:256}", m)
+	}
+	if len(m.blocks) != 1 || m.blocks[0].Kind != agentcore.SubAgentBlockThinking {
+		t.Errorf("blocks = %+v, want the metadata snapshot", m.blocks)
 	}
 }
 

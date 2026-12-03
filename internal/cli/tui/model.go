@@ -205,11 +205,15 @@ type Model struct {
 	spinner spinner
 
 	// subagents is the ordered set of live sub-agents dispatched by the `task`
-	// tool (SPEC 4.4, US-006). A toolStartMsg with name=="task" adds a row (and
-	// records its start time), subagentProgressMsg refreshes activity/tokens, and
-	// the task's toolEndMsg removes it. View renders it as a multi-line panel just
-	// above the spinner; it contributes zero rows when empty.
+	// tool (SPEC 4.4, US-006). Rows are refreshed from the session's live-child
+	// registry on the frame clock (never from a per-token event) and retired when
+	// the registry stops reporting them. View renders it as a multi-line panel
+	// just above the spinner; it contributes zero rows when empty.
 	subagents subagentPanel
+	// liveSeen is the id set of the last live-registry snapshot, used to retire
+	// rows whose child settled (including a synchronous child in an interrupted
+	// run, whose tool end never arrived).
+	liveSeen map[string]struct{}
 
 	// pastes stores the full text of collapsed multi-line pastes, keyed by the id
 	// shown in the "[Pasted text #N +M lines]" placeholder left in the composer.
@@ -453,6 +457,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.sel = selection{}
 				return m.activateStatusRow(row)
 			}
+			if id, ok := m.subagentAtScreenY(msg.Y); ok {
+				m.sel = selection{}
+				m.subagents.toggleID(id)
+				m.relayout()
+				return m, nil
+			}
 			if m.onScrollbar(msg.X, msg.Y) {
 				m.draggingScrollbar = true
 				m.transcript.scrollToRow(msg.Y)
@@ -566,13 +576,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(m.input.Focus(), m.pumpNext())
 
 	case spinnerTickMsg:
-		// Advance the working animation and schedule the next frame, but only while
-		// a run is in flight; once idle the tick is not re-issued so the spinner
-		// stops without a lingering goroutine.
-		if !m.running {
+		// Children outlive one foreground stream (background ones outlive every run).
+		// Poll the registry's immutable digests on this existing frame clock; a
+		// settled row is retired and relaid out here, including while idle.
+		m.refreshLiveChildren()
+		if !m.running && m.subagents.active() == 0 {
 			return m, nil
 		}
-		m.spinner.advance()
+		if m.running {
+			m.spinner.advance()
+		}
 		// Queue drains happen on the run goroutine; refresh the visible pending
 		// preview on the UI clock without sharing mutable queue storage.
 		m.relayout()
@@ -648,25 +661,20 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.pumpNext()
 
 	case toolUpdateMsg:
-		// A `task` sub-agent forwards its text as incremental tool-update deltas;
-		// accumulate them onto the matching panel row so the expanded view can show
-		// the running output. appendOutput is a no-op for non-task ids (nothing to
-		// attach to), so ordinary tool updates are unaffected. Relayout only when the
-		// delta lands on the currently expanded row, whose growing output changes the
-		// panel height; other rows' output is buffered without touching the layout.
-		m.subagents.appendOutput(msg.id, msg.partial)
-		if m.subagents.expandedID() == msg.id {
-			m.relayout()
-		}
+		// Child text remains available through the ordinary tool result card. The
+		// inspector deliberately consumes only SubAgentProgressEvent metadata.
 		return m, m.pumpNext()
 
 	case subagentProgressMsg:
-		// A running sub-agent reported structured progress: refresh its panel row's
-		// activity/tokens. update adds the row if it is missing so a late/out-of-order
-		// progress (arriving before the task's start) is still shown (SPEC 5.4), and
-		// ignores ids that already settled.
-		m.subagents.update(msg.id, msg.desc, msg.activity, msg.tokens, time.Now())
-		m.relayout() // a first-seen id adds a row; keep the transcript sized to it
+		// Activity-boundary snapshots keep the wire cheap; per-token detail comes
+		// from the live registry on the frame clock. observe also creates a row for
+		// a late/out-of-order first event and ignores settled ids (SPEC 5.4).
+		if m.subagents.observe(agentcore.SubAgentProgressEvent{
+			ToolCallID: msg.id, Description: msg.desc, Activity: msg.activity,
+			Tokens: msg.tokens, Blocks: msg.blocks, StartedAt: msg.startedAt,
+		}, time.Now()) {
+			m.relayout()
+		}
 		return m, m.pumpNext()
 
 	case subagentDoneMsg:
@@ -921,9 +929,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.runCh = nil
 		m.ask = nil
 		m.spinner.stop()
-		// The run is over: any still-open sub-agent rows are stale (their tasks ended
-		// with the run), so clear the panel to reclaim its height.
-		m.subagents = subagentPanel{}
+		// Rows are keyed by the id the child's registry entry uses. Anything the
+		// live registry no longer reports is settled and must be dropped; a
+		// background child that outlives this run stays.
+		m.refreshLiveChildren()
+		m.retireUnregisteredRows()
 		// Auto-compaction's no-op path emits start but no completion event. A
 		// clean run end resolves that no-op; an interrupted/failed attempt remains
 		// sticky and holds every queued prompt until a manual retry succeeds.
@@ -961,6 +971,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if next, cmd, ok := m.startNextQueuedPrompt(); ok {
 			return next, tea.Batch(cmd, fetchGitCmd(m.cwd))
 		}
+		// The tick armed when the run started is still pending; it now doubles as
+		// the background-inspector clock. Arming another here would fork the loop.
 		return m, fetchGitCmd(m.cwd)
 
 	case remoteInputMsg:
@@ -1259,16 +1271,19 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 
-	// While a sub-agent run is streaming, the composer is disabled (no typing until
-	// the run ends), so ↑/↓ drive a selection cursor over the live sub-agent status
-	// rows and Enter expands the selected row to show its accumulated output inline.
+	// With an empty composer, ↑/↓ select live sub-agent rows and Enter expands
+	// their metadata-only message chain. Typing a draft returns arrows to editing.
 	// Esc is the one-key escape back to the composer: with a row selected it drops
 	// the selection AND re-focuses the input box in a single press, so arrowing into
 	// the panel is never a trap. With no selection Esc falls through to its
 	// two-stage interrupt role below. The Value()=="" guard is a safety net for the
 	// rare case where text reached the buffer (e.g. a paste): then arrows edit the
 	// buffer rather than the panel.
-	if m.running && m.subagents.active() > 0 && m.input.Value() == "" {
+	// While a run streams the composer is disabled, so arrows belong to the panel.
+	// While idle they must keep recalling prompt history unless a row is already
+	// selected (Enter then expands it, Esc leaves the panel).
+	panelOwnsArrows := m.running || m.subagents.hasSelection()
+	if panelOwnsArrows && m.subagents.active() > 0 && m.input.Value() == "" {
 		switch msg.String() {
 		case "up":
 			m.subagents.selectUp()
@@ -2005,9 +2020,8 @@ func taskDescription(input map[string]any) string {
 	return ""
 }
 
-// tickSpinner schedules the next spinner animation frame. The model re-issues it
-// on each spinnerTickMsg while running, so the animation self-sustains until the
-// run ends (the tick is simply not re-issued once idle).
+// tickSpinner schedules the shared frame clock. It self-sustains while a run or
+// background child is live and lapses when neither remains.
 func (m Model) tickSpinner() tea.Cmd {
 	return tea.Tick(spinnerInterval, func(t time.Time) tea.Msg {
 		return spinnerTickMsg(t)
@@ -2227,15 +2241,13 @@ func (m Model) renderContent() string {
 			b.WriteByte('\n')
 		}
 	}
-	// The working spinner sits on its own row just above the input while a run is
-	// in flight (relayout reserves the row so the transcript shrinks to fit). The
-	// sub-agent status panel, when any `task` sub-agents are live, renders on the
-	// rows just ABOVE the spinner: one line each, elapsed refreshed every tick.
+	// The inspector sits above the spinner/compaction status. It remains visible
+	// while idle when a session-scoped background child is still running.
+	if panel := m.subagents.view(m.theme, width, time.Now()); panel != "" {
+		b.WriteString(panel)
+		b.WriteByte('\n')
+	}
 	if m.running {
-		if panel := m.subagents.view(m.theme, width, time.Now()); panel != "" {
-			b.WriteString(panel)
-			b.WriteByte('\n')
-		}
 		if line := m.spinner.view(width); line != "" {
 			b.WriteString(line)
 			b.WriteByte('\n')
@@ -2407,11 +2419,10 @@ func (m *Model) relayout() {
 		// The working spinner — or, between compaction attempts, the row explaining
 		// the stuck compacting state — occupies the row just above the input.
 		rows--
-		// The sub-agent panel reserves one status row per live sub-agent, plus the
-		// wrapped output lines of the expanded row (if any); an empty panel reserves
-		// nothing so the single-run layout is unchanged.
-		rows -= m.subagents.lineCount(m.width)
 	}
+	// Live children also render while the foreground run is idle. The panel is
+	// reserved independently so expansion and compaction cannot share one row.
+	rows -= m.subagents.lineCount(m.width)
 	if rows < 0 {
 		rows = 0
 	}

@@ -1,6 +1,10 @@
 package tui
 
-import "github.com/roberChen/pigo/internal/agentcore"
+import (
+	"time"
+
+	"github.com/roberChen/pigo/internal/agentcore"
+)
 
 // This file defines the tea.Msg types the event bridge (bridge.go) produces from
 // a run's AgentEvents (US-004, SPEC 5.1). Each raw runtime signal is converted to
@@ -58,14 +62,16 @@ type toolEndMsg struct {
 // (translated from agentcore.SubAgentProgressEvent). id is the parent task
 // tool-call id (the row key, matching the task's toolStartMsg/toolEndMsg id);
 // desc is the task description (may be empty); activity is the current phase
-// ("Reading"/"Editing"/…, never empty); tokens is a coarse output estimate
-// (0 = unknown). Elapsed is NOT carried — the model computes it from the row's
-// start time so the panel stays live without an event per frame.
+// ("Reading"/"Editing"/…, never empty); tokens is the child context size and
+// blocks is its metadata-only message-chain snapshot. Elapsed is NOT carried —
+// the model computes it from the row's start time on its existing frame clock.
 type subagentProgressMsg struct {
-	id       string
-	desc     string
-	activity string
-	tokens   int
+	id        string
+	desc      string
+	activity  string
+	tokens    int
+	blocks    []agentcore.SubAgentBlock
+	startedAt time.Time
 }
 
 // subagentDoneMsg retires a sub-agent's status-panel row (translated from

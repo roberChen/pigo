@@ -371,14 +371,10 @@ func (t *SubAgentTool) startBackground(ctx context.Context, prompt, description,
 	jobCtx, cleanup := t.spec.Jobs.detach(ctx)
 	job := t.spec.Jobs.Start(t.spec.Name, description, prompt, jobCtx, func(jctx context.Context, jobID string) (string, string, error) {
 		defer cleanup()
-		onActivity := func(activity string) {
-			if j, ok := t.spec.Jobs.Get(jobID); ok {
-				j.setActivity(activity)
-			}
-		}
+		job, _ := t.spec.Jobs.Get(jobID)
 		// Progress events carry the JOB id (not the finished tool call) so the
 		// status panel can show a background child after its launch returned.
-		return t.runChild(jctx, jobID, prompt, description, continueID, nil, onActivity)
+		return t.runChild(jctx, jobID, prompt, description, continueID, nil, job)
 	})
 	text := fmt.Sprintf("Started sub-agent %q in the background (mode: async) as %s.\n"+
 		"It keeps running while you continue; its report is also delivered as a follow-up message when it finishes.\n"+
@@ -393,8 +389,9 @@ func (t *SubAgentTool) startBackground(ctx context.Context, prompt, description,
 // persisted session id ("" when the run has no backing session) and any error. It
 // is shared by the synchronous path and background jobs; emitID keys the progress
 // events (the parent tool call id, or the job id for a background child) and
-// onActivity, when set, records the child's current activity on the job.
-func (t *SubAgentTool) runChild(ctx context.Context, emitID, prompt, description, continueID string, onUpdate agentcore.ToolUpdateFunc, onActivity func(string)) (string, string, error) {
+// job, when non-nil, receives the same immutable digest for session-lifetime
+// observation after the foreground event stream has closed.
+func (t *SubAgentTool) runChild(ctx context.Context, emitID, prompt, description, continueID string, onUpdate agentcore.ToolUpdateFunc, job *subAgentJob) (string, string, error) {
 	// Capture the caller's ctx and the run-level progress emitter BEFORE the
 	// per-agent timeout narrows ctx: the terminal SubAgentEndEvent must reach the
 	// parent stream even when the child was cut short by its own timeout (a
@@ -460,6 +457,15 @@ func (t *SubAgentTool) runChild(ctx context.Context, emitID, prompt, description
 		Tools:        tools,
 	}
 
+	// The digest is updated on the child's event path but copied only when a
+	// consumer asks (the TUI frame clock), so per-delta work stays O(1)-ish and
+	// the wire never sees a line per token.
+	digest := newSubAgentDigest(prior, prompt)
+	started := time.Now()
+	if t.spec.Jobs != nil {
+		t.spec.Jobs.watchChild(emitID, description, started, digest)
+		defer t.spec.Jobs.unwatchChild(emitID)
+	}
 	stream := StartRun(ctx, childCtx, runCfg)
 	// Drain events (DrainStream never returns early, so the producer goroutine is
 	// never blocked on back-pressure); forward streamed child text as
@@ -470,41 +476,46 @@ func (t *SubAgentTool) runChild(ctx context.Context, emitID, prompt, description
 			onUpdate(agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent(delta)}})
 		}
 	}
-	// Progress reporting: when the parent loop injected a run-level emitter into
-	// ctx, translate the child's tool-execution / turn boundaries into
-	// SubAgentProgressEvent and emit them up the parent stream. Reporting is at
-	// activity granularity (per child tool start / turn boundary), NOT per text
-	// delta, so event volume stays proportional to the child's tool calls. When
-	// no emitter is present the OnEvent hook is left nil and progress is skipped.
-	if parentEmit != nil {
-		// chars accumulates the child's streamed text length so a coarse output
-		// token estimate can ride along on each progress event (0 = unknown).
-		chars := 0
-		if prev := h.OnText; prev != nil {
-			h.OnText = func(delta string) {
-				chars += len(delta)
-				prev(delta)
-			}
+	// Every child event updates the digest. Only activity boundaries are
+	// emitted on the parent stream: a per-delta event would flood the wire,
+	// headless stderr and the host protocol, while carrying data only a live
+	// inspector can use (it reads the registry snapshot instead).
+	lastActivity := "Starting"
+	emitProgress := func(activity string) {
+		if activity != "" {
+			lastActivity = activity
 		} else {
-			h.OnText = func(delta string) { chars += len(delta) }
+			activity = lastActivity
 		}
+		if parentEmit == nil {
+			return
+		}
+		tokens, blocks := digest.snapshot()
+		_ = parentEmit(emitCtx, agentcore.SubAgentProgressEvent{
+			ToolCallID: emitID, Description: description, Activity: activity,
+			Tokens: tokens, Blocks: blocks, StartedAt: started,
+		})
+	}
+	if parentEmit != nil || job != nil || t.spec.Jobs != nil {
 		h.OnEvent = func(ev agentcore.AgentEvent) {
+			digest.observe(ev)
 			act := activityOf(ev)
 			if act == "" {
 				return
 			}
-			if onActivity != nil {
-				onActivity(act)
+			if t.spec.Jobs != nil {
+				t.spec.Jobs.setChildActivity(emitID, act)
 			}
-			_ = parentEmit(emitCtx, agentcore.SubAgentProgressEvent{
-				ToolCallID:  emitID,
-				Description: description,
-				Activity:    act,
-				Tokens:      estimateTokens(chars),
-			})
+			if job != nil {
+				job.setActivity(act)
+			}
+			emitProgress(act)
 		}
 	}
 	final, err := DrainStream(ctx, stream, h)
+	// One closing snapshot lands the final blocks and token count, replacing the
+	// last activity boundary's snapshot on the same row.
+	emitProgress("")
 	if err == nil && ctx.Err() != nil {
 		// A provider may acknowledge cancellation by closing its stream without an
 		// error event. The child is still cancelled, not a successful empty report.

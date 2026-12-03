@@ -3,6 +3,7 @@ package agentcore
 import (
 	"context"
 	"errors"
+	"reflect"
 	"testing"
 )
 
@@ -39,7 +40,7 @@ func TestProgressEmitterRoundTrip(t *testing.T) {
 	if err := got(ctx, want); !errors.Is(err, sentinel) {
 		t.Fatalf("emitter returned err = %v, want sentinel", err)
 	}
-	if seen != want {
+	if !reflect.DeepEqual(seen, want) {
 		t.Fatalf("emitter received %#v, want %#v", seen, want)
 	}
 }

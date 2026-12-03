@@ -77,7 +77,7 @@ func newStreamHandler(ch chan tea.Msg, extra func(agentcore.AgentEvent)) runtime
 			case agentcore.ToolExecutionEndEvent:
 				sendEvent(ch, toolEndMsg{id: e.ToolCallID, ok: !e.IsError, result: agentcore.ContentToText(e.Result.Content), details: e.Result.Details})
 			case agentcore.SubAgentProgressEvent:
-				sendEvent(ch, subagentProgressMsg{id: e.ToolCallID, desc: e.Description, activity: e.Activity, tokens: e.Tokens})
+				sendEvent(ch, subagentProgressMsg{id: e.ToolCallID, desc: e.Description, activity: e.Activity, tokens: e.Tokens, blocks: e.Blocks, startedAt: e.StartedAt})
 			case agentcore.SubAgentEndEvent:
 				sendEvent(ch, subagentDoneMsg{id: e.ToolCallID})
 			case agentcore.TelemetryEvent:

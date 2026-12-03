@@ -1,327 +1,241 @@
 package tui
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/roberChen/pigo/internal/agentcore"
 	"github.com/roberChen/pigo/internal/cli/ui"
 )
 
-// TestSubagentPanelLifecycle exercises the ordered add/update/remove set: rows
-// keep insertion order, a progress refreshes activity/tokens, a progress for an
-// unknown id adds a row (late/out-of-order safe), and remove drops exactly one
-// row (a no-op for an absent id).
 func TestSubagentPanelLifecycle(t *testing.T) {
 	now := time.Now()
 	var p subagentPanel
-
 	p.add("a", "task A", now)
 	p.add("b", "task B", now)
-	if got := p.active(); got != 2 {
-		t.Fatalf("active after two adds = %d, want 2", got)
-	}
-	if p.order[0] != "a" || p.order[1] != "b" {
-		t.Errorf("order = %v, want [a b]", p.order)
-	}
-
-	p.update("a", "task A", "Editing", 120, now)
+	p.update("a", "task A", "Editing", 120, nil, now)
 	if row := p.byID["a"]; row.activity != "Editing" || row.tokens != 120 {
-		t.Errorf("row a after update = %+v, want activity=Editing tokens=120", row)
+		t.Errorf("row a after update = %+v", row)
 	}
-
-	// A progress for an id that never started adds the row (SPEC 5.4).
-	p.update("c", "task C", "Reading", 0, now)
-	if got := p.active(); got != 3 {
-		t.Fatalf("active after late progress = %d, want 3", got)
+	p.update("c", "task C", "Reading", 0, nil, now)
+	if got := p.active(); got != 3 || p.order[2] != "c" {
+		t.Fatalf("late progress: active=%d order=%v", got, p.order)
 	}
-	if p.order[2] != "c" {
-		t.Errorf("order = %v, want c appended last", p.order)
-	}
-
-	// Removing a middle row preserves the order of the rest.
 	p.remove("a")
-	if got := p.active(); got != 2 {
-		t.Fatalf("active after remove = %d, want 2", got)
+	if got := p.active(); got != 2 || p.order[0] != "b" || p.order[1] != "c" {
+		t.Fatalf("after remove: active=%d order=%v", got, p.order)
 	}
-	if p.order[0] != "b" || p.order[1] != "c" {
-		t.Errorf("order after remove(a) = %v, want [b c]", p.order)
-	}
-
-	// Removing an absent id is a no-op.
 	p.remove("zzz")
 	if got := p.active(); got != 2 {
-		t.Errorf("active after remove(absent) = %d, want 2", got)
+		t.Errorf("absent remove changed active = %d", got)
 	}
 }
 
-// TestSubagentPanelEmptyView verifies an empty panel renders nothing — zero
-// lines, zero height — so the single-run layout is untouched.
-func TestSubagentPanelEmptyView(t *testing.T) {
+func TestSubagentPanelEmptyAndTruncatedView(t *testing.T) {
 	var p subagentPanel
 	if got := p.view(DefaultTheme(), 80, time.Now()); got != "" {
-		t.Errorf("empty panel view = %q, want empty", got)
+		t.Errorf("empty panel view = %q", got)
 	}
-	// A non-empty panel with a non-positive width also renders nothing.
-	p.add("a", "task", time.Now())
+	p.add("a", strings.Repeat("very long description ", 10), time.Now())
 	if got := p.view(DefaultTheme(), 0, time.Now()); got != "" {
-		t.Errorf("zero-width view = %q, want empty", got)
+		t.Errorf("zero-width view = %q", got)
+	}
+	p.update("a", "", "Searching", 42, nil, time.Now())
+	for _, line := range strings.Split(p.view(DefaultTheme(), 30, time.Now()), "\n") {
+		if w := ui.Width(line); w > 30 {
+			t.Errorf("line width = %d, want <= 30: %q", w, line)
+		}
 	}
 }
 
-// TestSubagentPanelViewLines verifies one line per active sub-agent, each
-// carrying the description, activity, and token stat.
 func TestSubagentPanelViewLines(t *testing.T) {
 	now := time.Now()
 	var p subagentPanel
 	p.add("a", "build parser", now)
-	p.update("a", "build parser", "Editing", 1200, now)
-	p.add("b", "run tests", now)
-	p.update("b", "run tests", "Running bash", 0, now)
-
+	p.update("a", "build parser", "Editing", 1200, nil, now)
+	p.add("b", "", now)
+	p.update("b", "", "Running bash", 0, nil, now)
 	view := p.view(DefaultTheme(), 200, now.Add(65*time.Second))
 	lines := strings.Split(view, "\n")
-	if len(lines) != 2 {
-		t.Fatalf("view has %d lines, want 2: %q", len(lines), view)
+	if len(lines) != 2 || !strings.Contains(lines[0], "build parser") ||
+		!strings.Contains(lines[0], "Editing") || !strings.Contains(lines[0], "1m 5s") ||
+		!strings.Contains(lines[0], "1,200 tok") || !strings.Contains(lines[1], "Running bash") {
+		t.Fatalf("view = %q", view)
 	}
-	if !strings.Contains(lines[0], "build parser") || !strings.Contains(lines[0], "Editing") {
-		t.Errorf("line[0] = %q, want desc + activity", lines[0])
-	}
-	if !strings.Contains(lines[0], "1m 5s") {
-		t.Errorf("line[0] = %q, want elapsed 1m 5s", lines[0])
-	}
-	if !strings.Contains(lines[0], "1,200") {
-		t.Errorf("line[0] = %q, want token stat 1,200", lines[0])
-	}
-	if !strings.Contains(lines[1], "run tests") || !strings.Contains(lines[1], "Running bash") {
-		t.Errorf("line[1] = %q, want desc + activity", lines[1])
-	}
-	// A zero token estimate omits the ↓ stat.
-	if strings.Contains(lines[1], "↓") {
-		t.Errorf("line[1] = %q, should omit ↓ for zero tokens", lines[1])
+	if strings.Contains(lines[1], " · Thinking") || strings.Contains(lines[1], "tok") {
+		t.Errorf("blank/zero-token row = %q", lines[1])
 	}
 }
 
-// TestSubagentPanelViewTruncation verifies each rendered line is clipped to the
-// given terminal width (display columns), never exceeding it.
-func TestSubagentPanelViewTruncation(t *testing.T) {
-	now := time.Now()
-	var p subagentPanel
-	p.add("a", strings.Repeat("very long description ", 10), now)
-	p.update("a", "", "Searching", 42, now)
-
-	const width = 30
-	view := p.view(DefaultTheme(), width, now)
-	for _, line := range strings.Split(view, "\n") {
-		if w := ui.Width(line); w > width {
-			t.Errorf("line width = %d, want <= %d: %q", w, width, line)
-		}
-	}
-}
-
-// TestSubagentPanelViewBlankDescription verifies a row with no description still
-// renders (leading with the activity) rather than producing a dangling "·".
-func TestSubagentPanelViewBlankDescription(t *testing.T) {
-	now := time.Now()
-	var p subagentPanel
-	p.add("a", "", now)
-	p.update("a", "", "Thinking", 0, now)
-	line := p.view(DefaultTheme(), 100, now)
-	if !strings.Contains(line, "Thinking") {
-		t.Errorf("view = %q, want activity", line)
-	}
-	if strings.Contains(line, " · Thinking") {
-		t.Errorf("view = %q, blank desc should not leave a leading ' · '", line)
-	}
-}
-
-// TestSubagentPanelSelection verifies the cursor navigation: a fresh panel has no
-// selection, the first ↓ lands on the top row and the first ↑ on the bottom row,
-// movement clamps at both ends, and clearSelection resets to no-cursor state.
 func TestSubagentPanelSelection(t *testing.T) {
-	now := time.Now()
 	var p subagentPanel
-	p.add("a", "task A", now)
-	p.add("b", "task B", now)
-	p.add("c", "task C", now)
-
+	for _, id := range []string{"a", "b", "c"} {
+		p.add(id, id, time.Now())
+	}
 	if p.hasSelection() {
-		t.Fatal("fresh panel should have no selection")
-	}
-
-	// First ↓ selects the top row; further ↓ advance and clamp at the bottom.
-	p.selectDown()
-	if !p.hasSelection() || p.selected != 0 {
-		t.Fatalf("after first down: hasSelection=%v selected=%d, want true/0", p.hasSelection(), p.selected)
+		t.Fatal("fresh panel has selection")
 	}
 	p.selectDown()
 	p.selectDown()
-	p.selectDown() // clamp
+	p.selectDown()
+	p.selectDown()
 	if p.selected != 2 {
-		t.Errorf("selected after clamp down = %d, want 2", p.selected)
-	}
-
-	// ↑ retreats and clamps at the top.
-	p.selectUp()
-	if p.selected != 1 {
-		t.Errorf("selected after up = %d, want 1", p.selected)
+		t.Errorf("selected after clamp down = %d", p.selected)
 	}
 	p.selectUp()
-	p.selectUp() // clamp
+	p.selectUp()
+	p.selectUp()
 	if p.selected != 0 {
-		t.Errorf("selected after clamp up = %d, want 0", p.selected)
+		t.Errorf("selected after clamp up = %d", p.selected)
 	}
-
 	p.clearSelection()
-	if p.hasSelection() {
-		t.Error("clearSelection should drop the cursor")
-	}
-
-	// From no selection, the first ↑ lands on the bottom row.
 	p.selectUp()
 	if !p.hasSelection() || p.selected != 2 {
-		t.Errorf("first up from none: selected=%d, want 2", p.selected)
+		t.Errorf("first up from none: selected=%d hasSelection=%v", p.selected, p.hasSelection())
 	}
 }
 
-// TestSubagentPanelExpandView verifies that expanding a selected row appends its
-// accumulated output below the status line, that the cursor marker is present,
-// that lineCount matches the rendered height, and that collapsing removes the
-// extra lines.
-func TestSubagentPanelExpandView(t *testing.T) {
+func inspectorBlocks() []agentcore.SubAgentBlock {
+	return []agentcore.SubAgentBlock{
+		{Seq: 1, Kind: agentcore.SubAgentBlockUser, Tokens: 3, Done: true},
+		{Seq: 2, Kind: agentcore.SubAgentBlockThinking, Tokens: 17},
+		{Seq: 3, Kind: agentcore.SubAgentBlockToolCall, ToolName: "read", ToolCallID: "call-1", Done: true},
+		{Seq: 4, Kind: agentcore.SubAgentBlockToolResult, ToolName: "read", ToolCallID: "call-1", Tokens: 9, Done: true},
+	}
+}
+
+func TestSubagentPanelExpandShowsOnlyMetadata(t *testing.T) {
 	now := time.Now()
 	var p subagentPanel
 	p.add("a", "task A", now)
 	p.add("b", "task B", now)
-	p.appendOutput("b", "hello from B\nsecond line")
-
-	p.selectDown() // selects "a"
-	p.selectDown() // selects "b"
-	if id := p.expandedID(); id != "" {
-		t.Errorf("expandedID before toggle = %q, want empty", id)
-	}
+	p.update("b", "", "Thinking", 120, inspectorBlocks(), now)
+	p.selectDown()
+	p.selectDown()
 	p.toggleExpand()
 	if id := p.expandedID(); id != "b" {
-		t.Errorf("expandedID after toggle = %q, want b", id)
+		t.Fatalf("expandedID = %q", id)
 	}
-
 	const width = 80
 	view := p.view(DefaultTheme(), width, now)
 	lines := strings.Split(view, "\n")
-	if got := p.lineCount(width); got != len(lines) {
-		t.Errorf("lineCount = %d, rendered %d lines", got, len(lines))
+	if len(lines) != 6 || p.lineCount(width) != len(lines) {
+		t.Fatalf("expanded lines=%d lineCount=%d:\n%s", len(lines), p.lineCount(width), view)
 	}
-	// Two status rows + two output lines.
-	if len(lines) != 4 {
-		t.Fatalf("expanded view has %d lines, want 4: %q", len(lines), view)
-	}
-	if !strings.Contains(view, "❯") {
-		t.Errorf("expanded view missing selection cursor: %q", view)
-	}
-	if !strings.Contains(view, "hello from B") || !strings.Contains(view, "second line") {
-		t.Errorf("expanded view missing output: %q", view)
-	}
-
-	// Collapsing reclaims the output lines.
-	p.toggleExpand()
-	if got := p.lineCount(width); got != 2 {
-		t.Errorf("lineCount after collapse = %d, want 2", got)
-	}
-}
-
-// TestSubagentPanelExpandTruncates verifies the inline output is wrapped and
-// tail-capped: every rendered line fits the width and no more than
-// maxExpandedLines output lines are shown.
-func TestSubagentPanelExpandTruncates(t *testing.T) {
-	now := time.Now()
-	var p subagentPanel
-	p.add("a", "task A", now)
-	// Many short lines exceed the cap; one very long line must wrap.
-	p.appendOutput("a", strings.Repeat("x\n", 40))
-	p.appendOutput("a", strings.Repeat("y", 500))
-	p.selectDown()
-	p.toggleExpand()
-
-	const width = 40
-	view := p.view(DefaultTheme(), width, now)
-	lines := strings.Split(view, "\n")
-	for _, line := range lines {
-		if w := ui.Width(line); w > width {
-			t.Errorf("line width = %d, want <= %d: %q", w, width, line)
+	for _, want := range []string{"001 user · 3 tok", "002 thinking … · 17 tok", "003 tool read", "004 result read · 9 tok"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("expanded view missing %q:\n%s", want, view)
 		}
 	}
-	// 1 status row + at most maxExpandedLines output lines.
-	if len(lines) > 1+maxExpandedLines {
-		t.Errorf("expanded view has %d lines, want <= %d", len(lines), 1+maxExpandedLines)
+	// The panel has no output accumulator: tool-update bodies cannot leak here.
+	if strings.Contains(view, "call-1") {
+		t.Errorf("expanded view should omit internal tool call ids: %s", view)
+	}
+	p.toggleExpand()
+	if got := p.lineCount(width); got != 2 {
+		t.Errorf("lineCount after collapse = %d", got)
 	}
 }
 
-// TestSubagentPanelRemoveClampsSelection verifies that removing rows keeps the
-// selection valid: removing the selected bottom row clamps the cursor to the new
-// last row, and removing the final row clears the selection entirely.
-func TestSubagentPanelRemoveClampsSelection(t *testing.T) {
+func TestSubagentPanelExpandCapsMetadataWithoutWrapping(t *testing.T) {
 	now := time.Now()
 	var p subagentPanel
 	p.add("a", "task A", now)
-	p.add("b", "task B", now)
+	blocks := make([]agentcore.SubAgentBlock, 40)
+	for i := range blocks {
+		blocks[i] = agentcore.SubAgentBlock{Seq: i + 1, Kind: agentcore.SubAgentBlockThinking, Tokens: i + 1, Done: true}
+	}
+	p.update("a", "", "Thinking", 500, blocks, now)
 	p.selectDown()
-	p.selectDown() // selects "b" (index 1)
+	p.toggleExpand()
+	const width = 40
+	lines := strings.Split(p.view(DefaultTheme(), width, now), "\n")
+	if len(lines) != 1+maxExpandedLines || p.lineCount(width) != len(lines) {
+		t.Fatalf("expanded lines=%d lineCount=%d", len(lines), p.lineCount(width))
+	}
+	if !strings.Contains(lines[1], "29 earlier blocks") {
+		t.Errorf("omission marker = %q", lines[1])
+	}
+	for _, line := range lines {
+		if w := ui.Width(line); w > width {
+			t.Errorf("line width = %d: %q", w, line)
+		}
+	}
+	// A complete snapshot replaces rather than appends to the old chain.
+	p.update("a", "", "Thinking", 20, inspectorBlocks(), now)
+	if got := len(p.byID["a"].blocks); got != 4 {
+		t.Errorf("replacement snapshot left %d blocks", got)
+	}
+}
 
+func TestSubagentPanelMouseSelectionAndHitMap(t *testing.T) {
+	var p subagentPanel
+	p.add("a", "A", time.Now())
+	p.add("b", "B", time.Now())
+	p.update("a", "", "Thinking", 10, inspectorBlocks(), time.Now())
+	if id, ok := p.statusRowAt(1, 80); !ok || id != "b" {
+		t.Fatalf("collapsed row 1 = %q, %v", id, ok)
+	}
+	if !p.toggleID("a") || p.expandedID() != "a" {
+		t.Fatal("click did not expand a")
+	}
+	if id, ok := p.statusRowAt(1+len(p.expandedLines(p.byID["a"], 80)), 80); !ok || id != "b" {
+		t.Fatalf("expanded row map did not reach b: %q, %v", id, ok)
+	}
+	if id, ok := p.statusRowAt(2, 80); !ok || id != "a" {
+		t.Fatalf("metadata row map = %q, %v", id, ok)
+	}
+	if !p.toggleID("b") || p.expandedID() != "b" || p.selected != 1 {
+		t.Fatal("clicking b should move selection and expansion")
+	}
+	p.toggleID("b")
+	if p.expandedID() != "" {
+		t.Fatal("second click did not collapse")
+	}
+}
+
+func TestSubagentPanelRemoveAndRetire(t *testing.T) {
+	now := time.Now()
+	var p subagentPanel
+	p.add("a", "A", now)
+	p.add("b", "B", now)
+	p.selectDown()
+	p.selectDown()
 	p.remove("b")
 	if !p.hasSelection() || p.selected != 0 {
-		t.Errorf("after remove(b): hasSelection=%v selected=%d, want true/0", p.hasSelection(), p.selected)
+		t.Errorf("selection after remove = %d, %v", p.selected, p.hasSelection())
 	}
-
 	p.remove("a")
-	if p.hasSelection() {
-		t.Error("removing the last row should clear the selection")
+	if p.hasSelection() || p.lineCount(80) != 0 {
+		t.Error("last remove did not clear selection/height")
 	}
-	if got := p.lineCount(80); got != 0 {
-		t.Errorf("empty panel lineCount = %d, want 0", got)
-	}
-}
-
-// TestSubagentPanelAppendOutputUnknown verifies deltas for an unknown id are
-// dropped (no phantom row, no panic).
-func TestSubagentPanelAppendOutputUnknown(t *testing.T) {
-	var p subagentPanel
-	p.appendOutput("ghost", "data") // must not panic or add a row
+	p.retire("ghost")
+	p.update("ghost", "G", "Thinking", 0, nil, now)
 	if p.active() != 0 {
-		t.Errorf("active after appendOutput to unknown id = %d, want 0", p.active())
+		t.Error("retired ghost resurrected")
+	}
+	p.add("a", "A", now)
+	p.retire("a")
+	p.update("a", "A", "Thinking", 0, nil, now)
+	if p.active() != 0 {
+		t.Error("late progress resurrected retired row")
+	}
+	p.add("a", "A", now)
+	if p.active() != 1 {
+		t.Error("explicit add did not revive id")
 	}
 }
 
-// TestSubagentPanelRetireTombstones pins the no-resurrection invariant: once an
-// id is retired it never comes back, even when a progress event for it is still
-// in flight (a background child's terminal event can race a late emit), and even
-// when the id never had a row. An explicit add is authoritative and revives it
-// (a retried task call reuses the tool-call id).
-func TestSubagentPanelRetireTombstones(t *testing.T) {
-	now := time.Now()
-	var p subagentPanel
-	p.add("a", "task A", now)
-	p.retire("a")
-	if got := p.active(); got != 0 {
-		t.Fatalf("active after retire = %d, want 0", got)
+func TestFormatSubAgentBlockUsesOneBasedSequence(t *testing.T) {
+	got := formatSubAgentBlock(agentcore.SubAgentBlock{Seq: 1, Kind: agentcore.SubAgentBlockToolCall, ToolName: "bash", Done: true})
+	if got != "001 tool bash" {
+		t.Fatalf("format = %q", got)
 	}
-	p.update("a", "task A", "Editing", 10, now)
-	if got := p.active(); got != 0 {
-		t.Errorf("late progress resurrected a retired row: active = %d, want 0", got)
-	}
-
-	// Retiring an id that never had a row must still tombstone it, so a child
-	// whose first observed event is its completion cannot grow a phantom row.
-	if p.retire("ghost") {
-		t.Error("retire(ghost) reported a dropped row, want false")
-	}
-	p.update("ghost", "task", "Thinking", 0, now)
-	if got := p.active(); got != 0 {
-		t.Errorf("retired ghost was added by progress: active = %d, want 0", got)
-	}
-
-	// An explicit start wins: it clears the tombstone.
-	p.add("a", "task A", now)
-	if got := p.active(); got != 1 {
-		t.Errorf("active after re-add = %d, want 1", got)
+	for i := 1; i <= 3; i++ {
+		if got := formatSubAgentBlock(agentcore.SubAgentBlock{Seq: i, Kind: agentcore.SubAgentBlockText, Done: true}); !strings.HasPrefix(got, fmt.Sprintf("%03d", i)) {
+			t.Errorf("sequence %d rendered %q", i, got)
+		}
 	}
 }

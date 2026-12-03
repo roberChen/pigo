@@ -120,6 +120,26 @@ func TestTaskEmitsSubAgentProgress(t *testing.T) {
 	if !sawReading {
 		t.Errorf("expected a 'Reading' activity from the child read tool, got %+v", progress)
 	}
+	last := progress[len(progress)-1]
+	if last.Tokens <= 0 {
+		t.Errorf("final child context tokens = %d, want a live estimate", last.Tokens)
+	}
+	var sawUser, sawTool, sawResult, sawText bool
+	for _, block := range last.Blocks {
+		switch block.Kind {
+		case agentcore.SubAgentBlockUser:
+			sawUser = true
+		case agentcore.SubAgentBlockToolCall:
+			sawTool = block.ToolName == "read" && block.ToolCallID == "t1"
+		case agentcore.SubAgentBlockToolResult:
+			sawResult = block.ToolName == "read" && block.Tokens > 0
+		case agentcore.SubAgentBlockText:
+			sawText = block.Done
+		}
+	}
+	if !sawUser || !sawTool || !sawResult || !sawText {
+		t.Errorf("final metadata chain = %+v, want user/tool call/result/final text", last.Blocks)
+	}
 }
 
 // TestTaskNilEmitterNoPanic verifies that when no progress emitter is present in
