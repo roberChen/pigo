@@ -1,14 +1,23 @@
-// This file implements the sub-agent progress digest: the metadata-only view of
-// a child run's message chain that rides on SubAgentProgressEvent.Blocks.
+// This file implements the sub-agent progress digest: the bounded, human-readable
+// view of a child run's message chain that rides on SubAgentProgressEvent.Blocks.
 //
 // A sub-agent runs in another goroutine (or another process) whose events only
 // the dispatching path sees. The parent still wants to show what the child is
-// doing - one row per user prompt, thinking block, text block, tool call, tool
-// result and compaction - without holding the child's message bodies, arguments
-// or tool output in memory. The digest is exactly that: it observes the child's
-// AgentEvents and keeps, per content block, only {Seq, Kind, ToolCallID,
-// ToolName, Tokens, Done} plus the context-token accounting, so a status panel
-// can render a live outline and a context meter from the same snapshot.
+// doing: one row per user prompt, thinking block, text block, tool call and
+// compaction, each carrying just enough text to be recognizable. The digest is
+// exactly that: it observes the child's AgentEvents and keeps, per content
+// block, {Seq, Kind, ToolCallID, ToolName, Detail, Result, Failed, Tokens, Done}
+// plus the context-token accounting, so a status panel can render a live outline
+// and a context meter from the same snapshot.
+//
+// Detail and Result are bounded single-line previews (SubAgentDetailMaxRunes):
+// the opening text of a message or reasoning block, the file/command/pattern a
+// tool call acts on, and a tool result's first line. Full bodies stay in the
+// child, so a snapshot can never grow with the answer's length.
+//
+// A tool call and its result share one block: the call opens it, the result
+// fills Result/Failed and marks it Done, so the inspector never shows a call and
+// its output as two unrelated rows.
 //
 // Token accounting follows the parent context meter (compaction's heuristic):
 // provider Usage when a turn reports it, plus estimates for whatever follows.
@@ -20,6 +29,11 @@
 package runtime
 
 import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
 	"sync"
 
 	"github.com/roberChen/pigo/internal/agentcore"
@@ -34,28 +48,170 @@ func metaTokens(c agentcore.Content) int {
 
 // metaBlock describes one assistant content block as a metadata block. A text
 // block is tagged "text", a reasoning block "thinking", a tool call "tool_call"
-// (carrying the call id and tool name so a renderer can match the later result),
-// an image "image". Seq and Done are filled in by the digest.
+// (carrying the call id and tool name so the later result can land on the same
+// block), an image "image". Detail carries a bounded preview so a renderer can
+// say what the block is about instead of only its type. Seq and Done are filled
+// in by the digest.
 func metaBlock(c agentcore.Content) agentcore.SubAgentBlock {
 	b := agentcore.SubAgentBlock{Tokens: metaTokens(c)}
 	switch c := c.(type) {
 	case agentcore.TextContent:
 		b.Kind = agentcore.SubAgentBlockText
+		b.Detail = clipDetail(c.Text)
 	case agentcore.ThinkingContent:
 		b.Kind = agentcore.SubAgentBlockThinking
+		b.Detail = clipDetail(c.Thinking)
 	case agentcore.ToolCallContent:
 		b.Kind = agentcore.SubAgentBlockToolCall
 		b.ToolCallID = c.ID
 		b.ToolName = c.Name
+		b.Detail = toolSubject(c.Name, c.Arguments)
 	case agentcore.ImageContent:
 		b.Kind = agentcore.SubAgentBlockImage
+		b.Detail = c.MimeType
 	}
 	return b
 }
 
-// subAgentDigest accumulates the metadata-only outline of one child run. It
-// keeps no message text, thinking, tool arguments or tool output: only the block
-// descriptors and three token counters.
+// clipDetail reduces a body to a single-line preview of at most
+// SubAgentDetailMaxRunes runes. The first non-empty line is used because that is
+// the recognizable part of a streamed answer, a reasoning block or a pasted
+// command; everything after it is detail the inspector does not need.
+func clipDetail(s string) string {
+	for _, line := range strings.Split(s, "\n") {
+		line = strings.TrimSpace(sanitizeInline(line))
+		if line == "" {
+			continue
+		}
+		return trimRunes(line, agentcore.SubAgentDetailMaxRunes)
+	}
+	return ""
+}
+
+// sanitizeInline drops control bytes that would break a one-line layout. Tabs
+// become spaces so a pasted indented command keeps its shape.
+func sanitizeInline(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r == '\t':
+			return ' '
+		case r < 0x20 || r == 0x7f:
+			return -1
+		}
+		return r
+	}, s)
+}
+
+// trimRunes cuts s to at most max runes, appending an ellipsis when it had to.
+func trimRunes(s string, max int) string {
+	if max <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max-1]) + "…"
+}
+
+// toolSubject summarizes a tool call's arguments into the one thing a human
+// needs to recognize the call: the path it touches, the command it runs, the
+// pattern it searches for. Unknown tools fall back to their first string
+// argument, so a new or plugin tool still shows something useful instead of
+// nothing.
+func toolSubject(name string, args json.RawMessage) string {
+	if len(bytes.TrimSpace(args)) == 0 {
+		return ""
+	}
+	var m map[string]any
+	if err := json.Unmarshal(args, &m); err != nil {
+		// A model can stream or emit malformed argument JSON. Show the raw text
+		// (bounded) rather than pretending the call has no subject.
+		return clipDetail(string(args))
+	}
+	str := func(key string) string {
+		if v, ok := m[key].(string); ok {
+			return strings.TrimSpace(v)
+		}
+		return ""
+	}
+	switch name {
+	case "bash":
+		return clipDetail(str("command"))
+	case "read", "write", "edit", "view_image", "ls":
+		return clipDetail(str("path"))
+	case "grep":
+		if p := str("pattern"); p != "" {
+			if dir := str("path"); dir != "" {
+				return clipDetail(p + "  in " + dir)
+			}
+			return clipDetail(p)
+		}
+	case "find":
+		if g := str("glob"); g != "" {
+			return clipDetail(g)
+		}
+	case "webfetch", "websearch":
+		for _, key := range []string{"url", "query", "prompt"} {
+			if v := str(key); v != "" {
+				return clipDetail(v)
+			}
+		}
+	case "todo":
+		if list, ok := m["todos"].([]any); ok && len(list) > 0 {
+			if item, ok := list[0].(map[string]any); ok {
+				if s, ok := item["content"].(string); ok {
+					return clipDetail(fmt.Sprintf("%s (1 of %d)", s, len(list)))
+				}
+			}
+		}
+	case "task":
+		for _, key := range []string{"description", "prompt"} {
+			if v := str(key); v != "" {
+				return clipDetail(v)
+			}
+		}
+	}
+	// Fallback: the first non-empty string value in declaration-independent
+	// order. Map iteration is unordered, so sort the keys to keep a snapshot
+	// stable across frames (an unstable Detail would repaint the panel).
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if v, ok := m[k].(string); ok && strings.TrimSpace(v) != "" {
+			return clipDetail(v)
+		}
+	}
+	return ""
+}
+
+// toolResultDetail summarizes a tool result's content as one line: the first
+// non-empty line, which for a read is the file's opening, for bash the start of
+// the output, and for an error the message itself.
+func toolResultDetail(content agentcore.ContentList, isError bool) string {
+	text := agentcore.ContentToText(content)
+	if text == "" {
+		for _, c := range content {
+			if img, ok := c.(agentcore.ImageContent); ok {
+				return clipDetail("image " + img.MimeType)
+			}
+		}
+		return ""
+	}
+	line := clipDetail(text)
+	if isError && line != "" {
+		return "error: " + trimRunes(line, agentcore.SubAgentDetailMaxRunes-len("error: "))
+	}
+	return line
+}
+
+// subAgentDigest accumulates the bounded outline of one child run. It keeps the
+// block descriptors (including their single-line Detail/Result previews) and
+// three token counters; it never keeps a full message body, reasoning block,
+// raw argument payload or tool output.
 //
 // Mutation happens on whoever drains the child's events (the child loop's event
 // hook for progress), and a status reader may meanwhile take a snapshot from
@@ -85,14 +241,26 @@ type subAgentDigest struct {
 	activeBase int
 	activeLen  int
 
-	// toolResults indexes the tool-result block by call id. A producer may emit
-	// ToolExecutionEndEvent more than once for one call (the fallback path
-	// re-announces a repaired result), and a second block would double-count.
-	toolResults map[string]int
+	// toolResults tracks the block each tool call opened, by call id, together with
+	// the call's own token cost and the cost of the result merged onto it. A
+	// producer may emit ToolExecutionEndEvent more than once for one call (the
+	// fallback path re-announces a repaired result); knowing the two costs lets a
+	// replay replace the outcome and adjust the estimate by the difference instead
+	// of appending or double-counting.
+	toolResults map[string]*toolCallEntry
 
 	// landed marks that the last assistant message has ended. A repeated start or
 	// update before the next turn opens would otherwise append a duplicate region.
 	landed bool
+}
+
+// toolCallEntry is one tracked tool call: where its block sits in the chain, what
+// the call itself costs, and what its result currently costs. The block's Tokens
+// is the sum, so a row shows the call and its output as one unit.
+type toolCallEntry struct {
+	idx        int
+	callTokens int
+	resultTok  int
 }
 
 // newSubAgentDigest builds the digest for a child run about to start with prior
@@ -127,16 +295,59 @@ func (d *subAgentDigest) appendBlock(b agentcore.SubAgentBlock) int {
 	return len(d.blocks) - 1
 }
 
-// toolResultBlock describes one tool result as a single metadata block: the call
-// it answers plus the token cost of its content. The content itself is dropped.
-func toolResultBlock(tr agentcore.ToolResultMessage) agentcore.SubAgentBlock {
-	return agentcore.SubAgentBlock{
+// trackCall records that the block at idx is a tool call, so the result that
+// answers it can land on the same line. callTokens is what the call alone costs;
+// the block's Tokens grows by the result's cost when it arrives.
+func (d *subAgentDigest) trackCall(idx int, b agentcore.SubAgentBlock) {
+	if b.Kind != agentcore.SubAgentBlockToolCall || b.ToolCallID == "" {
+		return
+	}
+	if d.toolResults == nil {
+		d.toolResults = make(map[string]*toolCallEntry)
+	}
+	d.toolResults[b.ToolCallID] = &toolCallEntry{idx: idx, callTokens: b.Tokens}
+}
+
+// toolResult applies one tool result to the metadata chain. The result lands on
+// the block its call opened (matched by call id), filling Result/Failed and
+// marking it Done: call and output are one line in the inspector, never two. A
+// result whose call is not in the chain (a tool that ran before the digest
+// existed, or a replayed transcript) opens its own block so nothing is lost.
+//
+// The returned cost is what this call's block contributes to the estimated
+// context: the result's own size on a first sighting, the difference on a
+// re-announcement (the fallback path can report the same call twice).
+func (d *subAgentDigest) toolResult(tr agentcore.ToolResultMessage) (delta int) {
+	detail := toolResultDetail(tr.Content, tr.IsError)
+	cost := compaction.EstimateTokens(tr)
+	if entry, ok := d.toolResults[tr.ToolCallID]; ok && entry.idx < len(d.blocks) {
+		// The same call settled again: replace its outcome, never append a second
+		// block, and keep the call's own Detail (that is what identifies it). The
+		// token accounting moves by the difference, not by the new total.
+		delta = cost - entry.resultTok
+		entry.resultTok = cost
+		b := d.blocks[entry.idx]
+		b.Result = detail
+		b.Failed = tr.IsError
+		b.Done = true
+		b.Tokens = entry.callTokens + cost
+		d.blocks[entry.idx] = b
+		return delta
+	}
+	idx := d.appendBlock(agentcore.SubAgentBlock{
 		Kind:       agentcore.SubAgentBlockToolResult,
 		ToolCallID: tr.ToolCallID,
 		ToolName:   tr.ToolName,
-		Tokens:     compaction.EstimateTokens(tr),
+		Result:     detail,
+		Failed:     tr.IsError,
+		Tokens:     cost,
 		Done:       true,
+	})
+	if d.toolResults == nil {
+		d.toolResults = make(map[string]*toolCallEntry)
 	}
+	d.toolResults[tr.ToolCallID] = &toolCallEntry{idx: idx, resultTok: cost}
+	return cost
 }
 
 // appendMessage appends the metadata blocks of one already-settled message, in
@@ -161,10 +372,13 @@ func (d *subAgentDigest) appendMessage(m agentcore.Message) {
 		for _, c := range msg.Content {
 			b := metaBlock(c)
 			b.Done = true
-			d.appendBlock(b)
+			d.trackCall(d.appendBlock(b), b)
 		}
 	case agentcore.ToolResultMessage:
-		d.appendBlock(toolResultBlock(msg))
+		// A settled transcript's result merges onto its call block when the call
+		// is already in the chain (the normal case: a prior session's assistant
+		// message precedes its result). Accounting is untouched here by design.
+		d.toolResult(msg)
 	case agentcore.CompactionMessage:
 		d.appendBlock(agentcore.SubAgentBlock{
 			Kind:   agentcore.SubAgentBlockCompaction,
@@ -203,11 +417,19 @@ func (d *subAgentDigest) streamAssistant(a agentcore.AssistantMessage) {
 	for i, c := range a.Content {
 		b := metaBlock(c)
 		if idx := d.activeBase + i; i < d.activeLen && idx < len(d.blocks) {
-			b.Seq = d.blocks[idx].Seq
+			// Keep the block's identity and anything already merged into it: a
+			// replayed partial must not erase the result that landed on its tool
+			// call, and the token total would then double-count.
+			prev := d.blocks[idx]
+			b.Seq = prev.Seq
+			if prev.Result != "" || prev.Failed {
+				b.Result, b.Failed = prev.Result, prev.Failed
+				b.Tokens += prev.Tokens - metaTokens(c)
+			}
 			d.blocks[idx] = b
 			continue
 		}
-		d.appendBlock(b)
+		d.trackCall(d.appendBlock(b), b)
 		d.activeLen = i + 1
 	}
 	d.pending = compaction.EstimateTokens(a)
@@ -303,22 +525,10 @@ func (d *subAgentDigest) observe(ev agentcore.AgentEvent) {
 			Content:    e.Result.Content,
 			IsError:    e.IsError,
 		}
-		cost := compaction.EstimateTokens(tr)
-		if d.toolResults == nil {
-			d.toolResults = make(map[string]int)
-		}
-		if idx, seen := d.toolResults[e.ToolCallID]; seen {
-			// The same call settled again: replace its block and adjust the
-			// estimate by the difference instead of appending a duplicate.
-			d.trailing += cost - d.blocks[idx].Tokens
-			d.blocks[idx] = toolResultBlock(tr)
-			return
-		}
-		d.toolResults[e.ToolCallID] = d.appendBlock(toolResultBlock(tr))
-		// A tool result is a real message the next request carries, so it is
-		// part of the estimated context, never of the provider usage (which was
-		// measured before the tool ran).
-		d.trailing += cost
+		// The result lands on the call's own block; delta is the context cost it
+		// adds (the whole result, or only the difference when the fallback path
+		// re-announces the same call).
+		d.trailing += d.toolResult(tr)
 	case agentcore.CompactionEvent:
 		if e.ErrorMessage != "" || e.TokensAfter <= 0 {
 			// A failed or no-op compaction left the context as it was: nothing to

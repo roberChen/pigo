@@ -30,7 +30,7 @@ func TestModelClickExpandsSubagentMetadata(t *testing.T) {
 		t.Fatalf("click expanded %q, want task-1", got)
 	}
 	content := stripANSI(m.renderContent())
-	if !strings.Contains(content, "001 user") || !strings.Contains(content, "003 tool read") {
+	if !strings.Contains(content, "001 user") || !strings.Contains(content, "004 tool edit") {
 		t.Fatalf("clicked panel lacks metadata:\n%s", content)
 	}
 	if strings.Contains(content, "private child body") {

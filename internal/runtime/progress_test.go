@@ -124,21 +124,25 @@ func TestTaskEmitsSubAgentProgress(t *testing.T) {
 	if last.Tokens <= 0 {
 		t.Errorf("final child context tokens = %d, want a live estimate", last.Tokens)
 	}
-	var sawUser, sawTool, sawResult, sawText bool
+	// The chain is user → tool call (with its result merged on) → final text.
+	// A separate tool_result row would mean the inspector shows a call and its
+	// output as two unrelated lines.
+	var sawUser, sawTool, sawText bool
 	for _, block := range last.Blocks {
 		switch block.Kind {
 		case agentcore.SubAgentBlockUser:
-			sawUser = true
+			sawUser = block.Detail == "do the work"
 		case agentcore.SubAgentBlockToolCall:
-			sawTool = block.ToolName == "read" && block.ToolCallID == "t1"
+			sawTool = block.ToolName == "read" && block.ToolCallID == "t1" &&
+				block.Done && block.Result == "file body" && block.Tokens > 0
 		case agentcore.SubAgentBlockToolResult:
-			sawResult = block.ToolName == "read" && block.Tokens > 0
+			t.Errorf("unmerged tool result block in the chain: %+v", block)
 		case agentcore.SubAgentBlockText:
-			sawText = block.Done
+			sawText = block.Done && block.Detail == "child final report"
 		}
 	}
-	if !sawUser || !sawTool || !sawResult || !sawText {
-		t.Errorf("final metadata chain = %+v, want user/tool call/result/final text", last.Blocks)
+	if !sawUser || !sawTool || !sawText {
+		t.Errorf("final metadata chain = %+v, want user/tool call+result/final text", last.Blocks)
 	}
 }
 

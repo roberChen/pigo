@@ -1272,7 +1272,8 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 
 	// With an empty composer, ↑/↓ select live sub-agent rows and Enter expands
-	// their metadata-only message chain. Typing a draft returns arrows to editing.
+	// their message chain (one line per block, detail previews included). Typing a
+	// draft returns arrows to editing.
 	// Esc is the one-key escape back to the composer: with a row selected it drops
 	// the selection AND re-focuses the input box in a single press, so arrowing into
 	// the panel is never a trap. With no selection Esc falls through to its

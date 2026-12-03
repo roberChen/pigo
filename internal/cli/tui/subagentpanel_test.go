@@ -97,16 +97,20 @@ func TestSubagentPanelSelection(t *testing.T) {
 	}
 }
 
+// inspectorBlocks is a representative chain: a prompt, a reasoning block, a
+// finished text block, and a tool call that already carries its own result. The
+// digest merges a result onto its call, so there is deliberately no separate
+// tool_result row here.
 func inspectorBlocks() []agentcore.SubAgentBlock {
 	return []agentcore.SubAgentBlock{
-		{Seq: 1, Kind: agentcore.SubAgentBlockUser, Tokens: 3, Done: true},
-		{Seq: 2, Kind: agentcore.SubAgentBlockThinking, Tokens: 17},
-		{Seq: 3, Kind: agentcore.SubAgentBlockToolCall, ToolName: "read", ToolCallID: "call-1", Done: true},
-		{Seq: 4, Kind: agentcore.SubAgentBlockToolResult, ToolName: "read", ToolCallID: "call-1", Tokens: 9, Done: true},
+		{Seq: 1, Kind: agentcore.SubAgentBlockUser, Detail: "fix the parser", Tokens: 3, Done: true},
+		{Seq: 2, Kind: agentcore.SubAgentBlockThinking, Detail: "the tokenizer drops EOF", Tokens: 17},
+		{Seq: 3, Kind: agentcore.SubAgentBlockText, Detail: "I'll update the lexer.", Tokens: 6, Done: true},
+		{Seq: 4, Kind: agentcore.SubAgentBlockToolCall, ToolName: "edit", ToolCallID: "call-1", Detail: "internal/parse.go", Result: "applied 2 hunks", Tokens: 9, Done: true},
 	}
 }
 
-func TestSubagentPanelExpandShowsOnlyMetadata(t *testing.T) {
+func TestSubagentPanelExpandShowsBlockDetails(t *testing.T) {
 	now := time.Now()
 	var p subagentPanel
 	p.add("a", "task A", now)
@@ -124,18 +128,55 @@ func TestSubagentPanelExpandShowsOnlyMetadata(t *testing.T) {
 	if len(lines) != 6 || p.lineCount(width) != len(lines) {
 		t.Fatalf("expanded lines=%d lineCount=%d:\n%s", len(lines), p.lineCount(width), view)
 	}
-	for _, want := range []string{"001 user · 3 tok", "002 thinking … · 17 tok", "003 tool read", "004 result read · 9 tok"} {
+	for _, want := range []string{
+		"001 user  fix the parser · 3 tok",
+		"002 thinking  the tokenizer drops EOF … · 17 tok",
+		"003 text  I'll update the lexer. · 6 tok",
+		"004 tool edit  internal/parse.go  → applied 2 hunks · 9 tok",
+	} {
 		if !strings.Contains(view, want) {
 			t.Errorf("expanded view missing %q:\n%s", want, view)
 		}
 	}
-	// The panel has no output accumulator: tool-update bodies cannot leak here.
+	// A tool call and its result are one line, never two.
+	if got := strings.Count(view, "edit"); got != 1 {
+		t.Errorf("tool call rendered %d times, want exactly one merged line:\n%s", got, view)
+	}
+	// The preview is bounded, so an internal call id never reaches the panel.
 	if strings.Contains(view, "call-1") {
 		t.Errorf("expanded view should omit internal tool call ids: %s", view)
 	}
 	p.toggleExpand()
 	if got := p.lineCount(width); got != 2 {
 		t.Errorf("lineCount after collapse = %d", got)
+	}
+}
+
+// TestSubagentPanelRowShowsLatestDetail verifies the collapsed row names what is
+// happening, not just the phase: "Editing" plus the file the latest call touches,
+// and it stops showing the delegated prompt (which is already the description).
+func TestSubagentPanelRowShowsLatestDetail(t *testing.T) {
+	now := time.Now()
+	var p subagentPanel
+	p.add("a", "refactor lexer", now)
+	p.update("a", "refactor lexer", "Editing", 900, inspectorBlocks(), now)
+	view := p.view(DefaultTheme(), 120, now)
+	if !strings.Contains(view, "Editing internal/parse.go") {
+		t.Errorf("collapsed row missing the latest block detail:\n%s", view)
+	}
+	if strings.Contains(view, "fix the parser") {
+		t.Errorf("collapsed row should not repeat the delegated prompt as detail:\n%s", view)
+	}
+
+	// A thinking-only child shows the opening of its reasoning.
+	var q subagentPanel
+	q.add("b", "analyze", now)
+	q.update("b", "analyze", "Thinking", 40, []agentcore.SubAgentBlock{
+		{Seq: 1, Kind: agentcore.SubAgentBlockUser, Detail: "analyze", Done: true},
+		{Seq: 2, Kind: agentcore.SubAgentBlockThinking, Detail: "checking the call sites"},
+	}, now)
+	if got := q.view(DefaultTheme(), 120, now); !strings.Contains(got, "Thinking checking the call sites") {
+		t.Errorf("thinking row missing its preview:\n%s", got)
 	}
 }
 
@@ -228,13 +269,43 @@ func TestSubagentPanelRemoveAndRetire(t *testing.T) {
 	}
 }
 
-func TestFormatSubAgentBlockUsesOneBasedSequence(t *testing.T) {
-	got := formatSubAgentBlock(agentcore.SubAgentBlock{Seq: 1, Kind: agentcore.SubAgentBlockToolCall, ToolName: "bash", Done: true})
-	if got != "001 tool bash" {
-		t.Fatalf("format = %q", got)
+func TestFormatSubAgentBlockDetailAndOutcome(t *testing.T) {
+	cases := []struct {
+		name  string
+		block agentcore.SubAgentBlock
+		want  string
+	}{
+		{
+			name:  "running bash shows the command",
+			block: agentcore.SubAgentBlock{Seq: 1, Kind: agentcore.SubAgentBlockToolCall, ToolName: "bash", Detail: "go test ./..."},
+			want:  "001 tool bash  go test ./... …",
+		},
+		{
+			name:  "finished call shows its output on the same line",
+			block: agentcore.SubAgentBlock{Seq: 2, Kind: agentcore.SubAgentBlockToolCall, ToolName: "read", Detail: "internal/x.go", Result: "package tui", Tokens: 9, Done: true},
+			want:  "002 tool read  internal/x.go  → package tui · 9 tok",
+		},
+		{
+			name:  "a failed call is marked and shows the error",
+			block: agentcore.SubAgentBlock{Seq: 3, Kind: agentcore.SubAgentBlockToolCall, ToolName: "bash", Detail: "go build", Result: "error: exit status 1", Failed: true, Done: true},
+			want:  "003 tool bash  go build  ✗ error: exit status 1",
+		},
+		{
+			name:  "an orphan result still renders its output",
+			block: agentcore.SubAgentBlock{Seq: 4, Kind: agentcore.SubAgentBlockToolResult, ToolName: "read", Result: "body", Tokens: 2, Done: true},
+			want:  "004 result read  body · 2 tok",
+		},
 	}
+	for _, tc := range cases {
+		if got := formatSubAgentBlock(tc.block); got != tc.want {
+			t.Errorf("%s: format = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+
+	// The sequence prefix stays one-based and zero-padded.
 	for i := 1; i <= 3; i++ {
-		if got := formatSubAgentBlock(agentcore.SubAgentBlock{Seq: i, Kind: agentcore.SubAgentBlockText, Done: true}); !strings.HasPrefix(got, fmt.Sprintf("%03d", i)) {
+		got := formatSubAgentBlock(agentcore.SubAgentBlock{Seq: i, Kind: agentcore.SubAgentBlockText, Done: true})
+		if !strings.HasPrefix(got, fmt.Sprintf("%03d text", i)) {
 			t.Errorf("sequence %d rendered %q", i, got)
 		}
 	}

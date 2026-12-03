@@ -413,7 +413,7 @@ func TestModelSubagentPanelNavigation(t *testing.T) {
 		t.Fatalf("expandedID after enter = %q, want b", got)
 	}
 	content := stripANSI(m.renderContent())
-	if !strings.Contains(content, "002 thinking") || !strings.Contains(content, "003 tool read") {
+	if !strings.Contains(content, "002 thinking") || !strings.Contains(content, "004 tool edit") {
 		t.Errorf("expanded render missing block metadata:\n%s", content)
 	}
 	if strings.Contains(content, "secret child output") {

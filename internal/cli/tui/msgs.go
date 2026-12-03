@@ -63,8 +63,9 @@ type toolEndMsg struct {
 // tool-call id (the row key, matching the task's toolStartMsg/toolEndMsg id);
 // desc is the task description (may be empty); activity is the current phase
 // ("Reading"/"Editing"/…, never empty); tokens is the child context size and
-// blocks is its metadata-only message-chain snapshot. Elapsed is NOT carried —
-// the model computes it from the row's start time on its existing frame clock.
+// blocks is its bounded message-chain snapshot (one-line Detail previews, with
+// each tool result merged onto its call's block). Elapsed is NOT carried — the
+// model computes it from the row's start time on its existing frame clock.
 type subagentProgressMsg struct {
 	id        string
 	desc      string

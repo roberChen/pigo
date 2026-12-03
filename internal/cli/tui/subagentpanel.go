@@ -1,6 +1,10 @@
-// This file implements the live sub-agent inspector. Rows show elapsed time and
-// current child-context tokens; expansion exposes a metadata-only message chain,
-// never the child's message, thinking, arguments or tool output contents.
+// This file implements the live sub-agent inspector. Rows show elapsed time,
+// current child-context tokens and the latest block's one-line summary; expansion
+// exposes the message chain, one line per user/thinking/text/tool-call/compaction
+// block. Each line carries a bounded Detail preview (file name, command, opening
+// words) and a tool call carries its own result on the same line, so a call and
+// its output are never two rows. Full message bodies, reasoning and tool output
+// stay in the child.
 package tui
 
 import (
@@ -297,23 +301,63 @@ func (p subagentPanel) expandedLines(row *subagentRow, width int) []string {
 	return lines
 }
 
-func formatSubAgentBlock(block agentcore.SubAgentBlock) string {
-	label := block.Kind
+// subAgentBlockLabel names a block's kind the way a reader thinks of it: a tool
+// call carries the tool that is running, so "tool read" reads as one action
+// rather than an opaque "tool_call".
+func subAgentBlockLabel(block agentcore.SubAgentBlock) string {
 	switch block.Kind {
 	case agentcore.SubAgentBlockToolCall:
-		label = "tool " + block.ToolName
+		return "tool " + block.ToolName
 	case agentcore.SubAgentBlockToolResult:
-		label = "result " + block.ToolName
+		// Only an orphan result reaches here: a result with a call is merged onto
+		// the call's own line by the digest.
+		return "result " + block.ToolName
 	default:
-		label = strings.ReplaceAll(block.Kind, "_", " ")
+		return strings.ReplaceAll(block.Kind, "_", " ")
+	}
+}
+
+// formatSubAgentBlock renders one chain line: sequence, what the block is, the
+// bounded detail that makes it recognizable (the file, the command, the opening
+// words of a message), the tool outcome when it has one, and the token cost.
+//
+// A tool call and its result are one line: the call's Detail says what ran and
+// the trailing "→ …" / "✗ …" says how it ended, so a reader never has to match a
+// call row against a separate result row.
+func formatSubAgentBlock(block agentcore.SubAgentBlock) string {
+	line := fmt.Sprintf("%03d %s", block.Seq, subAgentBlockLabel(block))
+	if detail := sanitizeRowText(block.Detail); detail != "" {
+		line += "  " + detail
+	}
+	switch block.Kind {
+	case agentcore.SubAgentBlockToolCall:
+		if block.Done {
+			if block.Failed {
+				line += "  ✗"
+				if result := sanitizeRowText(block.Result); result != "" {
+					line += " " + result
+				}
+				break
+			}
+			if result := sanitizeRowText(block.Result); result != "" {
+				line += "  → " + result
+			}
+		}
+	case agentcore.SubAgentBlockToolResult:
+		if result := sanitizeRowText(block.Result); result != "" {
+			line += "  " + result
+		}
+		if block.Failed {
+			line += "  ✗"
+		}
 	}
 	if !block.Done && block.Kind != agentcore.SubAgentBlockUser {
-		label += " …"
+		line += " …"
 	}
-	if block.Tokens > 0 && block.Kind != agentcore.SubAgentBlockToolCall {
-		label += " · " + humanizeInt(block.Tokens) + " tok"
+	if block.Tokens > 0 {
+		line += " · " + humanizeInt(block.Tokens) + " tok"
 	}
-	return fmt.Sprintf("%03d %s", block.Seq, label)
+	return line
 }
 
 // statusRowAt maps a painted panel screen row back to its child id.
@@ -341,6 +385,26 @@ func (p subagentPanel) statusRowAt(row, width int) (string, bool) {
 	return "", false
 }
 
+// latestDetail returns the subject of the most recent block that has one: the
+// file being edited, the command being run, the opening words of the answer. It
+// is what turns the collapsed row from "Editing" into "Editing internal/x.go".
+func (r subagentRow) latestDetail() string {
+	for i := len(r.blocks) - 1; i >= 0; i-- {
+		b := r.blocks[i]
+		if b.Kind == agentcore.SubAgentBlockUser {
+			// The delegated prompt is already the row's description.
+			continue
+		}
+		if d := sanitizeRowText(b.Detail); d != "" {
+			return d
+		}
+		if d := sanitizeRowText(b.Result); d != "" {
+			return d
+		}
+	}
+	return ""
+}
+
 func (r subagentRow) render(theme Theme, now time.Time, selected, expanded bool) string {
 	var head strings.Builder
 	if expanded {
@@ -351,7 +415,13 @@ func (r subagentRow) render(theme Theme, now time.Time, selected, expanded bool)
 	if desc := sanitizeRowText(r.desc); desc != "" {
 		fmt.Fprintf(&head, " %s ·", desc)
 	}
-	fmt.Fprintf(&head, " %s", sanitizeRowText(r.activity))
+	activity := sanitizeRowText(r.activity)
+	if detail := r.latestDetail(); detail != "" && !strings.Contains(activity, detail) {
+		// "Editing" + "internal/x.go" reads as "Editing internal/x.go", which is
+		// the whole point of the collapsed row: what, not just which phase.
+		activity = strings.TrimSpace(activity + " " + detail)
+	}
+	fmt.Fprintf(&head, " %s", activity)
 	stats := formatElapsed(now.Sub(r.start))
 	if r.tokens > 0 {
 		stats += " · " + humanizeInt(r.tokens) + " tok"

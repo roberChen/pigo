@@ -147,7 +147,7 @@ func TestArgsToMap(t *testing.T) {
 
 // TestSubAgentProgressConversion verifies a SubAgentProgressEvent maps to a
 // subagentProgressMsg carrying the id (parent task tool-call id), description,
-// activity, current child-context token count and metadata-only block snapshot.
+// activity, current child-context token count and the bounded block snapshot.
 func TestSubAgentProgressConversion(t *testing.T) {
 	ch := newEventChan()
 	h := newStreamHandler(ch, nil)

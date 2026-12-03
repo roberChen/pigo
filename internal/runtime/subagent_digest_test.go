@@ -10,6 +10,7 @@ package runtime
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/roberChen/pigo/internal/agentcore"
@@ -86,8 +87,9 @@ func TestMetaTokens(t *testing.T) {
 
 // TestSubAgentDigestInitialChain verifies the starting context: prior transcript
 // then the delegated prompt, one block per user text/image, per assistant content
-// block, one per tool result and one per checkpoint, Seq globally increasing,
-// every block landed, and the token total equal to the parent context estimate.
+// block and per checkpoint, with a tool result merged onto the call block that
+// asked for it, Seq globally increasing, every block landed, and the token total
+// equal to the parent context estimate.
 func TestSubAgentDigestInitialChain(t *testing.T) {
 	prior := agentcore.MessageList{
 		digestUserText("first prompt"),
@@ -112,12 +114,12 @@ func TestSubAgentDigestInitialChain(t *testing.T) {
 		agentcore.SubAgentBlockThinking,
 		agentcore.SubAgentBlockText,
 		agentcore.SubAgentBlockToolCall,
-		agentcore.SubAgentBlockToolResult,
 		agentcore.SubAgentBlockCompaction,
 		agentcore.SubAgentBlockUser,
 	})
 
-	wantTokens := []int{3, 3, 2, 4, 3, 2, 3}
+	// The tool call block carries its result's cost too: call(4) + result(3).
+	wantTokens := []int{3, 3, 2, 7, 2, 3}
 	for i, want := range wantTokens {
 		if blocks[i].Tokens != want {
 			t.Errorf("block[%d] (%s) tokens = %d, want %d", i, blocks[i].Kind, blocks[i].Tokens, want)
@@ -129,11 +131,21 @@ func TestSubAgentDigestInitialChain(t *testing.T) {
 			t.Errorf("block[%d] Seq = %d, want %d (globally increasing)", i, blocks[i].Seq, i+1)
 		}
 	}
-	if blocks[3].ToolCallID != "call-1" || blocks[3].ToolName != "read" {
-		t.Errorf("tool call block = %+v, want call-1/read", blocks[3])
+	call := blocks[3]
+	if call.ToolCallID != "call-1" || call.ToolName != "read" {
+		t.Errorf("tool call block = %+v, want call-1/read", call)
 	}
-	if blocks[4].ToolCallID != "call-1" || blocks[4].ToolName != "read" {
-		t.Errorf("tool result block = %+v, want call-1/read", blocks[4])
+	if call.Detail != "a" {
+		t.Errorf("tool call Detail = %q, want the path argument", call.Detail)
+	}
+	if call.Result != "file body" {
+		t.Errorf("tool call Result = %q, want the merged tool output", call.Result)
+	}
+	if blocks[1].Detail != "pondering" || blocks[2].Detail != "looking" {
+		t.Errorf("text/thinking Detail = %q/%q, want their opening line", blocks[1].Detail, blocks[2].Detail)
+	}
+	if blocks[0].Detail != "first prompt" {
+		t.Errorf("user Detail = %q, want the prompt", blocks[0].Detail)
 	}
 
 	// The total must be the same context estimate the parent meter would produce
@@ -238,12 +250,22 @@ func TestSubAgentDigestUsageReplacesEstimates(t *testing.T) {
 	}
 }
 
-// TestSubAgentDigestToolResult verifies a finished tool call adds exactly one
-// tool_result metadata block carrying the call id, the tool name and the content
-// cost, and that the cost joins the estimated context.
-func TestSubAgentDigestToolResult(t *testing.T) {
+// TestSubAgentDigestToolResultMergesIntoToolCall verifies a finished tool call
+// does not add a second row: the result lands on the call's own block, filling
+// Result/Failed and growing its token cost by the output's size. A call is
+// streamed first, exactly as the loop emits it.
+func TestSubAgentDigestToolResultMergesIntoToolCall(t *testing.T) {
 	d := newSubAgentDigest(nil, "hi")
-	before := mustTokens(t, d)
+	d.observe(agentcore.MessageStartEvent{Message: digestAssistant(
+		agentcore.NewToolCallContent("call-9", "bash", json.RawMessage(`{"command":"ls -la"}`)),
+	)})
+	d.observe(agentcore.MessageEndEvent{Message: digestAssistant(
+		agentcore.NewToolCallContent("call-9", "bash", json.RawMessage(`{"command":"ls -la"}`)),
+	)})
+	_, before := d.snapshot()
+	callTokens := before[len(before)-1].Tokens
+	tokensBefore := mustTokens(t, d)
+
 	d.observe(agentcore.ToolExecutionEndEvent{
 		ToolCallID: "call-9",
 		ToolName:   "bash",
@@ -251,21 +273,77 @@ func TestSubAgentDigestToolResult(t *testing.T) {
 	})
 
 	after, blocks := d.snapshot()
+	if len(blocks) != len(before) {
+		t.Fatalf("block count = %d, want %d (a result must not add a row)", len(blocks), len(before))
+	}
+	call := blocks[len(blocks)-1]
+	if call.Kind != agentcore.SubAgentBlockToolCall {
+		t.Fatalf("last block kind = %q, want the tool call", call.Kind)
+	}
+	if call.ToolCallID != "call-9" || call.ToolName != "bash" {
+		t.Errorf("tool call block = %+v, want call-9/bash", call)
+	}
+	if call.Detail != "ls -la" {
+		t.Errorf("Detail = %q, want the command", call.Detail)
+	}
+	if call.Result != "total 0" {
+		t.Errorf("Result = %q, want the output's first line", call.Result)
+	}
+	if call.Failed {
+		t.Error("a successful result marked the call failed")
+	}
+	if !call.Done {
+		t.Error("tool call not marked done after its result")
+	}
+	if want := callTokens + 2; call.Tokens != want { // "total 0\n" is 8 chars
+		t.Errorf("block tokens = %d, want %d (call + output)", call.Tokens, want)
+	}
+	if after != tokensBefore+2 {
+		t.Errorf("tokens = %d, want %d (previous + tool output)", after, tokensBefore+2)
+	}
+
+	// A re-announced result replaces the outcome instead of appending or
+	// double-counting.
+	d.observe(agentcore.ToolExecutionEndEvent{
+		ToolCallID: "call-9",
+		ToolName:   "bash",
+		Result:     agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent("total 4\n")}},
+		IsError:    true,
+	})
+	after2, blocks2 := d.snapshot()
+	if len(blocks2) != len(blocks) {
+		t.Fatalf("re-announced result added a row: %d -> %d", len(blocks), len(blocks2))
+	}
+	call = blocks2[len(blocks2)-1]
+	if !call.Failed || call.Result != "error: total 4" {
+		t.Errorf("replayed result = %+v, want the failed outcome to replace the first", call)
+	}
+	if after2 != after {
+		t.Errorf("tokens = %d, want %d (same-size replay does not double-count)", after2, after)
+	}
+}
+
+// TestSubAgentDigestToolResultWithoutCall verifies a result whose call never
+// entered the chain (a transcript replayed mid-call) still shows up as its own
+// block instead of being dropped.
+func TestSubAgentDigestToolResultWithoutCall(t *testing.T) {
+	d := newSubAgentDigest(nil, "hi")
+	tokensBefore := mustTokens(t, d)
+	d.observe(agentcore.ToolExecutionEndEvent{
+		ToolCallID: "orphan",
+		ToolName:   "read",
+		Result:     agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent("body")}},
+	})
+	tokens, blocks := d.snapshot()
 	last := blocks[len(blocks)-1]
-	if last.Kind != agentcore.SubAgentBlockToolResult {
-		t.Fatalf("last block kind = %q, want %q", last.Kind, agentcore.SubAgentBlockToolResult)
+	if last.Kind != agentcore.SubAgentBlockToolResult || last.ToolName != "read" {
+		t.Fatalf("orphan result block = %+v, want a tool_result for read", last)
 	}
-	if last.ToolCallID != "call-9" || last.ToolName != "bash" {
-		t.Errorf("tool result block = %+v, want call-9/bash", last)
+	if last.Result != "body" {
+		t.Errorf("Result = %q, want the output", last.Result)
 	}
-	if !last.Done {
-		t.Error("tool result block not marked done")
-	}
-	if want := 2; last.Tokens != want { // "total 0\n" is 8 chars
-		t.Errorf("tool result tokens = %d, want %d", last.Tokens, want)
-	}
-	if after != before+last.Tokens {
-		t.Errorf("tokens = %d, want %d (previous + tool result)", after, before+last.Tokens)
+	if tokens != tokensBefore+1 {
+		t.Errorf("tokens = %d, want %d", tokens, tokensBefore+1)
 	}
 }
 
@@ -344,5 +422,81 @@ func TestSubAgentDigestIgnoresActivity(t *testing.T) {
 	if tokensAfter != tokensBefore || len(blocksAfter) != len(blocksBefore) {
 		t.Errorf("ignored events changed the digest: tokens %d -> %d, blocks %d -> %d",
 			tokensBefore, tokensAfter, len(blocksBefore), len(blocksAfter))
+	}
+}
+
+// TestToolSubjectPinsEachToolArgument covers the per-tool summary the inspector
+// shows: the file a read/edit/write touches, the command a bash call runs, the
+// pattern a grep searches for. A future tool keeps working through the generic
+// string fallback.
+func TestToolSubjectPinsEachToolArgument(t *testing.T) {
+	cases := []struct {
+		name string
+		args string
+		want string
+	}{
+		{"read", `{"path":"internal/parse.go"}`, "internal/parse.go"},
+		{"edit", `{"path":"a.go","old_string":"x","new_string":"y"}`, "a.go"},
+		{"write", `{"path":"new.md","content":"body"}`, "new.md"},
+		{"view_image", `{"path":"shot.png"}`, "shot.png"},
+		{"bash", `{"command":"go test ./..."}`, "go test ./..."},
+		{"grep", `{"pattern":"TODO","path":"internal"}`, "TODO  in internal"},
+		{"grep", `{"pattern":"TODO"}`, "TODO"},
+		{"find", `{"glob":"*.go"}`, "*.go"},
+		{"webfetch", `{"url":"https://pi.dev/docs"}`, "https://pi.dev/docs"},
+		{"websearch", `{"query":"go context"}`, "go context"},
+		{"task", `{"description":"audit deps"}`, "audit deps"},
+		{"todo", `{"todos":[{"content":"write tests","status":"pending"},{"content":"ship","status":"pending"}]}`, "write tests (1 of 2)"},
+		// An unknown/plugin tool still shows its first string argument, chosen in
+		// sorted key order so the value is stable across frames.
+		{"mcp_thing", `{"zzz":"second","aaa":"first"}`, "first"},
+		// Malformed argument JSON (a truncated model stream) is shown verbatim.
+		{"bash", `{"command":"go te`, `{"command":"go te`},
+		{"read", ``, ""},
+	}
+	for _, tc := range cases {
+		if got := toolSubject(tc.name, json.RawMessage(tc.args)); got != tc.want {
+			t.Errorf("toolSubject(%q, %s) = %q, want %q", tc.name, tc.args, got, tc.want)
+		}
+	}
+}
+
+// TestClipDetailKeepsOneBoundedLine verifies the preview rule: first non-empty
+// line, tabs flattened, control bytes dropped, and a hard rune cap with an
+// ellipsis so a pasted command cannot bloat the wire event.
+func TestClipDetailKeepsOneBoundedLine(t *testing.T) {
+	if got := clipDetail("\n\n  first line  \nsecond line"); got != "first line" {
+		t.Errorf("clipDetail multi-line = %q, want the first non-empty line", got)
+	}
+	if got := clipDetail("a\tb\x07c"); got != "a bc" {
+		t.Errorf("clipDetail control bytes = %q, want them flattened/dropped", got)
+	}
+	if got := clipDetail(""); got != "" {
+		t.Errorf("clipDetail empty = %q, want empty", got)
+	}
+	long := strings.Repeat("x", agentcore.SubAgentDetailMaxRunes*2)
+	got := clipDetail(long)
+	runes := []rune(got)
+	if len(runes) != agentcore.SubAgentDetailMaxRunes {
+		t.Errorf("clipDetail long length = %d runes, want %d", len(runes), agentcore.SubAgentDetailMaxRunes)
+	}
+	if !strings.HasSuffix(got, "…") {
+		t.Errorf("clipDetail long = %q, want a trailing ellipsis", got)
+	}
+}
+
+// TestToolResultDetailErrorPrefix verifies a failed result is recognizable as an
+// error on the call's line, and an image-only result still names its type.
+func TestToolResultDetailErrorPrefix(t *testing.T) {
+	content := agentcore.ContentList{agentcore.NewTextContent("\n  boom: exit status 1\nmore")}
+	if got := toolResultDetail(content, true); got != "error: boom: exit status 1" {
+		t.Errorf("error detail = %q", got)
+	}
+	if got := toolResultDetail(content, false); got != "boom: exit status 1" {
+		t.Errorf("success detail = %q", got)
+	}
+	img := agentcore.ContentList{agentcore.NewImageContent("data", "image/png")}
+	if got := toolResultDetail(img, false); got != "image image/png" {
+		t.Errorf("image detail = %q", got)
 	}
 }

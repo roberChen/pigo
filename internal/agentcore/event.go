@@ -170,8 +170,11 @@ type SubAgentProgressEvent struct {
 	// Tokens is the child session's current context size, using the same
 	// provider-usage-plus-estimate accounting as the parent context meter.
 	Tokens int
-	// Blocks is a metadata-only snapshot of the child message/content chain.
-	// It never carries message text, thinking, arguments or tool output.
+	// Blocks is a bounded snapshot of the child message/content chain: one block
+	// per user/thinking/text/tool-call/compaction, each with a single-line Detail
+	// preview and, for a tool call, its Result (see SubAgentBlock). Full message
+	// bodies, reasoning and tool output stay in the child; only the bounded
+	// previews cross this boundary.
 	Blocks []SubAgentBlock
 	// StartedAt is when the child run began (zero when unknown), so a UI that
 	// first sees it late still reports the true elapsed time.
@@ -180,14 +183,34 @@ type SubAgentProgressEvent struct {
 
 // SubAgentBlock describes one user/assistant/tool content block for the live
 // sub-agent inspector. Seq identifies a block across streaming updates.
+//
+// A tool call and its result share one block: the call opens it (ToolName,
+// Detail), the result fills Result/Failed and marks it Done, so a renderer never
+// shows a call and its output as two unrelated lines.
 type SubAgentBlock struct {
 	Seq        int
 	Kind       string
 	ToolCallID string
 	ToolName   string
-	Tokens     int
-	Done       bool
+	// Detail is a bounded, single-line human summary of the block: the opening
+	// text of a text/thinking block, the subject a tool call acts on
+	// ("internal/parse.go", "go test ./..."). It is a preview, never the full
+	// body — the child's complete message stays in the child.
+	Detail string
+	// Result is a bounded, single-line summary of a tool call's outcome, filled
+	// when the result lands on the call's own block.
+	Result string
+	// Failed marks a tool call whose result was an error.
+	Failed bool
+	Tokens int
+	Done   bool
 }
+
+// SubAgentDetailMaxRunes bounds SubAgentBlock.Detail and .Result. The block rides
+// SubAgentProgressEvent onto the parent stream, headless stderr and the host
+// protocol, so the preview has to stay small enough that a long file path or a
+// pasted bash command cannot bloat a wire event.
+const SubAgentDetailMaxRunes = 160
 
 const (
 	SubAgentBlockUser       = "user"
