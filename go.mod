@@ -8,7 +8,7 @@ require (
 	charm.land/bubbles/v2 v2.1.1
 	charm.land/bubbletea/v2 v2.0.8
 	charm.land/lipgloss/v2 v2.0.5
-	charm.land/turtle/shcoreutils v0.2.1
+	charm.land/turtle/shcoreutils v0.2.2
 	github.com/BurntSushi/toml v1.6.0
 	github.com/JohannesKaufmann/html-to-markdown/v2 v2.5.2
 	github.com/Microsoft/go-winio v0.6.2
@@ -28,7 +28,7 @@ require (
 )
 
 require (
-	charm.land/turtle/coreutils v0.2.0 // indirect
+	charm.land/turtle/coreutils v0.3.0 // indirect
 	charm.land/turtle/fsx v0.1.0 // indirect
 	github.com/JohannesKaufmann/dom v0.3.1 // indirect
 	github.com/alecthomas/chroma/v2 v2.20.0 // indirect
