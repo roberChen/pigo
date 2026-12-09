@@ -120,8 +120,14 @@ func TestCompactingStateQueuesPromptSubmission(t *testing.T) {
 	}
 }
 
-func TestAutoCompactionInterruptStaysStickyAndHoldsQueue(t *testing.T) {
-	m, s := compactingModel(t)
+// TestAutoCompactionGateLastsExactlyAsLongAsItsRun pins the ownership rule that
+// decides whether the composer is usable: an automatic compaction's retries
+// belong to the run loop, so the gate is live while the run is (a retrying
+// attempt keeps it) and is released the moment the run ends. Holding it past the
+// run is what made the composer look dead — startNextQueuedPrompt refuses while
+// the gate is on, so every later prompt sat in a queue nothing would drain.
+func TestAutoCompactionGateLastsExactlyAsLongAsItsRun(t *testing.T) {
+	m, _ := compactingModel(t)
 	m.endCompact()
 	m.running = true
 	m.runCh = make(chan tea.Msg)
@@ -129,16 +135,27 @@ func TestAutoCompactionInterruptStaysStickyAndHoldsQueue(t *testing.T) {
 
 	m = apply(t, m, compactionStartMsg{attempt: 1})
 	if !m.compacting.active || !m.compacting.automatic {
-		t.Fatalf("automatic compaction did not enter sticky state: %+v", m.compacting)
-	}
-	m = apply(t, m, compactionMsg{ev: agentcore.CompactionEvent{
-		Attempt: 1, ErrorMessage: context.Canceled.Error(), Retrying: false,
-	}})
-	m = apply(t, m, runEndMsg{err: context.Canceled})
-	if m.running || !m.compacting.active {
-		t.Fatalf("interrupted compaction should wait for retry: running=%v state=%+v", m.running, m.compacting)
+		t.Fatalf("automatic compaction did not enter the sticky state: %+v", m.compacting)
 	}
 
+	// An intermediate failure: the loop will retry on its own, so the gate stays.
+	m = apply(t, m, compactionMsg{ev: agentcore.CompactionEvent{
+		Attempt: 1, ErrorMessage: context.Canceled.Error(), Retrying: true,
+	}})
+	if !m.running || !m.compacting.active {
+		t.Fatalf("gate should survive while the loop is still retrying: running=%v state=%+v", m.running, m.compacting)
+	}
+	// Within that window the gate still queues input rather than sending it,
+	// because a compaction attempt owns the conversation's message list.
+	m = apply(t, m, runEndMsg{err: context.Canceled})
+	if m.compacting.active {
+		t.Fatalf("a finished run must release the automatic compaction gate: %+v", m.compacting)
+	}
+	if m.compactingOwnsKeyboard() {
+		t.Fatal("the composer is still owned by the compacting state after the run ended")
+	}
+
+	// Input now starts a turn instead of disappearing into a queue.
 	starts := 0
 	m.startRunFn = func(string) (chan tea.Msg, tea.Cmd) {
 		starts++
@@ -147,23 +164,34 @@ func TestAutoCompactionInterruptStaysStickyAndHoldsQueue(t *testing.T) {
 	m = m.withInputValue("after compaction")
 	next, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m = next.(Model)
-	if starts != 0 || m.queue.len() != 1 {
-		t.Fatalf("interrupted compaction released input: starts=%d queue=%d", starts, m.queue.len())
+	if starts != 1 || m.queue.len() != 0 {
+		t.Fatalf("input after a finished run did not reach the model: starts=%d queue=%d", starts, m.queue.len())
 	}
+}
 
-	// A failed retry preserves both the gate and queued input.
-	m = apply(t, m, compactDoneMsg{err: errCompact("still unavailable")})
-	if !m.compacting.active || m.queue.len() != 1 || starts != 0 {
-		t.Fatal("failed retry released the queued prompt")
+// TestAutoCompactionFinalFailureReleasesGate covers the other terminal path: the
+// loop reports a failure it will not retry while the run is still alive. Nothing
+// is left to resolve the gate, so it must come down there and then.
+func TestAutoCompactionFinalFailureReleasesGate(t *testing.T) {
+	m := NewModel(Options{})
+	m.running = true
+	m = apply(t, m, compactionStartMsg{attempt: 1})
+	m = apply(t, m, compactionMsg{ev: agentcore.CompactionEvent{
+		Attempt: 1, ErrorMessage: "summarizer down", Retrying: false,
+	}})
+	if m.compacting.active {
+		t.Fatalf("a final automatic failure left the gate on: %+v", m.compacting)
 	}
-	// Success releases exactly the first queued prompt.
-	m = apply(t, m, compactDoneMsg{summary: "nothing to compact", noop: true})
-	if m.compacting.active || starts != 1 || m.queue.len() != 0 || !m.running {
-		t.Fatalf("successful retry did not continue queue: active=%v starts=%d queued=%d running=%v",
-			m.compacting.active, starts, m.queue.len(), m.running)
+	// The failure is still reported: releasing the gate must not hide what happened.
+	var reported bool
+	for _, line := range strings.Split(transcriptText(m.transcript), "\n") {
+		if strings.Contains(line, "compaction failed") {
+			reported = true
+			break
+		}
 	}
-	if len(s.agentCtx.Messages) == 0 {
-		t.Fatal("test session context unexpectedly empty")
+	if !reported {
+		t.Error("the final failure was not reported in the transcript")
 	}
 }
 
@@ -429,4 +457,37 @@ func (p blockingProvider) StreamCompletion(ctx context.Context, _ provider.Compl
 func (m Model) withInputValue(v string) Model {
 	m.input.SetValue(v)
 	return m
+}
+
+// TestAutoCompactionFailureDoesNotWedgedComposer is the regression test for the
+// reported "cannot type anything after a compaction" symptom. The gate used to
+// survive a failed automatic compaction past the end of its run; with nothing
+// left to retry it, every later prompt was queued by submit() and never drained
+// by startNextQueuedPrompt(), so typing produced no response at all.
+func TestAutoCompactionFailureDoesNotWedgedComposer(t *testing.T) {
+	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 80, Height: 24})
+	m = m.withSession(compactSession(t), nil)
+	m.running = true
+	m = apply(t, m, compactionStartMsg{attempt: 1})
+	m = apply(t, m, compactionMsg{ev: agentcore.CompactionEvent{
+		ErrorMessage: "summarizer down", Attempt: 1, Retrying: false,
+	}})
+	m = apply(t, m, runEndMsg{})
+
+	if m.compactingOwnsKeyboard() {
+		t.Fatalf("the compacting state still owns the keyboard: %+v", m.compacting)
+	}
+	starts := 0
+	m.startRunFn = func(string) (chan tea.Msg, tea.Cmd) {
+		starts++
+		return make(chan tea.Msg), nil
+	}
+	for _, r := range "hello" {
+		m = apply(t, m, typeKey(r))
+	}
+	next, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = next.(Model)
+	if starts != 1 || m.queue.len() != 0 {
+		t.Fatalf("a prompt typed after a failed compaction must start a turn: starts=%d queue=%d", starts, m.queue.len())
+	}
 }

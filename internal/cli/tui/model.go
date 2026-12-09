@@ -754,12 +754,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.spinner.unpin()
 		if msg.ev.ErrorMessage != "" {
-			m.failAutomaticCompact(msg.ev.Attempt, msg.ev.ErrorMessage)
-			// A final failure (the run was interrupted before a retry could land).
-			// The loop is done trying, so the failure is reported once, in the same
-			// warn-card shape a manual attempt uses.
+			// A final failure: the loop is done trying, so the failure is reported
+			// once, in the same warn-card shape a manual attempt uses — and the gate
+			// is released. Auto-compaction's retries belong to the loop; with the
+			// loop out of retries nothing would ever resolve the gate, and every
+			// later prompt would queue behind a run that no longer exists. The next
+			// turn re-checks the budget and compacts again if it is still over.
 			m.transcript.addSystem("compaction failed: " + msg.ev.ErrorMessage + " (context left unchanged)")
 			m.addCompactionCard(msg.ev)
+			m.endCompact()
 			return m, m.pumpNext()
 		}
 		m.endCompact()
@@ -934,18 +937,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// background child that outlives this run stays.
 		m.refreshLiveChildren()
 		m.retireUnregisteredRows()
-		// Auto-compaction's no-op path emits start but no completion event. A
-		// clean run end resolves that no-op; an interrupted/failed attempt remains
-		// sticky and holds every queued prompt until a manual retry succeeds.
-		if m.compacting.active && m.compacting.automatic && m.compacting.lastErr == "" {
-			if msg.err == nil {
-				m.endCompact()
-			} else {
-				m.compacting.lastErr = "compaction interrupted before completion"
-				if m.compacting.attempt < 1 {
-					m.compacting.attempt = 1
-				}
+		// An automatic compaction belongs to the run loop that owns it: the loop
+		// retries on its own, so a run that has ended ends the gate too — whether it
+		// settled cleanly (the no-op path emits a start and no completion event) or
+		// was interrupted mid-attempt. A gate left on past the run has nothing left
+		// to resolve it: startNextQueuedPrompt refuses, so every later prompt would
+		// sit in the queue forever and the composer would look dead. A manual
+		// /compact keeps its sticky retry loop, because the TUI owns that one.
+		if m.compacting.active && m.compacting.automatic {
+			if msg.err != nil && m.compacting.lastErr == "" {
+				m.transcript.addSystem("compaction was interrupted before it finished (context left unchanged)")
 			}
+			m.endCompact()
 		}
 		m.relayout()
 		if msg.err != nil {
