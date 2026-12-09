@@ -413,7 +413,7 @@ func (p *Pigorc) parseRecords(records string) {
 			// sees the current state, and redefining it redefines the hook. The
 			// command-hook pipeline around it (stdin JSON, exit codes, timeout) is
 			// unchanged.
-			p.addHook(fields[1], "", "", hookCallCommand(fields[2]))
+			p.addFunctionHook(fields[1], fields[2])
 		default:
 			p.warnf("unknown record %q", fields[0])
 		}
@@ -896,6 +896,24 @@ func (p *Pigorc) mcpIndex(name string) int {
 }
 
 // addHook registers one command hook on an event, validating the event name.
+// addFunctionHook registers a pigorc `EventName() { ... }` hook: the hook calls
+// the function by name, and the function itself lives in the session shell, so it
+// is resolved when the hook fires.
+func (p *Pigorc) addFunctionHook(event, fn string) {
+	fn = strings.TrimSpace(fn)
+	if fn == "" {
+		p.warnf("hook function %s: empty function name", event)
+		return
+	}
+	if !p.addHookConfig(event, "", "", hooks.HookConfig{
+		Type:     hooks.CommandType,
+		Command:  hookCallCommand(fn),
+		Function: fn,
+	}) {
+		return
+	}
+}
+
 func (p *Pigorc) addHook(event, matcher, timeout, command string) {
 	canonical, ok := hooks.CanonicalEvent(event)
 	if !ok {
@@ -915,13 +933,32 @@ func (p *Pigorc) addHook(event, matcher, timeout, command string) {
 			secs = &n
 		}
 	}
+	_ = p.addHookConfig(canonical, matcher, "", hooks.HookConfig{
+		Type: hooks.CommandType, Command: command, Timeout: secs,
+	})
+}
+
+// addHookConfig appends one hook under its matcher, validating the event name. It
+// is the single place a hook reaches p.Hooks, so the two spellings (a command and
+// a function call) cannot drift in how they are validated or grouped.
+func (p *Pigorc) addHookConfig(event, matcher, _ string, hook hooks.HookConfig) bool {
+	canonical, ok := hooks.CanonicalEvent(event)
+	if !ok {
+		p.warnf("hook: unknown event %q (want one of %s)", event, strings.Join(hooks.AllEvents, ", "))
+		return false
+	}
+	if strings.TrimSpace(hook.Command) == "" {
+		p.warnf("hook %s: empty command", canonical)
+		return false
+	}
 	if p.Hooks == nil {
 		p.Hooks = make(hooks.HookSet)
 	}
 	p.Hooks[canonical] = append(p.Hooks[canonical], hooks.HookMatcherConfig{
 		Matcher: matcher,
-		Hooks:   []hooks.HookConfig{{Type: hooks.CommandType, Command: command, Timeout: secs}},
+		Hooks:   []hooks.HookConfig{hook},
 	})
+	return true
 }
 
 // addList appends one value to a list option.

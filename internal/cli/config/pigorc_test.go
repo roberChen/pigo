@@ -159,6 +159,14 @@ unset PIGO_TEST_UNSET
 	if fnCmd != "PreToolUse" {
 		t.Fatalf("function hook command = %q, want a call of the function by name", fnCmd)
 	}
+	// The function is marked as such, so a dispatcher can tell the two kinds apart
+	// and report a hook that runs without the shell defining it.
+	if got := matchers[1].Hooks[0].Function; got != "PreToolUse" {
+		t.Errorf("function hook Function = %q, want the callback name", got)
+	}
+	if got := matchers[0].Hooks[0].Function; got != "" {
+		t.Errorf("a command hook must not claim a function: %q", got)
+	}
 	// It runs in the session shell the script defined the function in, so the
 	// function still exists at dispatch time and the hook pipeline around it
 	// (stdin JSON, exit code) is unchanged.

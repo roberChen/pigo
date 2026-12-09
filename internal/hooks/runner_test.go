@@ -1,6 +1,7 @@
 package hooks
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
@@ -9,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/roberChen/pigo/internal/sessionshell"
 )
 
 func TestRunnerRunStdinAndEnv(t *testing.T) {
@@ -126,5 +129,50 @@ func TestRunnerOutputCap(t *testing.T) {
 	}
 	if !buf.truncated() {
 		t.Fatal("expected truncated to be true")
+	}
+}
+
+// TestFunctionHookWithoutSessionWarns verifies the diagnostic a miswired driver
+// needs: a function hook only exists in the session shell, so running it without
+// one fails with "command not found", and the warning has to say which wiring is
+// wrong instead of only reporting the status.
+func TestFunctionHookWithoutSessionWarns(t *testing.T) {
+	var warn bytes.Buffer
+	r := &Runner{ProjectDir: t.TempDir(), WarnLog: &warn}
+	h := HookConfig{Type: CommandType, Command: "PreToolUse", Function: "PreToolUse"}
+
+	_, _ = r.Run(context.Background(), h, HookInput{EventType: "PreToolUse"})
+	_, _ = r.Run(context.Background(), h, HookInput{EventType: "PreToolUse"})
+
+	got := warn.String()
+	if !strings.Contains(got, `"PreToolUse" is a shell function from the pigorc`) {
+		t.Fatalf("missing diagnostic: %q", got)
+	}
+	if !strings.Contains(got, "hooks.WithShell") {
+		t.Errorf("diagnostic should name the fix: %q", got)
+	}
+	if n := strings.Count(got, "is a shell function"); n != 1 {
+		t.Errorf("diagnostic repeated %d times, want once per function", n)
+	}
+}
+
+// TestFunctionHookWithSessionDoesNotWarn verifies the diagnostic stays quiet on the
+// normal path, where the hook does run on the shell that defines the function.
+func TestFunctionHookWithSessionDoesNotWarn(t *testing.T) {
+	sh, err := sessionshell.New(sessionshell.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer sh.Close()
+
+	var warn bytes.Buffer
+	r := &Runner{ProjectDir: t.TempDir(), WarnLog: &warn, Session: sh}
+	h := HookConfig{Type: CommandType, Command: "PreToolUse", Function: "PreToolUse"}
+
+	// The function is absent here too, but the wiring is right, so the runner's
+	// own failure report is what speaks — not the misconfiguration diagnostic.
+	_, _ = r.Run(context.Background(), h, HookInput{EventType: "PreToolUse"})
+	if strings.Contains(warn.String(), "is a shell function from the pigorc") {
+		t.Errorf("false diagnostic with a session shell: %q", warn.String())
 	}
 }

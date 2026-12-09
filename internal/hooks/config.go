@@ -34,6 +34,14 @@ type HookConfig struct {
 	Type    string `json:"type"`              // v1: fixed "command"
 	Command string `json:"command"`           // handed to the system shell
 	Timeout *int   `json:"timeout,omitempty"` // seconds; nil = DefaultTimeoutSeconds
+
+	// Function names the shell function this hook calls, when it was declared as
+	// one (a pigorc `PreToolUse() { ... }`) rather than as a command. It is not
+	// serialized: only a pigorc can declare a function hook, so the resolved
+	// config.json layers never carry one. It exists so a dispatcher can tell the
+	// two kinds apart — a function hook has to run where that function was
+	// defined, which is the session's shell.
+	Function string `json:"-"`
 }
 
 // HookMatcherConfig binds a group of hooks to a matcher. An empty (or "*")

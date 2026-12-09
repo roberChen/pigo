@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/roberChen/pigo/internal/sessionshell"
@@ -46,6 +47,10 @@ type Runner struct {
 	// exports or defines is there for the next command. Nil means no session:
 	// each hook command gets a throwaway shell.
 	Session *sessionshell.Shell
+
+	// warnedFunction guards the one-time diagnostic for a function hook run
+	// without a session shell (see warnFunctionHookWithoutSession).
+	warnedFunction sync.Map
 }
 
 // Run executes one hook, writing input as a single-line JSON document to the
@@ -55,6 +60,7 @@ type Runner struct {
 // caller distinguishes a block via HookOutput.blocks(). The PIGO_* environment
 // variables are injected on top of the command's environment.
 func (r *Runner) Run(ctx context.Context, h HookConfig, input HookInput) (HookOutput, error) {
+	r.warnFunctionHookWithoutSession(h)
 	payload, err := json.Marshal(input)
 	if err != nil {
 		return HookOutput{}, fmt.Errorf("marshal hook input: %w", err)
@@ -136,6 +142,25 @@ func (r *Runner) Run(ctx context.Context, h HookConfig, input HookInput) (HookOu
 	default:
 		return HookOutput{}, fmt.Errorf("hook exited with code %d: %s", exitCode, strings.TrimSpace(string(stderr.Bytes())))
 	}
+}
+
+// warnFunctionHookWithoutSession explains a failure that would otherwise surface
+// as a bare "command not found". A function hook calls a shell function that a
+// pigorc defined; that function only exists in the session's shell, so running the
+// hook anywhere else cannot work — and the driver that forgot to pass the shell is
+// the thing that has to be fixed, which is not something the exit status says.
+//
+// One line per function name: a missing hook fires on every tool call, so the
+// diagnosis must not repeat itself on each dispatch.
+func (r *Runner) warnFunctionHookWithoutSession(h HookConfig) {
+	if h.Function == "" || r.Session != nil || r.Shell != "" {
+		return
+	}
+	if _, seen := r.warnedFunction.LoadOrStore(h.Function, struct{}{}); seen {
+		return
+	}
+	warnf(r.WarnLog, "pigo: hooks: %q is a shell function from the pigorc, but this hook is not running on the session shell; it will fail with %q. Wire the session's shell into the dispatcher (hooks.WithShell).\n",
+		h.Function, h.Function+": command not found")
 }
 
 // hookEnv builds the variables a hook command sees on top of its environment:
