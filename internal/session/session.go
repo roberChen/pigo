@@ -788,6 +788,13 @@ func (s *Store) loadHeader(id string) (SessionHeader, error) {
 	return header, nil
 }
 
+// LoadHeader reads only the header line of a session. It is the cheap "who is
+// this session?" lookup: a caller that must know the model, the parent or the
+// sub-agent name does not have to replay the transcript.
+func (s *Store) LoadHeader(id string) (SessionHeader, error) {
+	return s.loadHeader(id)
+}
+
 // Append adds messages to an existing session file and bumps its UpdatedAt to
 // updatedAt. It is the incremental-persistence primitive: a driver that wants to
 // grow a session turn-by-turn appends only the newly produced messages rather

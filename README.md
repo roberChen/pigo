@@ -394,7 +394,7 @@ pigo -P anthropic -m claude-3-5-sonnet-20241022 -p "..."
 | `websearch` | 联网搜索并返回标题/URL/摘要，按凭证自动选后端（`TAVILY_API_KEY`→Tavily，`BRAVE_API_KEY`→Brave，否则回落无 key 的 DuckDuckGo），支持 `allowed_domains`/`blocked_domains` 过滤 |
 | `memory_search` | 检索持久化记忆（`memory.enabled = false` 或 `--no-tools` 时不注册） |
 | `pigo_config` | 回显当前运行的生效配置：实际读取的配置文件（config.toml、全局/项目 config.json、pigorc、skills/plugins/memory 目录）、model/provider/endpoint、thinking 与输出格式、启用的工具及准入边界、skills、MCP 服务器（配置项 vs 实际连接）、hooks、自定义 sub-agent、memory/checkpoint/compaction。可用 `{"section": "hooks"}` 只看一节；只读，`--no-tools` 时不注册 |
-| `task` | 派发通用子 Agent，子 Agent 继承父级工具边界且不能再次派发。必填 `mode`：`"sync"` 阻塞到报告返回，`"async"` 立即返回 job id（用 `task_output` 收取） |
+| `task` | 派发通用子 Agent，子 Agent 继承父级工具边界且不能再次派发。必填 `mode`：`"sync"` 阻塞到报告返回，`"async"` 立即返回 job id（用 `task_output` 收取）。可选 `agent` 指定以哪个自定义 agent 为模板，并用 `model` / `system_prompt` / `tools` / `thinking_level` / `context_window` / `timeout` / `isolation` 逐次覆盖它的任意属性 |
 
 > `bash` / `write` / `edit` 属于"副作用工具"，在未信任目录下需确认（见[项目信任](#项目信任)）。
 
@@ -976,11 +976,14 @@ agent add researcher \
   --thinking off \
   --timeout 300
 # --system-prompt "..." 可直接内联提示词；--isolation process 走子进程；
+# --context-window 512K 覆盖它压缩时对着的窗口（网关真实预算与模型表不符时用）；
 # --inherit-hooks 额外运行全局/项目层 hook
 
 agent hook researcher PreToolUse --matcher '^bash$' --command './.pigo/hooks/no-bash.sh'
 agent remove researcher      # 取消（例如在项目文件里屏蔽全局定义）
 ```
+
+重复 `agent add` 同一个名字是**细化**而不是整体替换：和 `provider add` / `model add` 一样，只有本次写出的 flag 会改变，没写的字段（提示词、模型、工具白名单、窗口、超时）保留原值，该 agent 的 hook 与 `--inherit-hooks` 也一并保留。因此可以分多条语句渐进配置，也可以在会话里用 bash 工具补一句 `agent add researcher --thinking low` 而不会抹掉前面定义的一切。
 
 定义完成后，主 agent 会像调用 `task` 一样按名字调用它（`researcher` 出现在工具列表里，`description` 决定它何时被选中）；`mode` 必须声明 `sync` 或 `async`（见下）。
 
@@ -998,7 +1001,23 @@ agent remove researcher      # 取消（例如在项目文件里屏蔽全局定�
 // 模型侧调用（task 或自定义 agent 都一样）
 {"prompt": "把整个仓库的 API 用法整理成文档", "mode": "sync"}   // 本 turn 内拿到报告
 {"prompt": "把整个仓库的 API 用法整理成文档", "mode": "async"}  // → 立即返回：Started sub-agent "task" in the background (mode: async) as job-1.
+
+// 同一个 task 工具也能按调用指定子 agent 的全部属性：
+// 从已定义的 agent 出发（继承它的模型/提示词/工具/hooks），再覆盖本次需要的部分。
+{
+  "prompt": "把 internal/runtime 的调用链读一遍并给出结论", "mode": "sync",
+  "agent": "researcher",           // 以 pigorc 里的 researcher 定义为模板；不写就是通用子 agent
+  "model": "deepseek/deepseek-chat", // 便宜模型专做这次调研
+  "tools": ["read", "grep", "find"],
+  "thinking_level": "low",
+  "context_window": 64000,          // 网关真实预算与模型表不符时按本次调用覆盖
+  "timeout": 120,                   // 秒
+  "isolation": "goroutine",         // 或 "process"
+  "system_prompt": "只做只读调研，不要改任何文件。"
+}
 ```
+
+未写出的字段沿用模板值，所以「什么都不写」等价于原来的通用子 agent。名字写错（`agent: "nope"`）、`thinking_level`/`isolation` 取值非法会在派发前直接报错，不会花一次 provider 请求。续跑（带 `session_id`）时如果不重复写 `agent`，会从子会话头里读回它当初的 agent 名，保证续跑不会因为名字对不上被拒。
 
 - **`sync`**：父 turn 等子 agent 跑完再继续；同一消息里的多个 `sync` 调用会被工具执行器并发跑、一起等待（仍受 `PIGO_MAX_SUBAGENTS` 排队约束）。
 - **`async`**：工具调用马上拿到 job 句柄（`job-1`…），父 agent 继续做自己的事；同一消息里的多个 job 会并发启动。

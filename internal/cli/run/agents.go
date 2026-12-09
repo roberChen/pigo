@@ -87,62 +87,118 @@ func buildAgentTools(defs []config.AgentConfig, bc agentBuildContext) []agentcor
 
 // buildAgentTool builds one sub-agent tool from its definition.
 func buildAgentTool(def config.AgentConfig, name string, bc agentBuildContext) (*runtime.SubAgentTool, error) {
-	// Model: the definition may pin its own, otherwise the parent's is inherited.
-	childModel, childProv, childProviderName := bc.model, bc.provider, bc.providerName
+	plan, err := planFromDef(def, name, bc)
+	if err != nil {
+		return nil, err
+	}
+	return runtime.NewSubAgentTool(plan.spec(bc)), nil
+}
+
+// agentPlan is one child agent's resolved configuration: the attributes a
+// definition states, resolved against the parent (model, provider, thinking,
+// isolation) and validated. It is the single shape both the named-agent tools and
+// the generic task tool's per-call configuration go through, so an attribute
+// cannot mean one thing in a definition and another in a call.
+type agentPlan struct {
+	// Name is the tool name the parent dispatches and the name recorded on the
+	// child's session. Continuation matches a child session back to it.
+	Name string
+	// Description tells the parent when to dispatch this agent.
+	Description string
+	// SystemPrompt is the child's instructions.
+	SystemPrompt string
+	// Model, Provider and ProviderName are the resolved model the child runs.
+	Model        string
+	Provider     provider.Provider
+	ProviderName string
+	// Thinking is the child's reasoning effort; empty inherits the run default.
+	Thinking agentcore.ThinkingLevel
+	// AllowTools restricts the child to these built-in tools; empty means the
+	// default child set.
+	AllowTools []string
+	// ContextWindow overrides the window the child compacts against; 0 means the
+	// model's resolved window.
+	ContextWindow int
+	// Timeout bounds one child run; 0 means no cap.
+	Timeout time.Duration
+	// Isolation is how the child runs.
+	Isolation runtime.SubAgentIsolation
+	// Hooks are the child's own hooks, resolved for the calling directory.
+	Hooks hooks.HookSet
+}
+
+// planFromDef resolves a configured agent definition into a plan. The parent's
+// model is the inheritance default; everything the definition states wins over
+// it. Validation happens here, where the definition was read, so a bad value is
+// reported once instead of failing every spawn.
+func planFromDef(def config.AgentConfig, name string, bc agentBuildContext) (agentPlan, error) {
+	plan := agentPlan{
+		Name:          name,
+		Description:   strings.TrimSpace(def.Description),
+		SystemPrompt:  def.SystemPrompt,
+		Model:         bc.model,
+		Provider:      bc.provider,
+		ProviderName:  bc.providerName,
+		Thinking:      agentcore.ThinkingLevel(strings.TrimSpace(def.ThinkingLevel)),
+		AllowTools:    def.Tools,
+		ContextWindow: def.ContextWindow,
+		Timeout:       time.Duration(def.TimeoutSeconds) * time.Second,
+		Hooks:         agentHookSet(def, bc.cwd),
+	}
 	if m := strings.TrimSpace(def.Model); m != "" {
-		m = provider.CanonicalizeModel(m)
-		p, n, err := provider.ResolveProvider(m, bc.baseURL, bc.protocol, "", os.Getenv)
+		model, prov, providerName, err := resolveChildModel(m, bc)
 		if err != nil {
-			return nil, fmt.Errorf("model %q: %w", m, err)
+			return agentPlan{}, err
 		}
-		childModel, childProv, childProviderName = m, p, n
+		plan.Model, plan.Provider, plan.ProviderName = model, prov, providerName
 	}
+	if plan.Thinking != "" && !validAgentThinking(plan.Thinking) {
+		return agentPlan{}, fmt.Errorf("unknown thinking_level %q (want off|minimal|low|medium|high|xhigh|max)", def.ThinkingLevel)
+	}
+	// The allow list is validated against the default child set, which reports a
+	// typo where the definition is read; the set itself is built per spawn.
+	if len(plan.AllowTools) > 0 {
+		if _, err := filterAgentTools(ChildToolSet(bc.cwd, bc.policy), plan.AllowTools, name); err != nil {
+			return agentPlan{}, err
+		}
+	}
+	iso, err := parseAgentIsolation(def.Isolation)
+	if err != nil {
+		return agentPlan{}, err
+	}
+	plan.Isolation = iso
+	return plan, nil
+}
 
-	// Credentials: the parent's explicit key only applies when the agent runs
-	// against the same provider it was resolved for.
+// spec renders the plan as the runtime spec that spawns it. The factory builds one
+// spawn: a forked shell, the child's tool set on it, and a RunConfig whose
+// compaction is resolved for the child's model and window.
+func (p agentPlan) spec(bc agentBuildContext) runtime.SubAgentSpec {
+	// The parent's explicit key only applies when the child runs against the
+	// provider it was resolved for; otherwise the child resolves its own.
 	creds := provider.NewCredentialStore(nil)
-	if childProviderName == bc.providerName {
-		creds.SetOverride(childProviderName, bc.apiKey)
+	if p.ProviderName == bc.providerName {
+		creds.SetOverride(p.ProviderName, bc.apiKey)
 	}
-
-	// Tools: the default child set (builtins minus delegation and question),
-	// narrowed by the definition's allow list. The allow list is validated here,
-	// once, against the default set — a typo is reported where the definition is
-	// read — while the set itself is built per spawn, on that spawn's own shell.
-	if len(def.Tools) > 0 {
-		if _, err := filterAgentTools(ChildToolSet(bc.cwd, bc.policy), def.Tools, name); err != nil {
-			return nil, err
-		}
-	}
-	// childTools builds one spawn's tool set on its own shell, forked from the
-	// session's committed state: the child sees what the session exported and
-	// defined, and cannot change it.
-	childTools := func() ([]agentcore.AgentTool, *sessionshell.Shell) {
+	hookSet := p.Hooks
+	factory := func() runtime.RunConfig {
+		// Every spawn gets its own shell, forked from the session's committed
+		// state: a child sees what the session exported and defined, and cannot
+		// change it.
 		var sh *sessionshell.Shell
 		if bc.shell != nil {
 			sh = bc.shell.Fork()
 		}
 		tools := ChildToolSetIn(bc.cwd, bc.policy, sh)
-		if len(def.Tools) > 0 {
-			tools, _ = filterAgentTools(tools, def.Tools, name)
+		if len(p.AllowTools) > 0 {
+			tools, _ = filterAgentTools(tools, p.AllowTools, p.Name)
 		}
-		return tools, sh
-	}
-
-	hookSet := agentHookSet(def, bc.cwd)
-	thinking := agentcore.ThinkingLevel(strings.TrimSpace(def.ThinkingLevel))
-	if thinking != "" && !validAgentThinking(thinking) {
-		return nil, fmt.Errorf("unknown thinking_level %q (want off|minimal|low|medium|high|xhigh|max)", def.ThinkingLevel)
-	}
-
-	factory := func() runtime.RunConfig {
-		tools, sh := childTools()
 		cfg := runtime.RunConfig{
 			LoopConfig: runtime.LoopConfig{
-				Model:         childModel,
-				Provider:      childProviderName,
-				ThinkingLevel: thinking,
-				Stream:        provider.StreamFnFromProvider(childProv),
+				Model:         p.Model,
+				Provider:      p.ProviderName,
+				ThinkingLevel: p.Thinking,
+				Stream:        provider.StreamFnFromProvider(p.Provider),
 				GetAPIKey:     creds.GetAPIKey,
 			},
 			Batch: agenttool.BatchConfig{ToolExecutorConfig: agenttool.ToolExecutorConfig{Registry: ToolRegistry(tools)}},
@@ -150,8 +206,9 @@ func buildAgentTool(def config.AgentConfig, name string, bc agentBuildContext) (
 		// Children compact like a top-level run: the child model's own window and
 		// input ceiling, the configured ladder/reserve, and the user's policy. A
 		// delegation that outlives its budget must compact, not overflow — and it
-		// must use the same numbers the parent would for that model.
-		AttachCompaction(&cfg, PlanCompaction(childProviderName, childModel, WithShell(sh)))
+		// must use the same numbers the parent would for that model, unless the
+		// definition (or the call) stated the window.
+		AttachCompaction(&cfg, PlanCompaction(p.ProviderName, p.Model, WithShell(sh), WithContextWindow(p.ContextWindow)))
 		if d := hooks.NewDispatcher(hookSet, bc.cwd, diag.Writer(), hooks.WithShell(sh)); d != nil {
 			deps := HookDeps{ProjectDir: bc.cwd, WarnLog: diag.Writer(), Shell: sh}
 			InstallToolSeams(&cfg, d, deps)
@@ -162,30 +219,51 @@ func buildAgentTool(def config.AgentConfig, name string, bc agentBuildContext) (
 	}
 
 	spec := runtime.SubAgentSpec{
-		Name:          name,
-		Description:   strings.TrimSpace(def.Description),
-		SystemPrompt:  def.SystemPrompt,
+		Name:          p.Name,
+		Description:   p.Description,
+		SystemPrompt:  p.SystemPrompt,
 		NewRunConfig:  factory,
-		ThinkingLevel: thinking,
-		Timeout:       time.Duration(def.TimeoutSeconds) * time.Second,
+		ThinkingLevel: p.Thinking,
+		Timeout:       p.Timeout,
 		Jobs:          bc.jobs,
 	}
 	if spec.Description == "" {
-		spec.Description = "Delegate work to the " + name + " sub-agent."
+		spec.Description = "Delegate work to the " + p.Name + " sub-agent."
 	}
-	switch strings.ToLower(strings.TrimSpace(def.Isolation)) {
-	case "", "goroutine":
-	case "process":
+	if p.Isolation == runtime.SubAgentIsolationProcess {
 		spec.Isolation = runtime.SubAgentIsolationProcess
 		spec.Process = runtime.SubAgentProcessConfig{
-			Model:    childModel,
-			BaseURL:  bc.baseURL,
-			Protocol: bc.protocol,
+			Model:         p.Model,
+			BaseURL:       bc.baseURL,
+			Protocol:      bc.protocol,
+			ContextWindow: p.ContextWindow,
 		}
-	default:
-		return nil, fmt.Errorf("unknown isolation %q (want goroutine or process)", def.Isolation)
 	}
-	return runtime.NewSubAgentTool(spec), nil
+	return spec
+}
+
+// resolveChildModel resolves a model id for a child: the parent's endpoint
+// defaults are the fallback, and the id picks its own provider exactly as it would
+// on the command line.
+func resolveChildModel(model string, bc agentBuildContext) (string, provider.Provider, string, error) {
+	model = provider.CanonicalizeModel(model)
+	prov, providerName, err := provider.ResolveProvider(model, bc.baseURL, bc.protocol, "", os.Getenv)
+	if err != nil {
+		return "", nil, "", fmt.Errorf("model %q: %w", model, err)
+	}
+	return model, prov, providerName, nil
+}
+
+// parseAgentIsolation validates an isolation setting.
+func parseAgentIsolation(raw string) (runtime.SubAgentIsolation, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "goroutine":
+		return runtime.SubAgentIsolationGoroutine, nil
+	case "process":
+		return runtime.SubAgentIsolationProcess, nil
+	default:
+		return runtime.SubAgentIsolationGoroutine, fmt.Errorf("unknown isolation %q (want goroutine or process)", raw)
+	}
 }
 
 // filterAgentTools narrows the child tool set to the definition's allow list.

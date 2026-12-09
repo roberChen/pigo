@@ -78,6 +78,11 @@ type SubAgentProcessConfig struct {
 	// are ignored: custom/plugin tools cannot cross a process boundary, so a
 	// process-isolated child runs with builtins only.
 	ToolNames []string
+	// ContextWindow, when > 0, overrides the window the subprocess compacts
+	// against. It is forwarded to the child because the child resolves its own
+	// compaction: a gateway whose real budget differs from the model id's table
+	// entry would otherwise compact against the wrong number.
+	ContextWindow int
 	// Env is the child's environment (os/exec form). When nil the child inherits
 	// the parent environment, which is how it picks up provider API keys.
 	Env []string
@@ -98,6 +103,8 @@ type SubAgentRunParams struct {
 	BaseURL      string   `json:"baseUrl,omitempty"`
 	Protocol     string   `json:"protocol,omitempty"`
 	Tools        []string `json:"tools,omitempty"`
+	// ContextWindow, when > 0, overrides the window the child compacts against.
+	ContextWindow int `json:"contextWindow,omitempty"`
 }
 
 // SubAgentRunResult is the JSON-RPC response payload carrying the child's final
@@ -168,6 +175,15 @@ type SubAgentSpec struct {
 	// report is delivered as a follow-up user turn. Nil means async calls are
 	// rejected with an explanatory error.
 	Jobs *SubAgentJobs
+	// Resolve, when non-nil, turns a call's per-call overrides into the spec that
+	// run actually uses, which is what lets one generic tool dispatch children
+	// configured at call time (model, prompt, tools, context window, timeout,
+	// isolation) or start from a named configured agent. It is called once per
+	// dispatch, after argument validation and before any work starts, so a bad
+	// override fails the call without spending a provider request. Nil means the
+	// spec is fixed: a fixed sub-agent (one tool per configured agent) ignores the
+	// override fields entirely.
+	Resolve func(SubAgentOverrides) (SubAgentSpec, error)
 }
 
 // subAgentArgs is the JSON argument shape for a sub-agent tool call: a
@@ -184,6 +200,70 @@ type subAgentArgs struct {
 	// report, async returns a job handle. It is required - there is no default,
 	// because "waited or not" changes how the model must collect the result.
 	Mode string `json:"mode,omitempty"`
+
+	// The fields below configure the child for this call. They are only honoured
+	// by a spec that wires Resolve (the generic task tool); a fixed sub-agent
+	// ignores them rather than silently changing the definition it was built from.
+	// Agent names a configured sub-agent to start from, whose attributes the other
+	// fields then override.
+	Agent         string   `json:"agent,omitempty"`
+	Model         string   `json:"model,omitempty"`
+	SystemPrompt  string   `json:"system_prompt,omitempty"`
+	Tools         []string `json:"tools,omitempty"`
+	ThinkingLevel string   `json:"thinking_level,omitempty"`
+	ContextWindow int      `json:"context_window,omitempty"`
+	Timeout       int      `json:"timeout,omitempty"`
+	Isolation     string   `json:"isolation,omitempty"`
+}
+
+// SubAgentOverrides is the per-call configuration of a sub-agent, decoded from
+// the arguments by a spec that wires Resolve. Every field is optional: an empty
+// value means "use the spec's own", so a call that sets nothing runs exactly the
+// sub-agent the spec describes.
+type SubAgentOverrides struct {
+	// Agent names a configured sub-agent to start from. Its attributes become the
+	// base the remaining fields override. Resolution of the name is the caller's
+	// (the run assembly knows the configured agents); an unknown name is an error
+	// so a typo cannot silently fall back to a generic child.
+	Agent string
+	// Model runs the child against this model instead of the spec's (and, when
+	// Agent is set, instead of that agent's). The provider is resolved with it.
+	Model string
+	// SystemPrompt replaces the child's instructions. It is the agent's prompt,
+	// not the task: the task still arrives in Prompt.
+	SystemPrompt string
+	// Tools is the child's built-in tool allow list. It replaces the spec's set.
+	Tools []string
+	// ThinkingLevel overrides the child's reasoning effort.
+	ThinkingLevel string
+	// ContextWindow overrides the window the child's auto-compaction measures
+	// against, in tokens. 0 means the model's resolved window. It is a plain
+	// number here because compaction is resolved by the caller, not the loop.
+	ContextWindow int
+	// Timeout bounds one child run. 0 means the spec's timeout.
+	Timeout time.Duration
+	// Isolation selects goroutine or process execution for this call.
+	Isolation string
+	// SessionID is the child session this call continues, if any. Resolvers that
+	// carry per-call configuration read it to keep a continuation on the same
+	// agent: a child session is bound to the name it was started under, so the
+	// name has to be recovered when the call does not repeat it.
+	SessionID string
+}
+
+// overrides projects the argument struct onto SubAgentOverrides.
+func (a subAgentArgs) overrides() SubAgentOverrides {
+	return SubAgentOverrides{
+		Agent:         strings.TrimSpace(a.Agent),
+		Model:         strings.TrimSpace(a.Model),
+		SystemPrompt:  a.SystemPrompt,
+		Tools:         a.Tools,
+		ThinkingLevel: strings.TrimSpace(a.ThinkingLevel),
+		ContextWindow: a.ContextWindow,
+		Timeout:       time.Duration(a.Timeout) * time.Second,
+		Isolation:     strings.TrimSpace(a.Isolation),
+		SessionID:     strings.TrimSpace(a.SessionID),
+	}
 }
 
 // Dispatch modes for a sub-agent call. The model must name one explicitly: a
@@ -258,6 +338,18 @@ func NewSubAgentTool(spec SubAgentSpec) *SubAgentTool {
 	return &SubAgentTool{spec: spec}
 }
 
+// WithResolve returns a copy of the tool whose per-call overrides are resolved by
+// fn. It is how a generic tool (the task tool) gains call-time configuration
+// without changing the fixed sub-agent constructor: the receiver keeps its name,
+// description, schema, concurrency slot and job registry, and only the child
+// configuration becomes per-call. The receiver is not modified, so a template tool
+// can be shared and specialized.
+func (t *SubAgentTool) WithResolve(fn func(SubAgentOverrides) (SubAgentSpec, error)) *SubAgentTool {
+	clone := *t
+	clone.spec.Resolve = fn
+	return &clone
+}
+
 func (t *SubAgentTool) Name() string { return t.spec.Name }
 
 // Spec returns the spec the tool was built from. It is read-only metadata for
@@ -292,8 +384,9 @@ func (t *SubAgentTool) Execute(ctx context.Context, id string, args json.RawMess
 	// stream). Process mode does not - the subprocess resolves its own provider
 	// from Process.Model - so the check is guarded to goroutine mode. This
 	// preserves the original precedence (nil NewRunConfig reported before an
-	// empty prompt) for the unchanged goroutine path.
-	if t.spec.Isolation != SubAgentIsolationProcess && t.spec.NewRunConfig == nil {
+	// empty prompt) for the unchanged goroutine path. A spec with Resolve is
+	// exempt: its real configuration is only known once the call is decoded.
+	if t.spec.Resolve == nil && t.spec.Isolation != SubAgentIsolationProcess && t.spec.NewRunConfig == nil {
 		return agentcore.AgentToolResult{}, fmt.Errorf("sub-agent %q: no run configuration", t.spec.Name)
 	}
 	var a subAgentArgs
@@ -312,28 +405,71 @@ func (t *SubAgentTool) Execute(ctx context.Context, id string, args json.RawMess
 	if err != nil {
 		return agentcore.AgentToolResult{}, err
 	}
+	// Resolve the spec this call runs with. A fixed sub-agent returns its own; a
+	// generic one folds the call's overrides (and the named agent it starts from)
+	// into a complete configuration. Doing it here, before any work starts, means
+	// a bad override fails the call without spending a provider request.
+	spec, err := t.specFor(a)
+	if err != nil {
+		return agentcore.AgentToolResult{}, err
+	}
+	if spec.Isolation != SubAgentIsolationProcess && spec.NewRunConfig == nil {
+		return agentcore.AgentToolResult{}, fmt.Errorf("sub-agent %q: no run configuration", spec.Name)
+	}
 
 	if a.SessionID != "" {
 		// Continuation is a goroutine-mode feature: the in-process loop owns the
 		// child transcript, so it can be loaded and appended to. A process child
 		// runs in its own process and reports only its final text.
-		if t.spec.Isolation == SubAgentIsolationProcess {
-			return agentcore.AgentToolResult{}, fmt.Errorf("sub-agent %q: session continuation is not supported in process isolation", t.spec.Name)
+		if spec.Isolation == SubAgentIsolationProcess {
+			return agentcore.AgentToolResult{}, fmt.Errorf("sub-agent %q: session continuation is not supported in process isolation", spec.Name)
 		}
 	}
-	if t.spec.Isolation == SubAgentIsolationProcess {
+	if spec.Isolation == SubAgentIsolationProcess {
 		if mode == SubAgentModeAsync {
-			return agentcore.AgentToolResult{}, fmt.Errorf("sub-agent %q: async mode is not supported in process isolation; use mode %q", t.spec.Name, SubAgentModeSync)
+			return agentcore.AgentToolResult{}, fmt.Errorf("sub-agent %q: async mode is not supported in process isolation; use mode %q", spec.Name, SubAgentModeSync)
 		}
 		// Process mode returns only the child's final text (the JSON-RPC protocol
 		// does not stream partial updates), so onUpdate is intentionally not
 		// forwarded here; a caller supplying a sink gets no deltas in this mode.
-		return t.executeProcess(ctx, a.Prompt)
+		return t.executeProcess(ctx, spec, a.Prompt)
 	}
 	if mode == SubAgentModeAsync {
-		return t.startBackground(ctx, a.Prompt, a.Description, a.SessionID)
+		return t.startBackground(ctx, spec, a.Prompt, a.Description, a.SessionID)
 	}
-	return t.executeGoroutine(ctx, id, a.Prompt, a.Description, a.SessionID, onUpdate)
+	return t.executeGoroutine(ctx, spec, id, a.Prompt, a.Description, a.SessionID, onUpdate)
+}
+
+// specFor resolves the spec one call runs with. Without a Resolve seam the tool's
+// own spec is used as-is, which is the fixed sub-agent path (one tool per
+// configured agent). With a seam, the resolver supplies the configuration and the
+// tool fills in what belongs to the tool rather than to the child: its name, its
+// concurrency slot and the shared job registry — so a per-call spec cannot opt out
+// of the run-wide limits.
+func (t *SubAgentTool) specFor(a subAgentArgs) (SubAgentSpec, error) {
+	if t.spec.Resolve == nil {
+		return t.spec, nil
+	}
+	spec, err := t.spec.Resolve(a.overrides())
+	if err != nil {
+		return SubAgentSpec{}, fmt.Errorf("sub-agent %q: %w", t.spec.Name, err)
+	}
+	if spec.Name == "" {
+		spec.Name = t.spec.Name
+	}
+	if spec.Sem == nil {
+		spec.Sem = t.spec.Sem
+	}
+	if spec.Jobs == nil {
+		spec.Jobs = t.spec.Jobs
+	}
+	// A resolver configures the child; the generic instructions are the tool's.
+	// Leaving them to the tool means a resolver that starts from an inline
+	// configuration does not have to know the generic sub-agent prompt.
+	if spec.SystemPrompt == "" {
+		spec.SystemPrompt = t.spec.SystemPrompt
+	}
+	return spec, nil
 }
 
 // executeGoroutine runs the child agent loop in-process and returns its final
@@ -347,14 +483,14 @@ func (t *SubAgentTool) Execute(ctx context.Context, id string, args json.RawMess
 // SubAgentProgressEvent and surfaced up the parent stream; when no emitter is
 // present (e.g. the tool is called directly in a unit test) progress reporting is
 // silently skipped.
-func (t *SubAgentTool) executeGoroutine(ctx context.Context, id, prompt, description, continueID string, onUpdate agentcore.ToolUpdateFunc) (agentcore.AgentToolResult, error) {
-	text, sessionID, err := t.runChild(ctx, id, prompt, description, continueID, onUpdate, nil)
+func (t *SubAgentTool) executeGoroutine(ctx context.Context, spec SubAgentSpec, id, prompt, description, continueID string, onUpdate agentcore.ToolUpdateFunc) (agentcore.AgentToolResult, error) {
+	text, sessionID, err := t.runChild(ctx, spec, id, prompt, description, continueID, onUpdate, nil)
 	if err != nil {
 		return agentcore.AgentToolResult{}, err
 	}
 	var details any
 	if sessionID != "" {
-		details = map[string]any{"sessionId": sessionID, "agent": t.spec.Name}
+		details = map[string]any{"sessionId": sessionID, "agent": spec.Name}
 	}
 	return agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent(text)}, Details: details}, nil
 }
@@ -364,17 +500,17 @@ func (t *SubAgentTool) executeGoroutine(ctx context.Context, id, prompt, descrip
 // SubAgentJobs.FollowUpMessages) and can be collected explicitly with task_output.
 // The job belongs to the session registry: interrupting the foreground answer
 // does not cancel it; session shutdown still does.
-func (t *SubAgentTool) startBackground(ctx context.Context, prompt, description, continueID string) (agentcore.AgentToolResult, error) {
-	if t.spec.Jobs == nil {
-		return agentcore.AgentToolResult{}, fmt.Errorf("sub-agent %q: mode %q is not configured for this run (no job registry wired)", t.spec.Name, SubAgentModeAsync)
+func (t *SubAgentTool) startBackground(ctx context.Context, spec SubAgentSpec, prompt, description, continueID string) (agentcore.AgentToolResult, error) {
+	if spec.Jobs == nil {
+		return agentcore.AgentToolResult{}, fmt.Errorf("sub-agent %q: mode %q is not configured for this run (no job registry wired)", spec.Name, SubAgentModeAsync)
 	}
-	jobCtx, cleanup := t.spec.Jobs.detach(ctx)
-	job := t.spec.Jobs.Start(t.spec.Name, description, prompt, jobCtx, func(jctx context.Context, jobID string) (string, string, error) {
+	jobCtx, cleanup := spec.Jobs.detach(ctx)
+	job := spec.Jobs.Start(spec.Name, description, prompt, jobCtx, func(jctx context.Context, jobID string) (string, string, error) {
 		defer cleanup()
-		job, _ := t.spec.Jobs.Get(jobID)
+		job, _ := spec.Jobs.Get(jobID)
 		// Progress events carry the JOB id (not the finished tool call) so the
 		// status panel can show a background child after its launch returned.
-		return t.runChild(jctx, jobID, prompt, description, continueID, nil, job)
+		return t.runChild(jctx, spec, jobID, prompt, description, continueID, nil, job)
 	})
 	text := fmt.Sprintf("Started sub-agent %q in the background (mode: async) as %s.\n"+
 		"It keeps running while you continue; its report is also delivered as a follow-up message when it finishes.\n"+
@@ -391,7 +527,7 @@ func (t *SubAgentTool) startBackground(ctx context.Context, prompt, description,
 // events (the parent tool call id, or the job id for a background child) and
 // job, when non-nil, receives the same immutable digest for session-lifetime
 // observation after the foreground event stream has closed.
-func (t *SubAgentTool) runChild(ctx context.Context, emitID, prompt, description, continueID string, onUpdate agentcore.ToolUpdateFunc, job *subAgentJob) (string, string, error) {
+func (t *SubAgentTool) runChild(ctx context.Context, spec SubAgentSpec, emitID, prompt, description, continueID string, onUpdate agentcore.ToolUpdateFunc, job *subAgentJob) (string, string, error) {
 	// Capture the caller's ctx and the run-level progress emitter BEFORE the
 	// per-agent timeout narrows ctx: the terminal SubAgentEndEvent must reach the
 	// parent stream even when the child was cut short by its own timeout (a
@@ -407,23 +543,23 @@ func (t *SubAgentTool) runChild(ctx context.Context, emitID, prompt, description
 	// before spawning the child and release it via defer so a panic or error
 	// still frees the slot. A full channel blocks (queues) the acquire; a
 	// cancelled parent ctx abandons the wait instead of blocking forever.
-	if t.spec.Sem != nil {
+	if spec.Sem != nil {
 		select {
-		case t.spec.Sem <- struct{}{}:
-			defer func() { <-t.spec.Sem }()
+		case spec.Sem <- struct{}{}:
+			defer func() { <-spec.Sem }()
 		case <-ctx.Done():
 			return "", "", ctx.Err()
 		}
 	}
-	runCfg := t.spec.NewRunConfig()
-	if t.spec.ThinkingLevel != "" {
-		runCfg.ThinkingLevel = t.spec.ThinkingLevel
+	runCfg := spec.NewRunConfig()
+	if spec.ThinkingLevel != "" {
+		runCfg.ThinkingLevel = spec.ThinkingLevel
 	}
 	// A per-agent timeout bounds one run: the child is cancelled when it trips, so
 	// a runaway delegation cannot hold the parent turn forever.
-	if t.spec.Timeout > 0 {
+	if spec.Timeout > 0 {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, t.spec.Timeout)
+		ctx, cancel = context.WithTimeout(ctx, spec.Timeout)
 		defer cancel()
 	}
 	// Advertise the child's tools to the model. A spec may pin an explicit set
@@ -432,7 +568,7 @@ func (t *SubAgentTool) runChild(ctx context.Context, emitID, prompt, description
 	// (like the generic task tool) still tells the child what it can call.
 	// Without this the model is handed an empty tool list, can only reply with
 	// text, and a delegated task that needs tools comes back empty.
-	tools := t.spec.Tools
+	tools := spec.Tools
 	if len(tools) == 0 && runCfg.Batch.ToolExecutorConfig.Registry != nil {
 		tools = runCfg.Batch.ToolExecutorConfig.Registry.List()
 	}
@@ -442,17 +578,17 @@ func (t *SubAgentTool) runChild(ctx context.Context, emitID, prompt, description
 	// a decision: the parent asks the user, then continues this session with the
 	// answer). Nothing is written when the run has no backing session.
 	sess, prior, err := openSubAgentSession(
-		agentcore.SessionIDFromContext(ctx), continueID, t.spec.Name,
-		runCfg.LoopConfig.Model, runCfg.LoopConfig.Provider, t.spec.SystemPrompt,
+		agentcore.SessionIDFromContext(ctx), continueID, spec.Name,
+		runCfg.LoopConfig.Model, runCfg.LoopConfig.Provider, spec.SystemPrompt,
 	)
 	if err != nil {
-		return "", "", fmt.Errorf("sub-agent %q: %w", t.spec.Name, err)
+		return "", "", fmt.Errorf("sub-agent %q: %w", spec.Name, err)
 	}
 	msgs := make(agentcore.MessageList, 0, len(prior)+1)
 	msgs = append(msgs, prior...)
 	msgs = append(msgs, agentcore.UserMessage{RoleField: agentcore.RoleUser, Content: agentcore.ContentList{agentcore.NewTextContent(prompt)}})
 	childCtx := &agentcore.AgentContext{
-		SystemPrompt: t.spec.SystemPrompt,
+		SystemPrompt: spec.SystemPrompt,
 		Messages:     msgs,
 		Tools:        tools,
 	}
@@ -462,9 +598,9 @@ func (t *SubAgentTool) runChild(ctx context.Context, emitID, prompt, description
 	// the wire never sees a line per token.
 	digest := newSubAgentDigest(prior, prompt)
 	started := time.Now()
-	if t.spec.Jobs != nil {
-		t.spec.Jobs.watchChild(emitID, description, started, digest)
-		defer t.spec.Jobs.unwatchChild(emitID)
+	if spec.Jobs != nil {
+		spec.Jobs.watchChild(emitID, description, started, digest)
+		defer spec.Jobs.unwatchChild(emitID)
 	}
 	stream := StartRun(ctx, childCtx, runCfg)
 	// Drain events (DrainStream never returns early, so the producer goroutine is
@@ -496,15 +632,15 @@ func (t *SubAgentTool) runChild(ctx context.Context, emitID, prompt, description
 			Tokens: tokens, Blocks: blocks, StartedAt: started,
 		})
 	}
-	if parentEmit != nil || job != nil || t.spec.Jobs != nil {
+	if parentEmit != nil || job != nil || spec.Jobs != nil {
 		h.OnEvent = func(ev agentcore.AgentEvent) {
 			digest.observe(ev)
 			act := activityOf(ev)
 			if act == "" {
 				return
 			}
-			if t.spec.Jobs != nil {
-				t.spec.Jobs.setChildActivity(emitID, act)
+			if spec.Jobs != nil {
+				spec.Jobs.setChildActivity(emitID, act)
 			}
 			if job != nil {
 				job.setActivity(act)
@@ -525,14 +661,14 @@ func (t *SubAgentTool) runChild(ctx context.Context, emitID, prompt, description
 		// Persist whatever the child produced before failing, so the transcript on
 		// disk matches what the parent was told.
 		_ = sess.save(childCtx.Messages)
-		return "", "", fmt.Errorf("sub-agent %q: %w", t.spec.Name, err)
+		return "", "", fmt.Errorf("sub-agent %q: %w", spec.Name, err)
 	}
 	text := ""
 	if final != nil {
 		text = agentcore.ContentToText(final.Content)
 	}
 	if text == "" {
-		text = fmt.Sprintf("(sub-agent %q produced no text output)", t.spec.Name)
+		text = fmt.Sprintf("(sub-agent %q produced no text output)", spec.Name)
 	}
 	sessionID := ""
 	if sess != nil {
@@ -549,7 +685,7 @@ func (t *SubAgentTool) runChild(ctx context.Context, emitID, prompt, description
 	// IsError). A child whose final turn stopped on error/aborted otherwise
 	// looks like a successful delegation carrying error text.
 	if final != nil && (final.StopReason == agentcore.StopReasonError || final.StopReason == agentcore.StopReasonAborted) {
-		return "", sessionID, fmt.Errorf("sub-agent %q failed (%s): %s", t.spec.Name, final.StopReason, text)
+		return "", sessionID, fmt.Errorf("sub-agent %q failed (%s): %s", spec.Name, final.StopReason, text)
 	}
 	return text, sessionID, nil
 }
@@ -559,26 +695,27 @@ func (t *SubAgentTool) runChild(ctx context.Context, emitID, prompt, description
 // failed child run is surfaced as a tool error; the parent loop is unaffected.
 // Streamed child text is not forwarded (the process protocol returns only the
 // final result); the parent sees the complete result when the child settles.
-func (t *SubAgentTool) executeProcess(ctx context.Context, prompt string) (agentcore.AgentToolResult, error) {
-	cfg := t.spec.Process
+func (t *SubAgentTool) executeProcess(ctx context.Context, spec SubAgentSpec, prompt string) (agentcore.AgentToolResult, error) {
+	cfg := spec.Process
 	if cfg.Model == "" {
-		return agentcore.AgentToolResult{}, fmt.Errorf("sub-agent %q: process mode requires Process.Model", t.spec.Name)
+		return agentcore.AgentToolResult{}, fmt.Errorf("sub-agent %q: process mode requires Process.Model", spec.Name)
 	}
 	// Forward the child's tool names so the subprocess can rebuild a matching
 	// builtin set; an explicit ToolNames list wins over deriving from Tools.
 	toolNames := cfg.ToolNames
 	if len(toolNames) == 0 {
-		for _, tl := range t.spec.Tools {
+		for _, tl := range spec.Tools {
 			toolNames = append(toolNames, tl.Name())
 		}
 	}
 	params := SubAgentRunParams{
-		Prompt:       prompt,
-		SystemPrompt: t.spec.SystemPrompt,
-		Model:        cfg.Model,
-		BaseURL:      cfg.BaseURL,
-		Protocol:     cfg.Protocol,
-		Tools:        toolNames,
+		Prompt:        prompt,
+		SystemPrompt:  spec.SystemPrompt,
+		Model:         cfg.Model,
+		BaseURL:       cfg.BaseURL,
+		Protocol:      cfg.Protocol,
+		Tools:         toolNames,
+		ContextWindow: cfg.ContextWindow,
 	}
 	call := t.processCall
 	if call == nil {
@@ -586,10 +723,10 @@ func (t *SubAgentTool) executeProcess(ctx context.Context, prompt string) (agent
 	}
 	text, err := call(ctx, cfg, params)
 	if err != nil {
-		return agentcore.AgentToolResult{}, fmt.Errorf("sub-agent %q (process): %w", t.spec.Name, err)
+		return agentcore.AgentToolResult{}, fmt.Errorf("sub-agent %q (process): %w", spec.Name, err)
 	}
 	if text == "" {
-		text = fmt.Sprintf("(sub-agent %q produced no text output)", t.spec.Name)
+		text = fmt.Sprintf("(sub-agent %q produced no text output)", spec.Name)
 	}
 	return agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent(text)}}, nil
 }

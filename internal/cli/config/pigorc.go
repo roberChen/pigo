@@ -662,8 +662,8 @@ func (p *Pigorc) parseAgentRecord(fields []string) {
 	switch fields[1] {
 	case "add":
 		// agent, add, name, description, tools, model, thinking, isolation,
-		// timeout, inherit, systemPrompt
-		if len(fields) != 11 {
+		// timeout, inherit, systemPrompt, contextWindow
+		if len(fields) != 12 {
 			p.warnf("agent add: malformed record %v", fields)
 			return
 		}
@@ -678,13 +678,27 @@ func (p *Pigorc) parseAgentRecord(fields []string) {
 			InheritHooks:   strings.EqualFold(strings.TrimSpace(fields[9]), "true"),
 			SystemPrompt:   fields[10],
 		}
+		// The window is validated here, against the line that declared it, so a
+		// typo is reported once instead of silently changing the child's budget.
+		if raw := strings.TrimSpace(fields[11]); raw != "" {
+			n, ok := parseTokenCount(raw)
+			if !ok {
+				p.warnf("agent add %s: invalid context window %q (want e.g. 128000, 128K or 1M)", def.Name, raw)
+				return
+			}
+			def.ContextWindow = n
+		}
 		if def.Name == "" {
 			p.warnf("agent add: the agent name must not be empty")
 			return
 		}
+		// A repeated declaration refines the earlier one instead of replacing it:
+		// only the fields this call stated change, and the agent's hooks are kept.
+		// Without this, a second `agent add x --thinking low` typed in a bash tool
+		// call would silently discard x's model, tools, prompt and window — the same
+		// footgun `model add` already avoids.
 		if i := p.agentIndex(def.Name); i >= 0 {
-			def.Hooks = p.Agents[i].Hooks
-			p.Agents[i] = def
+			p.Agents[i] = mergeAgentConfig(p.Agents[i], def)
 			return
 		}
 		p.Agents = append(p.Agents, def)
@@ -703,6 +717,43 @@ func (p *Pigorc) parseAgentRecord(fields []string) {
 	default:
 		p.warnf("agent: unknown action %q", fields[1])
 	}
+}
+
+// mergeAgentConfig layers next over old: a field next left unset keeps old's
+// value, so a later file — or a live re-declaration in the session — refines a
+// definition rather than erasing what it did not mention. Hooks accumulate (they
+// are declared with `agent hook`, not here), and inherit_hooks is sticky: a
+// re-declaration cannot silently turn off what an earlier one turned on.
+func mergeAgentConfig(old, next AgentConfig) AgentConfig {
+	merged := next
+	merged.Name = old.Name
+	if merged.Description == "" {
+		merged.Description = old.Description
+	}
+	if merged.SystemPrompt == "" {
+		merged.SystemPrompt = old.SystemPrompt
+	}
+	if len(merged.Tools) == 0 {
+		merged.Tools = old.Tools
+	}
+	if merged.Model == "" {
+		merged.Model = old.Model
+	}
+	if merged.ThinkingLevel == "" {
+		merged.ThinkingLevel = old.ThinkingLevel
+	}
+	if merged.Isolation == "" {
+		merged.Isolation = old.Isolation
+	}
+	if merged.TimeoutSeconds == 0 {
+		merged.TimeoutSeconds = old.TimeoutSeconds
+	}
+	if merged.ContextWindow == 0 {
+		merged.ContextWindow = old.ContextWindow
+	}
+	merged.InheritHooks = merged.InheritHooks || old.InheritHooks
+	merged.Hooks = old.Hooks
+	return merged
 }
 
 // addAgentHook attaches one hook to an agent definition, creating the definition

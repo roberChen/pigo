@@ -141,11 +141,17 @@ func setupEnv(cwd, model, baseURL, protocol, providerName, apiKey string, noTool
 		shell = state.Shell
 	}
 	if shell == nil {
-		created, err := sessionshell.New(sessionshell.Options{Dir: cwd})
+		// A driver that did not hand in a session shell still gets a *harness*
+		// shell, not a bare one: the pigorc DSL (option/hook/agent/provider/model/
+		// mcp, the export and function-hook forms) is a property of every shell
+		// pigo gives the agent, so `agent add ...` typed in a bash tool call has to
+		// work here exactly as it does in the CLI's session. Without this the SDK and
+		// the host server would answer "command not found" for the entire DSL.
+		created, err := config.NewSession(cwd, nil)
 		if err != nil {
 			return Env{}, fmt.Errorf("session shell: %w", err)
 		}
-		shell = created
+		shell = created.Shell
 	}
 	prov, resolvedName, err := provider.ResolveProvider(model, baseURL, protocol, providerName, os.Getenv)
 	if err != nil {
@@ -192,6 +198,13 @@ func setupEnv(cwd, model, baseURL, protocol, providerName, apiKey string, noTool
 	// stream/model. Each spawn gets a fresh child RunConfig whose registry is the
 	// builtins with "task" removed (the nesting guard, so a child cannot fan out
 	// again), and all task calls in a run share one semaphore capping concurrency.
+	//
+	// The tool is a template: the child it runs is resolved per call (see
+	// task_agent.go), so a call can start from a configured agent or state the
+	// model, prompt, tools, thinking level, context window, timeout and isolation
+	// it needs. The template supplies what belongs to the tool — its name, schema,
+	// concurrency slot and job registry — and the resolver supplies everything that
+	// belongs to the child.
 	var jobs *runtime.SubAgentJobs
 	if !noTools {
 		sem := runtime.NewSubagentSemaphore()
@@ -203,37 +216,10 @@ func setupEnv(cwd, model, baseURL, protocol, providerName, apiKey string, noTool
 		} else {
 			jobs = runtime.NewSubAgentJobs()
 		}
-		// The child resolves credentials the same way the parent does: env/OAuth via
-		// a fresh store, plus the CLI/config api key as an override. Without the
-		// override a child would get an empty key whenever auth comes from config.toml
-		// or --api-key (not an env var), leaving every sub-agent unauthenticated.
-		childCreds := provider.NewCredentialStore(nil)
-		childCreds.SetOverride(resolvedName, apiKey)
-		factory := func() runtime.RunConfig {
-			// Every spawn gets its own shell, forked from the session's committed
-			// state: a child sees what the session exported and defined, and cannot
-			// change it.
-			childTools := ChildToolSetIn(cwd, policy, shell.Fork())
-			return runtime.RunConfig{
-				LoopConfig: runtime.LoopConfig{
-					Model:     model,
-					Provider:  resolvedName,
-					Stream:    provider.StreamFnFromProvider(prov),
-					GetAPIKey: childCreds.GetAPIKey,
-				},
-				Batch: agenttool.BatchConfig{ToolExecutorConfig: agenttool.ToolExecutorConfig{Registry: ToolRegistry(childTools)}},
-			}
-		}
-		tools = append(tools, runtime.NewTaskTool(factory, sem, jobs))
-		// Custom sub-agents from config.toml `[[agents]]` / pigorc `agent add`: each
-		// becomes its own tool with its own prompt, tools, model, hooks and timeout.
-		// They are registered after the generic task tool so a definition can never
-		// shadow it (collisions are reported and skipped).
-		taken := make(map[string]bool, len(tools))
-		for _, t := range tools {
-			taken[strings.ToLower(t.Name())] = true
-		}
-		tools = append(tools, buildAgentTools(config.CurrentAgents(), agentBuildContext{
+		// One parent-side context serves both the per-call resolver and the
+		// configured agents: a task child and a named-agent child therefore resolve
+		// their model, tools, isolation and hooks the same way.
+		bc := agentBuildContext{
 			cwd:          cwd,
 			policy:       policy,
 			model:        model,
@@ -242,10 +228,20 @@ func setupEnv(cwd, model, baseURL, protocol, providerName, apiKey string, noTool
 			provider:     prov,
 			providerName: resolvedName,
 			apiKey:       apiKey,
-			takenNames:   taken,
 			jobs:         jobs,
 			shell:        shell,
-		})...)
+		}
+		tools = append(tools, runtime.NewTaskTool(nil, sem, jobs).WithResolve(newTaskResolver(bc).resolve))
+		// Custom sub-agents from config.toml `[[agents]]` / pigorc `agent add`: each
+		// becomes its own tool with its own prompt, tools, model, hooks and timeout.
+		// They are registered after the generic task tool so a definition can never
+		// shadow it (collisions are reported and skipped).
+		taken := make(map[string]bool, len(tools))
+		for _, t := range tools {
+			taken[strings.ToLower(t.Name())] = true
+		}
+		bc.takenNames = taken
+		tools = append(tools, buildAgentTools(config.CurrentAgents(), bc)...)
 		// task_output is the model's handle on background jobs (list, status, wait).
 		tools = append(tools, &runtime.TaskOutputTool{Jobs: jobs})
 	}

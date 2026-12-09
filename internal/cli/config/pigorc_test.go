@@ -586,7 +586,7 @@ agent remove writer
 
 	// A single-file definition carries every flag through.
 	p, err = EvaluatePigorc(dir, []string{global, project, writeNamed(t, dir, `
-agent add solitary --system-prompt "Do one thing." --isolation process --timeout 42 --inherit-hooks
+agent add solitary --system-prompt "Do one thing." --isolation process --timeout 42 --inherit-hooks --context-window 512K
 `)}, "test")
 	if err != nil {
 		t.Fatalf("EvaluatePigorc: %v", err)
@@ -603,6 +603,10 @@ agent add solitary --system-prompt "Do one thing." --isolation process --timeout
 	if solitary.SystemPrompt != "Do one thing." || solitary.Isolation != "process" ||
 		solitary.TimeoutSeconds != 42 || !solitary.InheritHooks {
 		t.Errorf("solitary = %+v", *solitary)
+	}
+	// A K/M suffix is accepted, the same syntax `model add --context-window` takes.
+	if solitary.ContextWindow != 512_000 {
+		t.Errorf("solitary context window = %d, want 512000", solitary.ContextWindow)
 	}
 }
 
@@ -1000,5 +1004,52 @@ PreToolUse() { echo "{\"reason\":\"$(verdict)\"}"; }
 	}
 	if got := dispatch(); !strings.Contains(got, `"second"`) {
 		t.Errorf("after redefining, dispatch = %q, want the new function", got)
+	}
+}
+
+// TestPigorcAgentReDeclarationRefines verifies a repeated `agent add` refines the
+// earlier definition instead of replacing it. A second statement that states only
+// one field must not silently discard the model, tools, prompt or window an earlier
+// one set — the same rule `model add` follows, and the one that makes a live
+// `agent add x --thinking low` in a bash tool call safe.
+func TestPigorcAgentReDeclarationRefines(t *testing.T) {
+	dir := t.TempDir()
+	rc := filepath.Join(dir, ".pigorc")
+	writeFile(t, rc, `
+agent add mixed --description "first" --system-prompt "Do mixed things." \
+  --tools read,grep --model claude-haiku-4 --isolation goroutine --timeout 90 \
+  --context-window 200K --inherit-hooks
+agent hook mixed PreToolUse --command './own.sh'
+agent add mixed --thinking low
+`)
+	p, err := EvaluatePigorc(dir, []string{rc}, "test")
+	if err != nil {
+		t.Fatalf("EvaluatePigorc: %v", err)
+	}
+	if len(p.Agents) != 1 {
+		t.Fatalf("agents = %+v, want one refined definition", p.Agents)
+	}
+	got := p.Agents[0]
+	if got.Name != "mixed" || got.ThinkingLevel != "low" {
+		t.Errorf("refinement not applied: %+v", got)
+	}
+	// Everything the second statement did not mention survives.
+	if got.Description != "first" || got.SystemPrompt != "Do mixed things." {
+		t.Errorf("description/prompt lost across the re-declaration: %+v", got)
+	}
+	if got.Model != "claude-haiku-4" || got.Isolation != "goroutine" || got.TimeoutSeconds != 90 {
+		t.Errorf("model/isolation/timeout lost: %+v", got)
+	}
+	if got.ContextWindow != 200_000 {
+		t.Errorf("context window lost: %d", got.ContextWindow)
+	}
+	if want := strings.Join(got.Tools, ","); want != "read,grep" {
+		t.Errorf("tools = %q, want the earlier allow list", want)
+	}
+	if !got.InheritHooks {
+		t.Error("a re-declaration must not turn inherit_hooks back off")
+	}
+	if len(got.Hooks) != 1 || got.Hooks[0].Command != "./own.sh" {
+		t.Errorf("hooks = %+v, want the declared hook kept", got.Hooks)
 	}
 }

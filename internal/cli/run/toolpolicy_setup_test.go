@@ -8,6 +8,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/roberChen/pigo/internal/agentcore"
+	"github.com/roberChen/pigo/internal/agenttool"
+	"github.com/roberChen/pigo/internal/cli/config"
 	"github.com/roberChen/pigo/internal/diag"
 )
 
@@ -204,5 +207,67 @@ func TestSetupEnvNoToolsWithPolicyWarns(t *testing.T) {
 	}
 	if !strings.Contains(logged, "--no-tools disables all tools") {
 		t.Errorf("expected an inert-policy warning on the diag sink, got %q", logged)
+	}
+}
+
+// TestAssembledBashCarriesPigorcDSL pins requirement "the bash tool runs any
+// pigorc statement": a driver that hands SetupEnv no session shell still gets a
+// harness shell, so the DSL is available from a bash tool call exactly as it is
+// in the CLI. Before this, only the CLI's own session had the extensions and every
+// other driver answered "command not found" for the whole DSL.
+func TestAssembledBashCarriesPigorcDSL(t *testing.T) {
+	t.Setenv("PIGO_HOME", t.TempDir())
+	cwd := t.TempDir()
+	// A session of the test's own, so the store the DSL writes to can be read back.
+	sess, err := config.NewSession(cwd, nil)
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	t.Cleanup(func() { sess.Shell.Close() })
+
+	env, err := SetupEnvIn(cwd, "openrouter/free", "", "", "", "", false, true, "", nil, false, ToolPolicy{}, WithShell(sess.Shell))
+	if err != nil {
+		t.Fatalf("SetupEnvIn: %v", err)
+	}
+	var bash *agenttool.BashTool
+	for _, tool := range env.Tools {
+		if bt, ok := tool.(*agenttool.BashTool); ok {
+			bash = bt
+		}
+	}
+	if bash == nil {
+		t.Fatal("no bash tool in the assembled set")
+	}
+	// The definition DSL and the management subcommand both have to work: one
+	// records, the other answers from the same store.
+	res, err := bash.Execute(t.Context(), "call-dsl", []byte(`{"command":"agent add dslprobe --model m1 --context-window 123K --tools read && option model dsl-model && agent add dslprobe --thinking low && agent list"}`), nil)
+	if err != nil {
+		t.Fatalf("bash execute: %v", err)
+	}
+	out := agentcore.ContentToText(res.Content)
+	if !strings.Contains(out, "dslprobe") {
+		t.Fatalf("agent list did not see the declared agent: %q", out)
+	}
+	if strings.Contains(out, "command not found") || strings.Contains(out, "unknown argument") {
+		t.Fatalf("the pigorc DSL is not available on the assembled shell: %q", out)
+	}
+	// The records landed in the session store: a later statement refines the
+	// earlier definition, and the window parsed from its K suffix.
+	p := sess.Config.Pigorc()
+	if got := p.Options["model"]; got != "dsl-model" {
+		t.Errorf("option model = %q, want dsl-model", got)
+	}
+	if len(p.Agents) != 1 {
+		t.Fatalf("agents = %+v, want the one declaration", p.Agents)
+	}
+	def := p.Agents[0]
+	if def.Name != "dslprobe" || def.Model != "m1" || def.ThinkingLevel != "low" {
+		t.Errorf("definition = %+v, want the DSL's fields", def)
+	}
+	if def.ContextWindow != 123_000 {
+		t.Errorf("context window = %d, want 123000", def.ContextWindow)
+	}
+	if got := strings.Join(def.Tools, ","); got != "read" {
+		t.Errorf("tools = %q, want read", got)
 	}
 }

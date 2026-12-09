@@ -106,6 +106,7 @@ var agentFieldDocs = []fieldDoc{
 	{"thinking_level", "string", "Reasoning effort for the child; empty inherits the run default."},
 	{"isolation", "string", "goroutine (default) or process (no session continuation, no background)."},
 	{"timeout_seconds", "int", "Per-run execution cap; 0 means no cap."},
+	{"context_window", "int", "Context window (tokens) the child compacts against, overriding the model's resolved window; 0 means use the model's."},
 	{"inherit_hooks", "bool", "Also run the global/project hook set inside this agent (default false)."},
 	{"hooks", "[]AgentHookConfig", "This agent's own hooks: event, matcher, command, timeout."},
 }

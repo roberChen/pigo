@@ -112,6 +112,14 @@ func PlanCompaction(providerName, model string, opts ...Option) CompactionPlan {
 func PlanCompactionIn(cwd, providerName, model string, opts ...Option) CompactionPlan {
 	o := resolveOptions(opts)
 	limits, source := provider.ModelContextLimits(providerName, model)
+	// A stated window wins over everything inferred: it is the only number that can
+	// be right for a gateway or a proxy whose real budget pigo's table does not
+	// describe. It is reported as declared so the config report does not present it
+	// as a table entry.
+	if o.contextWindow > 0 {
+		limits = provider.ModelLimits{ContextWindow: o.contextWindow}
+		source = provider.LimitsDeclared
+	}
 	window := limits.ContextWindow
 	if window <= 0 {
 		// A declaration may state only the input ceiling. The window is then at

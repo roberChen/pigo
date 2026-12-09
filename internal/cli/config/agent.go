@@ -13,7 +13,7 @@
 //
 //	agent add <name> [--description T] [--system-prompt T | --prompt-file F]
 //	          [--tools a,b] [--model M] [--thinking L] [--isolation I]
-//	          [--timeout N] [--inherit-hooks]
+//	          [--timeout N] [--context-window N] [--inherit-hooks]
 //	agent hook <name> <event> [--matcher RE] [--timeout N] --command CMD
 //	agent remove <name>
 package config
@@ -46,6 +46,12 @@ type AgentConfig struct {
 	// ThinkingLevel overrides the reasoning effort for this agent (off|minimal|low|
 	// medium|high|xhigh|max). Empty inherits the parent's level.
 	ThinkingLevel string
+	// ContextWindow overrides the context window (tokens) the child compacts
+	// against, for a model whose real budget differs from what pigo can infer — an
+	// internal gateway, a proxy in front of a smaller model. Zero means "use the
+	// model's resolved window". It is the same knob as `model add --context-window`,
+	// scoped to this agent.
+	ContextWindow int
 	// Isolation selects how the child runs: "goroutine" (default, in-process) or
 	// "process" (a `pigo --subagent-rpc` subprocess; no session continuation).
 	Isolation string

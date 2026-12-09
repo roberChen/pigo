@@ -30,7 +30,9 @@ const taskDescription = "Dispatch a general-purpose sub-agent to autonomously co
 	"message run in parallel and are awaited together), while \"async\" returns a job id immediately and delivers the " +
 	"report as a follow-up message (collect a batch with task_output job_ids + wait, or wait_all). " +
 	"A sub-agent cannot ask the user anything: if it needs a decision it says so in its report. Ask the user yourself " +
-	"with question, then continue that sub-agent with session_id set to the id its result reported."
+	"with question, then continue that sub-agent with session_id set to the id its result reported. " +
+	"Every agent attribute is settable per call: name a configured agent to start from (agent) and override its " +
+	"model, system prompt, tools, thinking level, context window, timeout and isolation as the task needs."
 
 // taskSystemPrompt seeds every generic sub-agent's context. It is intentionally
 // generic (the actual work arrives as the runtime prompt) and mirrors the
@@ -42,9 +44,11 @@ const taskSystemPrompt = "You are a focused sub-agent working on one delegated t
 	"need decided: the agent that dispatched you will ask, then continue this same session with the answer. " +
 	"Finish with a concise report of what you did and any key findings; your final message is returned verbatim to the agent that dispatched you."
 
-// taskSchema is the JSON Schema for a task invocation: a required self-contained
-// prompt plus the required sync/async mode and an optional short description used
-// for status display.
+// taskSchema is the JSON Schema for a task invocation: the required prompt and
+// the required sync/async mode, plus the full set of per-call agent attributes.
+// The attribute fields are what make one generic tool able to run any child
+// configuration — a named configured agent, or an inline one — instead of only the
+// spec's default.
 var taskSchema = json.RawMessage(`{
   "type": "object",
   "properties": {
@@ -64,6 +68,41 @@ var taskSchema = json.RawMessage(`{
     "session_id": {
       "type": "string",
       "description": "Optional: continue an earlier sub-agent run by passing the session id its result reported, instead of starting from a fresh context."
+    },
+    "agent": {
+      "type": "string",
+      "description": "Optional: name a configured sub-agent (from the pigorc agent add, or another configured agent tool) to start from. Its model, prompt, tools, thinking level and timeout become the defaults; the fields below override them for this call. An unknown name is an error, not a silent fallback."
+    },
+    "model": {
+      "type": "string",
+      "description": "Optional: run the child against this model instead of the default (or the named agent's). The provider is resolved from the id, so a cheap model for a research task is a per-call choice."
+    },
+    "system_prompt": {
+      "type": "string",
+      "description": "Optional: replace the child's instructions. This is the agent's role, not the task - the task still belongs in prompt."
+    },
+    "tools": {
+      "type": "array",
+      "items": {"type": "string"},
+      "description": "Optional: the child's built-in tool allow list (for example [\"read\", \"grep\", \"find\", \"ls\"] for a read-only researcher). It replaces the default child set for this call."
+    },
+    "thinking_level": {
+      "type": "string",
+      "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+      "description": "Optional: the child's reasoning effort. Omit to inherit the run's level."
+    },
+    "context_window": {
+      "type": "integer",
+      "description": "Optional: the context window in tokens the child's auto-compaction measures against, for a model whose real budget pigo cannot infer. Omit to use the model's resolved window."
+    },
+    "timeout": {
+      "type": "integer",
+      "description": "Optional: bound this child run in seconds. A child that exceeds it is cancelled and the call returns an error result."
+    },
+    "isolation": {
+      "type": "string",
+      "enum": ["goroutine", "process"],
+      "description": "Optional: \"goroutine\" (default) runs the child in-process; \"process\" runs it in a subprocess, at the cost of session continuation and async mode."
     }
   },
   "required": ["prompt", "mode"],

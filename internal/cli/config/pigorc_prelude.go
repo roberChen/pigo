@@ -182,7 +182,12 @@ model() {
 
 # agent add <name> [--description T] [--system-prompt T | --prompt-file F]
 #                 [--tools a,b] [--model M] [--thinking L] [--isolation I]
-#                 [--timeout N] [--inherit-hooks]
+#                 [--timeout N] [--context-window N] [--inherit-hooks]
+#
+# --context-window overrides the window the agent's compaction runs against, for a
+# model whose real budget pigo cannot infer (an internal gateway, a proxy in front
+# of a smaller model). Same syntax as 'model add --context-window': a count or a
+# K/M suffix.
 # agent hook <name> <event> [--matcher RE] [--timeout N] --command CMD
 # agent remove <name>
 agent() {
@@ -196,7 +201,7 @@ agent() {
         return 0
       fi
       shift || true
-      local description="" system_prompt="" tools="" model="" thinking="" isolation="" timeout="" inherit="false"
+      local description="" system_prompt="" tools="" model="" thinking="" isolation="" timeout="" window="" inherit="false"
       while [ $# -gt 0 ]; do
         case "$1" in
           --description) description="${2:-}"; shift 2 || break ;;
@@ -213,13 +218,14 @@ agent() {
           --thinking) thinking="${2:-}"; shift 2 || break ;;
           --isolation) isolation="${2:-}"; shift 2 || break ;;
           --timeout) timeout="${2:-}"; shift 2 || break ;;
+          --context-window|--window) window="${2:-}"; shift 2 || break ;;
           --inherit-hooks) inherit="true"; shift ;;
           *)
             echo "pigorc: agent add: unknown argument $1" >&2
             shift ;;
         esac
       done
-      __pigo_emit agent add "$name" "$description" "$tools" "$model" "$thinking" "$isolation" "$timeout" "$inherit" "$system_prompt"
+      __pigo_emit agent add "$name" "$description" "$tools" "$model" "$thinking" "$isolation" "$timeout" "$inherit" "$system_prompt" "$window"
       ;;
     hook)
       local name="${1:-}"
