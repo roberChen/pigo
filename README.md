@@ -760,7 +760,9 @@ agent add researcher --description "只读调研" --tools read,grep --prompt-fil
 # 4) hook：命令式 hook（和 config.json 的 hooks 等价）
 hook add PreToolUse --matcher '^bash$' --timeout 5 --command './.pigo/hooks/no-rm.sh'
 
-# 5) hook：函数式 hook —— 函数名就是事件名（大小写/下划线/短横线都认）
+# 5) hook：函数式 hook —— 函数名就是事件名（`PreToolUse` 或 `pre_tool_use`）
+#    它是会话 shell 里的真回调：触发时才解析，所以在运行中重定义函数即改变 hook，
+#    函数调用的其它辅助函数也在触发时解析（不再生成任何 wrapper 文件）。
 PreToolUse() {
   # stdin 是单行 JSON，退出码决定结果：0 放行，2 阻断（stderr 为原因）
   grep -q 'rm -rf /' <<<"$(cat)" && { echo 'dangerous command' >&2; exit 2; }

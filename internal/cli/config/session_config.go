@@ -253,12 +253,7 @@ func (s *Session) loadPrelude() error {
 	if err := os.WriteFile(prelude, []byte(pigorcPrelude), 0o600); err != nil {
 		return fmt.Errorf("session prelude: %w", err)
 	}
-	hooksDir := filepath.Join(dir, "hooks")
-	if err := os.MkdirAll(hooksDir, 0o700); err != nil {
-		return fmt.Errorf("session prelude: %w", err)
-	}
 	overlay := []string{
-		"PIGO_RC_HOOKS=" + hooksDir,
 		"PIGO_RC_ENV_BEFORE=" + filepath.Join(dir, "env.before"),
 		"PIGO_RC_ENV_AFTER=" + filepath.Join(dir, "env.after"),
 	}

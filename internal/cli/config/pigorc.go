@@ -246,12 +246,8 @@ func EvaluatePigorcIn(sess *Session, cwd string, paths []string, version string)
 	if err := os.WriteFile(preludePath, []byte(pigorcPrelude), 0o600); err != nil {
 		return nil, fmt.Errorf("pigorc: write prelude: %w", err)
 	}
-	hooksDir := filepath.Join(dir, "hooks")
 	envBefore := filepath.Join(dir, "env.before")
 	envAfter := filepath.Join(dir, "env.after")
-	if err := os.MkdirAll(hooksDir, 0o700); err != nil {
-		return nil, fmt.Errorf("pigorc: create hook dir: %w", err)
-	}
 
 	script := buildPigorcScript(preludePath, paths)
 	timeout, timeoutWarn := resolvePigorcTimeout()
@@ -261,7 +257,6 @@ func EvaluatePigorcIn(sess *Session, cwd string, paths []string, version string)
 	// session shell keeps its own environment.
 	overlay := []string{
 		"PIGO_VERSION=" + version,
-		"PIGO_RC_HOOKS=" + hooksDir,
 		"PIGO_RC_ENV_BEFORE=" + envBefore,
 		"PIGO_RC_ENV_AFTER=" + envAfter,
 	}
@@ -409,15 +404,16 @@ func (p *Pigorc) parseRecords(records string) {
 			}
 			p.addAgentHook(fields[1], AgentHookConfig{Event: fields[2], Matcher: fields[3], Timeout: atoiOrZero(fields[4]), Command: fields[5]})
 		case "hookfn":
-			if len(fields) != 4 {
+			if len(fields) != 3 {
 				p.warnf("hook function: malformed record %q", line)
 				continue
 			}
-			// The generated wrapper defines the function and calls it, so the
-			// existing command-hook pipeline (stdin JSON, exit codes, timeout)
-			// handles a shell-function hook unchanged. Sourcing it runs in the
-			// built-in interpreter, like every other hook command.
-			p.addHook(fields[1], "", "", ". "+shellQuote(fields[3]))
+			// The hook command is a call of the function, resolved when the hook
+			// fires: the function stays a real callback in the session shell — it
+			// sees the current state, and redefining it redefines the hook. The
+			// command-hook pipeline around it (stdin JSON, exit codes, timeout) is
+			// unchanged.
+			p.addHook(fields[1], "", "", hookCallCommand(fields[2]))
 		default:
 			p.warnf("unknown record %q", fields[0])
 		}
@@ -732,6 +728,36 @@ func (p *Pigorc) agentIndex(name string) int {
 		}
 	}
 	return -1
+}
+
+// hookCallCommand renders the hook command for a function hook: a plain call of
+// the function by name, so the shell resolves it when the hook fires rather than
+// the harness snapshotting its body. A name the prelude would not have reported
+// (it only probes declare -f on shell identifiers) still gets a safe quoted form
+// instead of being pasted into a command.
+func hookCallCommand(fn string) string {
+	if isValidShellIdent(fn) {
+		return fn
+	}
+	return shellQuote(fn)
+}
+
+// isValidShellIdent reports whether name is a shell identifier, the only shape a
+// function name can have.
+func isValidShellIdent(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i, r := range name {
+		switch {
+		case r == '_':
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z':
+		case r >= '0' && r <= '9' && i > 0:
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // splitCSV splits a comma-separated flag value, dropping blanks.

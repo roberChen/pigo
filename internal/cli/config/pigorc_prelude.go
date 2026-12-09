@@ -1,8 +1,9 @@
 // This file holds the Bash prelude sourced before the user's pigorc scripts: it
-// defines the DSL builtins (option, hook) and the helpers that hand the result
-// back to pigo (records on fd 3, generated hook wrappers, environment dump). It is
-// assembled in Go so the hook-event list has a single source of truth
-// (hooks.AllEvents) and cannot drift from the Go side.
+// defines the DSL builtins (option, hook, ...) and the helpers that hand the
+// result back to pigo (records into the session's configuration store, the
+// function-hook report, the environment dump). It is assembled in Go so the
+// hook-event list has a single source of truth (hooks.AllEvents) and cannot drift
+// from the Go side.
 package config
 
 import (
@@ -318,43 +319,27 @@ $(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p')
 PIGO_ENV_NAMES
 }
 
-# __pigo_match_event prints the canonical event name for a function name, or
-# fails. Matching ignores case and separators (PreToolUse, pre_tool_use, ...).
-__pigo_match_event() {
-  local norm ev
-  norm=$(printf '%%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -d '_-')
-  for ev in %s; do
-    if [ "$norm" = "$(printf '%%s' "$ev" | tr '[:upper:]' '[:lower:]')" ]; then
-      printf '%%s' "$ev"
-      return 0
-    fi
-  done
-  return 1
-}
-
-# __pigo_emit_hook_functions turns every shell function named after a hook event
-# into a command hook: the generated wrapper defines the function and calls it, so
-# it receives the same stdin JSON and its exit code decides the outcome.
+# __pigo_emit_hook_functions reports every shell function named after a hook
+# event, so the harness can call it. Nothing is written to disk and no wrapper is
+# generated: the record names the function, and the hook command is a call of that
+# function in the session shell. The function therefore stays a real callback —
+# it is resolved when the hook fires, sees the session's current state, and
+# redefines nothing.
 __pigo_emit_hook_functions() {
-  local fn ev path
+  local fn ev
   # Candidate names come from the canonical event list: an event function may be
-  # spelled exactly as the event, or in any case/separator variant, so both
-  # spellings are probed with declare -f.
+  # spelled exactly as the event, or in its snake_case form, so both spellings are
+  # probed with declare -f.
   for ev in %s; do
     for fn in "$ev" "$(printf '%%s' "$ev" | sed -e 's/\([a-z0-9]\)\([A-Z]\)/\1_\2/g' | tr '[:upper:]' '[:lower:]')"; do
       if ! declare -f "$fn" >/dev/null 2>&1; then
         continue
       fi
-      path="$PIGO_RC_HOOKS/$ev.$fn.sh"
-      {
-        printf '%%s\n' "$(declare -f "$fn")"
-        printf '%%s\n' "$fn"
-      } > "$path"
-      __pigo_emit hookfn "$ev" "$fn" "$path"
+      __pigo_emit hookfn "$ev" "$fn"
     done
   done
 }
 
 __pigo_env > "$PIGO_RC_ENV_BEFORE"
-`, eventList, eventList)
+`, eventList)
 }

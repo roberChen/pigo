@@ -99,7 +99,15 @@ unset PIGO_TEST_UNSET
 	t.Setenv("PIGO_TEST_UNSET", "1")
 	t.Setenv("PIGO_TEST_KEPT", "keep")
 
-	p, err := EvaluatePigorc(dir, []string{rc}, "9.9.9")
+	// Evaluated on a session shell that outlives the evaluation: a function hook
+	// is a callback in that shell, so the function must still be there when the
+	// hook fires.
+	sess, err := NewSession(dir, nil)
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	defer sess.Shell.Close()
+	p, err := EvaluatePigorcIn(sess, dir, []string{rc}, "9.9.9")
 	if err != nil {
 		t.Fatalf("EvaluatePigorc: %v", err)
 	}
@@ -145,27 +153,22 @@ unset PIGO_TEST_UNSET
 	if got := matchers[0].Hooks[0].TimeoutSeconds(); got != 5 {
 		t.Errorf("timeout = %d, want 5", got)
 	}
+	// A function hook is a real callback: the command is a call of the function,
+	// not a snapshot of its body. Nothing is written to disk for it.
 	fnCmd := matchers[1].Hooks[0].Command
-	if !strings.HasPrefix(fnCmd, ". '") {
-		t.Fatalf("function hook command = %q, want a sourced wrapper", fnCmd)
+	if fnCmd != "PreToolUse" {
+		t.Fatalf("function hook command = %q, want a call of the function by name", fnCmd)
 	}
-	wrapper := strings.TrimSuffix(strings.TrimPrefix(fnCmd, ". '"), "'")
-	body, err := os.ReadFile(wrapper)
-	if err != nil {
-		t.Fatalf("generated hook wrapper not readable: %v", err)
-	}
-	if !strings.Contains(string(body), "PreToolUse()") || !strings.Contains(string(body), `"from function"`) {
-		t.Errorf("wrapper does not carry the function:\n%s", body)
-	}
-
-	// The wrapper runs like any command hook, in the built-in interpreter:
-	// stdout JSON, exit code decides.
+	// It runs in the session shell the script defined the function in, so the
+	// function still exists at dispatch time and the hook pipeline around it
+	// (stdin JSON, exit code) is unchanged.
 	var out bytes.Buffer
-	if code := sessionshell.RunOnce(context.Background(), fnCmd, sessionshell.Options{}, sessionshell.RunOptions{Stdout: &out, Stderr: &out}); code != 0 {
-		t.Fatalf("wrapper failed: exit %d\n%s", code, out.String())
+	run := sessionshell.RunOptions{Stdin: strings.NewReader(`{"x":1}`), Stdout: &out, Stderr: &out}
+	if code := sess.Shell.Run(context.Background(), fnCmd, run); code != 0 {
+		t.Fatalf("callback = exit %d, want the function's own status\n%s", code, out.String())
 	}
 	if !strings.Contains(out.String(), `"decision":"block"`) {
-		t.Errorf("wrapper output = %q, want the function's JSON", out.String())
+		t.Errorf("callback output = %q, want the function's JSON", out.String())
 	}
 
 	// The snake_case function name resolves to the canonical event.
@@ -936,4 +939,58 @@ func providerModels(p *Pigorc, name string) []string {
 		}
 	}
 	return nil
+}
+
+// TestFunctionHookIsACallback verifies the point of a function hook: it is
+// resolved when it fires, not snapshotted when the pigorc was read. Redefining
+// the function after the evaluation changes what the hook does, and a helper the
+// function calls is resolved at the same moment — neither survives in a wrapper
+// file, which is why there is no wrapper file any more.
+func TestFunctionHookIsACallback(t *testing.T) {
+	dir := t.TempDir()
+	rc := filepath.Join(dir, ".pigorc")
+	writeFile(t, rc, `
+verdict() { echo first; }
+PreToolUse() { echo "{\"reason\":\"$(verdict)\"}"; }
+`)
+
+	sess, err := NewSession(dir, nil)
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	defer sess.Shell.Close()
+	p, err := EvaluatePigorcIn(sess, dir, []string{rc}, "test")
+	if err != nil {
+		t.Fatalf("EvaluatePigorcIn: %v", err)
+	}
+	command := p.Hooks["PreToolUse"][0].Hooks[0].Command
+	if command != "PreToolUse" {
+		t.Fatalf("hook command = %q, want a call of the function", command)
+	}
+
+	dispatch := func() string {
+		t.Helper()
+		var out bytes.Buffer
+		if code := sess.Shell.Run(context.Background(), command, sessionshell.RunOptions{
+			Stdin: strings.NewReader(`{}`), Stdout: &out, Stderr: &out,
+		}); code != 0 {
+			t.Fatalf("callback exited %d: %s", code, out.String())
+		}
+		return out.String()
+	}
+	if got := dispatch(); !strings.Contains(got, `"first"`) {
+		t.Fatalf("first dispatch = %q", got)
+	}
+
+	// Redefining the function (and the helper it calls) changes the hook: the
+	// callback is the shell's current function, not the text it had at load time.
+	var ignored bytes.Buffer
+	if code := sess.Shell.Run(context.Background(),
+		`verdict() { echo second; }; PreToolUse() { echo "{\"reason\":\"$(verdict)\"}"; }`,
+		sessionshell.RunOptions{Stdout: &ignored, Stderr: &ignored}); code != 0 {
+		t.Fatalf("redefine: %d %s", code, ignored.String())
+	}
+	if got := dispatch(); !strings.Contains(got, `"second"`) {
+		t.Errorf("after redefining, dispatch = %q, want the new function", got)
+	}
 }
