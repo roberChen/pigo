@@ -58,14 +58,17 @@ func TestBuildAgentToolDefinition(t *testing.T) {
 	if spec.SystemPrompt != "Research the repo." {
 		t.Errorf("SystemPrompt = %q", spec.SystemPrompt)
 	}
-	if len(spec.Tools) != 2 {
-		t.Fatalf("child tools = %v, want read+grep", toolNames(spec.Tools))
+	// The child tool set is built per spawn, on that spawn's own shell, so what
+	// a definition grants is what its factory hands the child.
+	childTools := spec.NewRunConfig().Batch.ToolExecutorConfig.Registry.List()
+	if len(childTools) != 2 {
+		t.Fatalf("child tools = %v, want read+grep", toolNames(childTools))
 	}
 	if got := spec.Timeout.Seconds(); got != 30 {
 		t.Errorf("Timeout = %v, want 30s", spec.Timeout)
 	}
 	// The child tool set never includes the delegation or question tools.
-	for _, name := range toolNames(spec.Tools) {
+	for _, name := range toolNames(childTools) {
 		if name == "task" || name == "question" {
 			t.Errorf("child tool set contains %q, which sub-agents must not have", name)
 		}
@@ -81,7 +84,9 @@ func TestBuildAgentToolUnknownToolWarns(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildAgentTool: %v", err)
 	}
-	if got := toolNames(tool.Spec().Tools); len(got) != 1 || got[0] != "read" {
+	spec := tool.Spec()
+	childTools := spec.NewRunConfig().Batch.ToolExecutorConfig.Registry.List()
+	if got := toolNames(childTools); len(got) != 1 || got[0] != "read" {
 		t.Fatalf("child tools = %v, want just read", got)
 	}
 }

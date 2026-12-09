@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/roberChen/pigo/internal/mcp"
-	"github.com/roberChen/pigo/internal/shellrun"
+	"github.com/roberChen/pigo/internal/sessionshell"
 )
 
 // writeFile writes path with mode 0600, creating parent dirs.
@@ -161,7 +161,7 @@ unset PIGO_TEST_UNSET
 	// The wrapper runs like any command hook, in the built-in interpreter:
 	// stdout JSON, exit code decides.
 	var out bytes.Buffer
-	if code := shellrun.Run(context.Background(), fnCmd, shellrun.Options{Stdout: &out, Stderr: &out}); code != 0 {
+	if code := sessionshell.RunOnce(context.Background(), fnCmd, sessionshell.Options{}, sessionshell.RunOptions{Stdout: &out, Stderr: &out}); code != 0 {
 		t.Fatalf("wrapper failed: exit %d\n%s", code, out.String())
 	}
 	if !strings.Contains(out.String(), `"decision":"block"`) {

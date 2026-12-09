@@ -1,9 +1,9 @@
 //go:build !windows
 
-// This file implements Unix process-group isolation for programs a script runs.
-// A program starts in its own group so a cancel kills it and anything it forked,
-// instead of orphaning grandchildren.
-package shellrun
+// This file implements Unix process-group isolation for programs a command
+// runs. A program starts in its own group so a cancel kills it and anything it
+// forked, instead of orphaning grandchildren.
+package sessionshell
 
 import (
 	"os/exec"

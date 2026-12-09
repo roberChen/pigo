@@ -26,6 +26,7 @@ import (
 	"github.com/roberChen/pigo/internal/jsonrpc"
 	"github.com/roberChen/pigo/internal/provider"
 	"github.com/roberChen/pigo/internal/runtime"
+	"github.com/roberChen/pigo/internal/sessionshell"
 )
 
 // RunSubAgentRPC is the `pigo --subagent-rpc` entry point. It reads
@@ -102,7 +103,15 @@ func handleSubAgentRequest(ctx context.Context, enc *json.Encoder, req *jsonrpc.
 	// builtins minus the delegation and question tools. A sub-agent must not fan
 	// out further, and it must not prompt the user (the parent asks and then
 	// continues the child session instead).
-	tools := filterBuiltinTools(run.ChildToolSet(cwd, run.ToolPolicy{}), params.Tools)
+	// One shell per child run: this process serves many requests, and a child
+	// must not see what another one exported.
+	sh, shErr := sessionshell.New(sessionshell.Options{Dir: cwd})
+	if shErr != nil {
+		writeSubAgentError(enc, req.ID, -32603, "session shell: "+shErr.Error())
+		return
+	}
+	defer sh.Close()
+	tools := filterBuiltinTools(run.ChildToolSetIn(cwd, run.ToolPolicy{}, sh), params.Tools)
 	reg := run.ToolRegistry(tools)
 	creds := provider.NewCredentialStore(nil) // env-resolved
 	runCfg := runtime.RunConfig{
@@ -122,7 +131,7 @@ func handleSubAgentRequest(ctx context.Context, enc *json.Encoder, req *jsonrpc.
 	if set, herr := run.ResolveHookSet(cwd, run.Trusted(cwd)); herr != nil {
 		diag.Diagf("hooks disabled: %v", herr)
 	} else {
-		run.InstallHooks(&runCfg, set, run.HookDeps{ProjectDir: cwd, WarnLog: diag.Writer()})
+		run.InstallHooks(&runCfg, set, run.HookDeps{ProjectDir: cwd, WarnLog: diag.Writer(), Shell: sh})
 	}
 	text, err := runtime.RunSubAgentOnce(ctx, params.SystemPrompt, params.Prompt, tools, runCfg)
 	if err != nil {

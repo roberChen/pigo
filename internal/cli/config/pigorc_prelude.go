@@ -21,22 +21,10 @@ func buildPigorcPrelude() string {
 	// so it is materialised once and passed to both %s verbs.
 	eventList := strings.Join(hooks.AllEvents, " ")
 	return fmt.Sprintf(`# pigo pigorc prelude (generated; do not edit)
-# Records are one per line, fields separated by US (0x1f), appended to
-# $PIGO_RC_RECORDS so a script's own stdout stays free for the user. The file
-# path (rather than fd 3) keeps the prelude portable across interpreters.
-__pigo_emit() {
-  local out="" arg
-  for arg in "$@"; do
-    arg=${arg//$'\r'/}
-    arg=${arg//$'\n'/ }
-    if [ -z "$out" ]; then
-      out="$arg"
-    else
-      out="$out"$'\x1f'"$arg"
-    fi
-  done
-  printf '%%s\n' "$out" >> "$PIGO_RC_RECORDS"
-}
+# __pigo_emit is NOT a shell function: it is a harness command provided by the
+# session shell itself, so the DSL below works in every command of the session
+# (a pigorc file, a bash tool call, a hook, /sh) and every record reaches the
+# session's live configuration store as it happens.
 
 # option <key> <value>   set a config option; option reset <key> clears a list
 option() {
@@ -257,7 +245,9 @@ agent() {
       __pigo_emit agent remove "${1:-}"
       ;;
     *)
-      echo "pigorc: usage: agent add <name> ... | agent hook <name> <event> --command CMD | agent remove <name>" >&2
+      # Everything else (list, and the management subcommands) is a harness
+      # command, so it answers from the session's live configuration.
+      __pigo_agent "$action" "$@"
       ;;
   esac
 }

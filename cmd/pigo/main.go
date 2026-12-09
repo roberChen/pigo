@@ -43,6 +43,7 @@ import (
 	"github.com/roberChen/pigo/internal/imageload"
 	"github.com/roberChen/pigo/internal/provider"
 	"github.com/roberChen/pigo/internal/selfupdate"
+	"github.com/roberChen/pigo/internal/sessionshell"
 	"github.com/roberChen/pigo/internal/webhook"
 )
 
@@ -59,6 +60,11 @@ var (
 // dispatch. Separating parse from dispatch makes the dispatch logic testable
 // without touching the global flag set.
 type cliOptions struct {
+	// shell is this process's session shell: the one bash environment the pigorc
+	// evaluation, the bash tool, the hooks and the compaction policy command all
+	// run on. Nil in the modes that have no session (the assembly then creates
+	// one).
+	shell    *sessionshell.Shell
 	prompt   string
 	model    string
 	baseURL  string
@@ -304,12 +310,22 @@ func main() {
 	// set, and a front-end with a terminal (the TUI) renders them itself. The
 	// self-description tools (/status, pigo_config) remain the way to inspect the
 	// effective configuration.
-	resolved, messages := resolveConfig(flagsOnly, cwd)
+	// One bash environment for this process's session, created before anything
+	// runs a command on it: the pigorc below is evaluated on it, and the run
+	// assembly hands it to the bash tool, the hooks and the compaction policy.
+	sess, sessErr := config.NewSession(cwd, nil)
+	if sessErr != nil {
+		diag.Diagf("session shell: %v", sessErr)
+	}
+	resolved, messages := resolveConfig(flagsOnly, cwd, sess)
 	for _, msg := range messages {
 		diag.Diagf("%s", msg)
 	}
 	opts = resolved
-	opts.reloader = newReloader(flagsOnly, cwd)
+	if sess != nil {
+		opts.shell = sess.Shell
+	}
+	opts.reloader = newReloader(flagsOnly, cwd, sess)
 
 	// --version is a standalone action: print build metadata and exit.
 	if opts.showVersion {
@@ -322,7 +338,14 @@ func main() {
 		opts.prompt = strings.TrimSpace(strings.Join(flag.Args(), " "))
 	}
 
-	os.Exit(dispatch(context.Background(), opts, os.Stdout, os.Stderr))
+	code := dispatch(context.Background(), opts, os.Stdout, os.Stderr)
+	// os.Exit skips deferred calls, so the session shell is closed explicitly:
+	// it owns the shells forked for sub-agents, so this is what makes a launch
+	// leave no background shell behind.
+	if opts.shell != nil {
+		opts.shell.Close()
+	}
+	os.Exit(code)
 }
 
 // applyFileConfig overlays config.toml values onto opts, but only for flags the
@@ -643,7 +666,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 			fmt.Fprintln(errOut, "pigo: no prompt (use -p \"...\" or positional args)")
 			return 2
 		}
-		env, err := run.SetupEnv(opts.model, opts.baseURL, opts.protocol, opts.provider, opts.apiKey, opts.noTools, opts.noSkills, opts.systemPrompt, opts.appendSystemPrompt, opts.memory.Memory.Enabled, run.NewToolPolicy(opts.allowedTools, opts.disallowedTools))
+		env, err := run.SetupEnv(opts.model, opts.baseURL, opts.protocol, opts.provider, opts.apiKey, opts.noTools, opts.noSkills, opts.systemPrompt, opts.appendSystemPrompt, opts.memory.Memory.Enabled, run.NewToolPolicy(opts.allowedTools, opts.disallowedTools), run.WithShell(opts.shell))
 		if err != nil {
 			fmt.Fprintf(errOut, "pigo: %v\n", err)
 			return setupExitCode(err)
@@ -737,7 +760,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 		return 2
 	}
 
-	env, err := run.SetupEnv(opts.model, opts.baseURL, opts.protocol, opts.provider, opts.apiKey, opts.noTools, opts.noSkills, opts.systemPrompt, opts.appendSystemPrompt, opts.memory.Memory.Enabled, run.NewToolPolicy(opts.allowedTools, opts.disallowedTools))
+	env, err := run.SetupEnv(opts.model, opts.baseURL, opts.protocol, opts.provider, opts.apiKey, opts.noTools, opts.noSkills, opts.systemPrompt, opts.appendSystemPrompt, opts.memory.Memory.Enabled, run.NewToolPolicy(opts.allowedTools, opts.disallowedTools), run.WithShell(opts.shell))
 	if err != nil {
 		fmt.Fprintf(errOut, "pigo: %v\n", err)
 		return setupExitCode(err)
@@ -815,7 +838,7 @@ func runGitHubReview(ctx context.Context, opts cliOptions, errOut io.Writer) int
 		fmt.Fprintf(errOut, "pigo: --github-review requires a webhook secret in $%s\n", opts.githubWebhookSecretEnv)
 		return 2
 	}
-	env, err := run.SetupEnv(opts.model, opts.baseURL, opts.protocol, opts.provider, opts.apiKey, opts.noTools, opts.noSkills, opts.systemPrompt, opts.appendSystemPrompt, opts.memory.Memory.Enabled, run.NewToolPolicy(opts.allowedTools, opts.disallowedTools))
+	env, err := run.SetupEnv(opts.model, opts.baseURL, opts.protocol, opts.provider, opts.apiKey, opts.noTools, opts.noSkills, opts.systemPrompt, opts.appendSystemPrompt, opts.memory.Memory.Enabled, run.NewToolPolicy(opts.allowedTools, opts.disallowedTools), run.WithShell(opts.shell))
 	if err != nil {
 		fmt.Fprintf(errOut, "pigo: %v\n", err)
 		return setupExitCode(err)

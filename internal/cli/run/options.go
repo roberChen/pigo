@@ -1,0 +1,54 @@
+// This file implements the options the run assembly takes: the seam through
+// which a caller hands the session's shell to SetupEnv, NewConfig and the
+// compaction resolver, so every bash-executing part of a run — the bash tool, the
+// hooks, the compaction policy command — runs on one shell instead of each
+// building its own.
+package run
+
+import (
+	"github.com/roberChen/pigo/internal/agentcore"
+	"github.com/roberChen/pigo/internal/agenttool"
+	"github.com/roberChen/pigo/internal/sessionshell"
+)
+
+// Option configures the run assembly. Options are additive and every entry point
+// takes them variadically, so a caller that has nothing to configure keeps its
+// existing call.
+type Option func(*options)
+
+type options struct {
+	// shell is the session's shell. Nil means "no session shell was handed in":
+	// the assembly creates one in the working directory.
+	shell *sessionshell.Shell
+}
+
+// WithShell makes the assembly use sh as the session's shell. Pass the same shell
+// to every call that belongs to one session — the pigorc evaluation, SetupEnv,
+// NewConfig — so they are all the same environment.
+func WithShell(sh *sessionshell.Shell) Option {
+	return func(o *options) { o.shell = sh }
+}
+
+// resolveOptions folds opts into one value.
+func resolveOptions(opts []Option) options {
+	var o options
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&o)
+		}
+	}
+	return o
+}
+
+// ShellFromTools returns the session shell the run's bash tool runs on, or nil
+// when the tool is not wired in (--no-tools) or owns a private shell. It is how
+// a front-end reaches the shell for /sh, and how a reload finds the shell it must
+// keep.
+func ShellFromTools(tools []agentcore.AgentTool) *sessionshell.Shell {
+	for _, t := range tools {
+		if bt, ok := t.(*agenttool.BashTool); ok && bt.Shell != nil {
+			return bt.Shell
+		}
+	}
+	return nil
+}

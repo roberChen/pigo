@@ -92,7 +92,7 @@ func (p CompactionPlan) Enabled() bool { return p.TriggerPoint > 0 }
 //  3. the reserve: [checkpoint] reserved (tokens or a percentage), else pi's
 //     default;
 //  4. the absolute caps: [compaction] max_context and the per-model compact_at.
-func PlanCompaction(providerName, model string) CompactionPlan {
+func PlanCompaction(providerName, model string, opts ...Option) CompactionPlan {
 	cwd, err := os.Getwd()
 	if err != nil {
 		// A policy command in an unresolvable cwd still runs; it just runs in the
@@ -101,7 +101,7 @@ func PlanCompaction(providerName, model string) CompactionPlan {
 		diag.Diagf("compaction: cannot resolve the working directory for the policy command: %v", err)
 		cwd = ""
 	}
-	return PlanCompactionIn(cwd, providerName, model)
+	return PlanCompactionIn(cwd, providerName, model, opts...)
 }
 
 // PlanCompactionIn is PlanCompaction with an explicit directory, which is where a
@@ -109,7 +109,8 @@ func PlanCompaction(providerName, model string) CompactionPlan {
 // session directory is not the process's own — the host serves sessions whose cwd
 // differ from its own, and an in-session model switch must resolve the plan where
 // that session's policy command belongs.
-func PlanCompactionIn(cwd, providerName, model string) CompactionPlan {
+func PlanCompactionIn(cwd, providerName, model string, opts ...Option) CompactionPlan {
+	o := resolveOptions(opts)
 	limits, source := provider.ModelContextLimits(providerName, model)
 	window := limits.ContextWindow
 	if window <= 0 {
@@ -190,6 +191,7 @@ func PlanCompactionIn(cwd, providerName, model string) CompactionPlan {
 	if command := mem.CompactionTrigger; command != "" {
 		plan.PolicyCommand = command
 		cmd := compaction.NewCommandTrigger(command, cwd)
+		cmd.Session = o.shell
 		cmd.Warn = diag.Diagf
 		plan.Trigger = cmd.Func()
 		plan.ResponseMeta = agentcore.NewResponseMeta()

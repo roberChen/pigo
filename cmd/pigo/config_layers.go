@@ -19,6 +19,7 @@ import (
 
 	"github.com/roberChen/pigo/internal/cli/config"
 	"github.com/roberChen/pigo/internal/cli/run"
+	"github.com/roberChen/pigo/internal/diag"
 	"github.com/roberChen/pigo/internal/provider"
 )
 
@@ -54,9 +55,8 @@ var configuredModelProviders []string
 //
 // trusted gates the project files (./.pigorc, ./.pigo/config.json): a project
 // script and project hooks execute code, so they only apply in a trusted directory.
-func loadConfigLayers(cwd, buildVersion string, trusted bool) configLayers {
-	pigorc := config.LoadPigorc(cwd, trusted, buildVersion)
-	config.SetCurrentPigorc(pigorc)
+func loadConfigLayers(sess *config.Session, cwd, buildVersion string, trusted bool) configLayers {
+	pigorc := config.LoadPigorcIn(sess, cwd, trusted, buildVersion)
 
 	var messages []string
 	if out := strings.TrimSpace(pigorc.Output); out != "" {
@@ -77,10 +77,44 @@ func loadConfigLayers(cwd, buildVersion string, trusted bool) configLayers {
 		messages = append(messages, err.Error())
 	}
 	messages = append(messages, retired...)
+	// The config.toml layer on its own, kept so a later live change can be
+	// re-overlaid onto it without re-reading the file.
+	base := file
 	// The pigorc's options are folded into the decoded file first, so a script
 	// option beats the file's value while an explicit CLI flag still beats both.
 	messages = append(messages, pigorc.ApplyToFileConfig(&file)...)
+	messages = append(messages, publishLayers(file, pigorc)...)
 
+	// Live configuration: a DSL command run later in the session (in the bash
+	// tool, in a hook, in /sh) emits into the session's store, and what it
+	// configures must take effect in the running session — so re-publish the
+	// process-level state whenever the store changes. SetOnChange replaces the
+	// previous listener, so a reload does not stack them.
+	if sess != nil {
+		sess.Config.SetOnChange(func(p *config.Pigorc) {
+			live := base
+			for _, msg := range p.ApplyToFileConfig(&live) {
+				diag.Diagf("%s", msg)
+			}
+			for _, msg := range publishLayers(live, p) {
+				diag.Diagf("%s", msg)
+			}
+			// Hooks are the one thing that must not wait for the next turn: a
+			// hook added or removed here applies to the very next dispatch.
+			run.RefreshLiveDispatchers()
+		})
+	}
+	return configLayers{pigorc: pigorc, file: file, messages: messages}
+}
+
+// publishLayers publishes the process-level state the layers define: the
+// evaluated pigorc, the third-party providers and declared models, the custom
+// sub-agents, the MCP servers, the skill override allow-list and the resolved
+// memory/checkpoint/compaction tables. It is the one place a launch, a reload
+// and a live config command converge on, so they cannot drift apart.
+func publishLayers(file config.FileConfig, pigorc *config.Pigorc) []string {
+	config.SetCurrentPigorc(pigorc)
+	var messages []string
 	// Providers must exist before anything resolves a model: this is what makes
 	// `--provider <name>`, model-id inference and the /model picker treat a
 	// configured provider like a built-in. A bad definition is reported, never fatal.
@@ -99,15 +133,15 @@ func loadConfigLayers(cwd, buildVersion string, trusted bool) configLayers {
 	// compaction plan, which is what keeps every driver — and a /model switch —
 	// on the same window, ladder, reserve and policy command.
 	config.SetCurrentMemory(file.ResolveMemorySettings())
-	return configLayers{pigorc: pigorc, file: file, messages: messages}
+	return messages
 }
 
 // resolveConfig overlays a fresh read of the configuration layers onto the pristine
 // CLI flags and finishes the resolution startup and reload share: model-id
 // canonicalization and the named-credential lookup. It returns the effective
 // options plus the layer messages to display.
-func resolveConfig(flags cliOptions, cwd string) (cliOptions, []string) {
-	layers := loadConfigLayers(cwd, version, flags.approve || run.Trusted(cwd))
+func resolveConfig(flags cliOptions, cwd string, sess *config.Session) (cliOptions, []string) {
+	layers := loadConfigLayers(sess, cwd, version, flags.approve || run.Trusted(cwd))
 	opts := flags
 	// file values replace built-in defaults, but a flag the user set on the command
 	// line always wins (CLI > file > default).
@@ -141,9 +175,9 @@ func resolveConfig(flags cliOptions, cwd string) (cliOptions, []string) {
 // loader re-derives the effective options from the pristine CLI flags, so a reload
 // follows the same precedence chain (CLI > config file > default) as the launch and
 // publishes the same process state (environment, providers, agents, MCP servers).
-func newReloader(flags cliOptions, cwd string) *run.Reloader {
+func newReloader(flags cliOptions, cwd string, sess *config.Session) *run.Reloader {
 	return run.NewReloader(func() (run.ReloadSettings, error) {
-		resolved, messages := resolveConfig(flags, cwd)
+		resolved, messages := resolveConfig(flags, cwd, sess)
 		return reloadSettings(resolved, messages), nil
 	}, run.WatchedConfigFiles(cwd))
 }

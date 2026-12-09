@@ -176,7 +176,7 @@ func (r *Reloader) Reload() (*ReloadResult, error) {
 		env.Cwd,
 		settings.Model, settings.BaseURL, settings.Protocol, settings.ProviderName, settings.APIKey,
 		settings.NoTools, settings.NoSkills, settings.SystemPrompt, settings.AppendSystemPrompt,
-		settings.MemoryEnabled, settings.Policy, ToolStateFromEnv(env),
+		settings.MemoryEnabled, settings.Policy, ToolStateFromEnv(env), options{},
 	)
 	if err != nil {
 		return nil, err

@@ -178,6 +178,7 @@ func Run(opts Options) error {
 		BaseURL:       opts.BaseURL,
 		Protocol:      opts.Protocol,
 		ThinkingLevel: opts.ThinkingLevel,
+		Shell:         run.ShellFromTools(opts.Tools),
 	}
 	// The compaction plan (window, input ceiling, trigger ladder, reserve and any
 	// policy command) is resolved from the provider registry plus config.toml, so
@@ -230,6 +231,9 @@ func Run(opts Options) error {
 	// over the live background registries the tool assembly owns.
 	prompts.RegisterMCPCommand(slash, opts.MCP)
 	prompts.RegisterJobsCommand(slash, run.BashJobStoreFromTools(opts.Tools), runtime.SubAgentJobsFromTools(opts.Tools))
+	// /sh runs a command on the session's shell — the same one the bash tool and
+	// the hooks use.
+	prompts.RegisterShellCommand(slash, run.ShellFromTools(opts.Tools))
 	trust.RegisterCommand(slash, mgr, cwd)
 
 	// --approve grants the launch directory session trust up front (mirrors pi's
@@ -307,6 +311,9 @@ func Run(opts Options) error {
 			// A reload keeps the same background registries (the assembly rebinds
 			// them), so /jobs must be re-installed against the launch tool set.
 			prompts.RegisterJobsCommand(reg, run.BashJobStoreFromTools(opts.Tools), runtime.SubAgentJobsFromTools(opts.Tools))
+			// A reload keeps the session's shell (ToolState carries it), so /sh
+			// keeps running on the same environment.
+			prompts.RegisterShellCommand(reg, run.ShellFromTools(opts.Tools))
 			return reg
 		},
 	})

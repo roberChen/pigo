@@ -77,7 +77,9 @@ func runServe(args []string, version string, out, errOut io.Writer) int {
 		}
 	}
 	cwd, _ := os.Getwd()
-	resolved, messages := resolveConfig(sf.cliOptions, cwd)
+	// The host serves many sessions, each with its own shell; the startup pigorc
+	// runs on a throwaway one.
+	resolved, messages := resolveConfig(sf.cliOptions, cwd, nil)
 	for _, msg := range messages {
 		// A layer complaint is a diagnostic, not output: silent by default, and
 		// never painted onto a detaching parent's terminal.

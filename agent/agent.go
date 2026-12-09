@@ -101,6 +101,7 @@ func New(opts ...Option) (*Session, error) {
 	runCfg := run.NewConfig(
 		c.model, env.ProviderName, thinking, env.Provider, creds,
 		run.ToolRegistry(env.Tools), run.TodoReminders(env.Tools), env.Schedule, env.SubAgentJobs, env.MCP,
+		run.WithShell(env.Shell),
 	)
 
 	return &Session{
@@ -211,6 +212,11 @@ func (s *Session) Close() error {
 		if err := s.env.Memory.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
+	}
+	// Stop anything still running on the session's shell (a background command
+	// the caller never drained).
+	if s.env.Shell != nil {
+		s.env.Shell.Close()
 	}
 	return firstErr
 }

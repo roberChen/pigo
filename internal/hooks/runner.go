@@ -1,9 +1,10 @@
 // This file implements Runner.Run: executing a single hook command with the
 // event payload on stdin, a per-hook timeout, bounded output capture, and
-// exit-code classification. Commands run in the built-in Bash interpreter
-// (internal/shellrun) unless an explicit Shell is configured, so hooks need no
-// system sh or coreutils. All isolation guarantees (timeout stop, output cap,
-// error containment) live here.
+// exit-code classification. Commands run on the session's shell
+// (internal/sessionshell) unless an explicit Shell is configured, so hooks need
+// no system sh or coreutils and see the same environment every other command of
+// the session sees. All isolation guarantees (timeout stop, output cap, error
+// containment) live here.
 package hooks
 
 import (
@@ -18,7 +19,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/roberChen/pigo/internal/shellrun"
+	"github.com/roberChen/pigo/internal/sessionshell"
 )
 
 // MaxOutputBytes caps the bytes captured from a hook's stdout and stderr each
@@ -32,13 +33,19 @@ const MaxOutputBytes = 1 << 20 // 1 MB
 const blockExitCode = 2
 
 // Runner executes hook commands. Shell optionally names a system shell; empty
-// (the default) runs the command in the built-in interpreter. ProjectDir is the
-// working directory hook commands run in (the project root). ExtraEnv is
-// appended to the process environment (PIGO_* variables).
+// (the default) runs the command on the session's shell, or on a throwaway one
+// when no session shell was wired. ProjectDir is the working directory hook
+// commands run in (the project root). ExtraEnv is appended to the process
+// environment (PIGO_* variables).
 type Runner struct {
 	Shell      string
 	ProjectDir string
 	WarnLog    io.Writer
+	// Session is the session's shell. Hook commands run on it as foreground
+	// commands, so a hook sees what the session exported and defined, and what it
+	// exports or defines is there for the next command. Nil means no session:
+	// each hook command gets a throwaway shell.
+	Session *sessionshell.Shell
 }
 
 // Run executes one hook, writing input as a single-line JSON document to the
@@ -46,7 +53,7 @@ type Runner struct {
 // for an execution *failure* (could not start, timed out, or exited non-zero
 // and non-2). A clean exit 0 or a block (exit 2) both return err == nil; the
 // caller distinguishes a block via HookOutput.blocks(). The PIGO_* environment
-// variables are injected on top of the current process environment.
+// variables are injected on top of the command's environment.
 func (r *Runner) Run(ctx context.Context, h HookConfig, input HookInput) (HookOutput, error) {
 	payload, err := json.Marshal(input)
 	if err != nil {
@@ -62,11 +69,12 @@ func (r *Runner) Run(ctx context.Context, h HookConfig, input HookInput) (HookOu
 	stderr.limit = MaxOutputBytes
 
 	var exitCode int
-	if r.Shell != "" {
+	switch {
+	case r.Shell != "":
 		// An explicit shell is an operator override: run it as a subprocess.
 		cmd := exec.CommandContext(runCtx, r.Shell, "-c", h.Command)
 		cmd.Dir = r.ProjectDir
-		cmd.Env = r.env(input)
+		cmd.Env = append(os.Environ(), r.hookEnv(input)...)
 		cmd.Stdin = bytes.NewReader(payload)
 		// On timeout a grandchild can inherit the output pipes and keep them open;
 		// WaitDelay force-closes them so Run returns promptly.
@@ -82,14 +90,23 @@ func (r *Runner) Run(ctx context.Context, h HookConfig, input HookInput) (HookOu
 				return HookOutput{}, fmt.Errorf("hook failed to run: %w", runErr)
 			}
 		}
-	} else {
-		exitCode = shellrun.Run(runCtx, h.Command, shellrun.Options{
+	case r.Session != nil:
+		exitCode = r.Session.Run(runCtx, h.Command, sessionshell.RunOptions{
 			Dir:    r.ProjectDir,
-			Env:    r.env(input),
+			Env:    r.hookEnv(input),
 			Stdin:  bytes.NewReader(payload),
 			Stdout: &stdout,
 			Stderr: &stderr,
 		})
+	default:
+		exitCode = sessionshell.RunOnce(runCtx, h.Command,
+			sessionshell.Options{Dir: r.ProjectDir},
+			sessionshell.RunOptions{
+				Env:    r.hookEnv(input),
+				Stdin:  bytes.NewReader(payload),
+				Stdout: &stdout,
+				Stderr: &stderr,
+			})
 	}
 
 	if stdout.truncated() || stderr.truncated() {
@@ -121,16 +138,15 @@ func (r *Runner) Run(ctx context.Context, h HookConfig, input HookInput) (HookOu
 	}
 }
 
-// env builds the command environment: the current process environment plus the
-// PIGO_* variables derived from the input.
-func (r *Runner) env(input HookInput) []string {
-	env := append([]string(nil), os.Environ()...)
-	env = append(env,
-		"PIGO_SESSION_ID="+input.SessionID,
-		"PIGO_PROJECT_DIR="+r.ProjectDir,
-		"PIGO_EVENT_TYPE="+input.EventType,
-	)
-	return env
+// hookEnv builds the variables a hook command sees on top of its environment:
+// the PIGO_* variables derived from the input. On the session shell they are a
+// per-command overlay, so they do not leak into the next command.
+func (r *Runner) hookEnv(input HookInput) []string {
+	return []string{
+		"PIGO_SESSION_ID=" + input.SessionID,
+		"PIGO_PROJECT_DIR=" + r.ProjectDir,
+		"PIGO_EVENT_TYPE=" + input.EventType,
+	}
 }
 
 // cappedBuffer is an io.Writer that stores at most limit bytes and counts how

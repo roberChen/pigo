@@ -67,6 +67,9 @@ func newSlashRegistryFor(opts Options, live *cli.LiveConfig, skills []*runtime.S
 	// but the assembly carries these registries over (rebindStatefulTools), so the
 	// launch tool set still resolves the live stores.
 	prompts.RegisterJobsCommand(reg, run.BashJobStoreFromTools(opts.Tools), runtime.SubAgentJobsFromTools(opts.Tools))
+	// /sh runs a command on the session's shell — the same one the bash tool and
+	// the hooks use. A reload keeps that shell (ToolState carries it).
+	prompts.RegisterShellCommand(reg, run.ShellFromTools(opts.Tools))
 	return reg
 }
 

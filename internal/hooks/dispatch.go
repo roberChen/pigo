@@ -10,6 +10,9 @@ import (
 	"context"
 	"io"
 	"strings"
+	"sync"
+
+	"github.com/roberChen/pigo/internal/sessionshell"
 )
 
 // EventPreToolUse is the one event whose first block short-circuits the rest of
@@ -21,24 +24,65 @@ const EventPreToolUse = "PreToolUse"
 // A nil *Dispatcher is a valid no-op (Dispatch returns an empty decision), so
 // callers can hold a possibly-nil dispatcher without guarding every call.
 type Dispatcher struct {
+	// mu guards set, which a live configuration change replaces while the
+	// session is running.
+	mu      sync.RWMutex
 	set     HookSet
 	runner  *Runner
 	warnLog io.Writer
+}
+
+// SetSet replaces the hook set the dispatcher matches against. It is how a hook
+// added or removed by a configuration command in the running session takes
+// effect: the next dispatch sees the new set, with no reassembly. A nil
+// dispatcher is a no-op.
+func (d *Dispatcher) SetSet(set HookSet) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	d.set = set
+	d.mu.Unlock()
+}
+
+// hookSet returns the current set.
+func (d *Dispatcher) hookSet() HookSet {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.set
+}
+
+// DispatcherOption configures a Dispatcher at construction.
+type DispatcherOption func(*Dispatcher)
+
+// WithShell makes every hook command run on the session's shell, so a hook sees
+// what the session exported and defined and what it leaves behind is there for
+// the next command. Without it each command gets a throwaway shell.
+func WithShell(sh *sessionshell.Shell) DispatcherOption {
+	return func(d *Dispatcher) {
+		if d != nil {
+			d.runner.Session = sh
+		}
+	}
 }
 
 // NewDispatcher builds a dispatcher over the given hook set. It returns nil when
 // the set is empty, so the common no-hooks case costs nothing and callers can
 // treat nil as "hooks disabled" (FR-18). projectDir is where hook commands run;
 // warnLog receives isolation warnings (may be nil).
-func NewDispatcher(set HookSet, projectDir string, warnLog io.Writer) *Dispatcher {
+func NewDispatcher(set HookSet, projectDir string, warnLog io.Writer, opts ...DispatcherOption) *Dispatcher {
 	if len(set) == 0 {
 		return nil
 	}
-	return &Dispatcher{
+	d := &Dispatcher{
 		set:     set,
 		runner:  &Runner{ProjectDir: projectDir, WarnLog: warnLog},
 		warnLog: warnLog,
 	}
+	for _, opt := range opts {
+		opt(d)
+	}
+	return d
 }
 
 // Dispatch runs every hook matching (eventType, toolName) in order and returns
@@ -51,7 +95,7 @@ func (d *Dispatcher) Dispatch(ctx context.Context, eventType, toolName string, i
 	if d == nil {
 		return dec
 	}
-	matched := d.set.MatchHooks(eventType, toolName, d.warnLog)
+	matched := d.hookSet().MatchHooks(eventType, toolName, d.warnLog)
 	for _, h := range matched {
 		out, err := d.runner.Run(ctx, h, input)
 		if err != nil {

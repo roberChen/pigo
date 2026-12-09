@@ -43,6 +43,8 @@
 >
 > **2026-10 刷新**（#546）：provider 层的三种线上协议收敛到 `internal/provider/turn.go` 的共享 `assistantTurn`；新增跨协议一致性测试作为回归网。Responses driver 从 `openai-go` SDK 切换为自有 SSE 解码器 + 共享 transport，`go.mod` 随之移除该依赖及 4 个传递依赖。协议选择与 `--protocol openai/resp_api` 的用户可见行为不变。
 >
+> **2026-12 刷新**（会话 shell）：一个会话现在只有**一套** bash 执行环境（`internal/sessionshell`，取代每次调用各建一个解释器的 `internal/shellrun`）。pigorc 求值、bash 工具、hooks、compaction 策略命令与新的 `/sh` 斜杠命令都跑在它上面，状态（变量/函数/别名/工作目录）跨命令保留，shell 选项/trap/位置参数不保留；前台命令（bash 工具、hook、pigorc、`/sh`）串行地**直接在 root shell 上执行**、不派生子 shell，被中断时保留已执行的部分（bash 语义）；前台超时默认**强制中断**（Ctrl-C 语义，已执行部分保留），只有显式 `backgroundable` 的调用才在超时后转入后台并继续占用 shell；`run_in_background` 是非阻塞入口，跑在状态副本上并发执行、不写回。bash 工具新增 `description`，TUI 工具卡与 sub-agent 概览用它标识一次调用。子 session（子 Agent）每次 spawn 从会话已提交状态 fork 一个**子 shell**（看得到父会话的 `export`，改不到父会话），子 shell 归属 fork 它的 shell，`Close()` 递归关闭整棵树。影响维度 5（子 Agent 编排：子 Agent 的 bash 环境与父会话隔离但继承其已提交状态）与维度 7（安全护栏：会话 shell 仍不是 OS 沙箱，目录访问限制留作后续迭代）。阶段二把 shell 变成面向 agent 的封装：pigorc DSL（`option`/`hook`/`provider`/`model`/`agent`/`mcp`）改为会话 shell 的 harness 命令，记录进会话级**实时配置存储**并即时通知 harness——hooks 下一条分发即用、provider/model 注册表即时更新、压缩计划下一轮重解析；`vfs`（只读 `pigo://` 树）、`agent list`、`sandbox status`（如实报告边界）成为 shell 内命令。工具准入边界、MCP 连接、skills 覆盖、sub-agent 工具仍需重新装配（`/reload`）才生效。技术规格见 `tasks/spec-session-shell.md`。
+>
 > **2026-09 刷新**（issue #572）：US-003/004（工具结果统一预算）、US-006（工具失败分类重试）、US-005（结构化遥测）均已落地，对应行的"现状/主要缺口"已改写为闭环状态。基线之外新落地且影响对标结论的能力：公开 SDK 包（#554）、SDK 结构化事件与自定义工具（#563）、裸 Provider 名解析（#564）、会话级定时提醒（#565）、在线模型发现（#566）、GitHub review webhook（#567）、凭证引用与子进程环境清洗（#568）、遥测导出契约（#569）、会话分享导出（#570）、沙箱文档（#571）。
 
 ---

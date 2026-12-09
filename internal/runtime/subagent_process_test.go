@@ -95,6 +95,14 @@ func TestSubAgentProcessModeFake(t *testing.T) {
 			Isolation:    SubAgentIsolationProcess,
 			Process:      SubAgentProcessConfig{Model: "faux"},
 			SystemPrompt: "you are a subprocess child",
+			// A process child is an independent session: the parent's run
+			// configuration — and therefore its shell and its tool set — must not
+			// be built for it. Calling this would create a fork of the parent's
+			// shell that nothing uses and nothing closes.
+			NewRunConfig: func() RunConfig {
+				t.Error("NewRunConfig called in process isolation: the child is an independent session")
+				return RunConfig{}
+			},
 		})
 		var got SubAgentRunParams
 		sub.processCall = func(ctx context.Context, cfg SubAgentProcessConfig, params SubAgentRunParams) (string, error) {

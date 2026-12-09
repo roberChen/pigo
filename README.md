@@ -384,7 +384,7 @@ pigo -P anthropic -m claude-3-5-sonnet-20241022 -p "..."
 | `edit` | 精确字符串替换（`old_string` 需唯一，除非 `replace_all`），返回 diff |
 | `grep` | 正则检索文件内容，支持 glob 过滤，跳过 `.gitignore` 路径 |
 | `find` | 按文件名 glob 查找文件，跳过 `.gitignore` 路径 |
-| `bash` | 执行 Bash 语法命令，流式 stdout/stderr；**不依赖系统 bash/sh/coreutils**——命令由内置解释器（`mvdan/sh`）在进程内执行，`echo`/`cat`/`grep`/`sed`/`find`/`ls`/`sort`/`head`/`mkdir`/`rm` 等常用命令由纯 Go 的 `charm.land/turtle` 实现，管道、重定向、循环、函数与 `&&` 均可用，Windows 裸机同样能跑；`git`/`go`/`npm` 这类外部程序仍按 PATH 解析执行（独立进程组，Ctrl-C 连同子进程一起终止）。`run_in_background` 直接创建后台任务；前台命令超时（默认 2 分钟）后自动转入后台，结果里会明确提示"超时转后台"并给出 `bash_id` 与后续 `bash_output` / `kill_bash` 调用示例 |
+| `bash` | 执行 Bash 语法命令，流式 stdout/stderr；**不依赖系统 bash/sh/coreutils**——命令由内置解释器（`mvdan/sh`）在进程内执行，`echo`/`cat`/`grep`/`sed`/`find`/`ls`/`sort`/`head`/`mkdir`/`rm` 等常用命令由纯 Go 的 `charm.land/turtle` 实现，管道、重定向、循环、函数与 `&&` 均可用，Windows 裸机同样能跑；`git`/`go`/`npm` 这类外部程序仍按 PATH 解析执行（独立进程组，Ctrl-C 连同子进程一起终止）。`run_in_background` 直接创建后台任务；前台命令超时（默认 2 分钟）后自动转入后台，结果里会明确提示"超时转后台"并给出 `bash_id` 与后续 `bash_output` / `kill_bash` 调用示例（该命令仍在会话 shell 上运行，shell 忙到它结束或被 kill）。**每条命令都跑在会话 shell 上**（见下方[会话 shell](#会话-shell)）：上一条命令 `export` 的变量、定义的函数/别名、`cd` 到的目录，下一条命令都看得到 |
 | `bash_output` | 读取后台 bash 任务的增量输出；`wait_ms` 可短暂等待新输出，`wait_for_exit` 等到任务结束（默认最多 30s） |
 | `kill_bash` | 终止后台 bash 任务（连同其子进程） |
 | `bash_jobs` | 列出本会话的后台 bash 任务：`bash_id`、运行中/已退出、耗时、退出码、未读输出字节数与命令行；`running_only` 只看仍在运行的。用于找回已滑出上下文的 `bash_id` 后再 `bash_output` / `kill_bash` |
@@ -397,6 +397,37 @@ pigo -P anthropic -m claude-3-5-sonnet-20241022 -p "..."
 | `task` | 派发通用子 Agent，子 Agent 继承父级工具边界且不能再次派发。必填 `mode`：`"sync"` 阻塞到报告返回，`"async"` 立即返回 job id（用 `task_output` 收取） |
 
 > `bash` / `write` / `edit` 属于"副作用工具"，在未信任目录下需确认（见[项目信任](#项目信任)）。
+
+### 会话 shell
+
+一个会话只有**一套** bash 执行环境（`internal/sessionshell`）。pigorc 的求值、bash 工具的每一条命令、hooks、compaction 的策略命令、`/sh`，跑的都是它——所以"在 bash 工具里执行一条配置命令"与"在 pigorc 里写同一条命令"没有区别。
+
+- **状态跨命令保留**：变量（含 `export`）、函数、别名、当前目录。上一条命令 `export FOO=1; cd sub`，下一条命令里 `$FOO` 与 `sub` 都在。
+- **不跨命令保留**：`set -e` / `set -u` / `shopt` 等 shell 选项、trap、位置参数。每条命令都是一段完整脚本——某个 hook 打开 `set -e`，不会让下一次 bash 工具调用在第一个非零退出上中止。
+- **bash 工具直接操作 root shell**，不派生子 shell：命令就是 shell 本身在执行，所以它 `export`/`cd`/定义的函数就是会话的。前台命令串行，因此没有并发写、也没有合并。
+- **被中断的命令保留已执行的部分**（和真 bash 一致）：`export A=1; sleep 100` 按 Ctrl-C 后，`A` 仍在。
+- **超时不再"解放 shell"**：前台命令超时后会转入后台任务（可 `bash_output` 接着读、`kill_bash` 终止），但命令仍在 root shell 上跑，所以 shell 忙到它结束或被 kill 为止——和终端里前台命令阻塞提示符一样。要非阻塞就用 `run_in_background`。
+- **后台命令跑在状态副本上**：`run_in_background` 从已提交状态取一份副本、并发执行、**从不写回**，所以它的 `cd` / `export` 不会影响会话。
+- **进程内子 session（子 Agent）单独派生 shell，是当前会话 shell 的子 shell**：每次 spawn 都 fork 一个子 shell，种子是会话已提交的状态，所以会话里 `export` 的变量它看得到；它自己的改动不会回写到会话。
+- **所有权**：子 shell 归属 fork 它的 shell，`Close()` 递归关闭——会话结束时，会话 shell 连同为子 Agent 派生出的 shell 一起关闭；已关闭的 shell 拒绝执行新命令。
+- **进程隔离的子 Agent 是独立 session**：它有自己的 root shell，与父会话的 shell 无任何关联（没有父子关系、不继承会话 shell 状态、父关闭也不会连带）。它能看到的是进程环境（含启动时 pigorc `export` 的结果），不是会话中临时 `export` 的变量。
+- 解释器仍是进程内的 `mvdan/sh` + 纯 Go coreutils（`charm.land/turtle`），外部程序（`git`/`go`/`npm`…）按 PATH 以独立进程组执行；会话 shell 不是 OS 沙箱。
+
+会话 shell 同时是**面向 agent 的系统封装**，自带几个 harness 命令：
+
+| 命令 | 说明 |
+|------|------|
+| `option` / `hook` / `provider` / `model` / `agent` / `mcp` | pigorc 的 DSL。它们不再只在 pigorc 文件里有效：会话创建时 prelude 就装进了 shell，所以在 bash 工具、hook、`/sh` 里执行同一条命令，效果与写在 pigorc 里相同（见下方"实时配置"） |
+| `vfs cat <pigo://path>` / `vfs ls [pigo://dir]` / `vfs stat <pigo://path>` | 读取 pigo 自带的只读虚拟树（内置技能 `pigo://skills/<name>/SKILL.md`） |
+| `agent list` | 列出本会话当前定义的 sub-agent（来自会话的实时配置） |
+| `sandbox status` | 如实报告当前边界：会话 shell 不做路径限制，副作用由目录信任 / `--approve` / `--allowed-tools` 准入控制 |
+
+### 实时配置
+
+DSL 命令写进**会话的实时配置存储**，而不是只在启动时读一次的记录文件，因此：
+
+- **立即生效**：hooks（下一条 hook 分发就用新的集合）、第三方 provider 与 model 声明（注册表即时更新）、memory/checkpoint/compaction 表（下一轮重新解析压缩计划）。
+- **下一轮生效**：需要重新装配的部分——工具准入边界（`allowed-tools`）、MCP 连接、skills 覆盖、sub-agent 工具、系统提示词——在下一次装配（`/reload` 或新会话）时生效；`agent list` 之类只读命令看到的是当前配置。
 
 ### 工具级准入
 
@@ -507,7 +538,7 @@ Opt-in 模式：GitHub webhook 收到 PR `ready_for_review` 事件后，自动�
 - webhook secret 通过**环境变量名间接引用**（`--github-webhook-secret-env`），高熵值（`openssl rand -hex 32`），与 GitHub webhook 配置中的 secret 一致；
 - 事件验签（HMAC-SHA256）、按 delivery id 去重防重放；只处理 `pull_request` 的 `ready_for_review` action，其余事件 202 忽略。
 
-REPL 中的内置斜杠命令包括 `/model`、`/models`、`/skill`、`/mcp`、`/jobs`、`/think`、`/reload`、`/help`、`/compact`、`/fork`、`/clone`、`/new`、`/tree`、`/rewind`、`/export`、`/import`、`/resume`、`/copy`、`/session`、`/status`、`/perf`、`/exit` 等。`/new` 就地开始一个空会话（新 session id、清空上下文、重放 SessionStart hook），当前会话会先落盘，事后可用 `/resume` 或 `--resume` 回到它；工具、hooks、MCP 连接、记忆库等会话级设施保持不变，不需要重启 pigo。`/resume` 列出已存储的会话（时间、项目、模型与首条提问预览），TUI 下用 ↑/↓ 选中后 Enter 载入，REPL 下用 `/resume <n>` 序号或 `/resume <id>`（支持唯一前缀）；载入会就地切换当前会话并重放历史，无需重启。重放的是该会话**当前分支**：`/tree` 切分支、`/rewind` 回退后留下的旁支不会被重放，下一轮从当前叶子继续；若会话经历过上下文压缩，重放仍显示压缩前的完整历史并在压缩点标注，而模型上下文从最近的压缩检查点继续（被摘要的前缀不会重复发送），压缩也不会再删除磁盘上的旧对话。恢复会话（启动时 `--resume`／`/resume`，TUI 与 REPL 一致）还会把该会话之前**键入过的提问**重新放回 ↑/↓ 历史输入列表，可以直接召回；列表取自当前分支的完整历史（包含已被压缩摘要掉的轮次），与重放的 transcript 一致，而不是只保留压缩检查点之后的上下文。`/jobs [running]` 一次列出当前所有后台工作（`bash` 后台命令与后台 sub-agent）：id、状态、耗时、命令行/任务描述，并给出读取与终止的调用示例（`bash_output` / `kill_bash` / `task_output`）；带 `running` 时只显示仍在运行的条目。其中 `/think [off|minimal|low|medium|high|xhigh|max]` 可在运行时查看或切换推理强度（reasoning effort），空参展示当前级别，切换后自下一轮生效。`/rewind [n]` 是编辑回滚（对标 Claude Code 的 Esc-Esc）：空参列出各轮产生的还原点，`/rewind n` 会把 write/edit 工具改动的文件恢复到该轮之前的内容，并同时把对话回退到那一轮之前（暂不含 bash 改动的文件）。`/rewind tool [n]` 是更细粒度的回滚：空参列出当前对话里的每一次工具调用（名称、输出的首行，失败或已是占位符的会标注），`/rewind tool n` 只把第 n 次调用的输出替换成一段 **abnormal tool call** 占位文本（保留模型当时发来的参数，并说明输出为何不可用），对话从这次调用处分出新分支——发起该调用的 assistant 轮次保留，因此各方要求的“调用必有结果”配对不破，模型会被告知可以重新发起这次调用；它不需要文件快照、也不改动任何文件，被弃用的分支仍留在磁盘上，可用 `/tree` 回去。`/status` 一次性展示运行时模型配置、上下文占用与压缩、项目环境（信任 / 技能 / 插件）、凭据连通性，以及遥测数据（累计与最近一次 run 的轮次、工具耗时、上下文利用率）。
+REPL 中的内置斜杠命令包括 `/model`、`/models`、`/skill`、`/mcp`、`/jobs`、`/sh`、`/think`、`/reload`、`/help`、`/compact`、`/fork`、`/clone`、`/new`、`/tree`、`/rewind`、`/export`、`/import`、`/resume`、`/copy`、`/session`、`/status`、`/perf`、`/exit` 等。`/new` 就地开始一个空会话（新 session id、清空上下文、重放 SessionStart hook），当前会话会先落盘，事后可用 `/resume` 或 `--resume` 回到它；工具、hooks、MCP 连接、记忆库等会话级设施保持不变，不需要重启 pigo。`/resume` 列出已存储的会话（时间、项目、模型与首条提问预览），TUI 下用 ↑/↓ 选中后 Enter 载入，REPL 下用 `/resume <n>` 序号或 `/resume <id>`（支持唯一前缀）；载入会就地切换当前会话并重放历史，无需重启。重放的是该会话**当前分支**：`/tree` 切分支、`/rewind` 回退后留下的旁支不会被重放，下一轮从当前叶子继续；若会话经历过上下文压缩，重放仍显示压缩前的完整历史并在压缩点标注，而模型上下文从最近的压缩检查点继续（被摘要的前缀不会重复发送），压缩也不会再删除磁盘上的旧对话。恢复会话（启动时 `--resume`／`/resume`，TUI 与 REPL 一致）还会把该会话之前**键入过的提问**重新放回 ↑/↓ 历史输入列表，可以直接召回；列表取自当前分支的完整历史（包含已被压缩摘要掉的轮次），与重放的 transcript 一致，而不是只保留压缩检查点之后的上下文。`/jobs [running]` 一次列出当前所有后台工作（`bash` 后台命令与后台 sub-agent）：id、状态、耗时、命令行/任务描述，并给出读取与终止的调用示例（`bash_output` / `kill_bash` / `task_output`）；带 `running` 时只显示仍在运行的条目。`/sh <command>` 在**会话 shell** 上手工执行一条命令（与 bash 工具、hooks、pigorc 同一个环境），输出合并显示，失败时附带退出码；超过 2 分钟会被停止（像 Ctrl-C 一样，已执行的部分保留）——长任务仍应交给模型的 bash 工具并用 `run_in_background`。其中 `/think [off|minimal|low|medium|high|xhigh|max]` 可在运行时查看或切换推理强度（reasoning effort），空参展示当前级别，切换后自下一轮生效。`/rewind [n]` 是编辑回滚（对标 Claude Code 的 Esc-Esc）：空参列出各轮产生的还原点，`/rewind n` 会把 write/edit 工具改动的文件恢复到该轮之前的内容，并同时把对话回退到那一轮之前（暂不含 bash 改动的文件）。`/rewind tool [n]` 是更细粒度的回滚：空参列出当前对话里的每一次工具调用（名称、输出的首行，失败或已是占位符的会标注），`/rewind tool n` 只把第 n 次调用的输出替换成一段 **abnormal tool call** 占位文本（保留模型当时发来的参数，并说明输出为何不可用），对话从这次调用处分出新分支——发起该调用的 assistant 轮次保留，因此各方要求的“调用必有结果”配对不破，模型会被告知可以重新发起这次调用；它不需要文件快照、也不改动任何文件，被弃用的分支仍留在磁盘上，可用 `/tree` 回去。`/status` 一次性展示运行时模型配置、上下文占用与压缩、项目环境（信任 / 技能 / 插件）、凭据连通性，以及遥测数据（累计与最近一次 run 的轮次、工具耗时、上下文利用率）。
 
 ### 性能观测（`/perf`）
 
@@ -683,7 +714,7 @@ DeepSeek 的 616K 不是猜的：官方只公布"输入 + 输出受上下文长�
 
 ## pigorc：用 shell 脚本配置
 
-除了 `config.toml` 与 `config.json`，pigo 还支持 **pigorc**——一个真正的 Bash 脚本，用最小的 DSL 构建配置（对标 crushrc）。因为它是 Bash，`source` 复用、条件判断、变量、`$(command)` 取密钥都是免费的。脚本由 pigo 内置的解释器（`mvdan/sh` + 纯 Go coreutils）执行，**不要求系统安装 bash/sh**；需要 `curl`/`jq`/`git` 等外部程序时仍按 PATH 调用。
+除了 `config.toml` 与 `config.json`，pigo 还支持 **pigorc**——一个真正的 Bash 脚本，用最小的 DSL 构建配置（对标 crushrc）。因为它是 Bash，`source` 复用、条件判断、变量、`$(command)` 取密钥都是免费的。脚本在**会话 shell** 上求值（进程内的 `mvdan/sh` + 纯 Go coreutils，**不要求系统安装 bash/sh**；需要 `curl`/`jq`/`git` 等外部程序时仍按 PATH 调用），因此脚本里 `export` 的变量、定义的函数与 `cd` 到的目录，对本会话后续的 bash 工具命令、hooks 与 `/sh` 同样可见。
 
 ### 查找与优先级
 
@@ -692,7 +723,7 @@ DeepSeek 的 616K 不是猜的：官方只公布"输入 + 输出受上下文长�
 | `$PIGO_HOME/pigorc`（默认 `~/.pigo/pigorc`） | 总是加载 |
 | `./.pigorc` | 仅当当前目录受信任（`--approve` 或信任存储已记录） |
 
-两个文件在**同一个 bash 进程**里按顺序 source，所以项目文件可以覆盖全局文件、调用 `source` 引入公共片段、读取环境变量。
+两个文件在会话 shell 的**同一次求值**里按顺序 source，所以项目文件可以覆盖全局文件、调用 `source` 引入公共片段、读取环境变量。
 
 优先级（标量配置项，从低到高）：
 

@@ -2,7 +2,7 @@
 
 // This file implements the Windows counterpart of process isolation: there is no
 // POSIX process group to signal, so a program is stopped by killing it directly.
-package shellrun
+package sessionshell
 
 import "os/exec"
 

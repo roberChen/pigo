@@ -14,6 +14,7 @@ import (
 	"github.com/roberChen/pigo/internal/memory"
 	"github.com/roberChen/pigo/internal/plugin"
 	"github.com/roberChen/pigo/internal/runtime"
+	"github.com/roberChen/pigo/internal/sessionshell"
 )
 
 // ToolState is the mutable state the built-in tools share for the lifetime of a
@@ -34,6 +35,11 @@ type ToolState struct {
 	Memory *memory.Store
 	// Plugins are the running plugin processes.
 	Plugins *plugin.Manager
+	// Shell is the session's bash environment. A rebuild must keep it: a second
+	// shell would lose every variable, function, alias and directory the session
+	// built up, and background jobs would keep running on the one that was
+	// replaced.
+	Shell *sessionshell.Shell
 }
 
 // ToolStateFromEnv recovers the session state from an assembled environment. It is
@@ -48,6 +54,7 @@ func ToolStateFromEnv(env Env) *ToolState {
 		SubAgentJobs: env.SubAgentJobs,
 		Memory:       env.Memory,
 		Plugins:      env.Plugins,
+		Shell:        env.Shell,
 	}
 }
 
@@ -68,6 +75,9 @@ func rebindStatefulTools(tools []agentcore.AgentTool, state *ToolState) {
 		case *agenttool.BashTool:
 			if state.BashJobs != nil {
 				t.Jobs = state.BashJobs
+			}
+			if state.Shell != nil {
+				t.Shell = state.Shell
 			}
 		case *agenttool.BashOutputTool:
 			if state.BashJobs != nil {

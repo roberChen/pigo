@@ -19,6 +19,7 @@ import (
 	"github.com/roberChen/pigo/internal/diag"
 	"github.com/roberChen/pigo/internal/hooks"
 	"github.com/roberChen/pigo/internal/runtime"
+	"github.com/roberChen/pigo/internal/sessionshell"
 )
 
 // HookDeps carries the run-scoped context a Dispatcher needs: the session id and
@@ -30,6 +31,9 @@ type HookDeps struct {
 	SessionID  string
 	ProjectDir string
 	WarnLog    io.Writer
+	// Shell is the shell hook commands run on: the session's, or a sub-agent's
+	// fork. Nil leaves every hook command on a throwaway shell.
+	Shell *sessionshell.Shell
 }
 
 // InstallHooks builds the Dispatcher for a run from the resolved hook set and
@@ -48,10 +52,11 @@ func InstallHooks(cfg *runtime.RunConfig, set hooks.HookSet, deps HookDeps) *hoo
 	if warn == nil {
 		warn = diag.Writer()
 	}
-	d := hooks.NewDispatcher(set, deps.ProjectDir, warn)
+	d := hooks.NewDispatcher(set, deps.ProjectDir, warn, hooks.WithShell(deps.Shell))
 	if d == nil {
 		return nil
 	}
+	registerLiveDispatcher(d, deps.ProjectDir)
 	InstallSeams(cfg, d, deps)
 	return d
 }
@@ -66,7 +71,9 @@ func BuildDispatcher(set hooks.HookSet, deps HookDeps) *hooks.Dispatcher {
 	if warn == nil {
 		warn = diag.Writer()
 	}
-	return hooks.NewDispatcher(set, deps.ProjectDir, warn)
+	d := hooks.NewDispatcher(set, deps.ProjectDir, warn, hooks.WithShell(deps.Shell))
+	registerLiveDispatcher(d, deps.ProjectDir)
+	return d
 }
 
 // InstallSeams wires the tool-execution and Stop hook points onto cfg from an

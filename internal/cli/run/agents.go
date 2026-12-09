@@ -29,6 +29,7 @@ import (
 	"github.com/roberChen/pigo/internal/hooks"
 	"github.com/roberChen/pigo/internal/provider"
 	"github.com/roberChen/pigo/internal/runtime"
+	"github.com/roberChen/pigo/internal/sessionshell"
 )
 
 // agentBuildContext is the parent-side state an agent definition needs to build
@@ -46,6 +47,8 @@ type agentBuildContext struct {
 	apiKey       string
 	takenNames   map[string]bool
 	jobs         *runtime.SubAgentJobs
+	// shell is the session's shell; every spawn forks its own from it.
+	shell *sessionshell.Shell
 }
 
 // buildAgentTools turns the configured agent definitions into sub-agent tools.
@@ -103,14 +106,27 @@ func buildAgentTool(def config.AgentConfig, name string, bc agentBuildContext) (
 	}
 
 	// Tools: the default child set (builtins minus delegation and question),
-	// narrowed by the definition's allow list.
-	childTools := ChildToolSet(bc.cwd, bc.policy)
+	// narrowed by the definition's allow list. The allow list is validated here,
+	// once, against the default set — a typo is reported where the definition is
+	// read — while the set itself is built per spawn, on that spawn's own shell.
 	if len(def.Tools) > 0 {
-		var err error
-		childTools, err = filterAgentTools(childTools, def.Tools, name)
-		if err != nil {
+		if _, err := filterAgentTools(ChildToolSet(bc.cwd, bc.policy), def.Tools, name); err != nil {
 			return nil, err
 		}
+	}
+	// childTools builds one spawn's tool set on its own shell, forked from the
+	// session's committed state: the child sees what the session exported and
+	// defined, and cannot change it.
+	childTools := func() ([]agentcore.AgentTool, *sessionshell.Shell) {
+		var sh *sessionshell.Shell
+		if bc.shell != nil {
+			sh = bc.shell.Fork()
+		}
+		tools := ChildToolSetIn(bc.cwd, bc.policy, sh)
+		if len(def.Tools) > 0 {
+			tools, _ = filterAgentTools(tools, def.Tools, name)
+		}
+		return tools, sh
 	}
 
 	hookSet := agentHookSet(def, bc.cwd)
@@ -120,6 +136,7 @@ func buildAgentTool(def config.AgentConfig, name string, bc agentBuildContext) (
 	}
 
 	factory := func() runtime.RunConfig {
+		tools, sh := childTools()
 		cfg := runtime.RunConfig{
 			LoopConfig: runtime.LoopConfig{
 				Model:         childModel,
@@ -128,15 +145,15 @@ func buildAgentTool(def config.AgentConfig, name string, bc agentBuildContext) (
 				Stream:        provider.StreamFnFromProvider(childProv),
 				GetAPIKey:     creds.GetAPIKey,
 			},
-			Batch: agenttool.BatchConfig{ToolExecutorConfig: agenttool.ToolExecutorConfig{Registry: ToolRegistry(childTools)}},
+			Batch: agenttool.BatchConfig{ToolExecutorConfig: agenttool.ToolExecutorConfig{Registry: ToolRegistry(tools)}},
 		}
 		// Children compact like a top-level run: the child model's own window and
 		// input ceiling, the configured ladder/reserve, and the user's policy. A
 		// delegation that outlives its budget must compact, not overflow — and it
 		// must use the same numbers the parent would for that model.
-		AttachCompaction(&cfg, PlanCompaction(childProviderName, childModel))
-		if d := hooks.NewDispatcher(hookSet, bc.cwd, diag.Writer()); d != nil {
-			deps := HookDeps{ProjectDir: bc.cwd, WarnLog: diag.Writer()}
+		AttachCompaction(&cfg, PlanCompaction(childProviderName, childModel, WithShell(sh)))
+		if d := hooks.NewDispatcher(hookSet, bc.cwd, diag.Writer(), hooks.WithShell(sh)); d != nil {
+			deps := HookDeps{ProjectDir: bc.cwd, WarnLog: diag.Writer(), Shell: sh}
 			InstallToolSeams(&cfg, d, deps)
 			// A child ends on SubagentStop, not the parent's Stop event.
 			InstallSubagentStop(&cfg, d, deps)
@@ -148,7 +165,6 @@ func buildAgentTool(def config.AgentConfig, name string, bc agentBuildContext) (
 		Name:          name,
 		Description:   strings.TrimSpace(def.Description),
 		SystemPrompt:  def.SystemPrompt,
-		Tools:         childTools,
 		NewRunConfig:  factory,
 		ThinkingLevel: thinking,
 		Timeout:       time.Duration(def.TimeoutSeconds) * time.Second,

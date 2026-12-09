@@ -26,7 +26,7 @@ import (
 	"time"
 
 	"github.com/roberChen/pigo/internal/agentcore"
-	"github.com/roberChen/pigo/internal/shellrun"
+	"github.com/roberChen/pigo/internal/sessionshell"
 )
 
 // DefaultTriggerTimeout bounds one policy invocation. It is short on purpose:
@@ -39,21 +39,25 @@ const DefaultTriggerTimeout = 10 * time.Second
 // decision is a few hundred bytes; anything beyond this is a runaway script.
 const MaxTriggerOutputBytes = 64 << 10 // 64 KiB
 
-// CommandTrigger runs a shell command as a trigger policy. The command is
-// interpreted in-process (bash syntax with pure-Go coreutils); setting Shell to
-// a system interpreter runs it as a subprocess instead. The zero value is
+// CommandTrigger runs a shell command as a trigger policy. The command runs on
+// the session's shell (bash syntax with pure-Go coreutils); setting Shell to a
+// system interpreter runs it as a subprocess instead. The zero value is
 // unusable (its command is empty); build one with NewCommandTrigger.
 type CommandTrigger struct {
 	// Command is handed to the shell with "-c".
 	Command string
 	// Dir is the working directory (usually the project root). Empty means the
-	// process's current directory.
+	// shell's own directory.
 	Dir string
 	// Shell optionally names a system shell ("sh", "bash", ...); empty runs the
-	// built-in interpreter.
+	// command on the session's shell.
 	Shell string
 	// Timeout defaults to DefaultTriggerTimeout.
 	Timeout time.Duration
+	// Session is the session's shell. The policy runs on it as a foreground
+	// command, so it sees what the session exported and defined. Nil means no
+	// session: the command gets a throwaway shell.
+	Session *sessionshell.Shell
 	// Warn receives one line per failed invocation. nil discards them, which is
 	// what a caller that has no diagnostic sink wants; the CLI passes diag.Diagf
 	// so a broken policy is discoverable with PIGO_DEBUG.
@@ -119,9 +123,14 @@ func (c *CommandTrigger) decide(ctx context.Context, in TriggerInput) TriggerDec
 			exitCode = ee.ExitCode()
 		}
 	} else {
-		exitCode = shellrun.Run(runCtx, c.Command, shellrun.Options{
+		run := sessionshell.RunOptions{
 			Dir: c.Dir, Stdin: bytes.NewReader(payload), Stdout: &stdout, Stderr: &stderr,
-		})
+		}
+		if c.Session != nil {
+			exitCode = c.Session.Run(runCtx, c.Command, run)
+		} else {
+			exitCode = sessionshell.RunOnce(runCtx, c.Command, sessionshell.Options{Dir: c.Dir}, run)
+		}
 	}
 
 	if runCtx.Err() == context.DeadlineExceeded {

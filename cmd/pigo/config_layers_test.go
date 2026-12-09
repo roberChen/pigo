@@ -49,13 +49,13 @@ func TestResolveConfigReadsEdits(t *testing.T) {
 	flags := cliOptions{model: "openrouter/free"}
 
 	writeConfigFile(t, "model = \"openrouter/one\"\n")
-	opts, _ := resolveConfig(flags, cwd)
+	opts, _ := resolveConfig(flags, cwd, nil)
 	if opts.model != "openrouter/one" {
 		t.Fatalf("model = %q, want the config.toml value", opts.model)
 	}
 
 	writeConfigFile(t, "model = \"openrouter/two\"\n")
-	opts, _ = resolveConfig(flags, cwd)
+	opts, _ = resolveConfig(flags, cwd, nil)
 	if opts.model != "openrouter/two" {
 		t.Errorf("model = %q, want the edited config.toml value", opts.model)
 	}
@@ -72,7 +72,7 @@ func TestResolveConfigPigorcBeatsFile(t *testing.T) {
 	writeConfigFile(t, "model = \"openrouter/file\"\nthinking_level = \"low\"\n")
 	writePigorc(t, "option model openrouter/pigorc\noption thinking_level high\n")
 
-	opts, messages := resolveConfig(cliOptions{model: "openrouter/free"}, cwd)
+	opts, messages := resolveConfig(cliOptions{model: "openrouter/free"}, cwd, nil)
 	if opts.model != "openrouter/pigorc" {
 		t.Errorf("model = %q, want the pigorc option to win over config.toml", opts.model)
 	}
@@ -102,7 +102,7 @@ name = "`+name+`"
 base_url = "https://one.example/v1"
 models = ["reloadtest-model"]
 `)
-	resolveConfig(cliOptions{model: "openrouter/free"}, cwd)
+	resolveConfig(cliOptions{model: "openrouter/free"}, cwd, nil)
 	spec, ok := provider.LookupProviderSpec(name)
 	if !ok || spec.DefaultBaseURL != "https://one.example/v1" {
 		t.Fatalf("provider not registered from config: %+v (ok=%v)", spec, ok)
@@ -115,14 +115,14 @@ name = "`+name+`"
 base_url = "https://two.example/v1"
 models = ["reloadtest-model"]
 `)
-	resolveConfig(cliOptions{model: "openrouter/free"}, cwd)
+	resolveConfig(cliOptions{model: "openrouter/free"}, cwd, nil)
 	if spec, _ := provider.LookupProviderSpec(name); spec.DefaultBaseURL != "https://two.example/v1" {
 		t.Errorf("base URL = %q, want the edited definition", spec.DefaultBaseURL)
 	}
 
 	// Deleting the definition unregisters it.
 	writeConfigFile(t, "model = \"openrouter/free\"\n")
-	_, messages := resolveConfig(cliOptions{model: "openrouter/free"}, cwd)
+	_, messages := resolveConfig(cliOptions{model: "openrouter/free"}, cwd, nil)
 	if _, ok := provider.LookupProviderSpec(name); ok {
 		t.Error("a provider removed from the config should stop resolving")
 	}
@@ -145,7 +145,7 @@ func TestReloaderAppliesPigorcEdits(t *testing.T) {
 
 	writePigorc(t, "hook add PreToolUse --matcher bash --command 'echo one'\n"+
 		"agent add helper --description 'temporary helper' --system-prompt 'you help'\n")
-	opts, _ := resolveConfig(flags, cwd)
+	opts, _ := resolveConfig(flags, cwd, nil)
 	env, err := run.SetupEnv(opts.model, opts.baseURL, opts.protocol, opts.provider, opts.apiKey, opts.noTools, opts.noSkills, opts.systemPrompt, opts.appendSystemPrompt, opts.memory.Memory.Enabled, run.NewToolPolicy(opts.allowedTools, opts.disallowedTools))
 	if err != nil {
 		t.Fatalf("SetupEnv: %v", err)
@@ -162,7 +162,7 @@ func TestReloaderAppliesPigorcEdits(t *testing.T) {
 		t.Fatalf("the pigorc's agent should be a tool: %v", toolNamesOf(env.Tools))
 	}
 
-	reloader := newReloader(flags, cwd)
+	reloader := newReloader(flags, cwd, nil)
 	reloader.Seed(env)
 
 	// The user edits the pigorc: the agent is gone, the hook command changed.

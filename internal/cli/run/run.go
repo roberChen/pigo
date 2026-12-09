@@ -23,6 +23,7 @@ import (
 	"github.com/roberChen/pigo/internal/plugin"
 	"github.com/roberChen/pigo/internal/provider"
 	"github.com/roberChen/pigo/internal/runtime"
+	"github.com/roberChen/pigo/internal/sessionshell"
 	"github.com/roberChen/pigo/internal/trust"
 )
 
@@ -74,6 +75,14 @@ type Env struct {
 	// front-ends can reach it via runtime.SubAgentJobsFromTools.
 	SubAgentJobs *runtime.SubAgentJobs
 
+	// Shell is the session's bash environment: the one shell every bash-executing
+	// feature of this session runs on — the bash tool, hooks, the compaction
+	// policy command, and whatever a sub-agent forks from it. It is surfaced so a
+	// driver can run a command on it directly (/sh) and so a reload keeps the same
+	// shell instead of starting a second one. The owner should Close it when the
+	// session ends.
+	Shell *sessionshell.Shell
+
 	// Report is the snapshot behind the pigo_config tool (that tool is already in
 	// Tools). It is surfaced so a driver can record the settings only it resolved
 	// (endpoint, reasoning effort, output format, approval, memory tables) with
@@ -94,9 +103,9 @@ type Env struct {
 // fully assembled tool set and then applied, so an unknown tool name is a usage
 // error rather than a silently ineffective boundary. It returns an error rather
 // than exiting so the caller owns exit-code mapping.
-func SetupEnv(model, baseURL, protocol, providerName, apiKey string, noTools, noSkills bool, systemPrompt string, appendSystemPrompt []string, memEnabled bool, policy ToolPolicy) (Env, error) {
+func SetupEnv(model, baseURL, protocol, providerName, apiKey string, noTools, noSkills bool, systemPrompt string, appendSystemPrompt []string, memEnabled bool, policy ToolPolicy, opts ...Option) (Env, error) {
 	cwd, _ := os.Getwd()
-	return setupEnv(cwd, model, baseURL, protocol, providerName, apiKey, noTools, noSkills, systemPrompt, appendSystemPrompt, memEnabled, policy, nil)
+	return setupEnv(cwd, model, baseURL, protocol, providerName, apiKey, noTools, noSkills, systemPrompt, appendSystemPrompt, memEnabled, policy, nil, resolveOptions(opts))
 }
 
 // SetupEnvIn is SetupEnv with an explicit working directory instead of the
@@ -108,21 +117,35 @@ func SetupEnv(model, baseURL, protocol, providerName, apiKey string, noTools, no
 //
 // Note that cwd is a property of the assembly, not of the process: it does not
 // chdir, so two sessions in different directories can run concurrently.
-func SetupEnvIn(cwd, model, baseURL, protocol, providerName, apiKey string, noTools, noSkills bool, systemPrompt string, appendSystemPrompt []string, memEnabled bool, policy ToolPolicy) (Env, error) {
+func SetupEnvIn(cwd, model, baseURL, protocol, providerName, apiKey string, noTools, noSkills bool, systemPrompt string, appendSystemPrompt []string, memEnabled bool, policy ToolPolicy, opts ...Option) (Env, error) {
 	if cwd == "" {
 		cwd, _ = os.Getwd()
 	}
-	return setupEnv(cwd, model, baseURL, protocol, providerName, apiKey, noTools, noSkills, systemPrompt, appendSystemPrompt, memEnabled, policy, nil)
+	return setupEnv(cwd, model, baseURL, protocol, providerName, apiKey, noTools, noSkills, systemPrompt, appendSystemPrompt, memEnabled, policy, nil, resolveOptions(opts))
 }
 
 // setupEnv is SetupEnv plus the session state a rebuild must carry over. state is
 // nil on a first assembly (every store is created here); a config reload passes
 // the previous run's ToolState so the rebuilt tool set keeps its background bash
-// jobs, todo list, schedule, sub-agent registry, memory database and plugins
-// instead of orphaning them.
-func setupEnv(cwd, model, baseURL, protocol, providerName, apiKey string, noTools, noSkills bool, systemPrompt string, appendSystemPrompt []string, memEnabled bool, policy ToolPolicy, state *ToolState) (Env, error) {
+// jobs, todo list, schedule, sub-agent registry, memory database, plugins and —
+// above all — the session shell instead of orphaning them.
+func setupEnv(cwd, model, baseURL, protocol, providerName, apiKey string, noTools, noSkills bool, systemPrompt string, appendSystemPrompt []string, memEnabled bool, policy ToolPolicy, state *ToolState, opts options) (Env, error) {
 	if cwd == "" {
 		cwd, _ = os.Getwd()
+	}
+	// One shell per session. A reload keeps the previous one (a second shell
+	// would lose every export, function and directory the session built up); a
+	// first assembly takes the caller's or creates one.
+	shell := opts.shell
+	if state != nil && state.Shell != nil {
+		shell = state.Shell
+	}
+	if shell == nil {
+		created, err := sessionshell.New(sessionshell.Options{Dir: cwd})
+		if err != nil {
+			return Env{}, fmt.Errorf("session shell: %w", err)
+		}
+		shell = created
 	}
 	prov, resolvedName, err := provider.ResolveProvider(model, baseURL, protocol, providerName, os.Getenv)
 	if err != nil {
@@ -132,7 +155,7 @@ func setupEnv(cwd, model, baseURL, protocol, providerName, apiKey string, noTool
 	if err != nil {
 		return Env{}, err
 	}
-	tools := BuiltinTools(cwd, noTools)
+	tools := BuiltinToolsIn(cwd, noTools, shell)
 	if state != nil {
 		rebindStatefulTools(tools, state)
 	}
@@ -187,7 +210,10 @@ func setupEnv(cwd, model, baseURL, protocol, providerName, apiKey string, noTool
 		childCreds := provider.NewCredentialStore(nil)
 		childCreds.SetOverride(resolvedName, apiKey)
 		factory := func() runtime.RunConfig {
-			childTools := ChildToolSet(cwd, policy)
+			// Every spawn gets its own shell, forked from the session's committed
+			// state: a child sees what the session exported and defined, and cannot
+			// change it.
+			childTools := ChildToolSetIn(cwd, policy, shell.Fork())
 			return runtime.RunConfig{
 				LoopConfig: runtime.LoopConfig{
 					Model:     model,
@@ -218,6 +244,7 @@ func setupEnv(cwd, model, baseURL, protocol, providerName, apiKey string, noTool
 			apiKey:       apiKey,
 			takenNames:   taken,
 			jobs:         jobs,
+			shell:        shell,
 		})...)
 		// task_output is the model's handle on background jobs (list, status, wait).
 		tools = append(tools, &runtime.TaskOutputTool{Jobs: jobs})
@@ -352,6 +379,7 @@ func setupEnv(cwd, model, baseURL, protocol, providerName, apiKey string, noTool
 		Schedule:     sched,
 		SubAgentJobs: jobs,
 		MCP:          mcpMgr,
+		Shell:        shell,
 		Report:       report,
 	}, nil
 }
@@ -399,6 +427,13 @@ func resolveAppendInstructions(values []string) ([]string, error) {
 // created here and held by the one TodoTool instance, so the task list persists
 // across calls within a run (a later write replaces the plan).
 func BuiltinTools(cwd string, disabled bool) []agentcore.AgentTool {
+	return BuiltinToolsIn(cwd, disabled, nil)
+}
+
+// BuiltinToolsIn is BuiltinTools on the session's shell: the bash tool runs every
+// command on it. A nil shell leaves each tool with its own (the behavior of a
+// caller with no session to belong to).
+func BuiltinToolsIn(cwd string, disabled bool, sh *sessionshell.Shell) []agentcore.AgentTool {
 	if disabled {
 		return nil
 	}
@@ -416,7 +451,7 @@ func BuiltinTools(cwd string, disabled bool) []agentcore.AgentTool {
 		&agenttool.EditTool{Root: cwd, ExtraRoots: ReadableExtraRoots(), Snap: snap},
 		&agenttool.GrepTool{Root: cwd},
 		&agenttool.FindTool{Root: cwd},
-		&agenttool.BashTool{Dir: cwd, Jobs: jobs},
+		&agenttool.BashTool{Shell: sh, Dir: cwd, Jobs: jobs},
 		&agenttool.BashOutputTool{Jobs: jobs},
 		&agenttool.BashKillTool{Jobs: jobs},
 		&agenttool.BashJobsTool{Jobs: jobs},
@@ -433,7 +468,12 @@ func BuiltinTools(cwd string, disabled bool) []agentcore.AgentTool {
 // with "task" excluded so a child can never spawn further sub-agents, capping
 // delegation depth at one. With no except names it is equivalent to BuiltinTools.
 func BuiltinToolsExcept(cwd string, disabled bool, except ...string) []agentcore.AgentTool {
-	all := BuiltinTools(cwd, disabled)
+	return BuiltinToolsExceptIn(cwd, disabled, nil, except...)
+}
+
+// BuiltinToolsExceptIn is BuiltinToolsExcept on the session's shell.
+func BuiltinToolsExceptIn(cwd string, disabled bool, sh *sessionshell.Shell, except ...string) []agentcore.AgentTool {
+	all := BuiltinToolsIn(cwd, disabled, sh)
 	if len(except) == 0 || len(all) == 0 {
 		return all
 	}
@@ -838,7 +878,7 @@ func Trusted(cwd string) bool {
 // input ceiling, the trigger ladder and the user's policy all come from one place
 // (PlanCompaction), so a driver that builds its RunConfig by hand cannot silently
 // run with a different (or missing) window than a driver that goes through here.
-func NewConfig(model, providerName string, thinking agentcore.ThinkingLevel, prov provider.Provider, creds *provider.CredentialStore, reg *agenttool.ToolRegistry, reminders *runtime.ReminderRegistry, sched *agenttool.Schedule, jobs *runtime.SubAgentJobs, mcpMgr *mcp.Manager) runtime.RunConfig {
+func NewConfig(model, providerName string, thinking agentcore.ThinkingLevel, prov provider.Provider, creds *provider.CredentialStore, reg *agenttool.ToolRegistry, reminders *runtime.ReminderRegistry, sched *agenttool.Schedule, jobs *runtime.SubAgentJobs, mcpMgr *mcp.Manager, opts ...Option) runtime.RunConfig {
 	cfg := runtime.RunConfig{
 		LoopConfig: runtime.LoopConfig{
 			Model:         model,
@@ -852,7 +892,7 @@ func NewConfig(model, providerName string, thinking agentcore.ThinkingLevel, pro
 		},
 		Reminders: reminders,
 	}
-	AttachCompaction(&cfg, PlanCompaction(providerName, model))
+	AttachCompaction(&cfg, PlanCompaction(providerName, model, opts...))
 	// Background sub-agent reports and due session-local reminders ride the
 	// follow-up seam: when the run is about to settle, the loop delivers finished
 	// job reports (waiting for the next completion while work is outstanding) and

@@ -302,7 +302,7 @@ func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []
 	// --approve (Options.Approve) or the shared trust store; project-layer hooks
 	// only apply when trusted (FR-14). A malformed hook layer disables hooks with a
 	// warning rather than failing the TUI launch.
-	s.hookDeps = run.HookDeps{SessionID: header.ID, ProjectDir: cwd, WarnLog: diag.Writer()}
+	s.hookDeps = run.HookDeps{SessionID: header.ID, ProjectDir: cwd, WarnLog: diag.Writer(), Shell: run.ShellFromTools(opts.Tools)}
 	trusted := opts.Approve || (mgr != nil && mgr.IsTrusted(cwd))
 	var baseOnEvent func(agentcore.AgentEvent)
 	if n := plugin.NewEventNotifier(opts.Plugins, diag.Writer()); n != nil {
@@ -418,6 +418,9 @@ func chainTUIEvent(prev, next func(agentcore.AgentEvent)) func(agentcore.AgentEv
 // per-call BeforeToolCall prompt. The stream fn is derived from the live provider
 // and the API key resolved through the credential store, exactly as the REPL does.
 func (s *runSession) buildConfig() runtime.RunConfig {
+	// Configuration a command in the session changed is applied before the turn is
+	// built, so the turn runs with what the session is configured for now.
+	s.live.SyncConfig()
 	cfg := runtime.RunConfig{
 		LoopConfig: runtime.LoopConfig{
 			Model:         s.live.Model,

@@ -280,7 +280,7 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 	// layer disables hooks with a warning rather than aborting an interactive
 	// session. deps.dispatcher stays nil when no hooks are configured (FR-18), so
 	// streamRun skips all hook work.
-	deps.hookDeps = run.HookDeps{SessionID: deps.header.ID, ProjectDir: deps.cwd, WarnLog: out}
+	deps.hookDeps = run.HookDeps{SessionID: deps.header.ID, ProjectDir: deps.cwd, WarnLog: out, Shell: run.ShellFromTools(deps.agentCtx.Tools)}
 	trusted := deps.trust != nil && deps.trust.IsTrusted(deps.cwd)
 	if set, err := run.ResolveHookSet(deps.cwd, trusted); err != nil {
 		fmt.Fprintf(out, "pigo: hooks disabled: %v\n", err)
@@ -672,6 +672,10 @@ func streamRun(ctx context.Context, out io.Writer, deps replDeps, prompt string)
 		RoleField: agentcore.RoleUser,
 		Content:   content,
 	})
+	// Configuration a command in the session changed (a `option`/`hook`/`model`
+	// run in the bash tool, in a hook or in /sh) is applied before the turn is
+	// built, so the turn runs with what the session is configured for now.
+	deps.live.SyncConfig()
 	cfg := runtime.RunConfig{
 		LoopConfig: runtime.LoopConfig{
 			Model:         deps.live.Model,

@@ -1,9 +1,10 @@
 // This file implements pigorc, pigo's Bash-script configuration layer, in the
 // spirit of a shell rc file: a real Bash-script (not a data format) that builds
 // config by calling tiny builtins, so includes, conditionals, variables, command
-// substitution and secrets handling come for free. It is evaluated by the
-// built-in interpreter (internal/shellrun), so no system bash or coreutils is
-// required.
+// substitution and secrets handling come for free. It is evaluated on the
+// session's shell (internal/sessionshell), so no system bash or coreutils is
+// required, and what the script leaves behind (exported variables, functions,
+// the working directory) is part of the session's shell from then on.
 //
 // Discovery, lowest precedence first (a later file wins on conflicts):
 //
@@ -56,7 +57,6 @@ package config
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -69,7 +69,7 @@ import (
 
 	"github.com/roberChen/pigo/internal/hooks"
 	"github.com/roberChen/pigo/internal/mcp"
-	"github.com/roberChen/pigo/internal/shellrun"
+	"github.com/roberChen/pigo/internal/sessionshell"
 )
 
 // pigorcTimeout bounds the whole evaluation so a script waiting on input cannot
@@ -184,27 +184,59 @@ func PigorcPaths(cwd string, trusted bool) []string {
 	return paths
 }
 
-// LoadPigorc discovers and evaluates the pigorc scripts for cwd. version is
-// exported to the script as PIGO_VERSION so it can feature-detect. No script
-// present yields an empty (non-nil) Pigorc. Evaluation problems are reported as
-// Warnings rather than errors: configuration must never block a launch.
+// LoadPigorc discovers and evaluates the pigorc scripts for cwd on a throwaway
+// shell. version is exported to the script as PIGO_VERSION so it can
+// feature-detect. No script present yields an empty (non-nil) Pigorc.
+// Evaluation problems are reported as Warnings rather than errors: configuration
+// must never block a launch.
+//
+// A caller that owns a session passes it to LoadPigorcIn instead, so the scripts
+// run on the same shell every later command runs on.
 func LoadPigorc(cwd string, trusted bool, version string) *Pigorc {
+	return LoadPigorcIn(nil, cwd, trusted, version)
+}
+
+// LoadPigorcIn is LoadPigorc on a session. A nil session means "no session": a
+// throwaway one is created for the evaluation.
+func LoadPigorcIn(sess *Session, cwd string, trusted bool, version string) *Pigorc {
 	paths := PigorcPaths(cwd, trusted)
 	if len(paths) == 0 {
 		return &Pigorc{}
 	}
-	p, err := EvaluatePigorc(cwd, paths, version)
+	p, err := EvaluatePigorcIn(sess, cwd, paths, version)
 	if err != nil {
 		return &Pigorc{Sources: paths, Warnings: []string{err.Error()}}
 	}
 	return p
 }
 
-// EvaluatePigorc sources the given scripts, in order, in one interpreter run and
+// EvaluatePigorc sources the given scripts, in order, on a throwaway shell and
 // returns what they configured. cwd is the working directory the script sees.
 func EvaluatePigorc(cwd string, paths []string, version string) (*Pigorc, error) {
+	return EvaluatePigorcIn(nil, cwd, paths, version)
+}
+
+// EvaluatePigorcIn sources the given scripts, in order, on the session's shell
+// and returns what they configured. cwd is the working directory the script
+// sees (the shell changes into it for the evaluation and back afterwards). A nil
+// session means "no session": a throwaway one is created for the evaluation.
+//
+// Records do not travel through a file: the DSL's __pigo_emit is a harness
+// command that writes into the session's live configuration store, so a record
+// emitted here is already visible to the harness — and a record emitted later by
+// a bash tool call lands in the same store.
+func EvaluatePigorcIn(sess *Session, cwd string, paths []string, version string) (*Pigorc, error) {
 	if len(paths) == 0 {
 		return &Pigorc{}, nil
+	}
+	ownSession := sess == nil
+	if ownSession {
+		created, err := NewSession(cwd, nil)
+		if err != nil {
+			return nil, fmt.Errorf("pigorc: shell: %w", err)
+		}
+		defer created.Shell.Close()
+		sess = created
 	}
 	dir, err := os.MkdirTemp("", "pigo-pigorc-")
 	if err != nil {
@@ -214,7 +246,6 @@ func EvaluatePigorc(cwd string, paths []string, version string) (*Pigorc, error)
 	if err := os.WriteFile(preludePath, []byte(pigorcPrelude), 0o600); err != nil {
 		return nil, fmt.Errorf("pigorc: write prelude: %w", err)
 	}
-	recordsPath := filepath.Join(dir, "records")
 	hooksDir := filepath.Join(dir, "hooks")
 	envBefore := filepath.Join(dir, "env.before")
 	envAfter := filepath.Join(dir, "env.after")
@@ -226,24 +257,28 @@ func EvaluatePigorc(cwd string, paths []string, version string) (*Pigorc, error)
 	timeout, timeoutWarn := resolvePigorcTimeout()
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	env := append(os.Environ(),
-		"PIGO_VERSION="+version,
-		"PIGO_RC_RECORDS="+recordsPath,
-		"PIGO_RC_HOOKS="+hooksDir,
-		"PIGO_RC_ENV_BEFORE="+envBefore,
-		"PIGO_RC_ENV_AFTER="+envAfter,
-	)
+	// The scaffolding the prelude needs is exported for this evaluation only: the
+	// session shell keeps its own environment.
+	overlay := []string{
+		"PIGO_VERSION=" + version,
+		"PIGO_RC_HOOKS=" + hooksDir,
+		"PIGO_RC_ENV_BEFORE=" + envBefore,
+		"PIGO_RC_ENV_AFTER=" + envAfter,
+	}
 	var out bytes.Buffer
 
-	p := &Pigorc{Sources: paths}
+	exitCode := sess.Shell.Run(ctx, script, sessionshell.RunOptions{
+		Dir: cwd, Env: overlay, Stdout: &out, Stderr: &out,
+	})
+	// The store is read only now: the records this evaluation emitted were applied
+	// as they happened, and so were any the session emitted before it.
+	p := sess.Config.Pigorc()
+	p.Sources = paths
 	// A bad PIGO_PIGORC_TIMEOUT is reported alongside the script's own diagnostics
 	// and the default is used, so a typo cannot stop pigo from starting.
 	if timeoutWarn != "" {
 		p.Warnings = append(p.Warnings, timeoutWarn)
 	}
-	exitCode := shellrun.Run(ctx, script, shellrun.Options{
-		Dir: cwd, Env: env, Stdout: &out, Stderr: &out,
-	})
 	if out.Len() > 0 {
 		p.Output = strings.TrimRight(out.String(), "\n")
 	}
@@ -257,19 +292,15 @@ func EvaluatePigorc(cwd string, paths []string, version string) (*Pigorc, error)
 		p.Warnings = append(p.Warnings, fmt.Sprintf("pigorc: script exited with status %d", exitCode))
 	}
 
-	records, readErr := os.ReadFile(recordsPath)
-	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
-		p.Warnings = append(p.Warnings, fmt.Sprintf("pigorc: read records: %v", readErr))
-	}
-	p.parseRecords(string(records))
+	// The records this evaluation emitted are already in p (the store applied
+	// them as they happened); only the environment diff is still file-based.
 	p.parseEnv(envBefore, envAfter)
 	return p, nil
 }
 
 // buildPigorcScript assembles the Bash program that sources the prelude and then
-// each rc file. Paths are single-quoted; the prelude appends records to
-// $PIGO_RC_RECORDS itself, so no extra file descriptor is needed (the built-in
-// interpreter supports the common shell features, not arbitrary fd redirection).
+// each rc file. Paths are single-quoted; records need no file or file descriptor
+// at all, because the prelude's __pigo_emit is a harness command.
 func buildPigorcScript(prelude string, paths []string) string {
 	var b strings.Builder
 	// errtrace off, but exit-on-error on: a failing statement aborts the load
@@ -281,7 +312,6 @@ func buildPigorcScript(prelude string, paths []string) string {
 	// "what it already did is kept" rule the records follow. parseEnv still treats a
 	// completely absent dump as "no evidence" (a stopped script cannot run its trap).
 	b.WriteString("trap '__pigo_env > \"$PIGO_RC_ENV_AFTER\"' EXIT\n")
-	b.WriteString(": > \"$PIGO_RC_RECORDS\"\n")
 	fmt.Fprintf(&b, "source %s\n", shellQuote(prelude))
 	for _, p := range paths {
 		fmt.Fprintf(&b, "source %s\n", shellQuote(p))

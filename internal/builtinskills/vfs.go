@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io/fs"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -171,6 +172,59 @@ func (v *virtualTree) SkillNames() []string {
 		names = append(names, e.Name())
 	}
 	return names
+}
+
+// ReadDirVirtual lists a `pigo://` directory: the embedded entries plus any
+// generated files that live in it. It is what the session shell's `vfs ls` uses;
+// canonical() rejects directories, so this resolves the address itself.
+func ReadDirVirtual(p string) ([]fs.DirEntry, error) { return tree.ReadDir(p) }
+
+// ReadDir returns the entries of a virtual directory.
+func (v *virtualTree) ReadDir(p string) ([]fs.DirEntry, error) {
+	rest, ok := strings.CutPrefix(p, Scheme)
+	if !ok {
+		return nil, fmt.Errorf("%q is not a %s path", p, Scheme)
+	}
+	clean := strings.TrimPrefix(path.Clean("/"+rest), "/")
+	if clean == "." {
+		clean = ""
+	}
+	entries, err := fs.ReadDir(v.embed, clean)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("%s: no such built-in directory", p)
+		}
+		return nil, fmt.Errorf("%s: %w", p, err)
+	}
+	seen := make(map[string]bool, len(entries))
+	for _, e := range entries {
+		seen[e.Name()] = true
+	}
+	// Generated files are layered over the embedded tree and are not in it.
+	v.mu.RLock()
+	prefix := clean
+	if prefix != "" {
+		prefix += "/"
+	}
+	var extra []string
+	for name := range v.generated {
+		if !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		rest := strings.TrimPrefix(name, prefix)
+		if rest == "" || strings.Contains(rest, "/") {
+			continue
+		}
+		if !seen[rest] {
+			extra = append(extra, rest)
+		}
+	}
+	v.mu.RUnlock()
+	slices.Sort(extra)
+	for _, name := range extra {
+		entries = append(entries, fs.FileInfoToDirEntry(virtualInfo{name: name}))
+	}
+	return entries, nil
 }
 
 // ReadVirtual returns the contents of a `pigo://` address.

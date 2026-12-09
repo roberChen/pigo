@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/roberChen/pigo/internal/agentcore"
+	"github.com/roberChen/pigo/internal/sessionshell"
 )
 
 // ToolPolicy is the user-declared tool boundary for a run: the --allowed-tools
@@ -230,5 +231,12 @@ func nameSet(names []string) map[string]struct{} {
 // model could dispatch a sub-agent and run bash there instead. Any future spawn
 // path must route through here for the same reason.
 func ChildToolSet(cwd string, policy ToolPolicy) []agentcore.AgentTool {
-	return ApplyToolPolicy(BuiltinToolsExcept(cwd, false, "task", "question"), policy)
+	return ChildToolSetIn(cwd, policy, nil)
+}
+
+// ChildToolSetIn is ChildToolSet on a shell of its own: the sub-agent's bash
+// tool runs on sh, which is normally a fork of the session's shell — the child
+// sees what the session exported and defined, and cannot change it.
+func ChildToolSetIn(cwd string, policy ToolPolicy, sh *sessionshell.Shell) []agentcore.AgentTool {
+	return ApplyToolPolicy(BuiltinToolsExceptIn(cwd, false, sh, "task", "question"), policy)
 }

@@ -12,9 +12,11 @@ import (
 	"time"
 
 	"github.com/roberChen/pigo/internal/agentcore"
+	"github.com/roberChen/pigo/internal/cli/config"
 	"github.com/roberChen/pigo/internal/cli/run"
 	"github.com/roberChen/pigo/internal/compaction"
 	"github.com/roberChen/pigo/internal/provider"
+	"github.com/roberChen/pigo/internal/sessionshell"
 )
 
 // LiveConfig is the mutable run configuration a control command may change
@@ -45,6 +47,15 @@ type LiveConfig struct {
 	// decision and the figures the UI shows come from the same numbers.
 	Compaction run.CompactionPlan
 
+	// Shell is the session's shell. A configured compaction policy command runs
+	// on it, like every other command of the session. Nil means "no session
+	// shell was handed in": the policy command gets a throwaway one.
+	Shell *sessionshell.Shell
+
+	// configGen is the configuration generation this live config last acted on
+	// (see SyncConfig).
+	configGen uint64
+
 	// FetchedModels is the online model catalog pulled from the live provider's
 	// endpoint by an explicit "/models fetch" (issue #566), sorted and
 	// deduplicated. It is session-lifetime state: /model prefers it over the
@@ -74,8 +85,25 @@ func (l *LiveConfig) RefreshCompaction() {
 	if l == nil {
 		return
 	}
-	l.Compaction = run.PlanCompaction(l.ProviderName, l.Model)
+	l.Compaction = run.PlanCompaction(l.ProviderName, l.Model, run.WithShell(l.Shell))
 	l.ContextWindow = l.Compaction.ContextWindow
+}
+
+// SyncConfig applies configuration that changed since the last call — a
+// configuration command run in the session (the bash tool, a hook, /sh) bumps
+// the generation, and whatever a turn reads from configuration is re-resolved
+// here. It is cheap when nothing changed, so a driver calls it at the start of
+// every turn.
+func (l *LiveConfig) SyncConfig() {
+	if l == nil {
+		return
+	}
+	gen := config.CurrentGeneration()
+	if gen == l.configGen {
+		return
+	}
+	l.configGen = gen
+	l.RefreshCompaction()
 }
 
 // CompactionSettings returns the settings the loop runs for the live model: the

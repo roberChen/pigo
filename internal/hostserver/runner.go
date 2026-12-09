@@ -233,7 +233,7 @@ func (a *envAgent) buildRunConfig(ctx context.Context, spec AgentSpec, thinking 
 	}
 	cfg := run.NewConfig(a.model, a.provider, thinking, a.env.Provider,
 		creds, run.ToolRegistry(a.env.Tools), run.TodoReminders(a.env.Tools), a.env.Schedule,
-		a.env.SubAgentJobs, a.env.MCP)
+		a.env.SubAgentJobs, a.env.MCP, run.WithShell(a.env.Shell))
 	cfg.SessionID = spec.SessionID
 	cfg.MemoryRoot = run.MemoryRootFromTools(a.env.Tools)
 	// The permission gate goes on before hooks so hooks chain *after* it: the gate
@@ -250,6 +250,7 @@ func (a *envAgent) buildRunConfig(ctx context.Context, spec AgentSpec, thinking 
 		SessionID:  spec.SessionID,
 		ProjectDir: a.env.Cwd,
 		WarnLog:    diag.Writer(),
+		Shell:      a.env.Shell,
 	}, "startup", nil)
 	a.dispatcher = d
 	a.hookEvent = hookEvent
@@ -398,6 +399,12 @@ func (a *envAgent) Close() {
 	}
 	if a.env.Memory != nil {
 		a.env.Memory.Close()
+	}
+	// The session shell is owned by the session: closing it also closes the
+	// shells forked for its sub-agents, so a closed host session leaves nothing
+	// running behind it.
+	if a.env.Shell != nil {
+		a.env.Shell.Close()
 	}
 }
 
