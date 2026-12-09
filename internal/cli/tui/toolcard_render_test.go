@@ -188,8 +188,13 @@ func TestToolCardExpandedShowsFullArguments(t *testing.T) {
 	})
 
 	collapsed := cardRender(card)
-	if strings.Contains(collapsed, "command:") {
-		t.Errorf("the collapsed body should leave the header's argument out:\n%s", collapsed)
+	// With a description the header is the description, so the command is the
+	// card's body argument rather than a repeated header fragment.
+	if !strings.Contains(collapsed, "command:") {
+		t.Errorf("the collapsed body should show the command the header no longer carries:\n%s", collapsed)
+	}
+	if strings.Contains(collapsed, "description:") {
+		t.Errorf("the description belongs in the header, not repeated as an argument:\n%s", collapsed)
 	}
 	if strings.Contains(collapsed, long) {
 		t.Errorf("the collapsed body should clip a long value:\n%s", collapsed)

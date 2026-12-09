@@ -556,6 +556,12 @@ func (c toolCard) summaryArg() string {
 	}
 	switch c.toolFamily() {
 	case "bash":
+		// A call that says what it is for is recognized by that, not by its
+		// command line: the command then moves into the body, where the header
+		// does not spend a row on a clipped fragment of it.
+		if d := argText(c.input, "description"); d != "" {
+			return clipLine(d, 80)
+		}
 		return clipLine(argText(c.input, "command"), 80)
 	case "bash_output", "kill_bash":
 		return clipLine(argText(c.input, "job_id", "id"), 40)
@@ -770,6 +776,11 @@ func (c toolCard) rawArgLines(inner int) []cardLine {
 func (c toolCard) headerOnlyArgs() map[string]bool {
 	switch c.toolFamily() {
 	case "bash":
+		// The header carries the description when there is one, and the command
+		// otherwise; whichever it does not carry stays visible in the body.
+		if argText(c.input, "description") != "" {
+			return map[string]bool{"description": true}
+		}
 		return map[string]bool{"command": true, "description": true}
 	case "bash_output", "kill_bash":
 		return map[string]bool{"job_id": true, "id": true}

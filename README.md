@@ -384,7 +384,7 @@ pigo -P anthropic -m claude-3-5-sonnet-20241022 -p "..."
 | `edit` | 精确字符串替换（`old_string` 需唯一，除非 `replace_all`），返回 diff |
 | `grep` | 正则检索文件内容，支持 glob 过滤，跳过 `.gitignore` 路径 |
 | `find` | 按文件名 glob 查找文件，跳过 `.gitignore` 路径 |
-| `bash` | 执行 Bash 语法命令，流式 stdout/stderr；**不依赖系统 bash/sh/coreutils**——命令由内置解释器（`mvdan/sh`）在进程内执行，`echo`/`cat`/`grep`/`sed`/`find`/`ls`/`sort`/`head`/`mkdir`/`rm` 等常用命令由纯 Go 的 `charm.land/turtle` 实现，管道、重定向、循环、函数与 `&&` 均可用，Windows 裸机同样能跑；`git`/`go`/`npm` 这类外部程序仍按 PATH 解析执行（独立进程组，Ctrl-C 连同子进程一起终止）。`run_in_background` 直接创建后台任务；前台命令超时（默认 2 分钟）后自动转入后台，结果里会明确提示"超时转后台"并给出 `bash_id` 与后续 `bash_output` / `kill_bash` 调用示例（该命令仍在会话 shell 上运行，shell 忙到它结束或被 kill）。**每条命令都跑在会话 shell 上**（见下方[会话 shell](#会话-shell)）：上一条命令 `export` 的变量、定义的函数/别名、`cd` 到的目录，下一条命令都看得到 |
+| `bash` | 执行 Bash 语法命令，流式 stdout/stderr；**不依赖系统 bash/sh/coreutils**——命令由内置解释器（`mvdan/sh`）在进程内执行，`echo`/`cat`/`grep`/`sed`/`find`/`ls`/`sort`/`head`/`mkdir`/`rm` 等常用命令由纯 Go 的 `charm.land/turtle` 实现，管道、重定向、循环、函数与 `&&` 均可用，Windows 裸机同样能跑；`git`/`go`/`npm` 这类外部程序仍按 PATH 解析执行（独立进程组，Ctrl-C 连同子进程一起终止）。超时用 `timeout_ms` 指定（默认 2 分钟，上限 10 分钟），**到达即强制中断**（像 Ctrl-C，已执行的部分保留）。可后台运行的调用加 `backgroundable: true`：超时后不中断，而是转入后台任务并在结果里给出 `bash_id` 与后续 `bash_output` / `kill_bash` 调用示例（该命令仍在会话 shell 上运行，shell 忙到它结束或被 kill）。`run_in_background: true` 则从开始就放到后台、立即返回 `bash_id`。`description` 用一句话说明本次调用在做什么，TUI 的工具卡与 sub-agent 概览都用它作标题。**每条命令都跑在会话 shell 上**（见下方[会话 shell](#会话-shell)）：上一条命令 `export` 的变量、定义的函数/别名、`cd` 到的目录，下一条命令都看得到 |
 | `bash_output` | 读取后台 bash 任务的增量输出；`wait_ms` 可短暂等待新输出，`wait_for_exit` 等到任务结束（默认最多 30s） |
 | `kill_bash` | 终止后台 bash 任务（连同其子进程） |
 | `bash_jobs` | 列出本会话的后台 bash 任务：`bash_id`、运行中/已退出、耗时、退出码、未读输出字节数与命令行；`running_only` 只看仍在运行的。用于找回已滑出上下文的 `bash_id` 后再 `bash_output` / `kill_bash` |
@@ -406,7 +406,7 @@ pigo -P anthropic -m claude-3-5-sonnet-20241022 -p "..."
 - **不跨命令保留**：`set -e` / `set -u` / `shopt` 等 shell 选项、trap、位置参数。每条命令都是一段完整脚本——某个 hook 打开 `set -e`，不会让下一次 bash 工具调用在第一个非零退出上中止。
 - **bash 工具直接操作 root shell**，不派生子 shell：命令就是 shell 本身在执行，所以它 `export`/`cd`/定义的函数就是会话的。前台命令串行，因此没有并发写、也没有合并。
 - **被中断的命令保留已执行的部分**（和真 bash 一致）：`export A=1; sleep 100` 按 Ctrl-C 后，`A` 仍在。
-- **超时不再"解放 shell"**：前台命令超时后会转入后台任务（可 `bash_output` 接着读、`kill_bash` 终止），但命令仍在 root shell 上跑，所以 shell 忙到它结束或被 kill 为止——和终端里前台命令阻塞提示符一样。要非阻塞就用 `run_in_background`。
+- **前台超时默认强制中断**：`timeout_ms`（默认 2 分钟）到达即像 Ctrl-C 一样停掉命令，shell 立即空闲，已执行的部分保留。只有显式标记 `backgroundable: true` 的调用才会在超时后转入后台（可 `bash_output` 接着读、`kill_bash` 终止），此时命令仍在 root shell 上运行，shell 忙到它结束或被 kill 为止。要非阻塞就用 `run_in_background`。
 - **后台命令跑在状态副本上**：`run_in_background` 从已提交状态取一份副本、并发执行、**从不写回**，所以它的 `cd` / `export` 不会影响会话。
 - **进程内子 session（子 Agent）单独派生 shell，是当前会话 shell 的子 shell**：每次 spawn 都 fork 一个子 shell，种子是会话已提交的状态，所以会话里 `export` 的变量它看得到；它自己的改动不会回写到会话。
 - **所有权**：子 shell 归属 fork 它的 shell，`Close()` 递归关闭——会话结束时，会话 shell 连同为子 Agent 派生出的 shell 一起关闭；已关闭的 shell 拒绝执行新命令。

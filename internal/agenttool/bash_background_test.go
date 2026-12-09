@@ -136,9 +136,9 @@ func TestBashBackgroundNoStore(t *testing.T) {
 	}
 }
 
-// A foreground command that exceeds its timeout is moved to the background
-// instead of being killed: it returns promptly with a bash_id, stays running,
-// and kill_bash can still stop it.
+// A foreground command marked backgroundable that exceeds its timeout is moved to
+// the background instead of being killed: it returns promptly with a bash_id, stays
+// running, and kill_bash can still stop it.
 func TestBashToolTimeoutMovesToBackground(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("bash not available on windows")
@@ -146,7 +146,7 @@ func TestBashToolTimeoutMovesToBackground(t *testing.T) {
 	jobs := NewBashJobStore()
 	bash := &BashTool{Jobs: jobs}
 	start := time.Now()
-	res, gerr := runBGTool(t, bash, map[string]any{"command": "sleep 30", "timeout_ms": 100})
+	res, gerr := runBGTool(t, bash, map[string]any{"command": "sleep 30", "timeout_ms": 100, "backgroundable": true})
 	if gerr != nil {
 		t.Fatalf("unexpected error: %v", gerr)
 	}
@@ -386,5 +386,56 @@ func TestBashBackgroundSurvivesTurnCancel(t *testing.T) {
 	}
 	if !strings.Contains(resultText(r), "survived") {
 		t.Errorf("output = %q, want survived", resultText(r))
+	}
+}
+
+// The default timeout interrupts the command instead of keeping it: a foreground
+// call must be bounded, because it holds the session shell while it runs.
+func TestBashToolTimeoutInterruptsByDefault(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("bash not available on windows")
+	}
+	jobs := NewBashJobStore()
+	bash := &BashTool{Jobs: jobs}
+	start := time.Now()
+	res, gerr := runBGTool(t, bash, map[string]any{"command": "echo partial; sleep 30", "timeout_ms": 150})
+	if gerr == nil {
+		t.Fatalf("expected a timeout error, got result %q", resultText(res))
+	}
+	if !strings.Contains(gerr.Error(), "timed out") || !strings.Contains(gerr.Error(), "interrupted") {
+		t.Errorf("error = %q, want a timeout that says it was interrupted", gerr.Error())
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("the command was not interrupted promptly: %s", elapsed)
+	}
+	// The partial output is what the model sees; the run is terminal, not a job.
+	if !strings.Contains(resultText(res), "partial") {
+		t.Errorf("partial output missing: %q", resultText(res))
+	}
+	details := res.Details.(map[string]any)
+	if details["timedOut"] != true {
+		t.Errorf("details = %+v, want timedOut", details)
+	}
+	if _, ok := details["bash_id"]; ok {
+		t.Errorf("details = %+v, want no bash_id (nothing was backgrounded)", details)
+	}
+	if got := len(jobs.List()); got != 0 {
+		t.Errorf("job store has %d jobs, want none", got)
+	}
+}
+
+// A backgroundable call without a job store still cannot be kept: it is interrupted
+// and reported as a timeout rather than silently left running.
+func TestBashToolTimeoutBackgroundableWithoutStore(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("bash not available on windows")
+	}
+	bash := &BashTool{}
+	res, gerr := runBGTool(t, bash, map[string]any{"command": "sleep 30", "timeout_ms": 100, "backgroundable": true})
+	if gerr == nil || !strings.Contains(gerr.Error(), "timed out") {
+		t.Fatalf("expected a timeout error, got %v (result %q)", gerr, resultText(res))
+	}
+	if strings.Contains(resultText(res), "bash_id") {
+		t.Errorf("no store means no bash_id: %q", resultText(res))
 	}
 }

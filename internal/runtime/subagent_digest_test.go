@@ -500,3 +500,19 @@ func TestToolResultDetailErrorPrefix(t *testing.T) {
 		t.Errorf("image detail = %q", got)
 	}
 }
+
+// TestToolSubjectBashDescription verifies a bash call is named by its description
+// in the sub-agent inspector, with the command following it so the row still says
+// what is running.
+func TestToolSubjectBashDescription(t *testing.T) {
+	withDesc := toolSubject("bash", json.RawMessage(`{"command":"npm run dev","description":"start the dev server"}`))
+	if !strings.HasPrefix(withDesc, "start the dev server") {
+		t.Errorf("detail = %q, want the description first", withDesc)
+	}
+	if !strings.Contains(withDesc, "npm run dev") {
+		t.Errorf("detail = %q, want the command too", withDesc)
+	}
+	if got := toolSubject("bash", json.RawMessage(`{"command":"npm run dev"}`)); got != "npm run dev" {
+		t.Errorf("detail without a description = %q, want the command", got)
+	}
+}

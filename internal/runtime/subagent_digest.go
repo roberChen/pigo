@@ -137,7 +137,16 @@ func toolSubject(name string, args json.RawMessage) string {
 	}
 	switch name {
 	case "bash":
-		return clipDetail(str("command"))
+		// The description is what a reader recognizes the call by; the command
+		// follows it because "Running bash" alone does not say what is running.
+		desc, cmd := str("description"), str("command")
+		switch {
+		case desc != "" && cmd != "":
+			return clipDetail(desc + " — " + cmd)
+		case desc != "":
+			return clipDetail(desc)
+		}
+		return clipDetail(cmd)
 	case "read", "write", "edit", "view_image", "ls":
 		return clipDetail(str("path"))
 	case "grep":

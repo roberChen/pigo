@@ -115,6 +115,10 @@ func (t *BashTool) shell() (*sessionshell.Shell, error) {
 type bashToolArgs struct {
 	// Command is the shell command line to run.
 	Command string `json:"command"`
+	// Description says what the call is for, in the model's own words. It is shown
+	// in the TUI's tool card and in the sub-session inspector, where a bare command
+	// line does not say why a long command is running.
+	Description string `json:"description,omitempty"`
 	// TimeoutMs optionally overrides the default timeout (milliseconds).
 	TimeoutMs int `json:"timeout_ms,omitempty"`
 	// RunInBackground detaches the command from the turn: it keeps running after
@@ -122,6 +126,15 @@ type bashToolArgs struct {
 	// background command has no default timeout (so dev servers/watchers run
 	// indefinitely); timeout_ms still caps it if given.
 	RunInBackground bool `json:"run_in_background,omitempty"`
+	// Backgroundable marks a long-running foreground command as one that may be
+	// kept alive after its timeout: it is moved into the job store instead of
+	// being interrupted, and its output can be drained with bash_output.
+	//
+	// Off by default, because the default must be a bounded call: a foreground
+	// command holds the session shell while it runs, so a command that outlives
+	// its timeout and is kept alive would block every later command. Set it for a
+	// build, a test suite or a server you intend to keep watching.
+	Backgroundable bool `json:"backgroundable,omitempty"`
 }
 
 // Name implements AgentTool.
@@ -129,13 +142,16 @@ func (t *BashTool) Name() string { return "bash" }
 
 // Description implements AgentTool.
 func (t *BashTool) Description() string {
-	return "Run a shell command, streaming stdout/stderr. Supports a timeout " +
-		"and cancellation. A non-zero exit code is reported as an error. " +
-		"Set run_in_background=true for long-running commands (dev servers, " +
-		"watchers): it returns immediately with a bash_id you drain with " +
-		"bash_output and stop with kill_bash. A foreground command that exceeds " +
-		"its timeout is automatically moved to the background instead of killed, " +
-		"so you can keep draining its output and decide whether to stop it. " +
+	return "Run a shell command, streaming stdout/stderr. A non-zero exit code " +
+		"is reported as an error. Give a timeout_ms (default 2 minutes, capped at " +
+		"10) and the command is interrupted when it reaches it. " +
+		"Set backgroundable=true for a command you intend to keep watching (a " +
+		"build, a test run, a server): it is then moved to the background at its " +
+		"timeout instead of being killed, and you keep draining it with " +
+		"bash_output and stop it with kill_bash. " +
+		"Set run_in_background=true to start a long-running command in the " +
+		"background right away (dev servers, watchers): it returns immediately " +
+		"with a bash_id. " +
 		"Commands are interpreted in-process (bash syntax with pure-Go " +
 		"coreutils), so echo/cat/grep/sed/find/ls and pipelines work without a " +
 		"system shell; other programs such as git or go still run from PATH. " +
@@ -143,11 +159,10 @@ func (t *BashTool) Description() string {
 		"variable you export, a function you define or a directory you cd into " +
 		"is still there in the next command. Shell options (set -e), traps and " +
 		"positional parameters do not carry over. A foreground command holds the " +
-		"session shell while it runs, and a command that outlives its timeout " +
-		"keeps holding it until it finishes or is killed, so use " +
-		"run_in_background for servers and watchers: a background command runs " +
-		"on its own copy of the state, concurrently, and never changes the " +
-		"session's."
+		"session shell while it runs, so a background command (run_in_background) " +
+		"runs on its own copy of the state, concurrently, and never changes the " +
+		"session's. Use description to say what the command is for; it is shown " +
+		"next to the call instead of the raw command line."
 }
 
 // Schema implements AgentTool.
@@ -155,9 +170,11 @@ func (t *BashTool) Schema() json.RawMessage {
 	return json.RawMessage(`{
   "type": "object",
   "properties": {
-    "command":    {"type": "string", "description": "Shell command line to run."},
-    "timeout_ms": {"type": "integer", "description": "Timeout in milliseconds (capped at 10 minutes). A foreground command that reaches it is moved to the background; a background command is killed at it.", "minimum": 0},
-    "run_in_background": {"type": "boolean", "description": "Run detached and return immediately with a bash_id; drain output with bash_output, stop with kill_bash."}
+    "command":     {"type": "string", "description": "Shell command line to run."},
+    "description": {"type": "string", "description": "What this call is for, in one short phrase. Shown in the UI and in the sub-agent inspector instead of the raw command."},
+    "timeout_ms":  {"type": "integer", "description": "Timeout in milliseconds (default 120000, capped at 600000). The command is interrupted at it, unless backgroundable is set.", "minimum": 0},
+    "backgroundable": {"type": "boolean", "description": "Keep the command alive at its timeout by moving it to the background (bash_output drains it, kill_bash stops it) instead of interrupting it. Off by default: a kept-alive foreground command holds the session shell."},
+    "run_in_background": {"type": "boolean", "description": "Start in the background immediately and return a bash_id; drain output with bash_output, stop with kill_bash."}
   },
   "required": ["command"],
   "additionalProperties": false
@@ -208,10 +225,14 @@ func (t *BashTool) Execute(ctx context.Context, id string, args json.RawMessage,
 }
 
 // runForeground runs command and waits for it, a timeout, or cancellation. The
-// run is deliberately NOT bound to ctx: a timeout hands the still-running
-// command to the job store, and the turn context is canceled when that turn
-// ends, which would otherwise kill the adopted job immediately. Cancellation is
-// therefore handled explicitly here.
+// run is deliberately NOT bound to ctx: a backgroundable command outliving its
+// timeout must survive the turn context that is canceled when the turn ends.
+// Cancellation is therefore handled explicitly here.
+//
+// The timeout is a bound, not a suggestion: unless the call is backgroundable,
+// reaching it interrupts the command like Ctrl-C and reports a timeout. That is
+// what keeps a mistaken long-running command from holding the session shell —
+// which is why backgroundable is opt-in rather than the default.
 func (t *BashTool) runForeground(ctx context.Context, sh *sessionshell.Shell, a bashToolArgs, timeout time.Duration, onUpdate agentcore.ToolUpdateFunc) (agentcore.AgentToolResult, error) {
 	job := newBashJob(a.Command)
 	job.setOnUpdate(onUpdate)
@@ -241,6 +262,9 @@ func (t *BashTool) runForeground(ctx context.Context, sh *sessionshell.Shell, a 
 			return finishForegroundJob(job, run.ExitCode())
 		default:
 		}
+		if !a.Backgroundable {
+			return timeoutForeground(run, job, timeout)
+		}
 		return t.backgroundAfterTimeout(run, job, timeout)
 	}
 }
@@ -266,6 +290,25 @@ func finishForegroundJob(job *BashJob, code int) (agentcore.AgentToolResult, err
 	}, nil
 }
 
+// timeoutForeground interrupts a command that reached its timeout and reports
+// what it produced. It is the default, because a foreground command holds the
+// session shell: letting it run on would make every later command wait. The
+// interruption is Ctrl-C, not a rollback — whatever the command already did to
+// the shell's state stands, as it would at a prompt.
+func timeoutForeground(run *sessionshell.Run, job *BashJob, timeout time.Duration) (agentcore.AgentToolResult, error) {
+	job.setOnUpdate(nil)
+	run.Cancel()
+	<-run.Done()
+	code := run.ExitCode()
+	job.finish(code, shellExitMessage(code))
+	output := truncateBashOutput(job.fullOutput())
+	return agentcore.AgentToolResult{
+			Content: agentcore.ContentList{agentcore.NewTextContent(output)},
+			Details: map[string]any{"exitCode": code, "timedOut": true},
+		},
+		fmt.Errorf("bash: command timed out after %s and was interrupted\n%s", timeout, output)
+}
+
 // cancelForeground stops a run because its context was canceled (Ctrl-C, or the
 // run being torn down) and reports the captured output. Cancelling also tears
 // down every program the command started.
@@ -280,13 +323,13 @@ func cancelForeground(run *sessionshell.Run, job *BashJob) (agentcore.AgentToolR
 		fmt.Errorf("bash: command canceled\n%s", output)
 }
 
-// backgroundAfterTimeout keeps a foreground command that outlived timeout alive:
-// it moves the job into the store so bash_output can drain it and kill_bash can
-// stop it. The command is still running on the session's shell (it was launched
-// there and cannot be moved), so the shell stays busy until it exits or is
-// killed — which is what a terminal does with a long command. Without a store
-// there is nothing to address it by, so it is stopped and reported as a timeout
-// exactly as before.
+// backgroundAfterTimeout keeps a backgroundable foreground command that outlived
+// its timeout alive: it moves the job into the store so bash_output can drain it
+// and kill_bash can stop it. The command is still running on the session's shell
+// (it was launched there and cannot be moved), so the shell stays busy until it
+// exits or is killed — the caller asked for that by marking the call
+// backgroundable. Without a store there is nothing to address it by, so it is
+// interrupted and reported as a timeout instead.
 func (t *BashTool) backgroundAfterTimeout(run *sessionshell.Run, job *BashJob, timeout time.Duration) (agentcore.AgentToolResult, error) {
 	job.setOnUpdate(nil)
 

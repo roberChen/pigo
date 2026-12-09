@@ -425,3 +425,23 @@ func TestToolCardQuestionSummary(t *testing.T) {
 		t.Errorf("headerText() without questions = %q, want the bare name", got)
 	}
 }
+
+// TestBashCardShowsDescription verifies the bash card is titled by the call's
+// description when it has one, and falls back to the command when it does not.
+func TestBashCardShowsDescription(t *testing.T) {
+	withDesc := newToolCard("b1", "bash", map[string]any{
+		"command":     "go test ./internal/runtime/...",
+		"description": "run the runtime test suite",
+	})
+	if got := withDesc.headerText(); !strings.Contains(got, "run the runtime test suite") {
+		t.Errorf("headerText() = %q, want the description", got)
+	}
+	if got := withDesc.headerText(); strings.Contains(got, "go test") {
+		t.Errorf("headerText() = %q, want the command out of the header", got)
+	}
+
+	plain := newToolCard("b2", "bash", map[string]any{"command": "go test ./..."})
+	if got := plain.headerText(); !strings.Contains(got, "go test") {
+		t.Errorf("headerText() = %q, want the command when there is no description", got)
+	}
+}
