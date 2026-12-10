@@ -25,7 +25,6 @@ internal/hooks                用户 shell hooks（9 类事件）
 internal/plugin / pkgmgr / pihost   外部插件、pi 生态包安装、内嵌 Node host
 internal/memory / dream       SQLite + FTS5 持久记忆、LLM 归纳整理
 internal/perf                 热路径阶段耗时/字节数采集（无条件记录，/perf 与 PIGO_PERF 读取）
-internal/remotecontrol        /remote-control：局域网 WebSocket + 内嵌 SPA
 internal/jsonrpc              子进程 JSON-RPC 2.0（MCP / plugin / process 隔离子 agent）
 agent/                        唯一可导入的公开 SDK
 ```
@@ -83,7 +82,6 @@ final, err := runtime.DrainStream(ctx, stream, handler) // 消费者，永远 dr
 - 一个 `AgentContext` 只能被一个 goroutine 驱动；`agent.Session` 明确不并发安全。
 - 后台 sub-agent（`mode: "async"`）通过 `runtime.SubAgentJobs` 注册表把结果从 follow-up seam 送回主会话。
 - 门控工具在 `BeforeToolCall` 上串联：trust 优先、hooks 其后，`--approve` 不能放宽注册层的工具边界。
-- `internal/remotecontrol` 已经证明“把 REPL 会话镜像给另一个客户端”可行，但它是**单会话、只读镜像 + 注入 prompt** 的窄通道，不能承载多个独立会话。
 
 ## 5. 测试地图
 

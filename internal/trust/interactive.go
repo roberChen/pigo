@@ -262,9 +262,9 @@ func ConfirmToolCall(out io.Writer, in *bufio.Reader, call agentcore.AgentToolCa
 	}
 }
 
-// ToolCallSummary is the exported form of toolCallSummary, used by callers
-// outside this package (e.g. the remote-control confirm path) that need the
-// same one-line preview a local confirmation prompt shows.
+// ToolCallSummary is the exported form of toolCallSummary, for callers outside
+// this package that need the same one-line preview a local confirmation prompt
+// shows (the host server's permission_request payload).
 func ToolCallSummary(call agentcore.AgentToolCall) string { return toolCallSummary(call) }
 
 // toolCallSummary renders a one-line preview of what a side-effect tool will

@@ -276,7 +276,6 @@ func (m Model) resumeSession(id string) (tea.Model, tea.Cmd) {
 // comes from s. A failure to save the outgoing session is reported without
 // blocking the switch.
 func (m Model) swapToSession(s *runSession, history []agentcore.Message, saveErr error) Model {
-	m.shutdownRemote()
 	m.endCompact()
 	m.transcript = newTranscript(m.theme)
 	m.transcript.addBanner(renderBanner(m.theme, m.opts, m.cwd))

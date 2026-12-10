@@ -159,18 +159,6 @@ type replDeps struct {
 	// hookDeps carries the session id / project dir stamped onto every HookInput.
 	hookDeps run.HookDeps
 
-	// remote holds the active remote-control session (#443), or nil when remote
-	// control is off. The /remote-control command sets/clears it in place; the
-	// input loop selects on its RemoteInput channel and the confirm seam routes
-	// tool-call approvals to the paired browser while it is non-nil. When nil the
-	// REPL behaves exactly as before (byte-identical).
-	remote *remoteSession
-	// tee wraps out so REPL output can be mirrored to the remote browser while a
-	// session is active. It is created at the top of runREPL; the /remote-control
-	// command toggles its secondary writer. When no remote session is active it
-	// forwards only to the terminal.
-	tee *teeWriter
-
 	// memoryRoot is the persistent-memory Store root (empty when memory is
 	// disabled). streamRun routes auto-compaction checkpoints here and /rebuild
 	// recovers from <memoryRoot>/sessions/<id>/, the canonical checkpoint location.
@@ -238,30 +226,10 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 		deps.in = bufio.NewReaderSize(in, replScanBufInit)
 	}
 
-	// Mirror all REPL output to the remote browser while a /remote-control
-	// session is active (#443). teeWriter forwards to the terminal
-	// unconditionally and, when the command toggles a secondary, also to the
-	// bridge's output writer. When remote control is off it is a thin
-	// pass-through, so terminal output is byte-identical to before.
-	deps.tee = newTeeWriter(out)
-	out = deps.tee
-
 	// Tell the operator how to get back to this conversation. Registered first so
 	// it runs last: the session is the one the loop ended on (/resume, /fork and
 	// /new all swap it), and nothing the shutdown path prints may come after it.
 	defer func() { cli.PrintResumeHint(out, deps.store, deps.header) }()
-
-	// Stop a still-running remote-control server when the REPL exits (FR-16), so
-	// quitting pigo tears down the LAN listener rather than leaking it. The
-	// closure reads deps.remote at exit time, so it covers a session started mid
-	// run; an explicit /remote-control stop clears deps.remote and makes this a
-	// no-op.
-	defer func() {
-		if deps.remote != nil {
-			_ = deps.remote.server.Stop(context.Background())
-			deps.remote = nil
-		}
-	}()
 
 	// Stop background work only when the session exits. Interrupting one answer
 	// leaves async sub-agents alive; reload preserves this same registry.
@@ -364,23 +332,9 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 			promptReq <- replPrompt
 			readerBusy = true
 		}
-		var (
-			raw        string
-			err        error
-			fromRemote bool
-		)
-		select {
-		case res := <-localCh:
-			readerBusy = false
-			raw, err = res.raw, res.err
-		case rl := <-deps.remote.inputChan():
-			// A browser-submitted line. The pending local ReadLine stays blocked
-			// (readerBusy remains true) and will be consumed on a later iteration.
-			raw, fromRemote = rl, true
-			// Echo the remote line locally so the terminal (and, via the tee, the
-			// browser) shows what was submitted, mirroring a typed prompt.
-			fmt.Fprintf(out, "%s%s\n", replPrompt, raw)
-		}
+		res := <-localCh
+		readerBusy = false
+		raw, err := res.raw, res.err
 		if errors.Is(err, errLineInterrupted) {
 			continue
 		}
@@ -393,9 +347,7 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 			return err
 		}
 		line := strings.TrimSpace(raw)
-		if !fromRemote {
-			editor.remember(line)
-		}
+		editor.remember(line)
 		if line == "" {
 			if err != nil {
 				// A trailing partial line at EOF that trims to empty: exit.
@@ -572,16 +524,6 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 			reloadNow(out, &deps)
 			continue
 		}
-		if line == "/remote-control" || strings.HasPrefix(line, "/remote-control ") {
-			// /remote-control is intercepted here (not a slash Action) because it
-			// starts/stops the in-process server and toggles deps.remote / the
-			// output tee in place — per-session state a pure string→string Action
-			// closure cannot reach (#443). The exact-or-space-prefix guard keeps a
-			// longer command from being mistaken for it.
-			runRemoteControl(out, &deps, line)
-			continue
-		}
-
 		// Resolve slash-commands: an action command runs and prints its message
 		// (no agent run); a prompt command or skill expands to the text we run; a
 		// hybrid (plugin) command runs its side effect, prints its message
@@ -686,8 +628,9 @@ func streamRun(ctx context.Context, out io.Writer, deps replDeps, prompt string)
 		},
 		Batch: agenttool.BatchConfig{
 			ToolExecutorConfig: agenttool.ToolExecutorConfig{
-				Registry:       deps.reg,
-				BeforeToolCall: beforeToolCall(deps, out),
+				Registry: deps.reg,
+				// Side-effect tools on an untrusted directory ask on the terminal.
+				BeforeToolCall: trust.BeforeToolCall(deps.trust, deps.cwd, deps.in, out, deps.confirmMu),
 			},
 		},
 		Reminders:  deps.reminders,

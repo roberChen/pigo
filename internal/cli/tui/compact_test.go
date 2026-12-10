@@ -144,8 +144,8 @@ func TestCompactCommandCompactsContext(t *testing.T) {
 
 // TestCompactCommandRefusedDuringRun verifies a mid-run /compact is refused with a
 // note instead of compacting a message list the pump goroutine owns. Reaching it
-// needs a drawer click or a remote-control line (the composer is blurred while
-// running), so the guard cannot be assumed away.
+// needs a drawer click (the composer is blurred while running), so the guard
+// cannot be assumed away.
 func TestCompactCommandRefusedDuringRun(t *testing.T) {
 	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 80, Height: 24})
 	s := compactSession(t)

@@ -152,7 +152,6 @@ func (m Model) handleCompactingKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "ctrl+d":
 		// The hard exit stays hard: a stuck compaction must never pin the program.
-		m.shutdownRemote()
 		m.quitting = true
 		return m, tea.Quit
 	case "ctrl+c", "esc":
@@ -234,7 +233,6 @@ func (m Model) compactingInterrupt() (tea.Model, tea.Cmd) {
 		m.relayout()
 		return m, nil
 	}
-	m.shutdownRemote()
 	m.quitting = true
 	return m, tea.Quit
 }

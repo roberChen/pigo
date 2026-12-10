@@ -1,5 +1,9 @@
 # PRD: Remote Control（手机端远程控制 CLI 会话）
 
+> **状态：已移除。** 该功能（`/remote-control`：局域网 WebSocket 镜像 + 手机端确认）已从代码库删除，
+> 本文仅作为设计记录保留。删除原因见 `tasks/spec-tui-host-split.md` §2。
+
+
 ## Introduction/Overview
 
 在命令行中输入 `/remote-control` 斜杠命令后，CLI 会在本地启动一个轻量 Web 服务，并打印出访问地址与二维码。用户用手机（与电脑在同一局域网）扫码或打开链接，即可在手机浏览器里继续与 agent 交互：查看实时输出、输入新指令、以及在 agent 遇到危险操作时进行确认。

@@ -132,11 +132,6 @@ type runSession struct {
 	lastBtw     *agentcore.AgentContext
 	lastBtwBase int
 
-	// remote owns the running remote-control server+bridge (remotecontrol.go),
-	// nil when /remote-control is off. buildConfig reads it to install the remote
-	// confirm seam so risky tool calls route to the paired browser while connected.
-	remote *remoteSession
-
 	// queue holds user input submitted while a run is active. The UI goroutine
 	// enqueues; buildConfig's runtime seams drain on the run goroutine, so the
 	// AgentContext is never mutated concurrently by the UI.
@@ -468,15 +463,6 @@ func (s *runSession) buildConfig() runtime.RunConfig {
 		return nil
 	}
 	run.AttachMCP(&cfg, s.mcp)
-	// When remote control is active, route side-effect tool-call confirmations to
-	// the paired browser (no-op when no client is connected or the cwd is trusted,
-	// so the non-remote path is unchanged). The trust manager is read from the
-	// shared store; a nil manager disables the seam.
-	if s.remote != nil {
-		if mgr, err := trust.NewManager(trust.DefaultPath()); err == nil {
-			cfg.Batch.ToolExecutorConfig.BeforeToolCall = remoteConfirmSeam(s.remote, mgr, s.hookDeps.ProjectDir)
-		}
-	}
 	return cfg
 }
 

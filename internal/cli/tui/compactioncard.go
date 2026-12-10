@@ -34,7 +34,6 @@ func (m *Model) addCompactionCard(ev agentcore.CompactionEvent) {
 	m.toolCards[id] = card
 	m.lastToolCard = card
 	m.transcript.addToolCard(card)
-	m.remoteEcho("\n· context compacted\n")
 }
 
 // addRebuildCard appends a card reporting a manual /rebuild's checkpoint: the

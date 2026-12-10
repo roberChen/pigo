@@ -1,5 +1,9 @@
 # SPEC: Remote Control（手机端远程控制 CLI 会话）
 
+> **状态：已移除。** 实现（`internal/remotecontrol`、`tui/remotecontrol.go`、`repl/remotecontrol.go`）已删除，
+> 本文仅作为技术设计记录保留。
+
+
 > Technical specification derived from: `tasks/prd-remote-control.md`
 > Generated: 2026-07-31 | Target branch: master | Commit: ad9c8b5
 

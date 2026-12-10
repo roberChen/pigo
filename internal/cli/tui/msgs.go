@@ -116,9 +116,3 @@ type runEndMsg struct{ err error }
 // It lands in the transcript as a system line so the turn that follows is not
 // mistaken for having seen the picture.
 type noticeMsg struct{ text string }
-
-// remoteInputMsg carries a prompt submitted from the paired remote browser
-// (remote-control, #443). The listener Cmd (Model.waitRemoteInput) blocks on the
-// bridge's RemoteInput channel and emits one per submission, re-issued after each
-// so successive remote prompts keep arriving.
-type remoteInputMsg struct{ text string }
