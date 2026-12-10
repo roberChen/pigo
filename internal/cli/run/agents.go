@@ -79,6 +79,7 @@ func buildAgentTools(defs []config.AgentConfig, bc agentBuildContext) []agentcor
 			diag.Diagf("agent %q skipped: %v", name, err)
 			continue
 		}
+		reportAgentResolution(def, name, bc)
 		taken[name] = true
 		out = append(out, tool)
 	}
@@ -253,6 +254,32 @@ func resolveChildModel(model, explicitProvider string, bc agentBuildContext) (st
 		return "", nil, "", fmt.Errorf("model %q: %w", model, err)
 	}
 	return model, prov, providerName, nil
+}
+
+// reportAgentResolution states, at definition time, which provider an agent's
+// model resolved to.
+//
+// Without it the answer only appears when the agent is first dispatched — and the
+// worst case (an id nothing identifies, routed to OpenRouter) appears as a failed
+// request rather than a configuration mistake. `agent list` cannot do this itself:
+// it lives in the config package, which provider imports, so the resolution has to
+// be reported from the layer that owns it.
+func reportAgentResolution(def config.AgentConfig, name string, bc agentBuildContext) {
+	if strings.TrimSpace(def.Model) == "" {
+		if p := strings.TrimSpace(def.Provider); p != "" {
+			diag.Diagf("agent %q: provider %s, inherited model", name, p)
+		}
+		return
+	}
+	model, _, providerName, err := resolveChildModel(def.Model, def.Provider, bc)
+	if err != nil {
+		return // buildAgentTool already reported it
+	}
+	source := "inferred"
+	if def.Provider != "" {
+		source = "explicit"
+	}
+	diag.Diagf("agent %q: model %s → provider %s (%s)", name, model, providerName, source)
 }
 
 // warnAmbiguousChildModel reports a child model whose provider had to be guessed.

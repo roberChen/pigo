@@ -396,6 +396,10 @@ pigo -P anthropic -m claude-3-5-sonnet-20241022 -p "..."
 | `pigo_config` | 回显当前运行的生效配置：实际读取的配置文件（config.toml、全局/项目 config.json、pigorc、skills/plugins/memory 目录）、model/provider/endpoint、thinking 与输出格式、启用的工具及准入边界、skills、MCP 服务器（配置项 vs 实际连接）、hooks、自定义 sub-agent、memory/checkpoint/compaction。可用 `{"section": "hooks"}` 只看一节；只读，`--no-tools` 时不注册 |
 | `task` | 派发通用子 Agent，子 Agent 继承父级工具边界且不能再次派发。必填 `mode`：`"sync"` 阻塞到报告返回，`"async"` 立即返回 job id（用 `task_output` 收取）。可选 `agent` 指定以哪个自定义 agent 为模板，并用 `model` / `provider` / `system_prompt` / `tools` / `thinking_level` / `context_window` / `timeout` / `isolation` 逐次覆盖它的任意属性 |
 
+> **查可用模型**：`/models` 会按 provider 分组列出预设目录，并在组标题上标注该 provider 的凭据是否就绪
+> （`✓` 已配置 / `·` 未配置，末尾给出 `n/m providers` 汇总）。预设目录列的是 pigo 认识的全部网关，
+> 只有带 `✓` 的才能真正发出请求——没有标注时只能靠试错。`/models fetch` 会向当前端点查询它真实的模型列表。
+
 > **工具调用要带 `description`**（一句话说明本次调用要做什么），但"要不要带"不是各工具自己定的，而是框架层统一判定的：schema 由 `agentcore.WithCallDescription` 在注册校验与发给模型的工具声明两处注入，所以内置工具、MCP 服务器工具、插件工具以及以后新增的工具都自动满足，不需要各自实现。
 >
 > 判定规则分两类。**必填**：参数本身说不清"为什么"的工具——`read`/`write`/`edit`/`bash`/`grep`/`find`/`webfetch`/`websearch`/`view_image`/`task`、所有 MCP 工具、以及任何未列名的新工具（默认严）。MCP 工具的参数会被原样转发给服务器，而服务器是按它自己的 `inputSchema` 校验的，多出来的字段会被当成非法参数——所以 pigo 在**转发前**把 `description` 剔除，服务器永远看不到它（若服务器自己的 schema 里就有 `description` 字段，那属于它的参数，pigo 不碰）。**可选**：参数已经是调用者自己那句话、卡片表头本来就从参数取标题的工具——`todo`、`question`、`schedule_create`、`goal_complete`/`goal_blocked`、`memory_search`，以及只是对已有状态做机械操作的 `bash_output`/`kill_bash`/`bash_jobs`/`task_output`/`schedule_list`/`schedule_delete`/`pigo_config`。这些工具会声明该字段但不要求它，所以模型顺手写了也不会被 `additionalProperties: false` 拒绝——冗余，但不违法。
@@ -988,7 +992,12 @@ agent add researcher \
 
 agent hook researcher PreToolUse --matcher '^bash$' --command './.pigo/hooks/no-bash.sh'
 agent remove researcher      # 取消（例如在项目文件里屏蔽全局定义）
+agent list                   # 看已定义了什么：tools / model 及它实际走哪个 provider
 ```
+
+`agent list` 会把解析出的网关一并显示（`model=k3.1-pro (kimi-coding)`）；定义时 pigo 也会用一行诊断
+说明 `model → provider` 的解析结果与来源（`explicit` 表示写了 `--provider`，`inferred` 表示靠 id 推断），
+所以"这个 agent 到底会打到哪个端点"不必等到第一次派发才知道。
 
 重复 `agent add` 同一个名字是**细化**而不是整体替换：和 `provider add` / `model add` 一样，只有本次写出的 flag 会改变，没写的字段（提示词、模型、工具白名单、窗口、超时）保留原值，该 agent 的 hook 与 `--inherit-hooks` 也一并保留。因此可以分多条语句渐进配置，也可以在会话里用 bash 工具补一句 `agent add researcher --thinking low` 而不会抹掉前面定义的一切。
 

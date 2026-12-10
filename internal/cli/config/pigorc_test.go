@@ -1085,3 +1085,32 @@ agent add inherited --provider zai
 		t.Errorf("model should stay unset, got %q", p.Agents[1].Model)
 	}
 }
+
+// TestAgentListShowsProvider pins `agent list`: a model whose gateway is not
+// implied by its id has to be visible there, or the operator cannot tell which
+// endpoint a defined agent will actually call.
+func TestAgentListShowsProvider(t *testing.T) {
+	sess, err := NewSession(t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	defer sess.Shell.Close()
+
+	var out bytes.Buffer
+	sess.Shell.Run(t.Context(),
+		`agent add pinned --model k3.1-pro --provider kimi-coding && `+
+			`agent add inherited --provider zai && `+
+			`agent add plain --model deepseek-flash && agent list`,
+		sessionshell.RunOptions{Stdout: &out, Stderr: &out})
+
+	got := out.String()
+	if !strings.Contains(got, "model=k3.1-pro (kimi-coding)") {
+		t.Errorf("pinned provider not shown:\n%s", got)
+	}
+	if !strings.Contains(got, "provider=zai (inherited model)") {
+		t.Errorf("provider-only definition not shown:\n%s", got)
+	}
+	if !strings.Contains(got, "model=deepseek-flash\n") {
+		t.Errorf("a definition without a provider should stay terse:\n%s", got)
+	}
+}

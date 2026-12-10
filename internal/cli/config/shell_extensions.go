@@ -144,6 +144,14 @@ func (e *agentExtension) Run(ctx context.Context, inv sessionshell.Invocation) e
 			}
 			if a.Model != "" {
 				line += "\tmodel=" + a.Model
+				// A definition may pin the gateway the id alone does not identify
+				// (k3.1-pro exists on both Moonshot and Kimi Coding). Printing it
+				// only when set keeps the common case short.
+				if a.Provider != "" {
+					line += " (" + a.Provider + ")"
+				}
+			} else if a.Provider != "" {
+				line += "\tprovider=" + a.Provider + " (inherited model)"
 			}
 			fmt.Fprintln(inv.Stdout, line)
 		}

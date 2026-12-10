@@ -5,6 +5,7 @@ package run
 // default, optionally inherited) and validation, and it never shadows a builtin.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -17,6 +18,7 @@ import (
 	"github.com/roberChen/pigo/internal/agentcore"
 	"github.com/roberChen/pigo/internal/agenttool"
 	"github.com/roberChen/pigo/internal/cli/config"
+	"github.com/roberChen/pigo/internal/diag"
 	"github.com/roberChen/pigo/internal/mcp"
 	"github.com/roberChen/pigo/internal/runtime"
 )
@@ -384,4 +386,55 @@ func (s stubTool) Schema() json.RawMessage                    { return json.RawM
 func (s stubTool) ExecutionMode() agentcore.ToolExecutionMode { return agentcore.ToolExecutionParallel }
 func (s stubTool) Execute(context.Context, string, json.RawMessage, agentcore.ToolUpdateFunc) (agentcore.AgentToolResult, error) {
 	return agentcore.AgentToolResult{}, nil
+}
+
+// TestReportAgentResolution verifies defining an agent reports which provider its
+// model resolved to, at definition time rather than first dispatch. `agent list`
+// cannot answer this itself: it lives in the config package, which provider
+// imports, so the resolution is reported from the layer that owns it.
+func TestReportAgentResolution(t *testing.T) {
+	bc := taskTestContext(t)
+	cases := []struct {
+		name string
+		def  config.AgentConfig
+		want string
+	}{
+		{
+			name: "explicit provider",
+			def:  config.AgentConfig{Model: "k3.1-pro", Provider: "kimi-coding"},
+			want: "model k3.1-pro → provider kimi-coding (explicit)",
+		},
+		{
+			name: "inferred provider",
+			def:  config.AgentConfig{Model: "deepseek-flash"},
+			want: "model deepseek-flash → provider deepseek (inferred)",
+		},
+		{
+			name: "provider only",
+			def:  config.AgentConfig{Provider: "zai"},
+			want: "provider zai, inherited model",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			previous := diag.Writer()
+			diag.Install(&buf)
+			defer diag.Install(previous)
+
+			reportAgentResolution(tc.def, "probe", bc)
+			if !strings.Contains(buf.String(), tc.want) {
+				t.Errorf("report = %q, want it to mention %q", buf.String(), tc.want)
+			}
+		})
+	}
+	// A definition with neither model nor provider says nothing: it inherits both.
+	var buf bytes.Buffer
+	previous := diag.Writer()
+	diag.Install(&buf)
+	defer diag.Install(previous)
+	reportAgentResolution(config.AgentConfig{}, "probe", bc)
+	if buf.Len() != 0 {
+		t.Errorf("a fully inherited definition reported %q", buf.String())
+	}
 }

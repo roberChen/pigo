@@ -393,7 +393,7 @@ func RegisterLiveCommands(reg *runtime.SlashRegistry, live *cli.LiveConfig, cred
 			if strings.TrimSpace(args) == "fetch" {
 				return fetchModelCatalog(live, creds)
 			}
-			return presetListing(strings.TrimSpace(args))
+			return presetListing(strings.TrimSpace(args), creds)
 		},
 	})
 	// thinkAction views or switches the reasoning-effort level. It backs both
@@ -501,10 +501,14 @@ func validThinkingLevel(s string) (agentcore.ThinkingLevel, bool) {
 // argument it filters to a single provider (e.g. "/models nvidia"). Providers
 // are grouped and shown with the env var their API key is read from (referenced
 // by name only, never a value). The output guides the user to `/model <id>`.
-func presetListing(filter string) string {
+func presetListing(filter string, creds ...*provider.CredentialStore) string {
+	var store *provider.CredentialStore
+	if len(creds) > 0 {
+		store = creds[0]
+	}
 	var b strings.Builder
 	b.WriteString("preset providers & models (switch with /model <id>):")
-	shown := 0
+	shown, usable := 0, 0
 	for _, pv := range provider.PresetProvidersSnapshot() {
 		if filter != "" && !strings.EqualFold(filter, pv.Name) {
 			continue
@@ -514,12 +518,31 @@ func presetListing(filter string) string {
 			continue
 		}
 		shown++
+		hasKey := store == nil || store.HasCredential(context.Background(), pv.Name)
+		if hasKey {
+			usable++
+		}
 		b.WriteString("\n\n")
+		if store != nil {
+			// A mark on the group header is what turns a 150-line catalog into a
+			// usable one: the preset table lists every gateway pigo knows, while
+			// only the ones with a credential can actually serve a request. Without
+			// the mark the only way to tell is to try one and read the error.
+			if hasKey {
+				b.WriteString(ui.Colorize(ui.Enabled(), ui.Green, "✓ "))
+			} else {
+				b.WriteString(ui.Colorize(ui.Enabled(), ui.Dim, "· "))
+			}
+		}
 		b.WriteString(pv.Name)
 		if pv.EnvVar != "" {
 			b.WriteString(" (API key: $")
 			b.WriteString(pv.EnvVar)
 			b.WriteString(")")
+			if store != nil && !hasKey {
+				b.WriteString(" — ")
+				b.WriteString(ui.Colorize(ui.Enabled(), ui.Yellow, "not set"))
+			}
 		} else {
 			b.WriteString(" (local, no API key)")
 		}
@@ -543,6 +566,11 @@ func presetListing(filter string) string {
 			return fmt.Sprintf("no preset provider named %q (try openrouter, nvidia, or ollama)", filter)
 		}
 		return "no presets configured"
+	}
+	if store != nil {
+		// The caption says what the marks mean and how many gateways are ready, so
+		// the reader does not have to scroll back to the legend per group.
+		b.WriteString(fmt.Sprintf("\n\n✓ = a credential is configured (%d/%d providers); · = none, a call would fail", usable, shown))
 	}
 	return b.String()
 }
