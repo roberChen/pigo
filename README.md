@@ -398,7 +398,7 @@ pigo -P anthropic -m claude-3-5-sonnet-20241022 -p "..."
 
 > **工具调用要带 `description`**（一句话说明本次调用要做什么），但"要不要带"不是各工具自己定的，而是框架层统一判定的：schema 由 `agentcore.WithCallDescription` 在注册校验与发给模型的工具声明两处注入，所以内置工具、MCP 服务器工具、插件工具以及以后新增的工具都自动满足，不需要各自实现。
 >
-> 判定规则分两类。**必填**：参数本身说不清"为什么"的工具——`read`/`write`/`edit`/`bash`/`grep`/`find`/`webfetch`/`websearch`/`view_image`/`task`、所有 MCP 工具、以及任何未列名的新工具（默认严）。**可选**：参数已经是调用者自己那句话、卡片表头本来就从参数取标题的工具——`todo`、`question`、`schedule_create`、`goal_complete`/`goal_blocked`、`memory_search`，以及只是对已有状态做机械操作的 `bash_output`/`kill_bash`/`bash_jobs`/`task_output`/`schedule_list`/`schedule_delete`/`pigo_config`。这些工具会声明该字段但不要求它，所以模型顺手写了也不会被 `additionalProperties: false` 拒绝——冗余，但不违法。
+> 判定规则分两类。**必填**：参数本身说不清"为什么"的工具——`read`/`write`/`edit`/`bash`/`grep`/`find`/`webfetch`/`websearch`/`view_image`/`task`、所有 MCP 工具、以及任何未列名的新工具（默认严）。MCP 工具的参数会被原样转发给服务器，而服务器是按它自己的 `inputSchema` 校验的，多出来的字段会被当成非法参数——所以 pigo 在**转发前**把 `description` 剔除，服务器永远看不到它（若服务器自己的 schema 里就有 `description` 字段，那属于它的参数，pigo 不碰）。**可选**：参数已经是调用者自己那句话、卡片表头本来就从参数取标题的工具——`todo`、`question`、`schedule_create`、`goal_complete`/`goal_blocked`、`memory_search`，以及只是对已有状态做机械操作的 `bash_output`/`kill_bash`/`bash_jobs`/`task_output`/`schedule_list`/`schedule_delete`/`pigo_config`。这些工具会声明该字段但不要求它，所以模型顺手写了也不会被 `additionalProperties: false` 拒绝——冗余，但不违法。
 >
 > 它的用途是让 UI 先讲"为什么"，再讲"入参"：主会话的工具卡标题是 `工具名(description)`，正文才是参数；sub-agent 概览里每个 tool 行也以它为主。
 
@@ -1063,7 +1063,7 @@ agent remove researcher      # 取消（例如在项目文件里屏蔽全局定�
 
 ## MCP（Model Context Protocol）
 
-pigo 可以作为 MCP **客户端**连接外部 MCP 服务器，把它们的工具直接暴露给模型（工具名 `mcp__<server>__<tool>`，参数 schema 由服务器提供）。支持三种传输：
+pigo 可以作为 MCP **客户端**连接外部 MCP 服务器，把它们的工具直接暴露给模型（工具名 `mcp__<server>__<tool>`，参数 schema 由服务器提供）。MCP 工具与内置工具一样要求调用方写 `description`（用于工具卡与子 agent 概览），但该字段只属于 pigo：转发给服务器前会被剔除，不会污染服务器的参数。支持三种传输：
 
 | 传输 | 配置 |
 |------|------|

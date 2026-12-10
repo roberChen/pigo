@@ -190,3 +190,66 @@ func TestWithCallDescriptionDefaultIsRequired(t *testing.T) {
 		t.Error("the exemption lookup should be case-insensitive")
 	}
 }
+
+// TestSchemaDeclaresCallDescription verifies the check an adapter uses to tell
+// pigo's field apart from a property the backend genuinely takes.
+func TestSchemaDeclaresCallDescription(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want bool
+	}{
+		{"declared", `{"type":"object","properties":{"description":{"type":"string"}}}`, true},
+		{"not declared", `{"type":"object","properties":{"q":{"type":"string"}}}`, false},
+		{"no properties", `{"type":"object"}`, false},
+		{"empty", ``, false},
+		{"null", `null`, false},
+		{"malformed", `{"props`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := SchemaDeclaresCallDescription(json.RawMessage(tc.raw)); got != tc.want {
+				t.Errorf("SchemaDeclaresCallDescription(%s) = %v, want %v", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestWithoutCallDescription verifies the transform an adapter applies before
+// forwarding to a backend that never asked for the field. The common path must be
+// byte-identical: the payload is what the caller wrote.
+func TestWithoutCallDescription(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string // "" means unchanged
+	}{
+		{"removes it", `{"description":"check retries","q":"go"}`, `{"q":"go"}`},
+		{"only the description", `{"description":"x"}`, `{}`},
+		{"absent is unchanged", `{"q":"go"}`, ""},
+		{"not an object", `{"q":`, ""},
+		{"array is unchanged", `["a"]`, ""},
+		{"empty is unchanged", ``, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := WithoutCallDescription(json.RawMessage(tc.in))
+			want := tc.want
+			if want == "" {
+				want = tc.in
+			}
+			if string(got) != want {
+				t.Errorf("WithoutCallDescription(%s) = %s, want %s", tc.in, got, want)
+			}
+		})
+	}
+	// Non-string values survive, and the result stays valid JSON.
+	got := WithoutCallDescription(json.RawMessage(`{"description":"x","n":1234567890123456789,"b":true}`))
+	var m map[string]any
+	if err := json.Unmarshal(got, &m); err != nil {
+		t.Fatalf("result is not valid JSON: %v (%s)", err, got)
+	}
+	if len(m) != 2 || m["b"] != true {
+		t.Errorf("payload lost values: %s", got)
+	}
+}

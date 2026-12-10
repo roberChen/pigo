@@ -161,3 +161,50 @@ func CallDescription(args json.RawMessage) string {
 	s, _ := m[CallDescriptionKey].(string)
 	return s
 }
+
+// SchemaDeclaresCallDescription reports whether a tool's own schema already
+// declares a `description` argument. It is how an adapter tells pigo's shared field
+// apart from a property the tool genuinely takes: when the schema declares it, the
+// value belongs to the tool and must be forwarded; when it does not, the value is
+// pigo's UI contract and the backend never asked for it.
+func SchemaDeclaresCallDescription(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(trimmed, &doc); err != nil {
+		return false
+	}
+	props, _ := doc["properties"].(map[string]any)
+	_, ok := props[CallDescriptionKey]
+	return ok
+}
+
+// WithoutCallDescription returns args with the call description removed, for a
+// backend that never asked for it.
+//
+// It is used by an adapter that forwards arguments verbatim (an MCP server tool): a
+// server validating against its own inputSchema rejects unknown properties, so
+// pigo's field would turn every call into a protocol error. The transform is
+// conservative — args that are not a JSON object, or that carry no description, are
+// returned byte-identical, so the common path pays nothing and a malformed payload
+// is forwarded as the caller wrote it.
+func WithoutCallDescription(args json.RawMessage) json.RawMessage {
+	if len(bytes.TrimSpace(args)) == 0 {
+		return args
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(args, &m); err != nil || m == nil {
+		return args
+	}
+	if _, ok := m[CallDescriptionKey]; !ok {
+		return args
+	}
+	delete(m, CallDescriptionKey)
+	out, err := json.Marshal(m)
+	if err != nil {
+		return args
+	}
+	return out
+}

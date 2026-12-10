@@ -72,6 +72,12 @@ func wrapTools(client *Client, tools []Tool) []agentcore.AgentTool {
 			name:        ToolName(client.Name(), t.Name),
 			description: t.Description,
 			schema:      schema,
+			// pigo adds a required `description` to every advertised tool schema
+			// (agentcore.WithCallDescription). A server that did not declare the
+			// property itself never asked for it, and one validating its inputSchema
+			// would reject the call as an unknown argument — so the adapter strips it
+			// on the way out unless the server's own schema owns that field.
+			forwardsCallDescription: agentcore.SchemaDeclaresCallDescription(schema),
 		})
 	}
 	return out
@@ -85,6 +91,10 @@ type mcpTool struct {
 	name        string
 	description string
 	schema      json.RawMessage
+	// forwardsCallDescription reports that the server's own inputSchema declares a
+	// `description` property, so the value is the tool's argument rather than
+	// pigo's UI contract and must reach the server untouched.
+	forwardsCallDescription bool
 }
 
 // Name implements AgentTool.
@@ -110,6 +120,12 @@ func (t *mcpTool) ExecutionMode() agentcore.ToolExecutionMode {
 
 // Execute implements AgentTool: call the remote tool and map its content blocks.
 func (t *mcpTool) Execute(ctx context.Context, _ string, args json.RawMessage, _ agentcore.ToolUpdateFunc) (agentcore.AgentToolResult, error) {
+	// The call description is pigo's, not the server's: it is shown in the card and
+	// the sub-agent inspector, and forwarded verbatim it would be an unknown
+	// argument. A server whose schema declares the property keeps it.
+	if !t.forwardsCallDescription {
+		args = agentcore.WithoutCallDescription(args)
+	}
 	res, err := t.client.CallTool(ctx, t.remoteName, args)
 	if err != nil {
 		return agentcore.AgentToolResult{}, fmt.Errorf("%s: %w", t.name, err)
