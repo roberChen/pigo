@@ -40,7 +40,7 @@ func requiredSet(t *testing.T, doc map[string]any) map[string]bool {
 // property is declared with a description, and it becomes required.
 func TestWithCallDescriptionAddsRequiredField(t *testing.T) {
 	raw := json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}`)
-	doc := schemaDoc(t, WithCallDescription(raw))
+	doc := schemaDoc(t, WithCallDescription("some_tool", raw))
 
 	props, _ := doc["properties"].(map[string]any)
 	if _, ok := props[CallDescriptionKey]; !ok {
@@ -64,8 +64,8 @@ func TestWithCallDescriptionAddsRequiredField(t *testing.T) {
 // same schema more than once.
 func TestWithCallDescriptionIdempotent(t *testing.T) {
 	raw := json.RawMessage(`{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}`)
-	once := WithCallDescription(raw)
-	twice := WithCallDescription(once)
+	once := WithCallDescription("some_tool", raw)
+	twice := WithCallDescription("some_tool", once)
 
 	var a, b map[string]any
 	if err := json.Unmarshal(once, &a); err != nil {
@@ -90,7 +90,7 @@ func TestWithCallDescriptionIdempotent(t *testing.T) {
 // field itself keeps its text: the shared wording is a default, not a replacement.
 func TestWithCallDescriptionRespectsToolWording(t *testing.T) {
 	raw := json.RawMessage(`{"type":"object","properties":{"description":{"type":"string","description":"why this build matters"}}}`)
-	doc := schemaDoc(t, WithCallDescription(raw))
+	doc := schemaDoc(t, WithCallDescription("some_tool", raw))
 	props, _ := doc["properties"].(map[string]any)
 	entry, _ := props[CallDescriptionKey].(map[string]any)
 	if got := entry["description"]; got != "why this build matters" {
@@ -115,7 +115,7 @@ func TestWithCallDescriptionLeavesBrokenSchemasAlone(t *testing.T) {
 	}
 	for name, raw := range cases {
 		t.Run(name, func(t *testing.T) {
-			got := WithCallDescription(raw)
+			got := WithCallDescription("some_tool", raw)
 			if string(got) != string(raw) {
 				t.Errorf("schema was rewritten: %s -> %s", raw, got)
 			}
@@ -144,5 +144,49 @@ func TestCallDescriptionExtractsArgument(t *testing.T) {
 				t.Errorf("CallDescription(%s) = %q, want %q", tc.args, got, tc.want)
 			}
 		})
+	}
+}
+
+// TestWithCallDescriptionExemptToolsAreOptional pins the judgment call behind the
+// exemption list: a tool whose own arguments already state the intent declares the
+// field as optional, so the model is never required to repeat itself — and a caller
+// that sends it anyway is still accepted, because "redundant" is not "illegal".
+func TestWithCallDescriptionExemptToolsAreOptional(t *testing.T) {
+	// A shape close to the real ones: additionalProperties:false, no description.
+	raw := json.RawMessage(`{"type":"object","properties":{"job_id":{"type":"string"}},"required":["job_id"],"additionalProperties":false}`)
+
+	for _, name := range []string{"bash_output", "todo", "question", "schedule_list", "task_output"} {
+		t.Run(name, func(t *testing.T) {
+			doc := schemaDoc(t, WithCallDescription(name, raw))
+			props, _ := doc["properties"].(map[string]any)
+			if _, ok := props[CallDescriptionKey]; !ok {
+				t.Fatalf("%s should still declare the property: %s", name, doc)
+			}
+			if requiredSet(t, doc)[CallDescriptionKey] {
+				t.Errorf("%s must not require the description", name)
+			}
+			// The tool's own contract is untouched.
+			if !requiredSet(t, doc)["job_id"] {
+				t.Errorf("%s lost its own required field", name)
+			}
+		})
+	}
+}
+
+// TestWithCallDescriptionDefaultIsRequired pins the other half: anything not named
+// in the exemption list requires the field, which is what keeps a new tool — and
+// every MCP server tool — inside the contract by default.
+func TestWithCallDescriptionDefaultIsRequired(t *testing.T) {
+	raw := json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}`)
+	for _, name := range []string{"read", "bash", "task", "mcp__srv__query", "a_tool_added_next_year", ""} {
+		t.Run(name, func(t *testing.T) {
+			if !requiredSet(t, schemaDoc(t, WithCallDescription(name, raw)))[CallDescriptionKey] {
+				t.Errorf("%q must require the description", name)
+			}
+		})
+	}
+	// An exempt tool is matched case-insensitively, like every other tool-name check.
+	if requiredSet(t, schemaDoc(t, WithCallDescription("Todo", raw)))[CallDescriptionKey] {
+		t.Error("the exemption lookup should be case-insensitive")
 	}
 }

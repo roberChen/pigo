@@ -30,7 +30,7 @@ func TestLoopQuestionToolAsksAndContinues(t *testing.T) {
 		name:   "faux",
 		models: []provider.Model{{Provider: "faux", ID: "faux"}},
 		turns: []fauxTurn{
-			toolCallTurn("call-1", "question", `{"description":"ask which database","questions":[{"question":"Which database?","options":["postgres","sqlite"]}]}`),
+			toolCallTurn("call-1", "question", `{"questions":[{"question":"Which database?","options":["postgres","sqlite"]}]}`),
 			textTurn("using postgres"),
 		},
 	}
@@ -88,7 +88,7 @@ func TestLoopQuestionToolWithoutAsker(t *testing.T) {
 		name:   "faux",
 		models: []provider.Model{{Provider: "faux", ID: "faux"}},
 		turns: []fauxTurn{
-			toolCallTurn("call-1", "question", `{"description":"ask which database","questions":[{"question":"Which database?"}]}`),
+			toolCallTurn("call-1", "question", `{"questions":[{"question":"Which database?"}]}`),
 			textTurn("assuming sqlite"),
 		},
 	}
@@ -132,7 +132,7 @@ func TestQuestionToolSequentialInBatch(t *testing.T) {
 		t.Fatalf("register echo: %v", err)
 	}
 	calls := []agentcore.AgentToolCall{
-		{ID: "c1", Name: "question", Arguments: json.RawMessage(`{"description":"ask to proceed","questions":[{"question":"Proceed?"}]}`)},
+		{ID: "c1", Name: "question", Arguments: json.RawMessage(`{"questions":[{"question":"Proceed?"}]}`)},
 		{ID: "c2", Name: "echo", Arguments: json.RawMessage(`{}`)},
 	}
 	cfg := agenttool.BatchConfig{ToolExecutorConfig: agenttool.ToolExecutorConfig{Registry: reg}}

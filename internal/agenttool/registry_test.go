@@ -64,7 +64,7 @@ func TestRegistryDuplicateRejected(t *testing.T) {
 
 func TestRegistryValidArgs(t *testing.T) {
 	r := newTestRegistry(t)
-	// Every call carries the shared required description (agentcore.WithCallDescription).
+	// A non-exempt tool call carries the shared required description (agentcore.WithCallDescription).
 	errs := r.Validate("person", json.RawMessage(`{"description":"add ada","name":"ada","age":36}`))
 	if errs != nil {
 		t.Fatalf("valid args reported errors: %+v", errs)

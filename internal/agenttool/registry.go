@@ -56,7 +56,7 @@ func (r *ToolRegistry) Register(tool agentcore.AgentTool) error {
 	// (agentcore.WithCallDescription), and validation is where that is enforced.
 	// Applying it here rather than in each tool means a new tool — or an MCP
 	// server's — is held to the contract without knowing it exists.
-	if raw := agentcore.WithCallDescription(tool.Schema()); len(bytes.TrimSpace(raw)) > 0 && !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+	if raw := agentcore.WithCallDescription(name, tool.Schema()); len(bytes.TrimSpace(raw)) > 0 && !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 		sch, err := compileSchema(name, raw)
 		if err != nil {
 			return fmt.Errorf("registry: tool %q schema: %w", name, err)

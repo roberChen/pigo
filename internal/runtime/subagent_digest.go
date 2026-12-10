@@ -137,11 +137,12 @@ func toolSubject(name string, args json.RawMessage) string {
 		}
 		return ""
 	}
-	// Every call carries a description (agentcore.WithCallDescription) and it is
-	// the subject the inspector shows: a reader scanning a child's chain asks what
-	// each call was for, and "read — check the retry tests" answers that where a
-	// bare path or command line does not. Only when it is absent (an older
-	// transcript, a hand-built fixture) does the per-tool fallback run.
+	// Most calls carry a description (agentcore.WithCallDescription) and it is the
+	// subject the inspector shows: a reader scanning a child's chain asks what each
+	// call was for, and "read — check the retry tests" answers that where a bare
+	// path or command line does not. The tools whose arguments already are the
+	// intent (a question, a todo list, a job handle) are exempt, so the per-tool
+	// fallback below is a normal path rather than a legacy one.
 	if desc := str(agentcore.CallDescriptionKey); desc != "" {
 		return clipDetail(desc)
 	}

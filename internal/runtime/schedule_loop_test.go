@@ -25,7 +25,7 @@ func TestLoopDeliversDueScheduleReminder(t *testing.T) {
 		name:   "faux",
 		models: []provider.Model{{Provider: "faux", ID: "faux"}},
 		turns: []fauxTurn{
-			toolCallTurn("call-1", "schedule_create", `{"description":"check the deploy","prompt":"check the deploy","at":"2026-09-12T12:00:00Z"}`),
+			toolCallTurn("call-1", "schedule_create", `{"prompt":"check the deploy","at":"2026-09-12T12:00:00Z"}`),
 			textTurn("reminder acknowledged"),
 			textTurn("checked the deploy; all green"),
 		},

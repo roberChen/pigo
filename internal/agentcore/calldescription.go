@@ -20,6 +20,7 @@ package agentcore
 import (
 	"bytes"
 	"encoding/json"
+	"strings"
 )
 
 // CallDescriptionKey is the argument every tool call carries: a short phrase in
@@ -33,14 +34,48 @@ const callDescriptionDoc = "What this call is for, in one short phrase, in your 
 	"The UI leads with it and the arguments follow, so state the intent (\"check the retry tests after the timeout change\"), " +
 	"not a restatement of the tool name. Required on every tool call."
 
-// WithCallDescription returns raw with a required `description` property added.
+// selfDescribingTools are the tools whose arguments already state the intent in the
+// caller's own words, so a separate description would only repeat them. They are
+// mechanical handles on existing state (`bash_output` on a background job), or
+// tools whose primary argument *is* prose in the caller's voice: a question, a todo
+// list, the text of a reminder, the summary that completes a goal. Their cards
+// already lead with that argument, so the shared field would add a row of
+// duplication rather than an answer.
+//
+// The list is an allow-list of exemptions, not a list of participants: everything
+// else requires the field, including MCP tools and tools added later. A new tool
+// that forgets the contract is corrected by the schema; one that would be noisy
+// here has to be named deliberately.
+var selfDescribingTools = map[string]bool{
+	// Mechanical handles on state that already exists.
+	"bash_output":     true,
+	"kill_bash":       true,
+	"bash_jobs":       true,
+	"task_output":     true,
+	"schedule_list":   true,
+	"schedule_delete": true,
+	"pigo_config":     true,
+	// The primary argument is the caller's own prose.
+	"question":        true,
+	"todo":            true,
+	"schedule_create": true,
+	"goal_complete":   true,
+	"goal_blocked":    true,
+	"memory_search":   true,
+}
+
+// WithCallDescription declares the shared call-description argument on a tool's
+// schema. For a tool that is not self-describing it is required; for one whose
+// arguments already carry the intent (see selfDescribingTools) it is declared
+// optional, so a caller that sends it anyway is not rejected by the tool's
+// `additionalProperties: false` — the field is redundant there, not illegal.
 //
 // It is idempotent: a schema that already declares the property keeps its own
 // wording, and one that already requires it is unchanged. A schema that is not a
 // JSON object (empty, null, or malformed) is returned as-is — there is nothing to
 // add to, and inventing a schema here would silently replace a tool's validation
 // with a permissive one.
-func WithCallDescription(raw json.RawMessage) json.RawMessage {
+func WithCallDescription(name string, raw json.RawMessage) json.RawMessage {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return raw
@@ -75,13 +110,22 @@ func WithCallDescription(raw json.RawMessage) json.RawMessage {
 	}
 	doc["properties"] = props
 	doc["type"] = "object"
-	doc["required"] = appendRequired(doc["required"], CallDescriptionKey)
+	if !selfDescribingTools[normalizeToolName(name)] {
+		doc["required"] = appendRequired(doc["required"], CallDescriptionKey)
+	}
 
 	out, err := json.Marshal(doc)
 	if err != nil {
 		return raw
 	}
 	return out
+}
+
+// normalizeToolName folds a tool name for the exemption lookup. Tool names are
+// lowercase by convention, but matching is case-insensitive across the codebase so
+// a Claude Code spelling ("Read") keeps working; this follows the same rule.
+func normalizeToolName(name string) string {
+	return strings.ToLower(strings.TrimSpace(name))
 }
 
 // appendRequired adds key to a schema's `required` list if it is not already

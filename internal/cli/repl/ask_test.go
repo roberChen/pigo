@@ -42,7 +42,7 @@ func (p *askProvider) StreamCompletion(ctx context.Context, req provider.Complet
 	if p.calls == 1 {
 		args := p.question
 		if args == "" {
-			args = `{"description":"ask which branch","questions":[{"question":"Which branch?","options":["main","release"]}]}`
+			args = `{"questions":[{"question":"Which branch?","options":["main","release"]}]}`
 		}
 		msg = agentcore.AssistantMessage{
 			RoleField: agentcore.RoleAssistant,
@@ -140,7 +140,7 @@ func TestREPLAnswersQuestionWithFreeText(t *testing.T) {
 // TestREPLAnswersMultipleQuestions verifies one call with several questions asks
 // each in turn and the review lists all of them together.
 func TestREPLAnswersMultipleQuestions(t *testing.T) {
-	p := &askProvider{question: `{"description":"ask about the database and features","questions":[
+	p := &askProvider{question: `{"questions":[
 		{"question":"Which database?","options":["postgres","sqlite"]},
 		{"question":"Which features?","options":["auth","billing","reports"],"multi_select":true},
 		{"question":"Anything else?"}
@@ -177,7 +177,7 @@ func TestREPLPagesLongOptionList(t *testing.T) {
 	for _, o := range []string{"a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o"} {
 		opts = append(opts, `"`+o+`"`)
 	}
-	p := &askProvider{question: `{"description":"pick one","questions":[{"question":"Pick one","options":[` + strings.Join(opts, ",") + `]}]}`}
+	p := &askProvider{question: `{"questions":[{"question":"Pick one","options":[` + strings.Join(opts, ",") + `]}]}`}
 	// Numbers are global, so page 2 is reached by typing the number it prints.
 	got, err := runAskREPL(t, p, "hello\nn\n13\ny\n/exit\n")
 	if err != nil {
@@ -199,7 +199,7 @@ func TestREPLPagesLongOptionList(t *testing.T) {
 // clipped: every line reaches the operator.
 func TestREPLPrintsLongQuestionInFull(t *testing.T) {
 	long := "first paragraph about the migration\\nsecond paragraph with details\\nthird line here"
-	p := &askProvider{question: `{"description":"ask a long question","questions":[{"question":"` + long + `"}]}`}
+	p := &askProvider{question: `{"questions":[{"question":"` + long + `"}]}`}
 	got, err := runAskREPL(t, p, "hello\nok\ny\n/exit\n")
 	if err != nil {
 		t.Fatalf("runREPL: %v", err)

@@ -608,14 +608,16 @@ func cardLineStyle(theme Theme, kind cardLineKind) lipgloss.Style {
 }
 
 // headerText renders the card's title: the tool (with its server, for MCP) plus
-// what the call said it was for. Every call carries a description
-// (agentcore.WithCallDescription), and it leads — a reader scanning a transcript
+// what the call said it was for. Most calls carry a description
+// (agentcore.WithCallDescription) and it leads — a reader scanning a transcript
 // asks "why did this run", which the intent answers and a bare path or command
 // does not. The arguments themselves follow in the body, so the header states the
 // purpose and the detail sits underneath it.
 //
-// Without a description (an older transcript, or a hand-built card in a test) the
-// rule falls back to the salient argument, which is what the header showed before.
+// Several tools are exempt because their own arguments are the intent (a question,
+// a todo list, a job handle), so a card without a description is a normal case, not
+// an old transcript: it falls back to the salient argument, which is a better lead
+// there than a restatement would be.
 func (c toolCard) headerText() string {
 	name := c.displayName()
 	summary := argText(c.input, agentcore.CallDescriptionKey)

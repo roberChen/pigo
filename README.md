@@ -396,7 +396,11 @@ pigo -P anthropic -m claude-3-5-sonnet-20241022 -p "..."
 | `pigo_config` | 回显当前运行的生效配置：实际读取的配置文件（config.toml、全局/项目 config.json、pigorc、skills/plugins/memory 目录）、model/provider/endpoint、thinking 与输出格式、启用的工具及准入边界、skills、MCP 服务器（配置项 vs 实际连接）、hooks、自定义 sub-agent、memory/checkpoint/compaction。可用 `{"section": "hooks"}` 只看一节；只读，`--no-tools` 时不注册 |
 | `task` | 派发通用子 Agent，子 Agent 继承父级工具边界且不能再次派发。必填 `mode`：`"sync"` 阻塞到报告返回，`"async"` 立即返回 job id（用 `task_output` 收取）。可选 `agent` 指定以哪个自定义 agent 为模板，并用 `model` / `system_prompt` / `tools` / `thinking_level` / `context_window` / `timeout` / `isolation` 逐次覆盖它的任意属性 |
 
-> **所有工具调用都必须带 `description`**（一句话说明本次调用要做什么）。这不是各工具自己的约定，而是框架层统一加上的：内置工具、MCP 服务器工具、插件工具、以及以后新增的工具都一样，schema 由 `agentcore.WithCallDescription` 在注册校验与发给模型的工具声明两处统一注入，所以新工具不需要知道这条规则就自动满足。漏写会被 schema 校验直接拒绝，返回可操作的字段级错误。它的用途是让 UI 先讲"为什么"，再讲"入参"：主会话的工具卡标题是 `工具名(description)`，正文才是参数；sub-agent 概览里每个 tool 行也以它为主。
+> **工具调用要带 `description`**（一句话说明本次调用要做什么），但"要不要带"不是各工具自己定的，而是框架层统一判定的：schema 由 `agentcore.WithCallDescription` 在注册校验与发给模型的工具声明两处注入，所以内置工具、MCP 服务器工具、插件工具以及以后新增的工具都自动满足，不需要各自实现。
+>
+> 判定规则分两类。**必填**：参数本身说不清"为什么"的工具——`read`/`write`/`edit`/`bash`/`grep`/`find`/`webfetch`/`websearch`/`view_image`/`task`、所有 MCP 工具、以及任何未列名的新工具（默认严）。**可选**：参数已经是调用者自己那句话、卡片表头本来就从参数取标题的工具——`todo`、`question`、`schedule_create`、`goal_complete`/`goal_blocked`、`memory_search`，以及只是对已有状态做机械操作的 `bash_output`/`kill_bash`/`bash_jobs`/`task_output`/`schedule_list`/`schedule_delete`/`pigo_config`。这些工具会声明该字段但不要求它，所以模型顺手写了也不会被 `additionalProperties: false` 拒绝——冗余，但不违法。
+>
+> 它的用途是让 UI 先讲"为什么"，再讲"入参"：主会话的工具卡标题是 `工具名(description)`，正文才是参数；sub-agent 概览里每个 tool 行也以它为主。
 
 > `bash` / `write` / `edit` 属于"副作用工具"，在未信任目录下需确认（见[项目信任](#项目信任)）。
 
