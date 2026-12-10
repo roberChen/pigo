@@ -75,7 +75,11 @@ var taskSchema = json.RawMessage(`{
     },
     "model": {
       "type": "string",
-      "description": "Optional: run the child against this model instead of the default (or the named agent's). The provider is resolved from the id, so a cheap model for a research task is a per-call choice."
+      "description": "Optional: run the child against this model instead of the default (or the named agent's). The provider is inferred from the id, so a cheap model for a research task is a per-call choice."
+    },
+    "provider": {
+      "type": "string",
+      "description": "Optional: the provider that serves model. Set it when the id alone is ambiguous (several gateways serve it) or is not in pigo's catalog. Without it the id is inferred, and an unrecognized id falls back to OpenRouter — which then fails on the key. Use a name like \"kimi-coding\" or \"moonshotai\"."
     },
     "system_prompt": {
       "type": "string",

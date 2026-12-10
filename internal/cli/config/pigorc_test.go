@@ -1053,3 +1053,35 @@ agent add mixed --thinking low
 		t.Errorf("hooks = %+v, want the declared hook kept", got.Hooks)
 	}
 }
+
+// TestPigorcAgentProvider pins the `agent add --provider` flag: an agent whose
+// model id is served by more than one gateway has to be able to name the one it
+// means, because the id alone is ambiguous.
+func TestPigorcAgentProvider(t *testing.T) {
+	dir := t.TempDir()
+	rc := filepath.Join(dir, ".pigorc")
+	writeFile(t, rc, `
+agent add kimi-scout --model k3.1-pro --provider kimi-coding --tools read
+agent add inherited --provider zai
+`)
+	p, err := EvaluatePigorc(dir, []string{rc}, "test")
+	if err != nil {
+		t.Fatalf("EvaluatePigorc: %v", err)
+	}
+	if len(p.Agents) != 2 {
+		t.Fatalf("agents = %+v", p.Agents)
+	}
+	if got := p.Agents[0].Provider; got != "kimi-coding" {
+		t.Errorf("provider = %q, want kimi-coding", got)
+	}
+	if p.Agents[0].Model != "k3.1-pro" {
+		t.Errorf("model = %q", p.Agents[0].Model)
+	}
+	// A provider without a model is legal: it retargets the inherited model.
+	if got := p.Agents[1].Provider; got != "zai" {
+		t.Errorf("inherited provider = %q", got)
+	}
+	if p.Agents[1].Model != "" {
+		t.Errorf("model should stay unset, got %q", p.Agents[1].Model)
+	}
+}

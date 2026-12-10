@@ -662,8 +662,8 @@ func (p *Pigorc) parseAgentRecord(fields []string) {
 	switch fields[1] {
 	case "add":
 		// agent, add, name, description, tools, model, thinking, isolation,
-		// timeout, inherit, systemPrompt, contextWindow
-		if len(fields) != 12 {
+		// timeout, inherit, systemPrompt, contextWindow, provider
+		if len(fields) != 13 {
 			p.warnf("agent add: malformed record %v", fields)
 			return
 		}
@@ -677,6 +677,7 @@ func (p *Pigorc) parseAgentRecord(fields []string) {
 			TimeoutSeconds: atoiOrZero(fields[8]),
 			InheritHooks:   strings.EqualFold(strings.TrimSpace(fields[9]), "true"),
 			SystemPrompt:   fields[10],
+			Provider:       strings.TrimSpace(fields[12]),
 		}
 		// The window is validated here, against the line that declared it, so a
 		// typo is reported once instead of silently changing the child's budget.
@@ -738,6 +739,9 @@ func mergeAgentConfig(old, next AgentConfig) AgentConfig {
 	}
 	if merged.Model == "" {
 		merged.Model = old.Model
+	}
+	if merged.Provider == "" {
+		merged.Provider = old.Provider
 	}
 	if merged.ThinkingLevel == "" {
 		merged.ThinkingLevel = old.ThinkingLevel

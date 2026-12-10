@@ -181,8 +181,8 @@ model() {
 }
 
 # agent add <name> [--description T] [--system-prompt T | --prompt-file F]
-#                 [--tools a,b] [--model M] [--thinking L] [--isolation I]
-#                 [--timeout N] [--context-window N] [--inherit-hooks]
+#                 [--tools a,b] [--model M] [--provider P] [--thinking L]
+#                 [--isolation I] [--timeout N] [--context-window N] [--inherit-hooks]
 #
 # --context-window overrides the window the agent's compaction runs against, for a
 # model whose real budget pigo cannot infer (an internal gateway, a proxy in front
@@ -201,7 +201,7 @@ agent() {
         return 0
       fi
       shift || true
-      local description="" system_prompt="" tools="" model="" thinking="" isolation="" timeout="" window="" inherit="false"
+      local description="" system_prompt="" tools="" model="" provider="" thinking="" isolation="" timeout="" window="" inherit="false"
       while [ $# -gt 0 ]; do
         case "$1" in
           --description) description="${2:-}"; shift 2 || break ;;
@@ -215,6 +215,7 @@ agent() {
             shift 2 || break ;;
           --tools) tools="${2:-}"; shift 2 || break ;;
           --model) model="${2:-}"; shift 2 || break ;;
+          --provider) provider="${2:-}"; shift 2 || break ;;
           --thinking) thinking="${2:-}"; shift 2 || break ;;
           --isolation) isolation="${2:-}"; shift 2 || break ;;
           --timeout) timeout="${2:-}"; shift 2 || break ;;
@@ -225,7 +226,7 @@ agent() {
             shift ;;
         esac
       done
-      __pigo_emit agent add "$name" "$description" "$tools" "$model" "$thinking" "$isolation" "$timeout" "$inherit" "$system_prompt" "$window"
+      __pigo_emit agent add "$name" "$description" "$tools" "$model" "$thinking" "$isolation" "$timeout" "$inherit" "$system_prompt" "$window" "$provider"
       ;;
     hook)
       local name="${1:-}"

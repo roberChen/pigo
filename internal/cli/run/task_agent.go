@@ -93,7 +93,17 @@ func (r *taskResolver) inlinePlan() agentPlan {
 // call actually set are touched, so an omitted attribute keeps the base value.
 func (r *taskResolver) applyOverrides(plan *agentPlan, o runtime.SubAgentOverrides) error {
 	if m := strings.TrimSpace(o.Model); m != "" {
-		model, prov, providerName, err := resolveChildModel(m, r.bc)
+		model, prov, providerName, err := resolveChildModel(m, o.Provider, r.bc)
+		if err != nil {
+			return err
+		}
+		plan.Model, plan.Provider, plan.ProviderName = model, prov, providerName
+		warnAmbiguousChildModel(model, o.Provider, providerName)
+	} else if p := strings.TrimSpace(o.Provider); p != "" {
+		// A provider without a model means "serve the base model from there",
+		// which is how a call retargets an inherited default (a gateway switch)
+		// without restating the model id.
+		model, prov, providerName, err := resolveChildModel(plan.Model, p, r.bc)
 		if err != nil {
 			return err
 		}

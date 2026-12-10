@@ -12,8 +12,8 @@
 // source of truth (there is no config.toml agent table). The DSL is:
 //
 //	agent add <name> [--description T] [--system-prompt T | --prompt-file F]
-//	          [--tools a,b] [--model M] [--thinking L] [--isolation I]
-//	          [--timeout N] [--context-window N] [--inherit-hooks]
+//	          [--tools a,b] [--model M] [--provider P] [--thinking L]
+//	          [--isolation I] [--timeout N] [--context-window N] [--inherit-hooks]
 //	agent hook <name> <event> [--matcher RE] [--timeout N] --command CMD
 //	agent remove <name>
 package config
@@ -43,6 +43,11 @@ type AgentConfig struct {
 	// parent's (e.g. a cheap model for research). The provider is resolved the same
 	// way the CLI resolves it for that id.
 	Model string
+	// Provider names the provider that serves Model. Empty means "infer it from
+	// the id", which is what the CLI does; set it when the id is served by more
+	// than one gateway or is not in pigo's catalog, because an id nothing
+	// identifies otherwise falls back to OpenRouter.
+	Provider string
 	// ThinkingLevel overrides the reasoning effort for this agent (off|minimal|low|
 	// medium|high|xhigh|max). Empty inherits the parent's level.
 	ThinkingLevel string

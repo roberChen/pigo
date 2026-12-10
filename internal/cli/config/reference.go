@@ -103,6 +103,7 @@ var agentFieldDocs = []fieldDoc{
 	{"system_prompt", "string", "The child agent's system prompt."},
 	{"tools", "[]string", "Built-in tool allow list; empty means the default child set."},
 	{"model", "string", "Model for the child; empty inherits the parent's."},
+	{"provider", "string", "Provider that serves model; empty infers it from the id (an id nothing identifies falls back to OpenRouter)."},
 	{"thinking_level", "string", "Reasoning effort for the child; empty inherits the run default."},
 	{"isolation", "string", "goroutine (default) or process (no session continuation, no background)."},
 	{"timeout_seconds", "int", "Per-run execution cap; 0 means no cap."},

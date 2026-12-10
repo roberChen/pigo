@@ -208,6 +208,7 @@ type subAgentArgs struct {
 	// fields then override.
 	Agent         string   `json:"agent,omitempty"`
 	Model         string   `json:"model,omitempty"`
+	Provider      string   `json:"provider,omitempty"`
 	SystemPrompt  string   `json:"system_prompt,omitempty"`
 	Tools         []string `json:"tools,omitempty"`
 	ThinkingLevel string   `json:"thinking_level,omitempty"`
@@ -229,6 +230,12 @@ type SubAgentOverrides struct {
 	// Model runs the child against this model instead of the spec's (and, when
 	// Agent is set, instead of that agent's). The provider is resolved with it.
 	Model string
+	// Provider names the provider that serves Model. Without it the model id is
+	// inferred (preset catalog, then name prefix), which is ambiguous for an id
+	// several gateways serve — "kimi-k3.1-pro" is both a Moonshot id and, as
+	// "k3.1-pro", a Kimi Coding one — and unknown ids fall back to OpenRouter.
+	// An explicit name removes the guess.
+	Provider string
 	// SystemPrompt replaces the child's instructions. It is the agent's prompt,
 	// not the task: the task still arrives in Prompt.
 	SystemPrompt string
@@ -256,6 +263,7 @@ func (a subAgentArgs) overrides() SubAgentOverrides {
 	return SubAgentOverrides{
 		Agent:         strings.TrimSpace(a.Agent),
 		Model:         strings.TrimSpace(a.Model),
+		Provider:      strings.TrimSpace(a.Provider),
 		SystemPrompt:  a.SystemPrompt,
 		Tools:         a.Tools,
 		ThinkingLevel: strings.TrimSpace(a.ThinkingLevel),

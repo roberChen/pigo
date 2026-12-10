@@ -9,6 +9,7 @@ package run
 // between the two is covered rather than assumed.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -20,6 +21,7 @@ import (
 	"github.com/roberChen/pigo/internal/agentcore"
 	"github.com/roberChen/pigo/internal/agenttool"
 	"github.com/roberChen/pigo/internal/cli/config"
+	"github.com/roberChen/pigo/internal/diag"
 	"github.com/roberChen/pigo/internal/provider"
 	"github.com/roberChen/pigo/internal/runtime"
 	"github.com/roberChen/pigo/internal/session"
@@ -412,4 +414,97 @@ func saveChildSession(t *testing.T, agentName, systemPrompt string) string {
 		t.Fatalf("save child session: %v", err)
 	}
 	return header.ID
+}
+
+// TestTaskResolveExplicitProvider pins the fix for a child whose model id does
+// not identify its provider. "kimi-k3.1-pro" is served by Moonshot (unconfigured
+// here) while the same model is "k3.1-pro" on the Kimi Coding endpoint, so
+// inference alone picks the wrong one and the child fails on a missing key.
+func TestTaskResolveExplicitProvider(t *testing.T) {
+	publishAgents(t)
+	bc := taskTestContext(t)
+
+	// Inference on its own: the id is in the preset catalog, so it resolves to its
+	// own provider rather than the parent's.
+	inferred, err := newTaskResolver(bc).resolve(runtime.SubAgentOverrides{Model: "kimi-k3.1-pro"})
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if got := inferred.NewRunConfig().LoopConfig.Provider; got != "moonshotai" {
+		t.Fatalf("inferred provider = %q, want moonshotai (the preset owner)", got)
+	}
+
+	// An explicit provider retargets the same id to the endpoint that serves it.
+	got, err := newTaskResolver(bc).resolve(runtime.SubAgentOverrides{
+		Model:    "k3.1-pro",
+		Provider: "kimi-coding",
+	})
+	if err != nil {
+		t.Fatalf("resolve with provider: %v", err)
+	}
+	cfg := got.NewRunConfig()
+	if cfg.LoopConfig.Provider != "kimi-coding" {
+		t.Errorf("provider = %q, want kimi-coding", cfg.LoopConfig.Provider)
+	}
+	if cfg.LoopConfig.Model != "k3.1-pro" {
+		t.Errorf("model = %q, want k3.1-pro", cfg.LoopConfig.Model)
+	}
+}
+
+// TestTaskResolveProviderAloneRetargetsInheritedModel verifies provider can be
+// given without a model: it re-points the inherited model at another gateway,
+// which is how a call moves a child from a broken endpoint to a working one
+// without knowing the catalog.
+func TestTaskResolveProviderAloneRetargetsInheritedModel(t *testing.T) {
+	publishAgents(t)
+	got, err := newTaskResolver(taskTestContext(t)).resolve(runtime.SubAgentOverrides{
+		Provider: "kimi-coding",
+	})
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if p := got.NewRunConfig().LoopConfig.Provider; p != "kimi-coding" {
+		t.Errorf("provider = %q, want kimi-coding", p)
+	}
+}
+
+// TestTaskResolveUnknownModelWarns verifies an id nothing identifies still runs
+// but is reported: silently routing a delegated child to OpenRouter turns a typo
+// into "openrouter: missing API key" on a request the caller never intended.
+func TestTaskResolveUnknownModelWarns(t *testing.T) {
+	publishAgents(t)
+	var buf bytes.Buffer
+	previous := diag.Writer()
+	diag.Install(&buf)
+	t.Cleanup(func() { diag.Install(previous) })
+
+	spec, err := newTaskResolver(taskTestContext(t)).resolve(runtime.SubAgentOverrides{
+		Model: "totally-unknown-model-xyz",
+	})
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if p := spec.NewRunConfig().LoopConfig.Provider; p != "openrouter" {
+		t.Fatalf("provider = %q, want the openrouter fallback", p)
+	}
+	if !strings.Contains(buf.String(), "no provider identified it") {
+		t.Errorf("the guess was not reported: %q", buf.String())
+	}
+}
+
+// TestAgentDefinitionProvider verifies a definition's own provider reaches the
+// child, so a configured agent can name a gateway the id alone does not imply.
+func TestAgentDefinitionProvider(t *testing.T) {
+	publishAgents(t, config.AgentConfig{
+		Name:     "kimi-scout",
+		Model:    "k3.1-pro",
+		Provider: "kimi-coding",
+	})
+	spec, err := newTaskResolver(taskTestContext(t)).resolve(runtime.SubAgentOverrides{Agent: "kimi-scout"})
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if p := spec.NewRunConfig().LoopConfig.Provider; p != "kimi-coding" {
+		t.Errorf("provider = %q, want the definition's", p)
+	}
 }

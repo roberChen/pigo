@@ -146,11 +146,12 @@ func planFromDef(def config.AgentConfig, name string, bc agentBuildContext) (age
 		Hooks:         agentHookSet(def, bc.cwd),
 	}
 	if m := strings.TrimSpace(def.Model); m != "" {
-		model, prov, providerName, err := resolveChildModel(m, bc)
+		model, prov, providerName, err := resolveChildModel(m, def.Provider, bc)
 		if err != nil {
 			return agentPlan{}, err
 		}
 		plan.Model, plan.Provider, plan.ProviderName = model, prov, providerName
+		warnAmbiguousChildModel(model, def.Provider, providerName)
 	}
 	if plan.Thinking != "" && !validAgentThinking(plan.Thinking) {
 		return agentPlan{}, fmt.Errorf("unknown thinking_level %q (want off|minimal|low|medium|high|xhigh|max)", def.ThinkingLevel)
@@ -245,13 +246,35 @@ func (p agentPlan) spec(bc agentBuildContext) runtime.SubAgentSpec {
 // resolveChildModel resolves a model id for a child: the parent's endpoint
 // defaults are the fallback, and the id picks its own provider exactly as it would
 // on the command line.
-func resolveChildModel(model string, bc agentBuildContext) (string, provider.Provider, string, error) {
+func resolveChildModel(model, explicitProvider string, bc agentBuildContext) (string, provider.Provider, string, error) {
 	model = provider.CanonicalizeModel(model)
-	prov, providerName, err := provider.ResolveProvider(model, bc.baseURL, bc.protocol, "", os.Getenv)
+	prov, providerName, err := provider.ResolveProvider(model, bc.baseURL, bc.protocol, explicitProvider, os.Getenv)
 	if err != nil {
 		return "", nil, "", fmt.Errorf("model %q: %w", model, err)
 	}
 	return model, prov, providerName, nil
+}
+
+// warnAmbiguousChildModel reports a child model whose provider had to be guessed.
+//
+// provider.ResolveProvider falls back to OpenRouter for an id nothing identifies,
+// which is the right default for the CLI (an explicit -m may well be an OpenRouter
+// id) but a poor one for a delegated child: the mistake surfaces later as
+// "openrouter: missing API key" on a request the caller never meant to send there.
+// The child still runs — refusing would be worse — but the guess is reported so the
+// caller can add `provider` to the call or to the agent definition.
+func warnAmbiguousChildModel(model, explicitProvider, resolvedProvider string) {
+	if explicitProvider != "" || resolvedProvider != "openrouter" {
+		return
+	}
+	if _, known := provider.LookupPreset(model); known {
+		return
+	}
+	if inferred, ok := provider.InferProviderFromModel(model); ok && inferred != "" {
+		return
+	}
+	diag.Diagf("sub-agent model %q: no provider identified it, so it was routed to OpenRouter; "+
+		"set provider explicitly if that is wrong", model)
 }
 
 // parseAgentIsolation validates an isolation setting.

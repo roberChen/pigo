@@ -394,7 +394,7 @@ pigo -P anthropic -m claude-3-5-sonnet-20241022 -p "..."
 | `websearch` | 联网搜索并返回标题/URL/摘要，按凭证自动选后端（`TAVILY_API_KEY`→Tavily，`BRAVE_API_KEY`→Brave，否则回落无 key 的 DuckDuckGo），支持 `allowed_domains`/`blocked_domains` 过滤 |
 | `memory_search` | 检索持久化记忆（`memory.enabled = false` 或 `--no-tools` 时不注册） |
 | `pigo_config` | 回显当前运行的生效配置：实际读取的配置文件（config.toml、全局/项目 config.json、pigorc、skills/plugins/memory 目录）、model/provider/endpoint、thinking 与输出格式、启用的工具及准入边界、skills、MCP 服务器（配置项 vs 实际连接）、hooks、自定义 sub-agent、memory/checkpoint/compaction。可用 `{"section": "hooks"}` 只看一节；只读，`--no-tools` 时不注册 |
-| `task` | 派发通用子 Agent，子 Agent 继承父级工具边界且不能再次派发。必填 `mode`：`"sync"` 阻塞到报告返回，`"async"` 立即返回 job id（用 `task_output` 收取）。可选 `agent` 指定以哪个自定义 agent 为模板，并用 `model` / `system_prompt` / `tools` / `thinking_level` / `context_window` / `timeout` / `isolation` 逐次覆盖它的任意属性 |
+| `task` | 派发通用子 Agent，子 Agent 继承父级工具边界且不能再次派发。必填 `mode`：`"sync"` 阻塞到报告返回，`"async"` 立即返回 job id（用 `task_output` 收取）。可选 `agent` 指定以哪个自定义 agent 为模板，并用 `model` / `provider` / `system_prompt` / `tools` / `thinking_level` / `context_window` / `timeout` / `isolation` 逐次覆盖它的任意属性 |
 
 > **工具调用要带 `description`**（一句话说明本次调用要做什么），但"要不要带"不是各工具自己定的，而是框架层统一判定的：schema 由 `agentcore.WithCallDescription` 在注册校验与发给模型的工具声明两处注入，所以内置工具、MCP 服务器工具、插件工具以及以后新增的工具都自动满足，不需要各自实现。
 >
@@ -981,6 +981,7 @@ agent add researcher \
   --model claude-haiku-4 \
   --thinking off \
   --timeout 300
+# --provider 指定模型由哪个网关提供（id 本身推断不出、或一个 id 被多个网关提供时用）
 # --system-prompt "..." 可直接内联提示词；--isolation process 走子进程；
 # --context-window 512K 覆盖它压缩时对着的窗口（网关真实预算与模型表不符时用）；
 # --inherit-hooks 额外运行全局/项目层 hook
@@ -1014,6 +1015,7 @@ agent remove researcher      # 取消（例如在项目文件里屏蔽全局定�
   "prompt": "把 internal/runtime 的调用链读一遍并给出结论", "mode": "sync",
   "agent": "researcher",           // 以 pigorc 里的 researcher 定义为模板；不写就是通用子 agent
   "model": "deepseek/deepseek-chat", // 便宜模型专做这次调研
+  "provider": "deepseek",           // 可选：id 推断不出或歧义时显式指定网关
   "tools": ["read", "grep", "find"],
   "thinking_level": "low",
   "context_window": 64000,          // 网关真实预算与模型表不符时按本次调用覆盖
@@ -1022,6 +1024,8 @@ agent remove researcher      # 取消（例如在项目文件里屏蔽全局定�
   "system_prompt": "只做只读调研，不要改任何文件。"
 }
 ```
+
+**子 agent 的模型解析**：`model` 的 provider 先按预设目录查、再按名字前缀推断；两条都不命中时会回落到 OpenRouter 并在 `PIGO_DEBUG=1` 下给一行诊断——这种回落对一次委派往往是错的，所以歧义或目录外的 id 应该显式写 `provider`（例如 `k3.1-pro` 属于 `kimi-coding` 而非 `moonshotai`）。`provider` 也可以单独给（不带 `model`），用于把继承来的模型改指到另一个网关。
 
 未写出的字段沿用模板值，所以「什么都不写」等价于原来的通用子 agent。名字写错（`agent: "nope"`）、`thinking_level`/`isolation` 取值非法会在派发前直接报错，不会花一次 provider 请求。续跑（带 `session_id`）时如果不重复写 `agent`，会从子会话头里读回它当初的 agent 名，保证续跑不会因为名字对不上被拒。
 
