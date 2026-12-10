@@ -1,6 +1,10 @@
 # TUI / Harness Core 拆分规格
 
-> 状态：draft（实现前评审用）。目标是把 `internal/cli/tui` 从“装配者 + 执行者 + 渲染者”降级为“纯 UI”，
+> **状态：superseded。** 单进程解耦以 `tasks/spec-tui-host-split.md` 为准（它砍掉了本文的跨进程
+> 信封协议、多 attach / owner-observer、会话级 Seq，事件直接复用 `agentcore.AgentEvent`）。
+> 本文保留作为跨进程形态的设计参考：若将来真要做 socket 传输，§4 的传输与并发契约仍然有效。
+>
+> 原文状态：draft（实现前评审用）。目标是把 `internal/cli/tui` 从“装配者 + 执行者 + 渲染者”降级为“纯 UI”，
 > 中间隔一层**可序列化的请求 + 事件**窄接口；本次先落地进程内 `chan` 传输，socket 是后续独立阶段。
 > 组件盘点见 `tasks/spec-tui-core-components.md`；现有 host 架构见 `docs/architecture.md` §6。
 > 本文是目标契约与阶段划分的唯一权威来源；组件文档不再复制协议定义。

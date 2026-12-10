@@ -196,4 +196,6 @@ hostserver.Server
 
 平台相关用例的原则：只对**传输本身**的用例加平台守卫（POSIX 的 socket 文件 / 权限位、Windows 的管道 DACL），其余用例一律走 endpoint 抽象（`Probe` / `Footprint`），这样两端跑的是同一份契约，而不是各写一套。
 
-后续：TUI 改为 host 客户端、Web UI 直接复用 `hostclient`、`-p` 增加 `--server` 走 host。
+后续：TUI 与 host 的解耦按 `tasks/spec-tui-host-split.md` 分阶段推进（先做**单进程**内的
+`internal/agenthost` 边界，不涉及跨进程）；在那之前 TUI 仍自行装配，Web UI 可直接复用
+`hostclient`，`-p` 增加 `--server` 走 host 这两项同样待定。
