@@ -312,6 +312,10 @@ func subAgentBlockLabel(block agentcore.SubAgentBlock) string {
 		// Only an orphan result reaches here: a result with a call is merged onto
 		// the call's own line by the digest.
 		return "result " + block.ToolName
+	case agentcore.SubAgentBlockThinking:
+		// The inspector is a cost view, not a second transcript: reasoning is
+		// summarized as "thinking" plus its token cost, never as its text.
+		return "thinking"
 	default:
 		return strings.ReplaceAll(block.Kind, "_", " ")
 	}
@@ -326,32 +330,29 @@ func subAgentBlockLabel(block agentcore.SubAgentBlock) string {
 // call row against a separate result row.
 func formatSubAgentBlock(block agentcore.SubAgentBlock) string {
 	line := fmt.Sprintf("%03d %s", block.Seq, subAgentBlockLabel(block))
-	if detail := sanitizeRowText(block.Detail); detail != "" {
+	// A text or reasoning block shows its cost and nothing else: the child's words
+	// stay in the child's session, so the inspector stays a scan of "what ran, what
+	// it cost" rather than a second, truncated transcript.
+	costOnly := block.Kind == agentcore.SubAgentBlockText || block.Kind == agentcore.SubAgentBlockThinking
+	if detail := sanitizeRowText(block.Detail); detail != "" && !costOnly {
 		line += "  " + detail
 	}
 	switch block.Kind {
-	case agentcore.SubAgentBlockToolCall:
-		if block.Done {
-			if block.Failed {
-				line += "  ✗"
-				if result := sanitizeRowText(block.Result); result != "" {
-					line += " " + result
-				}
-				break
-			}
-			if result := sanitizeRowText(block.Result); result != "" {
-				line += "  → " + result
-			}
-		}
-	case agentcore.SubAgentBlockToolResult:
-		if result := sanitizeRowText(block.Result); result != "" {
-			line += "  " + result
-		}
-		if block.Failed {
+	case agentcore.SubAgentBlockToolCall, agentcore.SubAgentBlockToolResult:
+		// A tool row leads with the call's description (its Detail) and its cost.
+		// Only a failure adds anything: repeating "→ ok" on every successful call
+		// was noise, and the output body is the child's, not this view's.
+		if block.Done && block.Failed {
 			line += "  ✗"
+			if result := sanitizeRowText(block.Result); result != "" {
+				line += " " + result
+			}
 		}
 	}
-	if !block.Done && block.Kind != agentcore.SubAgentBlockUser {
+	// A running tool is marked; a streaming text/thinking block is not, because its
+	// cost is the whole signal and an ellipsis next to a lone "· 17 tok" reads as a
+	// truncated body rather than as progress.
+	if !block.Done && block.Kind != agentcore.SubAgentBlockUser && !costOnly {
 		line += " …"
 	}
 	if block.Tokens > 0 {

@@ -141,8 +141,13 @@ func TestSubAgentDigestInitialChain(t *testing.T) {
 	if call.Result != "file body" {
 		t.Errorf("tool call Result = %q, want the merged tool output", call.Result)
 	}
-	if blocks[1].Detail != "pondering" || blocks[2].Detail != "looking" {
-		t.Errorf("text/thinking Detail = %q/%q, want their opening line", blocks[1].Detail, blocks[2].Detail)
+	// Text and reasoning report their cost and nothing else: the inspector does not
+	// preview what the child said, only what it spent.
+	if blocks[1].Detail != "" || blocks[2].Detail != "" {
+		t.Errorf("text/thinking Detail = %q/%q, want no body preview", blocks[1].Detail, blocks[2].Detail)
+	}
+	if blocks[1].Tokens <= 0 || blocks[2].Tokens <= 0 {
+		t.Errorf("text/thinking Tokens = %d/%d, want their cost", blocks[1].Tokens, blocks[2].Tokens)
 	}
 	if blocks[0].Detail != "first prompt" {
 		t.Errorf("user Detail = %q, want the prompt", blocks[0].Detail)
@@ -501,18 +506,21 @@ func TestToolResultDetailErrorPrefix(t *testing.T) {
 	}
 }
 
-// TestToolSubjectBashDescription verifies a bash call is named by its description
-// in the sub-agent inspector, with the command following it so the row still says
-// what is running.
-func TestToolSubjectBashDescription(t *testing.T) {
+// TestToolSubjectUsesCallDescription pins what the sub-agent inspector shows for a
+// tool call: the call's own description, for every tool, with the per-tool argument
+// summary only as the fallback when a call predates the contract.
+func TestToolSubjectUsesCallDescription(t *testing.T) {
 	withDesc := toolSubject("bash", json.RawMessage(`{"command":"npm run dev","description":"start the dev server"}`))
-	if !strings.HasPrefix(withDesc, "start the dev server") {
-		t.Errorf("detail = %q, want the description first", withDesc)
-	}
-	if !strings.Contains(withDesc, "npm run dev") {
-		t.Errorf("detail = %q, want the command too", withDesc)
+	if withDesc != "start the dev server" {
+		t.Errorf("detail = %q, want just the description", withDesc)
 	}
 	if got := toolSubject("bash", json.RawMessage(`{"command":"npm run dev"}`)); got != "npm run dev" {
-		t.Errorf("detail without a description = %q, want the command", got)
+		t.Errorf("detail without a description = %q, want the command fallback", got)
+	}
+	// The rule is tool-agnostic: a tool the digest has no case for still leads with
+	// its description rather than its first string argument.
+	unknown := toolSubject("some_future_tool", json.RawMessage(`{"zeta":"z","alpha":"a","description":"check the thing"}`))
+	if unknown != "check the thing" {
+		t.Errorf("detail = %q, want the description for a tool with no case of its own", unknown)
 	}
 }

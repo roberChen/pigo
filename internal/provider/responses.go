@@ -502,7 +502,7 @@ func encodeResponsesTools(tools []agentcore.AgentTool) []map[string]any {
 	out := make([]map[string]any, 0, len(tools))
 	for _, t := range tools {
 		params := map[string]any{}
-		if raw := t.Schema(); len(raw) > 0 {
+		if raw := agentcore.WithCallDescription(t.Schema()); len(raw) > 0 {
 			if err := json.Unmarshal(raw, &params); err != nil {
 				params = map[string]any{}
 			}

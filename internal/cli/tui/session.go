@@ -857,7 +857,11 @@ func seedTranscript(t *transcript, history []agentcore.Message) *toolCard {
 				diff = d
 				result = stripDiffTail(result)
 			}
-			card.complete(state, parseToolResult(result), diff)
+			if card.markdownBody() {
+				card.completeText(state, result, diff)
+			} else {
+				card.complete(state, parseToolResult(result), diff)
+			}
 		}
 	}
 	t.activeAssistant = -1

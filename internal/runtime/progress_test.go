@@ -138,7 +138,9 @@ func TestTaskEmitsSubAgentProgress(t *testing.T) {
 		case agentcore.SubAgentBlockToolResult:
 			t.Errorf("unmerged tool result block in the chain: %+v", block)
 		case agentcore.SubAgentBlockText:
-			sawText = block.Done && block.Detail == "child final report"
+			// A text block reports its cost, not its body: the child's answer stays
+			// in the child.
+			sawText = block.Done && block.Tokens > 0 && block.Detail == ""
 		}
 	}
 	if !sawUser || !sawTool || !sawText {
@@ -164,7 +166,7 @@ func TestTaskNilEmitterNoPanic(t *testing.T) {
 	tool := NewTaskTool(factory, nil, nil)
 
 	// Plain ctx: no WithProgressEmitter, so ProgressEmitterFromContext is nil.
-	res, err := tool.Execute(context.Background(), "id", json.RawMessage(`{"prompt":"go","mode":"sync"}`), nil)
+	res, err := tool.Execute(context.Background(), "id", json.RawMessage(`{"description":"go","prompt":"go","mode":"sync"}`), nil)
 	if err != nil {
 		t.Fatalf("Execute err = %v", err)
 	}
@@ -206,7 +208,7 @@ func TestSubAgentEmitsEndEvent(t *testing.T) {
 		ctx := agentcore.WithProgressEmitter(context.Background(), emit)
 
 		const parentID = "parent-call"
-		if _, err := tool.Execute(ctx, parentID, json.RawMessage(`{"prompt":"work","mode":"sync"}`), nil); err != nil {
+		if _, err := tool.Execute(ctx, parentID, json.RawMessage(`{"description":"work","prompt":"work","mode":"sync"}`), nil); err != nil {
 			t.Fatalf("Execute: %v", err)
 		}
 
@@ -239,7 +241,7 @@ func TestSubAgentEmitsEndEvent(t *testing.T) {
 		}
 		ctx = agentcore.WithProgressEmitter(ctx, emit)
 
-		if _, err := tool.Execute(ctx, "call-bg", json.RawMessage(`{"prompt":"work","mode":"async"}`), nil); err != nil {
+		if _, err := tool.Execute(ctx, "call-bg", json.RawMessage(`{"description":"work","prompt":"work","mode":"async"}`), nil); err != nil {
 			t.Fatalf("Execute: %v", err)
 		}
 		select {

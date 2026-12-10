@@ -129,10 +129,15 @@ func TestSubagentPanelExpandShowsBlockDetails(t *testing.T) {
 		t.Fatalf("expanded lines=%d lineCount=%d:\n%s", len(lines), p.lineCount(width), view)
 	}
 	for _, want := range []string{
+		// The delegated prompt is that block's subject, so it stays.
 		"001 user  fix the parser · 3 tok",
-		"002 thinking  the tokenizer drops EOF … · 17 tok",
-		"003 text  I'll update the lexer. · 6 tok",
-		"004 tool edit  internal/parse.go  → applied 2 hunks · 9 tok",
+		// Text and reasoning are cost-only: the inspector reports what a block spent,
+		// never a truncated copy of what the child said.
+		"002 thinking · 17 tok",
+		"003 text · 6 tok",
+		// A tool row leads with its description and its cost; an outcome is only
+		// shown when it failed.
+		"004 tool edit  internal/parse.go · 9 tok",
 	} {
 		if !strings.Contains(view, want) {
 			t.Errorf("expanded view missing %q:\n%s", want, view)
@@ -276,24 +281,29 @@ func TestFormatSubAgentBlockDetailAndOutcome(t *testing.T) {
 		want  string
 	}{
 		{
-			name:  "running bash shows the command",
-			block: agentcore.SubAgentBlock{Seq: 1, Kind: agentcore.SubAgentBlockToolCall, ToolName: "bash", Detail: "go test ./..."},
-			want:  "001 tool bash  go test ./... …",
+			name:  "a running call shows its description",
+			block: agentcore.SubAgentBlock{Seq: 1, Kind: agentcore.SubAgentBlockToolCall, ToolName: "bash", Detail: "run the test suite"},
+			want:  "001 tool bash  run the test suite …",
 		},
 		{
-			name:  "finished call shows its output on the same line",
-			block: agentcore.SubAgentBlock{Seq: 2, Kind: agentcore.SubAgentBlockToolCall, ToolName: "read", Detail: "internal/x.go", Result: "package tui", Tokens: 9, Done: true},
-			want:  "002 tool read  internal/x.go  → package tui · 9 tok",
+			name:  "a finished call shows its cost, not its output",
+			block: agentcore.SubAgentBlock{Seq: 2, Kind: agentcore.SubAgentBlockToolCall, ToolName: "read", Detail: "check the parser", Result: "package tui", Tokens: 9, Done: true},
+			want:  "002 tool read  check the parser · 9 tok",
 		},
 		{
 			name:  "a failed call is marked and shows the error",
-			block: agentcore.SubAgentBlock{Seq: 3, Kind: agentcore.SubAgentBlockToolCall, ToolName: "bash", Detail: "go build", Result: "error: exit status 1", Failed: true, Done: true},
-			want:  "003 tool bash  go build  ✗ error: exit status 1",
+			block: agentcore.SubAgentBlock{Seq: 3, Kind: agentcore.SubAgentBlockToolCall, ToolName: "bash", Detail: "build the project", Result: "error: exit status 1", Failed: true, Done: true},
+			want:  "003 tool bash  build the project  ✗ error: exit status 1",
 		},
 		{
-			name:  "an orphan result still renders its output",
-			block: agentcore.SubAgentBlock{Seq: 4, Kind: agentcore.SubAgentBlockToolResult, ToolName: "read", Result: "body", Tokens: 2, Done: true},
-			want:  "004 result read  body · 2 tok",
+			name:  "text is cost only",
+			block: agentcore.SubAgentBlock{Seq: 4, Kind: agentcore.SubAgentBlockText, Detail: "the opening words", Tokens: 12, Done: true},
+			want:  "004 text · 12 tok",
+		},
+		{
+			name:  "thinking is cost only and never carries its body",
+			block: agentcore.SubAgentBlock{Seq: 5, Kind: agentcore.SubAgentBlockThinking, Detail: "pondering", Tokens: 7},
+			want:  "005 thinking · 7 tok",
 		},
 	}
 	for _, tc := range cases {

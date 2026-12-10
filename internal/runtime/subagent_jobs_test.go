@@ -98,7 +98,7 @@ func TestBackgroundJobReturnsImmediatelyAndDeliversOnce(t *testing.T) {
 	child := newGatedProvider("background report")
 	tool, jobs, ctx := backgroundTool(t, child)
 
-	res, err := tool.Execute(ctx, "call-1", json.RawMessage(`{"prompt":"do it","mode":"async"}`), nil)
+	res, err := tool.Execute(ctx, "call-1", json.RawMessage(`{"description":"do it","prompt":"do it","mode":"async"}`), nil)
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
@@ -156,7 +156,7 @@ func TestBackgroundJobReturnsImmediatelyAndDeliversOnce(t *testing.T) {
 func TestFollowUpWaitsForRunningJob(t *testing.T) {
 	child := newGatedProvider("late report")
 	tool, jobs, ctx := backgroundTool(t, child)
-	if _, err := tool.Execute(ctx, "call-1", json.RawMessage(`{"prompt":"slow","mode":"async"}`), nil); err != nil {
+	if _, err := tool.Execute(ctx, "call-1", json.RawMessage(`{"description":"slow","prompt":"slow","mode":"async"}`), nil); err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
 	<-child.started
@@ -209,7 +209,7 @@ func TestBackgroundJobFailureDelivered(t *testing.T) {
 	}, nil, jobs)
 	ctx := agentcore.WithSessionID(context.Background(), "parent-session-bg")
 
-	if _, err := tool.Execute(ctx, "call-1", json.RawMessage(`{"prompt":"boom","mode":"async"}`), nil); err != nil {
+	if _, err := tool.Execute(ctx, "call-1", json.RawMessage(`{"description":"boom","prompt":"boom","mode":"async"}`), nil); err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
 	job := mustJob(t, jobs, "job-1")
@@ -234,7 +234,7 @@ func TestAsyncJobSurvivesForegroundCancel(t *testing.T) {
 	child := newGatedProvider("survived interrupt")
 	tool, jobs, ctx := backgroundTool(t, child)
 	runCtx, cancel := context.WithCancel(ctx)
-	if _, err := tool.Execute(runCtx, "call-1", json.RawMessage(`{"prompt":"keep working","mode":"async"}`), nil); err != nil {
+	if _, err := tool.Execute(runCtx, "call-1", json.RawMessage(`{"description":"keep working","prompt":"keep working","mode":"async"}`), nil); err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
 	<-child.started
@@ -295,7 +295,7 @@ func TestFollowUpDoesNotWaitForPreviousRun(t *testing.T) {
 func TestSubAgentJobsShutdownCancelsDetachedJob(t *testing.T) {
 	child := newGatedProvider("too late")
 	tool, jobs, ctx := backgroundTool(t, child)
-	if _, err := tool.Execute(ctx, "call-1", json.RawMessage(`{"prompt":"shutdown","mode":"async"}`), nil); err != nil {
+	if _, err := tool.Execute(ctx, "call-1", json.RawMessage(`{"description":"shutdown","prompt":"shutdown","mode":"async"}`), nil); err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
 	<-child.started
@@ -344,7 +344,7 @@ func TestCancelledJobNotDeliveredToNextRun(t *testing.T) {
 func TestBackgroundRejectedWithoutRegistry(t *testing.T) {
 	t.Setenv("PIGO_HOME", t.TempDir())
 	tool := NewTaskTool(func() RunConfig { return RunConfig{} }, nil, nil)
-	_, err := tool.Execute(context.Background(), "c", json.RawMessage(`{"prompt":"x","mode":"async"}`), nil)
+	_, err := tool.Execute(context.Background(), "c", json.RawMessage(`{"description":"x","prompt":"x","mode":"async"}`), nil)
 	if err == nil || !strings.Contains(err.Error(), "is not configured for this run") {
 		t.Fatalf("err = %v, want an async-not-configured error", err)
 	}
@@ -360,7 +360,7 @@ func TestTaskOutputTool(t *testing.T) {
 	if _, err := out.Execute(ctx, "c", json.RawMessage(`{}`), nil); err == nil {
 		t.Error("listing with no jobs should report that none were started")
 	}
-	if _, err := tool.Execute(ctx, "call-1", json.RawMessage(`{"prompt":"bg","mode":"async"}`), nil); err != nil {
+	if _, err := tool.Execute(ctx, "call-1", json.RawMessage(`{"description":"bg","prompt":"bg","mode":"async"}`), nil); err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
 	<-child.started
@@ -421,7 +421,7 @@ func TestLoopDeliversBackgroundReport(t *testing.T) {
 		name:   "faux-parent",
 		models: []provider.Model{{Provider: "faux-parent", ID: "parent"}},
 		turns: []fauxTurn{
-			toolCallTurn("call-1", "task", `{"prompt":"delegate this","mode":"async"}`),
+			toolCallTurn("call-1", "task", `{"description":"delegate this","prompt":"delegate this","mode":"async"}`),
 			textTurn("all done"),
 		},
 	}
@@ -486,7 +486,7 @@ func TestTaskOutputWaitsForBatch(t *testing.T) {
 	}
 	done := make(chan outcome, 1)
 	go func() {
-		res, err := out.Execute(ctx, "c", json.RawMessage(`{"job_ids":["job-1","job-2"],"wait":true}`), nil)
+		res, err := out.Execute(ctx, "c", json.RawMessage(`{"description":"collect the batch","job_ids":["job-1","job-2"],"wait":true}`), nil)
 		done <- outcome{res: res, err: err}
 	}()
 	select {
@@ -543,18 +543,18 @@ func TestLoopBatchBarrierNoDuplicateDelivery(t *testing.T) {
 				provider.StreamToolCallEvent{Partial: agentcore.AssistantMessage{
 					RoleField: agentcore.RoleAssistant,
 					Content: agentcore.ContentList{
-						agentcore.NewToolCallContent("call-1", "task", json.RawMessage(`{"prompt":"a","mode":"async"}`)),
-						agentcore.NewToolCallContent("call-2", "task", json.RawMessage(`{"prompt":"b","mode":"async"}`)),
-						agentcore.NewToolCallContent("call-3", "task_output", json.RawMessage(`{"job_ids":["job-1","job-2"],"wait":true}`)),
+						agentcore.NewToolCallContent("call-1", "task", json.RawMessage(`{"description":"a","prompt":"a","mode":"async"}`)),
+						agentcore.NewToolCallContent("call-2", "task", json.RawMessage(`{"description":"b","prompt":"b","mode":"async"}`)),
+						agentcore.NewToolCallContent("call-3", "task_output", json.RawMessage(`{"description":"collect the batch","job_ids":["job-1","job-2"],"wait":true}`)),
 					},
 				}},
 				provider.StreamDoneEvent{Message: agentcore.AssistantMessage{
 					RoleField:  agentcore.RoleAssistant,
 					StopReason: agentcore.StopReasonToolUse,
 					Content: agentcore.ContentList{
-						agentcore.NewToolCallContent("call-1", "task", json.RawMessage(`{"prompt":"a","mode":"async"}`)),
-						agentcore.NewToolCallContent("call-2", "task", json.RawMessage(`{"prompt":"b","mode":"async"}`)),
-						agentcore.NewToolCallContent("call-3", "task_output", json.RawMessage(`{"job_ids":["job-1","job-2"],"wait":true}`)),
+						agentcore.NewToolCallContent("call-1", "task", json.RawMessage(`{"description":"a","prompt":"a","mode":"async"}`)),
+						agentcore.NewToolCallContent("call-2", "task", json.RawMessage(`{"description":"b","prompt":"b","mode":"async"}`)),
+						agentcore.NewToolCallContent("call-3", "task_output", json.RawMessage(`{"description":"collect the batch","job_ids":["job-1","job-2"],"wait":true}`)),
 					},
 				}},
 			},
@@ -675,7 +675,7 @@ func TestTaskOutputBatchReportsFailureInline(t *testing.T) {
 		t.Fatalf("launch fail: %v", err)
 	}
 	out := &TaskOutputTool{Jobs: jobs}
-	res, err := out.Execute(ctx, "c", json.RawMessage(`{"job_ids":["job-1","job-2"],"wait":true}`), nil)
+	res, err := out.Execute(ctx, "c", json.RawMessage(`{"description":"collect the batch","job_ids":["job-1","job-2"],"wait":true}`), nil)
 	if err != nil {
 		t.Fatalf("batch with one failure must not be a tool error: %v", err)
 	}

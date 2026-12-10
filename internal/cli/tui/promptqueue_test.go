@@ -184,7 +184,7 @@ func (p *queueScriptProvider) StreamCompletion(ctx context.Context, req provider
 	msg := agentcore.AssistantMessage{RoleField: agentcore.RoleAssistant, StopReason: agentcore.StopReasonEndTurn}
 	if call == 0 {
 		msg.StopReason = agentcore.StopReasonToolUse
-		msg.Content = agentcore.ContentList{agentcore.NewToolCallContent("gate-1", "gate", json.RawMessage(`{}`))}
+		msg.Content = agentcore.ContentList{agentcore.NewToolCallContent("gate-1", "gate", json.RawMessage(`{"description":"hold the batch"}`))}
 	} else {
 		msg.Content = agentcore.ContentList{agentcore.NewTextContent("done")}
 	}

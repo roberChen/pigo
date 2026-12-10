@@ -314,7 +314,11 @@ func encodeOpenAITools(tools []agentcore.AgentTool) []map[string]any {
 	}
 	out := make([]map[string]any, 0, len(tools))
 	for _, t := range tools {
-		params := json.RawMessage(t.Schema())
+		// The advertised schema carries the shared required `description`
+		// argument (agentcore.WithCallDescription), so the model is told to state
+		// the intent of every call — including tools this package has never heard
+		// of, such as an MCP server's.
+		params := agentcore.WithCallDescription(json.RawMessage(t.Schema()))
 		if len(params) == 0 {
 			params = json.RawMessage("{}")
 		}
@@ -800,7 +804,7 @@ func encodeAnthropicTools(tools []agentcore.AgentTool) []map[string]any {
 	}
 	out := make([]map[string]any, 0, len(tools))
 	for _, t := range tools {
-		schema := json.RawMessage(t.Schema())
+		schema := agentcore.WithCallDescription(json.RawMessage(t.Schema()))
 		if len(schema) == 0 {
 			schema = json.RawMessage("{}")
 		}

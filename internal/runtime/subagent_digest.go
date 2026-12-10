@@ -56,11 +56,13 @@ func metaBlock(c agentcore.Content) agentcore.SubAgentBlock {
 	b := agentcore.SubAgentBlock{Tokens: metaTokens(c)}
 	switch c := c.(type) {
 	case agentcore.TextContent:
+		// Text and reasoning carry no preview: the inspector reports what a block
+		// cost, not what it said. The body stays in the child's session, and the
+		// one-line "opening words" preview it used to carry read as a truncated
+		// answer that invited the reader to guess at the rest.
 		b.Kind = agentcore.SubAgentBlockText
-		b.Detail = clipDetail(c.Text)
 	case agentcore.ThinkingContent:
 		b.Kind = agentcore.SubAgentBlockThinking
-		b.Detail = clipDetail(c.Thinking)
 	case agentcore.ToolCallContent:
 		b.Kind = agentcore.SubAgentBlockToolCall
 		b.ToolCallID = c.ID
@@ -135,18 +137,17 @@ func toolSubject(name string, args json.RawMessage) string {
 		}
 		return ""
 	}
+	// Every call carries a description (agentcore.WithCallDescription) and it is
+	// the subject the inspector shows: a reader scanning a child's chain asks what
+	// each call was for, and "read — check the retry tests" answers that where a
+	// bare path or command line does not. Only when it is absent (an older
+	// transcript, a hand-built fixture) does the per-tool fallback run.
+	if desc := str(agentcore.CallDescriptionKey); desc != "" {
+		return clipDetail(desc)
+	}
 	switch name {
 	case "bash":
-		// The description is what a reader recognizes the call by; the command
-		// follows it because "Running bash" alone does not say what is running.
-		desc, cmd := str("description"), str("command")
-		switch {
-		case desc != "" && cmd != "":
-			return clipDetail(desc + " — " + cmd)
-		case desc != "":
-			return clipDetail(desc)
-		}
-		return clipDetail(cmd)
+		return clipDetail(str("command"))
 	case "read", "write", "edit", "view_image", "ls":
 		return clipDetail(str("path"))
 	case "grep":
@@ -372,7 +373,14 @@ func (d *subAgentDigest) appendMessage(m agentcore.Message) {
 		for _, c := range msg.Content {
 			b := metaBlock(c)
 			if b.Kind == agentcore.SubAgentBlockText {
+				// A user block is the delegated prompt, and that prompt is the one
+				// thing that identifies it: unlike the child's own text, whose body
+				// stays in the child, the request the parent sent is the row's
+				// subject and is carried as its Detail.
 				b.Kind = agentcore.SubAgentBlockUser
+				if text, ok := c.(agentcore.TextContent); ok {
+					b.Detail = clipDetail(text.Text)
+				}
 			}
 			b.Done = true
 			d.appendBlock(b)

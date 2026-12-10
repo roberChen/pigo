@@ -116,7 +116,7 @@ func TestTaskFailedChildErrors(t *testing.T) {
 		}
 	}
 	tool := NewTaskTool(factory, nil, nil)
-	_, err := tool.Execute(context.Background(), "id", json.RawMessage(`{"prompt":"go","mode":"sync"}`), nil)
+	_, err := tool.Execute(context.Background(), "id", json.RawMessage(`{"description":"go","prompt":"go","mode":"sync"}`), nil)
 	if err == nil {
 		t.Fatal("a child that stopped on error must surface as a tool error")
 	}
@@ -178,7 +178,7 @@ func TestTaskSemaphoreBoundsConcurrency(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, _ = tool.Execute(context.Background(), "id", json.RawMessage(`{"prompt":"go","mode":"sync"}`), nil)
+			_, _ = tool.Execute(context.Background(), "id", json.RawMessage(`{"description":"go","prompt":"go","mode":"sync"}`), nil)
 		}()
 	}
 	// Give the admitted children time to reach the barrier, then let them go.
@@ -231,7 +231,7 @@ func TestTaskAdvertisesRegistryTools(t *testing.T) {
 		}
 	}
 	tool := NewTaskTool(factory, nil, nil)
-	if _, err := tool.Execute(context.Background(), "id", json.RawMessage(`{"prompt":"go","mode":"sync"}`), nil); err != nil {
+	if _, err := tool.Execute(context.Background(), "id", json.RawMessage(`{"description":"go","prompt":"go","mode":"sync"}`), nil); err != nil {
 		t.Fatalf("Execute err = %v", err)
 	}
 	if len(gotTools) != 2 {
@@ -286,10 +286,10 @@ func TestTaskSchemaRequiresMode(t *testing.T) {
 	if !strings.Contains(joined, "mode") {
 		t.Errorf("validation errors should name the missing mode, got:\n%s", joined)
 	}
-	if errs := reg.Validate("task", json.RawMessage(`{"prompt":"go","mode":"sync"}`)); len(errs) != 0 {
+	if errs := reg.Validate("task", json.RawMessage(`{"description":"go","prompt":"go","mode":"sync"}`)); len(errs) != 0 {
 		t.Errorf("mode sync must validate, got %+v", errs)
 	}
-	if errs := reg.Validate("task", json.RawMessage(`{"prompt":"go","mode":"async"}`)); len(errs) != 0 {
+	if errs := reg.Validate("task", json.RawMessage(`{"description":"go","prompt":"go","mode":"async"}`)); len(errs) != 0 {
 		t.Errorf("mode async must validate, got %+v", errs)
 	}
 }

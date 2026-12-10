@@ -705,7 +705,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				diff = d
 				result = stripDiffTail(result)
 			}
-			card.complete(state, parseToolResult(result), diff)
+			// A sub-agent's report is authored Markdown, so the card keeps the
+			// verbatim text and renders it (see completeText); every other tool's
+			// result is plain output and keeps the flattened nodes.
+			if card.markdownBody() {
+				card.completeText(state, result, diff)
+			} else {
+				card.complete(state, parseToolResult(result), diff)
+			}
 			m.transcript.reflow()
 		}
 		// Retire the sub-agent's status-panel row (a no-op for non-task tools whose id

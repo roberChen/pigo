@@ -1,0 +1,119 @@
+// This file implements the call-description contract every tool shares: one
+// required `description` argument, naming what the call is for in the caller's own
+// words.
+//
+// It lives here, in the type layer, rather than in each tool's schema, for one
+// reason: the set of tools is not closed. Built-ins, MCP server tools, plugin tools
+// and whatever is added next all publish their arguments through
+// agentcore.AgentTool.Schema, so the contract is applied centrally — at the two
+// places a schema is consumed (the provider encoders that advertise tools to the
+// model, and the registry that validates the model's calls). A tool cannot opt out
+// by forgetting to declare the field, which is what a per-tool convention would
+// have relied on.
+//
+// The description is not decoration. A transcript that shows only `read({"path":
+// "internal/loop.go"})` says what was touched but never why, and a sub-agent
+// inspector reduced to the same fragment cannot be skimmed at all; with it, the UI
+// can lead with the intent and keep the arguments as detail.
+package agentcore
+
+import (
+	"bytes"
+	"encoding/json"
+)
+
+// CallDescriptionKey is the argument every tool call carries: a short phrase in
+// the caller's words describing the purpose of this specific call.
+const CallDescriptionKey = "description"
+
+// callDescriptionDoc is the model-facing explanation of the argument. It says how
+// the text is used (the UI leads with it) because that is what makes a model write
+// a useful phrase instead of restating the tool name.
+const callDescriptionDoc = "What this call is for, in one short phrase, in your own words. " +
+	"The UI leads with it and the arguments follow, so state the intent (\"check the retry tests after the timeout change\"), " +
+	"not a restatement of the tool name. Required on every tool call."
+
+// WithCallDescription returns raw with a required `description` property added.
+//
+// It is idempotent: a schema that already declares the property keeps its own
+// wording, and one that already requires it is unchanged. A schema that is not a
+// JSON object (empty, null, or malformed) is returned as-is — there is nothing to
+// add to, and inventing a schema here would silently replace a tool's validation
+// with a permissive one.
+func WithCallDescription(raw json.RawMessage) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return raw
+	}
+	var doc map[string]any
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	if err := dec.Decode(&doc); err != nil || doc == nil {
+		return raw
+	}
+	// Only an object schema can take a property, and a schema that states some
+	// other type — or states an invalid one — is left exactly as it is. Overwriting
+	// it would repair a broken schema silently and hide the author's mistake, which
+	// is the opposite of what validation is for.
+	if t, exists := doc["type"]; exists {
+		if name, ok := t.(string); !ok || name != "object" {
+			return raw
+		}
+	}
+
+	props, _ := doc["properties"].(map[string]any)
+	if props == nil {
+		props = make(map[string]any)
+	}
+	// An existing property is respected: a tool may describe the field better than
+	// the generic wording, and that is the one the model should read.
+	if _, exists := props[CallDescriptionKey]; !exists {
+		props[CallDescriptionKey] = map[string]any{
+			"type":        "string",
+			"description": callDescriptionDoc,
+		}
+	}
+	doc["properties"] = props
+	doc["type"] = "object"
+	doc["required"] = appendRequired(doc["required"], CallDescriptionKey)
+
+	out, err := json.Marshal(doc)
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
+// appendRequired adds key to a schema's `required` list if it is not already
+// there, preserving any entries a malformed list would otherwise lose.
+func appendRequired(existing any, key string) []any {
+	list, _ := existing.([]any)
+	out := make([]any, 0, len(list)+1)
+	found := false
+	for _, v := range list {
+		out = append(out, v)
+		if s, ok := v.(string); ok && s == key {
+			found = true
+		}
+	}
+	if found {
+		return out
+	}
+	return append(out, key)
+}
+
+// CallDescription extracts the call description from a tool call's arguments. It
+// returns "" when the arguments are not a JSON object or carry no description, so
+// a UI or inspector can fall back to the tool's salient argument instead of
+// rendering an empty lead.
+func CallDescription(args json.RawMessage) string {
+	if len(bytes.TrimSpace(args)) == 0 {
+		return ""
+	}
+	var m map[string]any
+	if err := json.Unmarshal(args, &m); err != nil {
+		return ""
+	}
+	s, _ := m[CallDescriptionKey].(string)
+	return s
+}

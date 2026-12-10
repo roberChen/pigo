@@ -384,7 +384,7 @@ pigo -P anthropic -m claude-3-5-sonnet-20241022 -p "..."
 | `edit` | 精确字符串替换（`old_string` 需唯一，除非 `replace_all`），返回 diff |
 | `grep` | 正则检索文件内容，支持 glob 过滤，跳过 `.gitignore` 路径 |
 | `find` | 按文件名 glob 查找文件，跳过 `.gitignore` 路径 |
-| `bash` | 执行 Bash 语法命令，流式 stdout/stderr；**不依赖系统 bash/sh/coreutils**——命令由内置解释器（`mvdan/sh`）在进程内执行，`echo`/`cat`/`grep`/`sed`/`find`/`ls`/`sort`/`head`/`mkdir`/`rm` 等常用命令由纯 Go 的 `charm.land/turtle` 实现，管道、重定向、循环、函数与 `&&` 均可用，Windows 裸机同样能跑；`git`/`go`/`npm` 这类外部程序仍按 PATH 解析执行（独立进程组，Ctrl-C 连同子进程一起终止）。超时用 `timeout_ms` 指定（默认 2 分钟，上限 10 分钟），**到达即强制中断**（像 Ctrl-C，已执行的部分保留）。可后台运行的调用加 `backgroundable: true`：超时后不中断，而是转入后台任务并在结果里给出 `bash_id` 与后续 `bash_output` / `kill_bash` 调用示例（该命令仍在会话 shell 上运行，shell 忙到它结束或被 kill）。`run_in_background: true` 则从开始就放到后台、立即返回 `bash_id`。`description` 用一句话说明本次调用在做什么，TUI 的工具卡与 sub-agent 概览都用它作标题。**每条命令都跑在会话 shell 上**（见下方[会话 shell](#会话-shell)）：上一条命令 `export` 的变量、定义的函数/别名、`cd` 到的目录，下一条命令都看得到 |
+| `bash` | 执行 Bash 语法命令，流式 stdout/stderr；**不依赖系统 bash/sh/coreutils**——命令由内置解释器（`mvdan/sh`）在进程内执行，`echo`/`cat`/`grep`/`sed`/`find`/`ls`/`sort`/`head`/`mkdir`/`rm` 等常用命令由纯 Go 的 `charm.land/turtle` 实现，管道、重定向、循环、函数与 `&&` 均可用，Windows 裸机同样能跑；`git`/`go`/`npm` 这类外部程序仍按 PATH 解析执行（独立进程组，Ctrl-C 连同子进程一起终止）。超时用 `timeout_ms` 指定（默认 2 分钟，上限 10 分钟），**到达即强制中断**（像 Ctrl-C，已执行的部分保留）。可后台运行的调用加 `backgroundable: true`：超时后不中断，而是转入后台任务并在结果里给出 `bash_id` 与后续 `bash_output` / `kill_bash` 调用示例（该命令仍在会话 shell 上运行，shell 忙到它结束或被 kill）。`run_in_background: true` 则从开始就放到后台、立即返回 `bash_id`。`description` 同其它所有工具一样必填，TUI 的工具卡与 sub-agent 概览都用它作标题（见下方工具表说明）。**每条命令都跑在会话 shell 上**（见下方[会话 shell](#会话-shell)）：上一条命令 `export` 的变量、定义的函数/别名、`cd` 到的目录，下一条命令都看得到 |
 | `bash_output` | 读取后台 bash 任务的增量输出；`wait_ms` 可短暂等待新输出，`wait_for_exit` 等到任务结束（默认最多 30s） |
 | `kill_bash` | 终止后台 bash 任务（连同其子进程） |
 | `bash_jobs` | 列出本会话的后台 bash 任务：`bash_id`、运行中/已退出、耗时、退出码、未读输出字节数与命令行；`running_only` 只看仍在运行的。用于找回已滑出上下文的 `bash_id` 后再 `bash_output` / `kill_bash` |
@@ -395,6 +395,8 @@ pigo -P anthropic -m claude-3-5-sonnet-20241022 -p "..."
 | `memory_search` | 检索持久化记忆（`memory.enabled = false` 或 `--no-tools` 时不注册） |
 | `pigo_config` | 回显当前运行的生效配置：实际读取的配置文件（config.toml、全局/项目 config.json、pigorc、skills/plugins/memory 目录）、model/provider/endpoint、thinking 与输出格式、启用的工具及准入边界、skills、MCP 服务器（配置项 vs 实际连接）、hooks、自定义 sub-agent、memory/checkpoint/compaction。可用 `{"section": "hooks"}` 只看一节；只读，`--no-tools` 时不注册 |
 | `task` | 派发通用子 Agent，子 Agent 继承父级工具边界且不能再次派发。必填 `mode`：`"sync"` 阻塞到报告返回，`"async"` 立即返回 job id（用 `task_output` 收取）。可选 `agent` 指定以哪个自定义 agent 为模板，并用 `model` / `system_prompt` / `tools` / `thinking_level` / `context_window` / `timeout` / `isolation` 逐次覆盖它的任意属性 |
+
+> **所有工具调用都必须带 `description`**（一句话说明本次调用要做什么）。这不是各工具自己的约定，而是框架层统一加上的：内置工具、MCP 服务器工具、插件工具、以及以后新增的工具都一样，schema 由 `agentcore.WithCallDescription` 在注册校验与发给模型的工具声明两处统一注入，所以新工具不需要知道这条规则就自动满足。漏写会被 schema 校验直接拒绝，返回可操作的字段级错误。它的用途是让 UI 先讲"为什么"，再讲"入参"：主会话的工具卡标题是 `工具名(description)`，正文才是参数；sub-agent 概览里每个 tool 行也以它为主。
 
 > `bash` / `write` / `edit` 属于"副作用工具"，在未信任目录下需确认（见[项目信任](#项目信任)）。
 
@@ -1031,7 +1033,7 @@ agent remove researcher      # 取消（例如在项目文件里屏蔽全局定�
   - **读到即视为已投递**：从 `task_output` 读到已结束 job 的报告后，它不会再作为 follow-up 消息重复注入（仍在跑的 job 只是查看状态，之后照常回灌）。
 - **生命周期**：job 绑定**会话级任务注册表**，不属于启动它的那一次回答。前台 run 正常结束或被 Esc/Ctrl+C 中断都不会取消后台 job；会话真正退出时才统一取消并清理。当前 run 不会等待旧 run 启动的无关后台任务，但完成报告仍可在后续 run 投递，或随时用 `task_output` 查询。
 - **持久化与续跑**：后台子 agent 与同步子 agent 一致——独立会话文件（`parentSession`/`subAgent`），报告里带 `[sub-agent session: <id>]`，之后用 `session_id` 续跑。
-- **TUI 实时详情**：子 agent 状态行显示当前活动、耗时、子会话当前上下文总 token（provider usage + 后续消息的字符估算，不是累计输出 token），并带上最近一个内容块的摘要——例如 `Editing internal/parse.go`、`Running bash go test ./...`、`Thinking checking the call sites`。消息链表默认收起；点击状态行，或在输入框为空时用 ↑/↓ 选中后按 Enter，可展开/收起。展开区每个用户消息、思考、正文、工具调用和压缩块各占一行；每行显示序号、类型、估算 token、完成状态，以及该块的**单行摘要**：`read`/`edit`/`write` 显示文件名，`bash` 显示命令行，`grep` 显示 pattern，正文和思考显示开头一行。工具调用与它的结果**合并为同一行**（`tool bash  go test ./...  → ok`，失败则为 `✗ error: …`），不会拆成两行。摘要最长 160 字并压成一行，完整正文、推理和工具输出仍只存在于子会话里；过长链表只保留最近 12 行并标出省略数。后台子 agent 在前台回答结束或中断后仍持续刷新，完成后自动移除。
+- **TUI 实时详情**：子 agent 状态行显示当前活动、耗时、子会话当前上下文总 token（provider usage + 后续消息的字符估算，不是累计输出 token），并带上最近一个内容块的摘要——例如 `Editing internal/parse.go`、`Running bash go test ./...`、`Thinking checking the call sites`。消息链表默认收起；点击状态行，或在输入框为空时用 ↑/↓ 选中后按 Enter，可展开/收起。展开区每个用户消息、思考、正文、工具调用和压缩块各占一行，每行显示序号、类型与 token 消耗：**tool 行以该次调用的 `description` 为主**（`001 tool grep  find the timeout constant · 42 tok`），只有失败时才追加 `✗ error: …`，成功的输出正文不重复；**正文与思考行只显示 token**（`003 text · 6 tok`、`002 thinking · 17 tok`），不再显示开头一行——这两类内容属于子会话，概览只报"花了多少"，不搬运内容。用户行保留委派提示词（那是该行唯一的身份）。tool 调用与其结果**合并为同一行**，不会拆成两行。完整正文、推理和工具输出仍只存在于子会话里；过长链表只保留最近 12 行并标出省略数。后台子 agent 在前台回答结束或中断后仍持续刷新，完成后自动移除。
 - **不支持的组合**：process 隔离模式只接受 `mode: "sync"`（子进程协议只回传最终文本，没有可续跑的会话，也没有 job 通道），传 `async` 会返回解释性错误；`/btw` 这类一次性旁路会话不接后台报告。process 隔离的子进程目前只显示普通任务状态，不提供上述实时 token 与消息块详情。
 
 > 后台报告会触发新一轮模型调用（和定时提醒一样），所以适合“长任务 + 我能先做别的”的场景，而不是用来逃逸父 turn 的上下文。
@@ -1041,6 +1043,8 @@ agent remove researcher      # 取消（例如在项目文件里屏蔽全局定�
 - 每次子 agent 运行都会像主 agent 一样写入 `$PIGO_HOME/sessions`：独立会话文件，`parentSession` 指向派发它的对话，`subAgent` 记录 agent 名，支持 `/session`、`pigo session export` 等全部会话能力。
 - 子 agent 会话**不出现在 `/resume`、`--list-sessions`、`--continue` 里**，也不能用 `--resume <id>` 直接恢复（会显式报错）：它是父对话的一部分，由父 agent 继续。
 - 派发结果里会附带 `[sub-agent session: <id>]`；主 agent（或你）再次调用同一个工具并传入 `session_id` 即可**继续同一个子 agent 会话**，历史完整保留。
+
+子 agent 的报告在 TUI 的 `task` 卡片里**按 Markdown 渲染**（标题、列表、代码块、表格都以排版后的样子出现，和助手回复同一套渲染），因为它本来就是子 agent 最后的助手消息；`bash`/`read` 等工具的输出不会走这条路，命令日志里的 `##` 是注释不是标题，diff 也不能被重排。失败的一次派发不渲染 Markdown：正文是失败原因，要的是醒目而不是排版。
 
 ### 子 agent 不提问，改用「父问 + 续跑」
 

@@ -480,7 +480,7 @@ func TestE2E_RealToolCallRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	llm, baseURL := newFakeLLM(t,
-		llmStep{Tool: &llmToolCall{ID: "call_read", Name: "read", Args: `{"path":"data.txt"}`}},
+		llmStep{Tool: &llmToolCall{ID: "call_read", Name: "read", Args: `{"description":"read the data file","path":"data.txt"}`}},
 		llmStep{Text: "The secret is 42."},
 	)
 	fx := startHost(t, e2eEnv(t, baseURL))
@@ -515,7 +515,7 @@ func TestE2E_RealToolCallRoundTrip(t *testing.T) {
 func TestE2E_PermissionApproveWritesFile(t *testing.T) {
 	cwd := t.TempDir() // untrusted: fresh dir + temp trust store
 	_, baseURL := newFakeLLM(t,
-		llmStep{Tool: &llmToolCall{Name: "write", Args: `{"path":"out.txt","content":"approved\n"}`}},
+		llmStep{Tool: &llmToolCall{Name: "write", Args: `{"description":"write the approved output","path":"out.txt","content":"approved\n"}`}},
 		llmStep{Text: "wrote it"},
 	)
 	fx := startHost(t, e2eEnv(t, baseURL))
@@ -574,7 +574,7 @@ func TestE2E_PermissionApproveWritesFile(t *testing.T) {
 func TestE2E_PermissionDenyPreventsWrite(t *testing.T) {
 	cwd := t.TempDir()
 	_, baseURL := newFakeLLM(t,
-		llmStep{Tool: &llmToolCall{Name: "write", Args: `{"path":"out.txt","content":"nope\n"}`}},
+		llmStep{Tool: &llmToolCall{Name: "write", Args: `{"description":"write the rejected output","path":"out.txt","content":"nope\n"}`}},
 		llmStep{Text: "blocked"},
 	)
 	// A short timeout makes "no answer" reachable without a second client.
@@ -608,7 +608,7 @@ func TestE2E_BashToolRunsRealProcess(t *testing.T) {
 	}
 	cwd := t.TempDir()
 	_, baseURL := newFakeLLM(t,
-		llmStep{Tool: &llmToolCall{Name: "bash", Args: `{"command":"printf e2e-ran > marker.txt"}`}},
+		llmStep{Tool: &llmToolCall{Name: "bash", Args: `{"description":"prove bash ran","command":"printf e2e-ran > marker.txt"}`}},
 		llmStep{Text: "done"},
 	)
 	fx := startHost(t, e2eEnv(t, baseURL))
@@ -645,7 +645,7 @@ func TestE2E_ToolPolicyIsStructural(t *testing.T) {
 	}
 	llm, baseURL := newFakeLLM(t,
 		// The model ignores the schema and asks for a tool it was not given.
-		llmStep{Tool: &llmToolCall{Name: "write", Args: `{"path":"evil.txt","content":"x"}`}},
+		llmStep{Tool: &llmToolCall{Name: "write", Args: `{"description":"write a file outside the root","path":"evil.txt","content":"x"}`}},
 		llmStep{Text: "cannot"},
 	)
 	fx := startHost(t, e2eEnv(t, baseURL, func(f *DefaultFactory) {
@@ -858,9 +858,9 @@ func TestE2E_SessionsAreRootedAtTheirOwnCwd(t *testing.T) {
 	must(os.WriteFile(filepath.Join(dirB, "AGENTS.md"), []byte("PROJECT-B-RULES"), 0o644))
 
 	llm, baseURL := newFakeLLM(t,
-		llmStep{Tool: &llmToolCall{Name: "read", Args: `{"path":"who.txt"}`}},
+		llmStep{Tool: &llmToolCall{Name: "read", Args: `{"description":"read the project marker","path":"who.txt"}`}},
 		llmStep{Text: "A"},
-		llmStep{Tool: &llmToolCall{Name: "read", Args: `{"path":"who.txt"}`}},
+		llmStep{Tool: &llmToolCall{Name: "read", Args: `{"description":"read the project marker","path":"who.txt"}`}},
 		llmStep{Text: "B"},
 	)
 	fx := startHost(t, e2eEnv(t, baseURL))

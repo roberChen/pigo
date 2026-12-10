@@ -9,6 +9,7 @@ import (
 
 	"charm.land/lipgloss/v2"
 
+	"github.com/roberChen/pigo/internal/agentcore"
 	"github.com/roberChen/pigo/internal/agenttool"
 	"github.com/roberChen/pigo/internal/cli/ui"
 	"github.com/roberChen/pigo/internal/mcp"
@@ -236,6 +237,15 @@ func (c *toolCard) complete(state cardState, response []respNode, diff string) {
 	c.rev++
 }
 
+// completeText is complete for a tool whose result is authored Markdown (a
+// sub-agent report): the verbatim text is kept as the card's body, because the
+// parse that gives a tool result its tree shape eats the indentation that carries
+// Markdown's meaning.
+func (c *toolCard) completeText(state cardState, result, diff string) {
+	c.complete(state, parseToolResult(result), diff)
+	c.body = result
+}
+
 // toggleExpanded flips the card between its capped preview and the full content,
 // bumping the render revision so the transcript re-renders the card.
 func (c *toolCard) toggleExpanded() {
@@ -325,8 +335,15 @@ func (c toolCard) render(theme Theme, width int) string {
 	// is composed per row after wrapping: wrapping styled text would count the escape
 	// sequences as columns and break the line early.
 	rendered := c.headerLines(theme, inner)
-	for _, ln := range c.bodyLines(inner) {
-		rendered = append(rendered, cardLineStyle(theme, ln.kind).Render(WrapToWidth(ln.text, inner)))
+	if c.markdownBody() {
+		// The report is laid out as Markdown at the card's inner width, then
+		// budgeted: a Markdown rewrite changes how many rows the source occupies, so
+		// the cap has to run afterwards.
+		rendered = append(rendered, c.markdownBodyRows(theme, inner)...)
+	} else {
+		for _, ln := range c.bodyLines(inner) {
+			rendered = append(rendered, cardLineStyle(theme, ln.kind).Render(WrapToWidth(ln.text, inner)))
+		}
 	}
 
 	borderColor := colorGray
@@ -439,7 +456,62 @@ func (c toolCard) renderContext(theme Theme, width int) string {
 // rendered as Markdown in the same transcript. A failed compaction is excluded: its
 // body is a single error sentence whose whole job is to appear in the warn color.
 func (c toolCard) markdownBody() bool {
-	return c.context && c.toolFamily() == compactionCardName && c.state != cardWarn
+	if c.state == cardWarn {
+		// A failed run's body is an error message, not prose to be laid out.
+		return false
+	}
+	// An agent report is the other authored-Markdown body: the child finishes with
+	// its final assistant message, which it writes in Markdown (headings, lists,
+	// fenced code, tables). Drawn as plain text those markers showed literally, so
+	// the one thing the operator reads to judge a delegation was harder to skim
+	// than the parent's own reply in the same transcript.
+	switch c.toolFamily() {
+	case compactionCardName:
+		return c.context
+	case "task":
+		return true
+	}
+	return false
+}
+
+// markdownSource returns the Markdown a card body was authored in. completeText
+// keeps the verbatim result, which is what the renderer wants. A card built
+// without it (a replay path, a test fixture) still has its parsed nodes, and those
+// invert parseToolResult exactly: the node text plus two spaces per depth level.
+// Reconstructing is the difference between an old card rendering and rendering
+// blank, so the fallback is not an edge case — it is what keeps a card that
+// predates the field readable.
+func (c toolCard) markdownSource() string {
+	if c.body != "" || len(c.response) == 0 {
+		return c.body
+	}
+	lines := make([]string, len(c.response))
+	for i, n := range c.response {
+		lines[i] = strings.Repeat("  ", n.depth) + n.text
+	}
+	return strings.Join(lines, "\n")
+}
+
+// markdownBodyRows renders a bordered card whose body is authored Markdown (a
+// sub-agent's report) and applies the card's line budget, with the same "N lines
+// omitted" note the plain path shows. The rows are indented rather than styled:
+// glamour's output carries its own colors, and WrapToWidth would count those
+// escapes as columns.
+func (c toolCard) markdownBodyRows(theme Theme, inner int) []string {
+	rows := markdownRows(c.markdownSource(), inner)
+	limit := c.previewBudget()
+	if c.expanded {
+		limit = c.expandedBudget()
+	}
+	clamped, hidden := clampStrings(rows, limit, false)
+	out := make([]string, 0, len(clamped)+1)
+	for _, row := range clamped {
+		out = append(out, "  "+row)
+	}
+	if hidden > 0 {
+		out = append(out, theme.System.Render("  "+c.hiddenHint(hidden)))
+	}
+	return out
 }
 
 // contextMarkdownRows renders the checkpoint as Markdown, indents it under the
@@ -535,12 +607,22 @@ func cardLineStyle(theme Theme, kind cardLineKind) lipgloss.Style {
 	}
 }
 
-// headerText renders the card's title: the tool (with its server, for MCP) plus the
-// one thing it acted on, so a long transcript is scannable without expanding
-// anything.
+// headerText renders the card's title: the tool (with its server, for MCP) plus
+// what the call said it was for. Every call carries a description
+// (agentcore.WithCallDescription), and it leads — a reader scanning a transcript
+// asks "why did this run", which the intent answers and a bare path or command
+// does not. The arguments themselves follow in the body, so the header states the
+// purpose and the detail sits underneath it.
+//
+// Without a description (an older transcript, or a hand-built card in a test) the
+// rule falls back to the salient argument, which is what the header showed before.
 func (c toolCard) headerText() string {
 	name := c.displayName()
-	if summary := c.summaryArg(); summary != "" {
+	summary := argText(c.input, agentcore.CallDescriptionKey)
+	if summary == "" {
+		summary = c.summaryArg()
+	}
+	if summary = clipLine(summary, 100); summary != "" {
 		return name + "(" + summary + ")"
 	}
 	return name
@@ -559,7 +641,7 @@ func (c toolCard) summaryArg() string {
 		// A call that says what it is for is recognized by that, not by its
 		// command line: the command then moves into the body, where the header
 		// does not spend a row on a clipped fragment of it.
-		if d := argText(c.input, "description"); d != "" {
+		if d := argText(c.input, agentcore.CallDescriptionKey); d != "" {
 			return clipLine(d, 80)
 		}
 		return clipLine(argText(c.input, "command"), 80)
@@ -774,14 +856,16 @@ func (c toolCard) rawArgLines(inner int) []cardLine {
 // headerOnlyArgs returns the argument keys already represented in the header, so
 // the card body does not repeat them.
 func (c toolCard) headerOnlyArgs() map[string]bool {
+	// The header leads with the call's description, so that is the one argument it
+	// has already shown; every real argument follows in the body. Without a
+	// description the header falls back to the salient argument, which is then the
+	// one to suppress.
+	if argText(c.input, agentcore.CallDescriptionKey) != "" {
+		return map[string]bool{agentcore.CallDescriptionKey: true}
+	}
 	switch c.toolFamily() {
 	case "bash":
-		// The header carries the description when there is one, and the command
-		// otherwise; whichever it does not carry stays visible in the body.
-		if argText(c.input, "description") != "" {
-			return map[string]bool{"description": true}
-		}
-		return map[string]bool{"command": true, "description": true}
+		return map[string]bool{"command": true, agentcore.CallDescriptionKey: true}
 	case "bash_output", "kill_bash":
 		return map[string]bool{"job_id": true, "id": true}
 	case "bash_jobs":
@@ -813,9 +897,25 @@ func (c toolCard) mcpArgSummary() string {
 	if len(c.input) == 0 {
 		return ""
 	}
-	raw, err := json.Marshal(c.input)
+	// The header already leads with the call description, so repeating it inside the
+	// one-line argument dump would spend the card's narrowest budget on the thing the
+	// reader just read.
+	args := c.input
+	if _, ok := args[agentcore.CallDescriptionKey]; ok {
+		args = make(map[string]any, len(c.input)-1)
+		for k, v := range c.input {
+			if k == agentcore.CallDescriptionKey {
+				continue
+			}
+			args[k] = v
+		}
+		if len(args) == 0 {
+			return ""
+		}
+	}
+	raw, err := json.Marshal(args)
 	if err != nil {
-		return fmt.Sprintf("%v", c.input)
+		return fmt.Sprintf("%v", args)
 	}
 	return string(raw)
 }

@@ -52,7 +52,11 @@ func (r *ToolRegistry) Register(tool agentcore.AgentTool) error {
 	if _, exists := r.tools[name]; exists {
 		return fmt.Errorf("registry: tool %q already registered", name)
 	}
-	if raw := tool.Schema(); len(bytes.TrimSpace(raw)) > 0 && !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+	// Compile the *decorated* schema: every tool call must carry a description
+	// (agentcore.WithCallDescription), and validation is where that is enforced.
+	// Applying it here rather than in each tool means a new tool — or an MCP
+	// server's — is held to the contract without knowing it exists.
+	if raw := agentcore.WithCallDescription(tool.Schema()); len(bytes.TrimSpace(raw)) > 0 && !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 		sch, err := compileSchema(name, raw)
 		if err != nil {
 			return fmt.Errorf("registry: tool %q schema: %w", name, err)
@@ -106,6 +110,10 @@ type FieldError struct {
 // the tool has no schema or the arguments are valid; otherwise it returns the
 // flattened field-level errors. An unknown tool name is reported as a single
 // root-level error.
+//
+// The compiled schema always includes the required `description` argument (see
+// Register), so a call that omits it is rejected here — before the tool runs, with
+// a message the model can act on.
 func (r *ToolRegistry) Validate(name string, args json.RawMessage) []FieldError {
 	r.mu.RLock()
 	_, known := r.tools[name]
