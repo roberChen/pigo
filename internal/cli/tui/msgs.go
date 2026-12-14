@@ -42,12 +42,6 @@ type toolStartMsg struct {
 	rawArgs string
 }
 
-// toolUpdateMsg carries a partial result streamed during a tool's execution.
-type toolUpdateMsg struct {
-	id      string
-	partial string
-}
-
 // toolEndMsg is emitted when a tool finishes. ok is false when the tool reported
 // an error; result is the tool's textual output; details carries the tool's
 // result metadata (Details) when it reported any, e.g. edit's diff.

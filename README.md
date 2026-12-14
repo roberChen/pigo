@@ -407,6 +407,8 @@ pigo -P anthropic -m claude-3-5-sonnet-20241022 -p "..."
 > 它的用途是让 UI 先讲"为什么"，再讲"入参"：主会话的工具卡标题是 `工具名(description)`，正文才是参数；sub-agent 概览里每个 tool 行也以它为主。
 
 > `bash` / `write` / `edit` 属于"副作用工具"，在未信任目录下需确认（见[项目信任](#项目信任)）。
+>
+> **工具可以给前端提供交互面板，而框架不认识任何具体工具。** 框架只提供一条「每次工具调用一条」的双向通道：工具侧从 `context` 取 `agentcore.ToolSession`（不改 `AgentTool.Execute` 签名），前端侧用 `AttachTool(callID)` 接到这一次调用上。通道里传什么由工具与前端自行约定——视图是 `ToolView{Kind, Text, Data}`，输入是 `ToolInput{Kind, Data}`，host 既不解析也不判断「哪种工具可以交互」；前端按 `Kind` 渲染自己的组件，遇到不认识的 `Kind` 就降级显示 `Text`（所以工具的纯文本降级必须始终可用）。工具的实时进度也不占事件帧：它走这条附件通道，宿主事件面上没有 `ToolUpdate`。
 
 ### 会话 shell
 
@@ -572,6 +574,7 @@ REPL 中的内置斜杠命令包括 `/model`、`/models`、`/skill`、`/mcp`、`
 - **`/skill` 弹层多选器 + 参数表单**：TUI 里输入不带参数的 `/skill` 会弹出可筛选的技能多选列表（最多 10 行、窗口内滚动，筛选行右侧显示 `(2/20)`；每行在描述后附带该技能正文声明的参数槽，如 `($1 $2)`）。按键：`↑`/`↓`（或 `Ctrl+P`/`Ctrl+N`）移动、`PgUp`/`PgDn` 整屏跳转、`Home`/`End` 首末行、`Space` 勾选/取消当前行（草稿，不立即生效）、任意可打印字符筛选（按 name/description，不区分大小写）、`Backspace` 删除筛选字符、`Enter` 进入**参数表单**、`Esc` 丢弃草稿（已提交的芯片不变）。表单按每个选中技能正文里的模板占位符生成字段：`$1`/`$2`… 按位置、`$@`/`$ARGUMENTS` 为整串参数、`${1:-default}` 预填默认值；没有占位符的技能得到一个可选的自由文本字段（内容追加到正文末尾）。表单按键：`Tab`/`↑`/`↓` 换字段、`←`/`→`/`Home`/`End` 在字段内移动光标、`Backspace`/`Delete` 编辑、`Enter` 把值落到输入框上方的 `⚡ skills: review(fix main)` 芯片条、`Esc` 退回多选列表（勾选和已输入的值都保留）。再次打开会以当前芯片（含参数）作为草稿。提交消息时，所有选中技能的正文以 `<skill name="…" args="…">` 块拼在提问前面，参数经与 REPL 相同的 `ExpandTemplate` 展开，随后芯片清空——**选择是一次性的**，不会影响下一轮。TUI 里 `/skill <name> [args]` 不再立即执行，而是选中该技能并打开已预填的表单；REPL/无头没有芯片状态，仍直接 `/skill <name> [args]` 单次调用。`/skill` 空参打印技能清单（含参数槽），`/skill clear`（TUI）清空芯片。
 - **`/mcp` 弹层切换器**：TUI 里输入不带参数的 `/mcp` 会弹出服务器多选列表，每行显示 `on · N tools` / `off`（连接失败时附带错误摘要），排版与按键同 `/skill`。`Space` **立即**连接/断开该服务器：连接会拉起 stdio 子进程或完成 HTTP 握手，成功后其工具马上注册进执行器、下一轮即可调用；断开则注销并关闭连接，下一次工具列表只包含仍激活的服务器。切换在 tea loop 之外执行（连接可能阻塞），行上显示 `switching…`；`Enter`/`Esc` 关闭弹层。文本形式 `/mcp <server> [on|off]` 在 REPL 与 TUI 中都可用，`/mcp` 空参在 REPL 打印清单。
 - **`/model` 弹层选择器**：TUI 里直接输入 `/model`（或 `/models`）会弹出可筛选的模型选择器，而不是打印一长串文本列表——光标默认停在当前模型上（标 `(current)`），可见列表最多 10 行，更长的目录在窗口内滚动，筛选行右侧的 `(12/95)` 显示当前位置。按键：`↑`/`↓`（或 `Ctrl+P`/`Ctrl+N`）逐行移动并在两端循环，`PgUp`/`PgDn` 整屏跳转（到边界即停），`Home`/`End` 跳到首行/末行，鼠标滚轮同样移动高亮；任意可打印字符追加为筛选词（按模型 id、provider、显示名匹配，不区分大小写），`Backspace` 删除筛选字符，`Enter` 切换到高亮模型，`Esc` / `Ctrl+C` 取消。选择走的是 `/model <id>` 完全相同的切换路径（`prompts.ApplyModelSwitch`），状态栏立即更新；`/model <id>`、`/models <provider>`、`/models fetch` 仍保持原有的文本行为。
+- **命令面与 REPL 的区别**：TUI 的 `/help` 与命令补全只列出它真正能执行的命令——`/fork`、`/clone`、`/tree`、`/rewind`、`/export`、`/import`、`/copy`、`/dream`、`/goal`、`/btw` 这些只有行式 REPL 能跑的内置命令不再出现在列表里，在 TUI 中输入它们会得到 `unsupported in the TUI`（插件命令、用户模板等动态命令不受影响，照常列出与执行）；反过来 `/rebuild` 与 `/memory` 是 TUI 独有、共享注册表里没有的命令，由 TUI 自己补进这份列表。没有新增功能，只是「列出的命令都能用」。
 
 ### 全屏编辑（`Ctrl+E`，vim 模态）
 

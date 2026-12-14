@@ -20,7 +20,6 @@ func TestModelClickExpandsSubagentMetadata(t *testing.T) {
 	m.spinner.begin(time.Now(), "")
 	m = apply(t, m, toolStartMsg{id: "task-1", name: "task", input: map[string]any{"description": "inspect"}})
 	m = apply(t, m, subagentProgressMsg{id: "task-1", desc: "inspect", activity: "Thinking", tokens: 120, blocks: inspectorBlocks()})
-	m = apply(t, m, toolUpdateMsg{id: "task-1", partial: "private child body"})
 
 	row := m.transcript.viewportHeight()
 	m = apply(t, m, tea.MouseClickMsg{X: 2, Y: row, Button: tea.MouseLeft})
@@ -31,8 +30,12 @@ func TestModelClickExpandsSubagentMetadata(t *testing.T) {
 	if !strings.Contains(content, "001 user") || !strings.Contains(content, "004 tool edit") {
 		t.Fatalf("clicked panel lacks metadata:\n%s", content)
 	}
-	if strings.Contains(content, "private child body") {
-		t.Fatalf("clicked panel leaked child text:\n%s", content)
+	// The inspector renders block metadata, never the child's own words: the
+	// thinking and text blocks' Detail in inspectorBlocks must stay out of it.
+	for _, leaked := range []string{"the tokenizer drops EOF", "I'll update the lexer"} {
+		if strings.Contains(content, leaked) {
+			t.Fatalf("clicked panel leaked child text %q:\n%s", leaked, content)
+		}
 	}
 	if got := strings.Count(m.View().Content, "\n"); got != 23 {
 		t.Errorf("expanded frame has %d newlines, want 23", got)

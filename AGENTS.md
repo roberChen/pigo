@@ -34,6 +34,7 @@ products; `book/README.md` documents the pipeline and its known engine issues.
 |---|---|
 | `cmd/pigo/main.go` | Flag parsing and dispatch only. All real logic lives under `internal/cli/*`. |
 | `internal/cli/run` | Run assembly: `SetupEnv` resolves provider, builds tools, discovers skills/plugins/memory, builds the system prompt, installs hooks. Both REPL and headless consume this one API — do not duplicate wiring in a driver. |
+| `internal/agenthost` | The in-process host behind the TUI: per-run state machine, run assembly (the wiring the TUI's own session used to do), command dispatch, and the projections a front-end reads (`Snapshot`, `Commands`, `ListSkills`/`SkillDetail`, `SessionView`). `internal/cli/tui` reads those projections instead of runtime objects; its production imports are pinned by `internal/cli/tui/layers_test.go` (`TestLayers`). Not to be confused with `pigo serve` (`internal/hostapi`), the out-of-process host. |
 | `internal/cli/{repl,tui,headless}` | The three front-ends. `tui` is Bubble Tea v2; `repl` is a hand-written line editor; `headless` covers `-p`, `stream-json`, session resume and the sub-agent RPC server. |
 | `internal/runtime` | The agent loop (`loop.go`: inner turn loop + outer follow-up loop, all exits through `finish()`), system-prompt assembly (`prompt.go`), layered config (`config.go`), compaction wiring, sub-agents (`subagent.go`), skills, slash commands, telemetry. |
 | `internal/agentcore` | Core types shared by every layer: messages, content blocks, events, `AgentTool`, `AgentContext`, tool execution modes. Leaf-ish; keep it dependency-light. |
@@ -159,8 +160,21 @@ results are appended and the inner loop repeats until no tool calls, then
   resolution logic in `infer.go`/`resolve.go`; keys are referenced by env-var
   name only and are never embedded or logged.
 - **New slash command**: `internal/runtime/slashcommand.go` (model/runtime) and
-  `internal/cli/prompts/registry.go` (CLI-visible); REPL and TUI share the
-  registry so both front-ends stay in sync.
+  `internal/cli/prompts/registry.go` (CLI-visible, used by the REPL). The host
+  mirrors the same builtins in `internal/agenthost/commands_registry.go` (the
+  TUI does not import `internal/cli/prompts`), so a new builtin has to be added
+  in both places and registered in `implementedByTUI` in
+  `internal/cli/tui/commands.go`: `/help` and completion list only the builtins
+  the TUI implements, plus the TUI-only `/rebuild` and `/memory`, and a
+  REPL-only builtin typed in the TUI is refused with "unsupported in the TUI".
+- **Tool ↔ front-end interaction panels**: a tool reaches the attached
+  front-end through `agentcore.ToolSession` (`ToolView{Kind, Text, Data}` out,
+  `ToolInput{Kind, Data}` in), taken from the context so `AgentTool.Execute`
+  keeps its signature. `Kind`/`Data` are agreed between the tool and the
+  front-end only: the host never interprets them, and a front-end renders the
+  kinds it knows and falls back to `Text` for the rest. Tool progress is not an
+  event frame — there is no `ToolUpdate` on the host event face.
 - **New layer between CLI and runtime**: put the contract in
-  `internal/cli/host.go` (interfaces) and the assembly in `internal/cli/run`, so
-  `repl`, `tui` and `headless` keep using one wiring path.
+  `internal/cli/host.go` (interfaces) and the assembly in `internal/cli/run`; the
+  TUI's own state and assembly live in `internal/agenthost`, so `repl` and
+  `headless` keep using one wiring path.

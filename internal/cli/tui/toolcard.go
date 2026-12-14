@@ -13,7 +13,6 @@ import (
 	"github.com/roberChen/pigo/internal/agenthost"
 	"github.com/roberChen/pigo/internal/agenttool"
 	"github.com/roberChen/pigo/internal/cli/ui"
-	"github.com/roberChen/pigo/internal/mcp"
 )
 
 // This file implements the rich tool-call card component (US-006, SPEC 3.2,
@@ -41,6 +40,15 @@ const (
 	cardSuccess
 	cardWarn
 )
+
+// mcpToolNamePrefix is the namespace MCP tools are registered under
+// ("mcp__<server>__<tool>"). The card layer keeps its own copy on purpose: the
+// prefix is part of the tool name the host hands over, not a detail of the MCP
+// client, and the TUI's production imports stay out of internal/mcp
+// (layers_test.go holds that line). TestToolNamePrefix keeps this copy equal to
+// mcp.ToolNamePrefix, so a change there cannot silently stop card collapsing
+// from recognising MCP tools.
+const mcpToolNamePrefix = "mcp__"
 
 // respNode is one line of a tool's response, with depth giving the tree indent
 // level (each level is rendered as two leading spaces).
@@ -268,7 +276,7 @@ func (c toolCard) styledIcon(theme Theme) string {
 // "mcp" (every server's tools render alike), everything else keeps its own name.
 func (c toolCard) toolFamily() string {
 	name := strings.ToLower(c.name)
-	if strings.HasPrefix(name, mcp.ToolNamePrefix) {
+	if strings.HasPrefix(name, mcpToolNamePrefix) {
 		return "mcp"
 	}
 	return name
@@ -280,7 +288,7 @@ func (c toolCard) displayName() string {
 	if c.toolFamily() != "mcp" {
 		return c.name
 	}
-	rest := strings.TrimPrefix(strings.ToLower(c.name), mcp.ToolNamePrefix)
+	rest := strings.TrimPrefix(strings.ToLower(c.name), mcpToolNamePrefix)
 	if i := strings.Index(rest, "__"); i > 0 {
 		return "mcp " + rest[:i] + "/" + rest[i+2:]
 	}

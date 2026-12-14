@@ -388,8 +388,8 @@ func TestModelSubagentPanelHeightReservation(t *testing.T) {
 
 // TestModelSubagentPanelNavigation verifies that while a run streams and the
 // composer is empty, ↓/↑ move the panel cursor, Enter expands the selected row's
-// accumulated output inline (fed by tool-update deltas), and Esc collapses/clears
-// the selection rather than interrupting the run.
+// metadata inline (fed by the sub-agent progress snapshots), and Esc
+// collapses/clears the selection rather than interrupting the run.
 func TestModelSubagentPanelNavigation(t *testing.T) {
 	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 80, Height: 24})
 	m.running = true
@@ -398,7 +398,6 @@ func TestModelSubagentPanelNavigation(t *testing.T) {
 	m = apply(t, m, toolStartMsg{id: "b", name: "task", input: map[string]any{"description": "task B"}})
 	// The inspector receives metadata snapshots, not forwarded message bodies.
 	m = apply(t, m, subagentProgressMsg{id: "b", desc: "task B", activity: "Thinking", tokens: 120, blocks: inspectorBlocks()})
-	m = apply(t, m, toolUpdateMsg{id: "b", partial: "secret child output"})
 
 	// ↓ selects the top row, a second ↓ moves to row b.
 	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyDown})
@@ -416,8 +415,13 @@ func TestModelSubagentPanelNavigation(t *testing.T) {
 	if !strings.Contains(content, "002 thinking") || !strings.Contains(content, "004 tool edit") {
 		t.Errorf("expanded render missing block metadata:\n%s", content)
 	}
-	if strings.Contains(content, "secret child output") {
-		t.Errorf("expanded render leaked child output:\n%s", content)
+	// The inspector is a cost view, not a second transcript: the child's own
+	// words — the thinking and text blocks' Detail in inspectorBlocks — stay in
+	// the child's session and must never be rendered.
+	for _, leaked := range []string{"the tokenizer drops EOF", "I'll update the lexer"} {
+		if strings.Contains(content, leaked) {
+			t.Errorf("expanded render leaked child text %q:\n%s", leaked, content)
+		}
 	}
 
 	// Esc collapses/clears the selection and does NOT quit (no quit command).

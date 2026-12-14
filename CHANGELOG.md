@@ -1232,6 +1232,28 @@ interactive REPL/TUI.
   were translated from Chinese to English.
 - Documented self-update and the revised `update` semantics in the README and
   the docs site.
+- **The TUI's command surface now matches what the TUI can run.** `/help` and
+  slash-command completion no longer list the builtins that only the line REPL
+  implements — `/fork`, `/clone`, `/tree`, `/rewind`, `/export`, `/import`,
+  `/copy`, `/dream`, `/goal`, `/btw` — and typing one of them in the TUI is
+  refused with `unsupported in the TUI`; `/rebuild` and `/memory`, which the TUI
+  implements but the shared registry does not know about, are listed by the TUI
+  itself. Dynamic commands (plugin commands, prompt templates) are unaffected:
+  they are still listed and still run. No new feature: a command in the list is
+  now a command that works.
+- **`ToolUpdate` is gone from the event face.** `agentcore.ToolExecutionUpdateEvent`
+  is no longer translated into a host event (it stays as the wire type the
+  per-run update callback carries). Tool progress belongs to the tool
+  interaction channel instead: a tool can hand an attached front-end panels
+  through `agentcore.ToolSession`, with `Kind`/`Data` agreed between the tool and
+  the front-end and never interpreted by the host, and a front-end that does not
+  know a `Kind` falls back to the view's plain `Text`. **Breaking for third-party
+  front-ends** that consumed the removed `ToolUpdate` event; for users there is
+  no perceptible change — the TUI discarded that frame, so no live tool output is
+  lost. The TUI's runtime state, run assembly and command catalog also moved into
+  a new `internal/agenthost` package, and `internal/cli/tui`'s production imports
+  are pinned (10 allowed, 14 forbidden, enforced by `TestLayers`); the REPL is
+  unchanged and still uses `internal/cli/run`.
 
 ## [0.4.3] - 2026-07-31
 

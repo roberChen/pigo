@@ -357,18 +357,13 @@ func TestOnlyTheFrameChainArmsTheReader(t *testing.T) {
 		t.Error("handleHostEvent never re-arms the reader")
 	}
 
-	// The translated host frames. toolUpdateMsg has no producer any more (the
-	// host's event face carries no ToolUpdate) but its branch was written as a
-	// frame branch, so it stays on the list; compactDoneMsg and the other
-	// off-loop replies must never appear here.
-	//
-	// toolUpdateMsg (msgs.go, model.go's `case toolUpdateMsg`, and this entry)
-	// is dead code kept for the tool-interaction surface (P7): the P6 cleanup
-	// pass that removes the message type must drop it from this list in the same
-	// commit, or the guard fails on a case that no longer exists.
+	// The translated host frames. compactDoneMsg and the other off-loop replies
+	// must never appear here. There is no toolUpdateMsg: the host's event face
+	// carries no ToolUpdate (tool output travels on the attachment channel of
+	// spec §4.9), so a branch for it would have no producer.
 	wantCases := []string{
 		"thinkingDeltaMsg", "textDeltaMsg", "turnEndMsg", "toolStartMsg",
-		"toolUpdateMsg", "subagentProgressMsg", "subagentDoneMsg", "toolEndMsg",
+		"subagentProgressMsg", "subagentDoneMsg", "toolEndMsg",
 		"telemetryMsg", "compactionStartMsg", "compactionMsg", "runEndMsg",
 	}
 	sort.Strings(wantCases)

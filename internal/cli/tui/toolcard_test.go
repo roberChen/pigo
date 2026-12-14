@@ -6,7 +6,21 @@ import (
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
+
+	"github.com/roberChen/pigo/internal/mcp"
 )
+
+// TestToolNamePrefix holds the card layer's local MCP prefix equal to the one
+// internal/mcp registers tools under. The TUI does not import the mcp package
+// (layers_test.go guards its production import set), so the two copies could
+// drift apart; if they did, every MCP card would silently stop collapsing into
+// the "mcp server/tool" header. Only tests are allowed to reach for the mcp
+// package here.
+func TestToolNamePrefix(t *testing.T) {
+	if mcpToolNamePrefix != mcp.ToolNamePrefix {
+		t.Errorf("mcpToolNamePrefix = %q, want %q (mcp.ToolNamePrefix)", mcpToolNamePrefix, mcp.ToolNamePrefix)
+	}
+}
 
 // ctrlKey builds a Ctrl+<letter> key press matching String()=="ctrl+<letter>".
 func ctrlKey(r rune) tea.KeyPressMsg {

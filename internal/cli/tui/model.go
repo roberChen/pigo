@@ -748,11 +748,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, m.waitHostEvent()
 
-	case toolUpdateMsg:
-		// Child text remains available through the ordinary tool result card. The
-		// inspector deliberately consumes only SubAgentProgressEvent metadata.
-		return m, m.waitHostEvent()
-
 	case subagentProgressMsg:
 		// Activity-boundary snapshots keep the wire cheap; per-token detail comes
 		// from the live registry on the frame clock. observe also creates a row for
