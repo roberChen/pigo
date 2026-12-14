@@ -2,19 +2,26 @@ package tui
 
 // Tests for the TUI side of the question tool: the panel the operator sees, the
 // answer paths (numbered option, multi-select, typed text, cancel), the review step
-// that must be confirmed before answers are released, and the asker that bridges the
-// run goroutine to the message loop.
+// that must be confirmed before answers are released, the asker that bridges the
+// run goroutine to the message loop, and the Prompter wiring the run's asker is
+// installed through (TestAskViaPrompterTool).
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/roberChen/pigo/internal/agentcore"
+	"github.com/roberChen/pigo/internal/agenthost"
+	"github.com/roberChen/pigo/internal/agenttool"
+	"github.com/roberChen/pigo/internal/provider"
+	"github.com/roberChen/pigo/internal/runtime"
 )
 
 // askTestModel builds a sized model and puts it in the running state a real run
@@ -448,4 +455,226 @@ func TestAskPanelEnterCommitsHighlight(t *testing.T) {
 	if got.Answers[0].Text != "feature/x" || len(got.Answers[0].Selected) != 0 {
 		t.Errorf("answer = %+v, want the typed text only", got.Answers)
 	}
+}
+
+// askFakePrompter is a Prompter that records the batch it is asked and answers
+// from a test-controlled channel. The reply channel is buffered with capacity 1,
+// per the contract (agenthost.AskMsg), so the test's send never blocks even if
+// the asker has already gone away.
+type askFakePrompter struct {
+	asked chan agentcore.AskRequest  // buffered 1: the batch as it arrives
+	reply chan agentcore.AskResponse // buffered 1: the operator's answers
+}
+
+// The fake stands in for the real prompter, so it must satisfy the same contract.
+var _ agenthost.Prompter = (*askFakePrompter)(nil)
+
+func newAskFakePrompter() *askFakePrompter {
+	return &askFakePrompter{
+		asked: make(chan agentcore.AskRequest, 1),
+		reply: make(chan agentcore.AskResponse, 1),
+	}
+}
+
+// Ask records the request and waits for the test to answer or the run to end.
+func (p *askFakePrompter) Ask(ctx context.Context, req agentcore.AskRequest) (agentcore.AskResponse, error) {
+	p.asked <- req
+	select {
+	case resp := <-p.reply:
+		return resp, nil
+	case <-ctx.Done():
+		return agentcore.AskResponse{}, ctx.Err()
+	}
+}
+
+// askScriptProvider scripts one question-tool turn followed by a final text
+// turn, recording every request so the test can check what the model saw.
+type askScriptProvider struct {
+	mu       sync.Mutex
+	requests []provider.CompletionRequest
+}
+
+func (p *askScriptProvider) Name() string             { return "ask-test" }
+func (p *askScriptProvider) Models() []provider.Model { return nil }
+
+func (p *askScriptProvider) StreamCompletion(ctx context.Context, req provider.CompletionRequest) (*provider.AssistantMessageEventStream, error) {
+	p.mu.Lock()
+	call := len(p.requests)
+	p.requests = append(p.requests, req)
+	p.mu.Unlock()
+
+	msg := agentcore.AssistantMessage{RoleField: agentcore.RoleAssistant, StopReason: agentcore.StopReasonEndTurn}
+	if call == 0 {
+		msg.StopReason = agentcore.StopReasonToolUse
+		msg.Content = agentcore.ContentList{agentcore.NewToolCallContent("ask-1", "question",
+			json.RawMessage(`{"questions":[{"question":"Which database?","options":["postgres","sqlite"]}]}`))}
+	} else {
+		msg.Content = agentcore.ContentList{agentcore.NewTextContent("using postgres")}
+	}
+	stream := provider.NewAssistantMessageEventStream(0)
+	go func() {
+		_ = stream.Emit(ctx, provider.StreamDoneEvent{Message: msg})
+		stream.Close()
+	}()
+	return stream, nil
+}
+
+func (p *askScriptProvider) callCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.requests)
+}
+
+// toolResultText is the last tool result the model received in request i, which
+// is how the question tool's answer reaches the loop.
+func (p *askScriptProvider) toolResultText(i int) string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if i >= len(p.requests) {
+		return ""
+	}
+	out := ""
+	for _, m := range p.requests[i].Context.Messages {
+		if tr, ok := m.(agentcore.ToolResultMessage); ok {
+			out = agentcore.ContentToText(tr.Content)
+		}
+	}
+	return out
+}
+
+// newAskToolRunConfig builds a run whose only tool is the question tool, driven
+// by the scripted provider above.
+func newAskToolRunConfig(t *testing.T, p *askScriptProvider) runtime.RunConfig {
+	t.Helper()
+	reg := agenttool.NewToolRegistry()
+	if err := reg.Register(&agenttool.QuestionTool{}); err != nil {
+		t.Fatalf("register question tool: %v", err)
+	}
+	return runtime.RunConfig{
+		LoopConfig: runtime.LoopConfig{Model: "ask-test", Stream: provider.StreamFnFromProvider(p)},
+		Batch:      agenttool.BatchConfig{ToolExecutorConfig: agenttool.ToolExecutorConfig{Registry: reg}},
+	}
+}
+
+// newAskToolContext is the run context for one question-tool turn.
+func newAskToolContext() *agentcore.AgentContext {
+	return &agentcore.AgentContext{Messages: agentcore.MessageList{
+		agentcore.UserMessage{RoleField: agentcore.RoleUser, Content: agentcore.ContentList{agentcore.NewTextContent("set up the store")}},
+	}}
+}
+
+// askAnswer builds the response an operator who picked one option sends back.
+func askAnswer(answer string) agentcore.AskResponse {
+	return agentcore.AskResponse{Answers: []agentcore.AskAnswer{{Selected: []string{answer}}}}
+}
+
+// TestAskViaPrompterTool covers the P2 wiring end to end: the question tool asks
+// through the run's Prompter (the same `WithAskUser(ctx, p.Ask)` + pump path
+// bridge.startRun uses, no agenthost.Host involved), the operator's answer flows
+// back as the tool result, and the run continues to its next turn.
+//
+// Two rounds share the one run path. The first uses a fake Prompter so the
+// assertions can be made on the exact agentcore.AskRequest/AskResponse crossing
+// the interface; the second uses the production channelPrompter, whose request
+// arrives on the bridge channel as a questionAskedMsg — the message the panel
+// answers.
+func TestAskViaPrompterTool(t *testing.T) {
+	t.Run("fake prompter", func(t *testing.T) {
+		p := &askScriptProvider{}
+		prompter := newAskFakePrompter()
+		ch := newEventChan()
+		go pump(agentcore.WithAskUser(context.Background(), prompter.Ask), ch, newAskToolContext(), newAskToolRunConfig(t, p), nil)
+
+		var req agentcore.AskRequest
+		select {
+		case req = <-prompter.asked:
+		case <-time.After(2 * time.Second):
+			t.Fatal("the question tool never reached the Prompter")
+		}
+		if len(req.Questions) != 1 || req.Questions[0].Question != "Which database?" {
+			t.Fatalf("Prompter received %+v, want the question the tool asked", req.Questions)
+		}
+		if len(req.Questions[0].Options) != 2 {
+			t.Errorf("Prompter received %d options, want the tool's 2", len(req.Questions[0].Options))
+		}
+
+		prompter.reply <- askAnswer("postgres")
+
+		// Drain the bridge exactly as the model does, up to the end of the run.
+		deadline := time.After(2 * time.Second)
+	draining:
+		for {
+			select {
+			case msg := <-ch:
+				if end, ok := msg.(runEndMsg); ok {
+					if end.err != nil {
+						t.Fatalf("run ended with %v", end.err)
+					}
+					break draining
+				}
+			case <-deadline:
+				t.Fatal("the run did not finish after the Prompter answered")
+			}
+		}
+
+		if got := p.callCount(); got != 2 {
+			t.Fatalf("provider called %d times, want 2 (question turn, then final)", got)
+		}
+		if answer := p.toolResultText(1); !strings.Contains(answer, "postgres") {
+			t.Fatalf("the Prompter's answer did not reach the tool result the model saw:\n%s", answer)
+		}
+	})
+
+	t.Run("channel prompter", func(t *testing.T) {
+		p := &askScriptProvider{}
+		ch := newEventChan()
+		// The production construction (bridge.startRun): the channelPrompter's
+		// Ask is the run's asker and its questionAskedMsg travels on the same
+		// bridge channel the panel reads.
+		prompter := newChannelPrompter(ch)
+		go pump(agentcore.WithAskUser(context.Background(), prompter.Ask), ch, newAskToolContext(), newAskToolRunConfig(t, p), nil)
+
+		deadline := time.After(2 * time.Second)
+		answered := false
+		for !answered {
+			select {
+			case msg := <-ch:
+				ask, ok := msg.(questionAskedMsg)
+				if !ok {
+					continue
+				}
+				if len(ask.questions) != 1 || ask.questions[0].Question != "Which database?" {
+					t.Fatalf("panel received %+v, want the question the tool asked", ask.questions)
+				}
+				ask.reply <- askAnswer("postgres")
+				answered = true
+			case <-deadline:
+				t.Fatal("the question tool never reached the panel")
+			}
+		}
+
+		// The rest of the run, drained the way the model does, up to runEndMsg.
+		drainDeadline := time.After(2 * time.Second)
+		draining := true
+		for draining {
+			select {
+			case msg := <-ch:
+				if end, ok := msg.(runEndMsg); ok {
+					if end.err != nil {
+						t.Fatalf("run ended with %v", end.err)
+					}
+					draining = false
+				}
+			case <-drainDeadline:
+				t.Fatal("the run did not finish after the panel answered")
+			}
+		}
+
+		if got := p.callCount(); got != 2 {
+			t.Fatalf("provider called %d times, want 2 (question turn, then final)", got)
+		}
+		if answer := p.toolResultText(1); !strings.Contains(answer, "postgres") {
+			t.Fatalf("the panel's answer did not reach the tool result the model saw:\n%s", answer)
+		}
+	})
 }

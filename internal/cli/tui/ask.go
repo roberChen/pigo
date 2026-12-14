@@ -12,7 +12,6 @@
 package tui
 
 import (
-	"context"
 	"fmt"
 	"strings"
 
@@ -374,24 +373,12 @@ func (a *askPrompt) scrollText(delta, width, height int) {
 	}
 }
 
-// askViaChannel builds the run's asker for the TUI: it hands the batch to the UI on
-// the bridge channel and waits for the answers. The reply channel is buffered so an
-// answer to an already-canceled run cannot block the UI goroutine.
+// askViaChannel adapts the run's bridge channel to the loop's AskUserFunc. The
+// implementation lives in channelPrompter (prompter.go) so there is one copy of
+// the ask round-trip; this wrapper keeps the existing call sites and tests on
+// the same path the run uses.
 func askViaChannel(ch chan tea.Msg) agentcore.AskUserFunc {
-	return func(ctx context.Context, req agentcore.AskRequest) (agentcore.AskResponse, error) {
-		reply := make(chan agentcore.AskResponse, 1)
-		select {
-		case ch <- questionAskedMsg{questions: req.Questions, reply: reply}:
-		case <-ctx.Done():
-			return agentcore.AskResponse{}, ctx.Err()
-		}
-		select {
-		case resp := <-reply:
-			return resp, nil
-		case <-ctx.Done():
-			return agentcore.AskResponse{}, ctx.Err()
-		}
-	}
+	return newChannelPrompter(ch).Ask
 }
 
 // submitAnswers hands the reviewed answers to the blocked question tool and returns
