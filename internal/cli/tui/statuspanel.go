@@ -23,7 +23,6 @@ import (
 	"charm.land/lipgloss/v2"
 
 	"github.com/roberChen/pigo/internal/agentcore"
-	"github.com/roberChen/pigo/internal/builtinskills"
 	"github.com/roberChen/pigo/internal/cli/ui"
 	"github.com/roberChen/pigo/internal/compaction"
 )
@@ -215,11 +214,8 @@ func (m Model) skillDrawerRows() []statusPanelRow {
 	}
 	rows := make([]statusPanelRow, 0, len(skills))
 	for _, s := range skills {
-		if s == nil {
-			continue
-		}
-		detail := firstLineOf(s.Frontmatter.Description)
-		if builtinskills.IsVirtual(s.Path) {
+		detail := firstLineOf(s.Description)
+		if s.Builtin {
 			if detail == "" {
 				detail = "built-in"
 			} else {
@@ -227,9 +223,9 @@ func (m Model) skillDrawerRows() []statusPanelRow {
 			}
 		}
 		rows = append(rows, statusPanelRow{
-			label:   s.Frontmatter.Name,
+			label:   s.Name,
 			detail:  detail,
-			current: chosen[s.Frontmatter.Name],
+			current: chosen[s.Name],
 			action:  rowNone,
 		})
 	}
@@ -728,10 +724,7 @@ func (m Model) statusPanelHeader(width int, rows []statusPanelRow) string {
 func (m Model) skillSourceSummary() string {
 	var builtin, disk int
 	for _, s := range m.availableSkills() {
-		if s == nil {
-			continue
-		}
-		if builtinskills.IsVirtual(s.Path) {
+		if s.Builtin {
 			builtin++
 		} else {
 			disk++

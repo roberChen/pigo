@@ -4,14 +4,16 @@
 // chip already carries or from the declared default; skills that declare no
 // slot still get one free-text field, whose value is appended to the body just
 // like "/skill <name> <text>". Committing stores the values on the chips
-// (selectedSkill.Args); composeWithSkills then expands each body with them.
+// (selectedSkill.Args), which Submit hands to the host (SubmitRequest.Skills) so
+// Host.ComposePrompt expands each body with them — the UI never composes a prompt
+// itself.
 package tui
 
 import (
 	"fmt"
 	"strings"
 
-	"github.com/roberChen/pigo/internal/cli/prompts"
+	"github.com/roberChen/pigo/internal/agenthost"
 	"github.com/roberChen/pigo/internal/runtime"
 )
 
@@ -48,17 +50,28 @@ func newSkillArgForm(theme Theme) skillArgForm { return skillArgForm{theme: them
 // open builds the fields for the committed selection, in picker order. Each
 // skill's previous args (a reopened picker, or "/skill <name> <args>") prefill
 // the slots so adjusting an existing chip never loses what was typed.
-func (f *skillArgForm) open(skills []*runtime.Skill, sels []selectedSkill) {
+//
+// The catalog is the host's lightweight SkillRef projection (what the picker
+// just rendered) and the body — the only place the template slots live — comes
+// from Host.SkillDetail on demand: a snapshot publish never carries a body.
+func (f *skillArgForm) open(h agenthost.Host, skills []agenthost.SkillRef, sels []selectedSkill) {
 	f.names = f.names[:0]
 	f.fields = f.fields[:0]
 	f.cursor = 0
+	if h == nil {
+		f.active = false
+		return
+	}
 	for _, sel := range sels {
-		s := prompts.FindSkill(skills, sel.Name)
-		if s == nil {
+		if _, known := skillRefByName(skills, sel.Name); !known {
 			continue
 		}
-		f.names = append(f.names, s.Frontmatter.Name)
-		params := runtime.SkillParams(s.Body)
+		info, ok := h.SkillDetail(sel.Name)
+		if !ok {
+			continue
+		}
+		f.names = append(f.names, info.Name)
+		params := runtime.SkillParams(info.Body)
 		free := len(params) == 0
 		if free {
 			// No placeholders: one optional free-text field whose tokens the
@@ -68,7 +81,7 @@ func (f *skillArgForm) open(skills []*runtime.Skill, sels []selectedSkill) {
 		values := fillParamValues(params, sel.Args)
 		for i, p := range params {
 			f.fields = append(f.fields, skillArgField{
-				Skill:    s.Frontmatter.Name,
+				Skill:    info.Name,
 				Param:    p,
 				FreeText: free,
 				Value:    values[i],
@@ -77,6 +90,18 @@ func (f *skillArgForm) open(skills []*runtime.Skill, sels []selectedSkill) {
 		}
 	}
 	f.active = len(f.fields) > 0
+}
+
+// skillRefByName looks a skill up in the projection by name, case-insensitively
+// like the shared registry's own lookup, so a chip spelled differently from the
+// catalog row still resolves.
+func skillRefByName(skills []agenthost.SkillRef, name string) (agenthost.SkillRef, bool) {
+	for _, s := range skills {
+		if strings.EqualFold(s.Name, name) {
+			return s, true
+		}
+	}
+	return agenthost.SkillRef{}, false
 }
 
 // close hides the form and drops its draft.

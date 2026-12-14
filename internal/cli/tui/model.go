@@ -16,7 +16,6 @@ import (
 	"github.com/roberChen/pigo/internal/agentcore"
 	"github.com/roberChen/pigo/internal/agenthost"
 	"github.com/roberChen/pigo/internal/cli"
-	"github.com/roberChen/pigo/internal/cli/prompts"
 	"github.com/roberChen/pigo/internal/cli/ui"
 	"github.com/roberChen/pigo/internal/diag"
 	"github.com/roberChen/pigo/internal/perf"
@@ -884,7 +883,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				// claims a skill that is gone.
 				kept := m.selectedSkills[:0]
 				for _, sel := range m.selectedSkills {
-					if prompts.FindSkill(m.availableSkills(), sel.Name) != nil {
+					if m.h == nil {
+						continue
+					}
+					if _, ok := m.h.SkillDetail(sel.Name); ok {
 						kept = append(kept, sel)
 					}
 				}

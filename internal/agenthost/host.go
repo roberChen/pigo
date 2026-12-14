@@ -399,19 +399,24 @@ const (
 	maintReload
 	// maintRebuild is /rebuild.
 	maintRebuild
-	// maintMCP is a /mcp state change.
+	// maintMCP is a /mcp state change (SetMCP, including the /mcp <server> on|off
+	// command): the manager dials off-lock and the tool set is realigned under
+	// stateMu, so the whole switch must own the session.
 	maintMCP
-	// maintFetch is a /models fetch.
+	// maintFetch is a /models fetch (FetchModels): the endpoint request is a
+	// network wait that rewrites the desired catalog a run's model resolution
+	// reads, so it owns the session too.
 	maintFetch
 	// maintNewResume is /new or /resume re-assembly.
 	maintNewResume
 )
 
 // activeMaint is the single maintenance operation. cancel is non-nil only for
-// maintCompactAttempt and maintRebuild; every other kind is not cancellable
-// (the underlying work closes connections before it returns). payload carries
-// the pending prompt of a maintAutoReload — a later Submit replaces its
-// text/content/display wholesale and keeps the first id.
+// maintCompactAttempt and maintRebuild; every other kind is not cancellable and
+// is waited out instead (a reload and a /mcp switch close connections before
+// they return, and a fetch bounds its own request). payload carries the pending
+// prompt of a maintAutoReload — a later Submit replaces its text/content/display
+// wholesale and keeps the first id.
 type activeMaint struct {
 	kind    maintKind
 	cancel  context.CancelFunc

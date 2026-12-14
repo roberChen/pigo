@@ -276,15 +276,10 @@ func (h *agentHost) applyReload(out ReloadOutcome) (ReloadResult, error) {
 		if s == nil {
 			continue
 		}
-		res.Skills = append(res.Skills, SkillInfo{
-			SkillRef: SkillRef{
-				Name:                   s.Frontmatter.Name,
-				Description:            s.Frontmatter.Description,
-				DisableModelInvocation: s.Frontmatter.DisableModelInvocation,
-				Hint:                   s.ParamHint(),
-			},
-			Body: s.Body,
-		})
+		// The same full value SkillDetail answers with: body and argument slots
+		// included, so a front-end that reopens the argument form from a reload's
+		// summary sees the slots it would see from a lookup.
+		res.Skills = append(res.Skills, skillInfoOf(s))
 	}
 	return res, nil
 }

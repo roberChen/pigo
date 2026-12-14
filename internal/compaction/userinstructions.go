@@ -53,8 +53,9 @@ const (
 // non-greedy so several blocks in one message do not collapse into one match.
 var skillBlockRE = regexp.MustCompile(`(?is)<skill\b[^>]*>.*?</skill>`)
 
-// skillsLeadIn is the sentence prepended alongside skill blocks (see the TUI's
-// composeWithSkills and the REST of the /skill path). It is harness framing, not
+// skillsLeadIn is the sentence prepended alongside skill blocks (see
+// agenthost.ComposePrompt, which builds the blocks for both front-ends and is
+// the only prompt constructor Submit uses). It is harness framing, not
 // the user's words, so it is removed with the blocks.
 const skillsLeadIn = "The user selected the following skills for this message. Follow their instructions."
 

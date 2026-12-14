@@ -230,22 +230,21 @@ func (h *agentHost) SkillDetail(name string) (SkillInfo, bool) {
 		if s == nil || !strings.EqualFold(s.Frontmatter.Name, name) {
 			continue
 		}
-		params := runtime.SkillParams(s.Body)
-		out := SkillInfo{
-			SkillRef: SkillRef{
-				Name:                   s.Frontmatter.Name,
-				Description:            s.Frontmatter.Description,
-				DisableModelInvocation: s.Frontmatter.DisableModelInvocation,
-				Hint:                   s.ParamHint(),
-			},
-			Body: s.Body,
-		}
-		for _, p := range params {
-			out.Params = append(out.Params, SkillParam{Index: p.Index, Rest: p.Rest, Default: p.Default})
-		}
-		return out, true
+		return skillInfoOf(s), true
 	}
 	return SkillInfo{}, false
+}
+
+// skillInfoOf is the on-demand full value of one skill: its frozen projection,
+// its body, and the argument slots parsed out of that body. SkillDetail and a
+// reload's Skills list both build from here, so the two can never disagree about
+// a skill's slots.
+func skillInfoOf(s *runtime.Skill) SkillInfo {
+	out := SkillInfo{SkillRef: projectSkillRef(s), Body: s.Body}
+	for _, p := range runtime.SkillParams(s.Body) {
+		out.Params = append(out.Params, SkillParam{Index: p.Index, Rest: p.Rest, Default: p.Default})
+	}
+	return out
 }
 
 // SubAgentsSnapshot samples the read-only projection of the sub-agent job

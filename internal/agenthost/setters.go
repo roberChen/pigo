@@ -18,39 +18,38 @@ import (
 // effect on the next run, which is the deliberate limit of this phase: the run in
 // flight is already streaming against the configuration it started with.
 //
-// Each setter first checks the admission the state matrix gives it. They are not
-// all the same rule, which is why there are two permits: a model or thinking
-// change writes only the *desired* generation and takes effect on the next run,
-// so it is allowed while a run is in flight (prompt and auto-compact both); the
-// fetched catalog is also read by the run's own model picker and by Snapshot
-// bookkeeping, so FetchModels needs the session to itself.
+// The setters do not share one admission rule, because the matrix gives them two
+// different ones. A model or thinking change writes only the *desired*
+// generation and takes effect on the next run, so it is allowed while a run is
+// in flight (prompt and auto-compact both) — that is permitConfigWrite. The
+// fetched catalog is a network wait that also rewrites the generation the run's
+// model resolution reads, so FetchModels needs the session to itself and takes
+// the maintenance slot (maintFetch) instead, exactly like /mcp does (maintMCP):
+// the slot is what makes the operation visible as Operation "fetch", keeps a
+// run or a reload out of the window, and is what Close waits for.
 
 // permitConfigWrite is the admission for the setters that write only the desired
 // generation (SetModel, SetThinking). A run in flight is allowed — the operator
-// may retarget the next turn while the current one streams. A maintenance op, a
-// report window or the sticky compaction gate still refuse: those own the
-// configuration and the message list.
+// may retarget the next turn while the current one streams — and that includes
+// the automatic compaction inside it: the gate auto-compaction raises travels
+// with the run, and the run's own configuration is the applied generation, which
+// a desired-only write never touches. Only the sticky gate with no run (between
+// two manual attempts) refuses, which is the same rule invokeGate uses, so a
+// /model typed mid-compaction and a picker selection cannot disagree.
+//
+// Deliberately NOT checked here: h.shell. §4.3's method matrix has no /sh
+// column, and a desired-only write touches nothing a foreground shell owns — the
+// /sh refusal for /model is the command surface's (invokeGate's commandWrites),
+// not the setter's. The picker is a local UI action with no Invoke in between, so
+// it may retarget the next run while a shell command runs; the next run starts
+// after neither is in flight anyway (a run cannot start while /sh holds its slot).
 func (h *agentHost) permitConfigWrite() error {
 	h.stateMu.Lock()
 	defer h.stateMu.Unlock()
 	if h.closing {
 		return ErrClosed
 	}
-	if h.maint != nil || h.reporting > 0 || h.gate.Active {
-		return ErrBusy
-	}
-	return nil
-}
-
-// permitCatalogWrite is the stricter admission for FetchModels: a run in flight
-// refuses too, because the fetch needs the session to itself (spec §4.3).
-func (h *agentHost) permitCatalogWrite() error {
-	h.stateMu.Lock()
-	defer h.stateMu.Unlock()
-	if h.closing {
-		return ErrClosed
-	}
-	if h.run != nil || h.maint != nil || h.reporting > 0 || h.gate.Active {
+	if h.maint != nil || h.reporting > 0 || (h.gate.Active && h.run == nil) {
 		return ErrBusy
 	}
 	return nil
@@ -88,13 +87,29 @@ func (h *agentHost) SetThinking(ctx context.Context, l agentcore.ThinkingLevel) 
 // FetchModels refreshes the online model catalog from the live endpoint. It
 // writes the desired generation's catalog, which is why a run or a compaction
 // attempt (ErrBusy) must not be in flight while it happens.
-func (h *agentHost) FetchModels(ctx context.Context) (FetchResult, error) {
-	if err := h.permitCatalogWrite(); err != nil {
+//
+// The fetch holds the maintenance slot (maintFetch) for the same reason /mcp
+// does: the request is a network wait, and the catalog it writes is read by the
+// run's model resolution. Without the slot a run could start mid-fetch and read
+// `desired` while it is being replaced. Holding it also publishes Operation
+// "fetch" for the duration and lets Close wait the fetch out: the operation is
+// not cancellable (the request bounds itself at 15s), so the slot is waited for
+// rather than dropped, exactly like a reload.
+func (h *agentHost) FetchModels(ctx context.Context) (res FetchResult, err error) {
+	_, fin, err := h.startMaint(maintFetch)
+	if err != nil {
 		return FetchResult{}, err
 	}
+	// fin is idempotent: the success path settles the slot below and this
+	// deferred call covers every early return and a panic.
+	defer func() { fin(false, err) }()
+
 	live, baseline := h.commandLive()
 	text := fetchModelCatalog(live, h.creds)
 	h.commitCommandDeltaFrom(live, baseline)
+	// Settle the slot before taking the result's snapshot, so the caller sees the
+	// post-operation generation (Operation idle) rather than "fetch".
+	fin(true, nil)
 	return FetchResult{Models: liveChoices(live), Text: text}, nil
 }
 

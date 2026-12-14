@@ -18,8 +18,6 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/roberChen/pigo/internal/agenthost"
-	"github.com/roberChen/pigo/internal/builtinskills"
-	"github.com/roberChen/pigo/internal/cli/prompts"
 	"github.com/roberChen/pigo/internal/runtime"
 )
 
@@ -61,7 +59,7 @@ func skillChipLabel(sel selectedSkill) string {
 type skillPicker struct {
 	theme    Theme
 	active   bool
-	all      []*runtime.Skill
+	all      []agenthost.SkillRef
 	filtered []int
 	selected int
 	filter   string
@@ -76,7 +74,7 @@ func newSkillPicker(theme Theme) skillPicker { return skillPicker{theme: theme} 
 // current selection so reopening never loses what the user already picked. It
 // leaves the picker closed when there is nothing to choose from (the caller
 // reports that instead).
-func (p *skillPicker) open(skills []*runtime.Skill, selected []selectedSkill) {
+func (p *skillPicker) open(skills []agenthost.SkillRef, selected []selectedSkill) {
 	if len(skills) == 0 {
 		return
 	}
@@ -110,12 +108,9 @@ func (p *skillPicker) refilter() {
 	p.filtered = p.filtered[:0]
 	q := strings.ToLower(p.filter)
 	for i, s := range p.all {
-		if s == nil {
-			continue
-		}
 		if q == "" ||
-			strings.Contains(strings.ToLower(s.Frontmatter.Name), q) ||
-			strings.Contains(strings.ToLower(s.Frontmatter.Description), q) {
+			strings.Contains(strings.ToLower(s.Name), q) ||
+			strings.Contains(strings.ToLower(s.Description), q) {
 			p.filtered = append(p.filtered, i)
 		}
 	}
@@ -161,7 +156,7 @@ func (p *skillPicker) toggle() {
 	if !ok {
 		return
 	}
-	name := s.Frontmatter.Name
+	name := s.Name
 	p.chosen[name] = !p.chosen[name]
 }
 
@@ -184,9 +179,9 @@ func (p *skillPicker) backspaceFilter() {
 }
 
 // current returns the highlighted skill.
-func (p skillPicker) current() (*runtime.Skill, bool) {
+func (p skillPicker) current() (agenthost.SkillRef, bool) {
 	if !p.active || p.selected < 0 || p.selected >= len(p.filtered) {
-		return nil, false
+		return agenthost.SkillRef{}, false
 	}
 	return p.all[p.filtered[p.selected]], true
 }
@@ -196,8 +191,8 @@ func (p skillPicker) current() (*runtime.Skill, bool) {
 func (p skillPicker) selection() []selectedSkill {
 	var out []selectedSkill
 	for _, s := range p.all {
-		if s != nil && p.chosen[s.Frontmatter.Name] {
-			out = append(out, selectedSkill{Name: s.Frontmatter.Name, Args: p.args[s.Frontmatter.Name]})
+		if p.chosen[s.Name] {
+			out = append(out, selectedSkill{Name: s.Name, Args: p.args[s.Name]})
 		}
 	}
 	return out
@@ -249,22 +244,19 @@ func (p skillPicker) view(width int) string {
 	start, end := pickerWindow(p.selected, len(p.filtered), maxSkillPickerRows)
 	for i := start; i < end; i++ {
 		s := p.all[p.filtered[i]]
-		if s == nil {
-			continue
-		}
 		mark := "[ ]"
-		if p.chosen[s.Frontmatter.Name] {
+		if p.chosen[s.Name] {
 			mark = "[x]"
 		}
-		label := s.Frontmatter.Name
-		if builtinskills.IsVirtual(s.Path) {
+		label := s.Name
+		if s.Builtin {
 			label += "  [built-in]"
 		}
-		if desc := strings.TrimSpace(s.Frontmatter.Description); desc != "" {
+		if desc := strings.TrimSpace(s.Description); desc != "" {
 			label += "  -  " + firstLineOf(desc)
 		}
-		if hint := s.ParamHint(); hint != "" {
-			label += "  " + hint
+		if s.Hint != "" {
+			label += "  " + s.Hint
 		}
 		line := TruncateToWidth(mark+" "+label, rowWidth)
 		b.WriteByte('\n')
@@ -498,15 +490,16 @@ func firstLineOf(s string) string {
 	return strings.TrimSpace(s)
 }
 
-// availableSkills returns the raw skill slice the host's session was assembled
-// with (refreshed by a reload). The projection a UI renders is ListSkills; this
-// keeps the runtime's own type because skill expansion (ExpandArgs, Frontmatter)
-// is what the chips and the argument form need.
-func (m Model) availableSkills() []*runtime.Skill {
+// availableSkills returns the host's lightweight skill projection: the same
+// slice Snapshot.Skills carries, so the pickers, the drawer and the status bar
+// all read one source. A skill's body is never in it — the argument form asks
+// the host for it (Host.SkillDetail), and the prompt expansion is the host's
+// (Host.ComposePrompt).
+func (m Model) availableSkills() []agenthost.SkillRef {
 	if m.h == nil {
 		return nil
 	}
-	return m.h.Skills()
+	return m.h.ListSkills()
 }
 
 // mcpStatuses returns the configured MCP servers and their state, from the
@@ -571,9 +564,12 @@ func (m Model) skillNamedArgs(line string) (tea.Model, tea.Cmd) {
 	m.menu.close()
 	name := fields[0]
 	skills := m.availableSkills()
-	s := prompts.FindSkill(skills, name)
-	if s == nil {
-		m.transcript.addSystem(fmt.Sprintf("skill: unknown skill %q\n%s", name, prompts.SkillListing(skills)))
+	detail, ok := agenthost.SkillInfo{}, false
+	if m.h != nil {
+		detail, ok = m.h.SkillDetail(name)
+	}
+	if !ok {
+		m.transcript.addSystem(fmt.Sprintf("skill: unknown skill %q\n%s", name, agenthost.SkillListing(skills)))
 		m.relayout()
 		return m, nil
 	}
@@ -591,7 +587,7 @@ func (m Model) skillNamedArgs(line string) (tea.Model, tea.Cmd) {
 		}
 		tokens = toks
 	}
-	return m.openSkillArgs([]selectedSkill{{Name: s.Frontmatter.Name, Args: tokens}})
+	return m.openSkillArgs([]selectedSkill{{Name: detail.Name, Args: tokens}})
 }
 
 // openSkillArgs shows the argument form for sels: one field per template slot
@@ -601,7 +597,7 @@ func (m Model) openSkillArgs(sels []selectedSkill) (tea.Model, tea.Cmd) {
 	m.skillPicker.close()
 	m.modelPicker.close()
 	m.picker.close()
-	m.skillArgForm.open(m.availableSkills(), sels)
+	m.skillArgForm.open(m.h, m.availableSkills(), sels)
 	m.relayout()
 	if !m.skillArgForm.active {
 		return m, nil
@@ -686,55 +682,6 @@ func (m Model) skillChips(width int) string {
 		line += m.theme.System.Render(hint)
 	}
 	return TruncateToWidth(line, width)
-}
-
-// composeWithSkills prepends every selected skill's instructions (as a
-// <skill name="…" args="…"> block) to the prompt. It is what makes a chip
-// "trigger" the skill without turning it into a slash command: the model
-// receives the text /skill <name> <args> would have produced, with the form's
-// values expanded through the same template engine. Unknown names (a skill
-// removed by a reload) are skipped; with no usable skill the prompt is returned
-// unchanged.
-func (m Model) composeWithSkills(prompt string) string {
-	if len(m.selectedSkills) == 0 {
-		return prompt
-	}
-	skills := m.availableSkills()
-	var b strings.Builder
-	used := 0
-	for _, sel := range m.selectedSkills {
-		s := prompts.FindSkill(skills, sel.Name)
-		if s == nil {
-			continue
-		}
-		if used == 0 {
-			b.WriteString("The user selected the following skills for this message. Follow their instructions.\n\n")
-		}
-		b.WriteString(`<skill name="` + escapeAttr(s.Frontmatter.Name) + `"`)
-		if len(sel.Args) > 0 {
-			b.WriteString(` args="` + escapeAttr(strings.Join(sel.Args, " ")) + `"`)
-		}
-		b.WriteString(">\n")
-		b.WriteString(strings.TrimRight(s.ExpandArgs(sel.Args), "\n"))
-		b.WriteString("\n</skill>\n\n")
-		used++
-	}
-	if used == 0 {
-		return prompt
-	}
-	b.WriteString(prompt)
-	return b.String()
-}
-
-// escapeAttr escapes a value for the <skill args="…"> attribute so a quote or
-// angle bracket in an argument cannot break the block's framing.
-func escapeAttr(s string) string {
-	return strings.NewReplacer(
-		"&", "&amp;",
-		`"`, "&quot;",
-		"<", "&lt;",
-		">", "&gt;",
-	).Replace(s)
 }
 
 // openMCPPicker replaces the composer buffer with the multi-select server

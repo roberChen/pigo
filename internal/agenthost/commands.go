@@ -473,27 +473,31 @@ func (h *agentHost) ListSessions(ctx context.Context, limit int) ([]SessionSumma
 // off-lock, then take stateMu to store the status, realign the tool list and
 // publish. Publishing without realigning would show "on, N tools" while the
 // next request still carried the old tool set.
-func (h *agentHost) SetMCP(ctx context.Context, name string, on bool) (SetResult, error) {
-	h.stateMu.Lock()
-	if h.closing {
-		h.stateMu.Unlock()
-		return SetResult{}, ErrClosed
+//
+// The whole switch holds the maintenance slot (maintMCP), because connecting a
+// server is a network or process wait that lasts as long as a command: without
+// the slot an operator could legally start a run or a /reload while the manager
+// is mid-dial, and the realign step would then rewrite agentCtx.Tools — the run
+// goroutine's private copy — under it (§4.7). Holding the slot also makes the
+// published Operation "mcp" for the duration and lets Close wait the switch out
+// (its context derives from opCtx and is bounded by mcpDefaultTimeout).
+func (h *agentHost) SetMCP(ctx context.Context, name string, on bool) (res SetResult, err error) {
+	opCtx, fin, err := h.startMaint(maintMCP)
+	if err != nil {
+		return SetResult{}, err
 	}
-	// A /mcp switch needs the session to itself: a run (prompt or auto-compact)
-	// owns agentCtx.Tools, the compaction gate owns the message list, and a
-	// report reads the registry and the tool list off-lock.
-	if h.run != nil || h.maint != nil || h.reporting > 0 || h.gate.Active {
-		h.stateMu.Unlock()
-		return SetResult{}, ErrBusy
-	}
-	mgr := h.mcp
-	h.stateMu.Unlock()
+	// fin is idempotent: the success paths call it before returning, and this
+	// deferred call covers every early return and a panic.
+	defer func() { fin(false, err) }()
+
+	mgr := h.sharedSnapshot().mcp
 	if mgr == nil {
+		fin(true, nil)
 		return SetResult{Snapshot: h.Snapshot(), Text: "mcp: no MCP servers configured"}, nil
 	}
 	var text string
 	if on {
-		ectx, cancel := context.WithTimeout(context.Background(), mcpDefaultTimeout)
+		ectx, cancel := context.WithTimeout(opCtx, mcpDefaultTimeout)
 		defer cancel()
 		if err := mgr.Enable(ectx, name); err != nil {
 			return SetResult{}, fmt.Errorf("mcp: %s failed to start: %w", name, err)
@@ -513,7 +517,11 @@ func (h *agentHost) SetMCP(ctx context.Context, name string, on bool) (SetResult
 		h.syncMCPToolsLocked(b, tools)
 	}
 	h.publishSnapshotLocked()
-	snap := h.Snapshot()
 	h.stateMu.Unlock()
-	return SetResult{Snapshot: snap, Text: text}, nil
+	// Settle the slot before taking the result's snapshot: fin clears h.maint,
+	// publishes the final snapshot (Operation back to idle, with the new tool set
+	// already in place) and, being a non-compaction maintenance op, resumes a
+	// queued prompt. A snapshot read before fin would still say "mcp".
+	fin(true, nil)
+	return SetResult{Snapshot: h.Snapshot(), Text: text}, nil
 }

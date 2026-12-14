@@ -535,15 +535,24 @@ func projectSkills(skills []*runtime.Skill) []SkillRef {
 		if s == nil {
 			continue
 		}
-		out = append(out, SkillRef{
-			Name:                   s.Frontmatter.Name,
-			Description:            s.Frontmatter.Description,
-			Builtin:                builtinskills.IsVirtual(s.Path),
-			DisableModelInvocation: s.Frontmatter.DisableModelInvocation,
-			Hint:                   s.ParamHint(),
-		})
+		out = append(out, projectSkillRef(s))
 	}
 	return out
+}
+
+// projectSkillRef freezes one skill into its lightweight projection. It is the
+// single place the frozen fields are read — the snapshot, ListSkills,
+// SkillDetail and a reload's result all go through it, so the picker row, the
+// argument form and the reload summary cannot describe the same skill
+// differently.
+func projectSkillRef(s *runtime.Skill) SkillRef {
+	return SkillRef{
+		Name:                   s.Frontmatter.Name,
+		Description:            s.Frontmatter.Description,
+		Builtin:                builtinskills.IsVirtual(s.Path),
+		DisableModelInvocation: s.Frontmatter.DisableModelInvocation,
+		Hint:                   s.ParamHint(),
+	}
 }
 
 // computeResumeHint renders the command that reopens the session, or "" when

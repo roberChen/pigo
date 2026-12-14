@@ -12,9 +12,10 @@ import (
 
 // This file is the host's copy of the /skill and /mcp command registrations
 // (spec-tui-host-split §8 P3 3a). RegisterSkillCommands renders its listing with
-// the private skillListingRuntime([]*runtime.Skill): the exported SkillListing is
-// reserved for the []SkillRef projection that lands with P4's read-side change,
-// and Go has no overloading.
+// the private skillListingRuntime([]*runtime.Skill): the registry takes the
+// runtime's own skill slice, while the exported SkillListing (skilllisting.go)
+// renders the []SkillRef projection a front-end holds, and Go has no
+// overloading.
 
 // registerSkillCommands installs /skill, the single entry point for skills now
 // that skills are no longer registered as one command each. A bare "/skill"
