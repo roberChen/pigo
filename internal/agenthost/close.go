@@ -130,10 +130,12 @@ func (h *agentHost) finalize() {
 
 	// Step 2: the tool attachments are detached first (spec §4.6 puts this
 	// before the cancellation because a tool parked in Recv is woken by the
-	// close, not by the ctx). The attachment table belongs to the tool
-	// interaction surface (P7) and is empty until then, so there is nothing to
-	// detach here.
-	//
+	// close, not by the ctx). Taking the table and shutting each attachment down
+	// outside attachmentMu means a tool blocked in Recv answers ErrDetached at
+	// once, and its front-end sees Views closed, whatever its own context's
+	// reachability from run.cancel.
+	h.detachAllAttachments()
+
 	// Then cancel everything cancellable. A run is cancelled whatever its phase:
 	// an auto-compaction inherited the turn's context and its cancel, so the same
 	// run.cancel stops the provider request, the summarizer and the question tool

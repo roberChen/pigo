@@ -271,9 +271,15 @@ func (m Model) swapToSession(res agenthost.SessionResult) Model {
 	m.transcript = newTranscript(m.theme)
 	m.transcript.addBanner(renderBanner(m.theme, m.opts.Version, res.View.Snapshot, m.cwd))
 	m.toolCards = make(map[string]*toolCard)
+	// Any tool panel belonged to the conversation being left. Nothing can be
+	// attached across a session switch (the switch needs no run in flight), but a
+	// stale entry would keep the keyboard pointed at a call that no longer exists.
+	for id := range m.attachments {
+		m.detachTool(id)
+	}
+	m.lastToolCard = nil
 	m.selectedCardID = ""
 	m.pressedTarget = rowTarget{}
-	m.lastToolCard = nil
 	m.subagents = subagentPanel{}
 	m.sel = selection{}
 	m.picker.close()

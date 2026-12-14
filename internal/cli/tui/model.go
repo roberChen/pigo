@@ -153,6 +153,20 @@ type Model struct {
 	// expanded state and re-flows the transcript when no card is selected.
 	lastToolCard *toolCard
 
+	// attachments are this front-end's live tool-call handles: the model attaches
+	// as soon as a call's start frame arrives (spec §4.9, P7 step 5) and consumes
+	// Views through the tea loop. lastSeq carries the newest frame sequence the
+	// model has seen per call, so an out-of-order frame is dropped without
+	// dropping the reader. attachOrder is the focus stack, newest first — a map
+	// cannot express "the most recently attached call still alive".
+	attachments map[string]agenthost.ToolAttachment
+	lastSeq     map[string]uint64
+	attachOrder []string
+	// focusCall is the call the keyboard belongs to while a tool panel is open;
+	// "" means the composer has it. It is front-end local state: the host and the
+	// tool only ever see "this call has input" or "it does not".
+	focusCall string
+
 	// diags is the diagnostic collector installed for this run (diag.go). Every
 	// non-fatal pigo diagnostic goes through it instead of stderr, so nothing ever
 	// writes behind Bubble Tea's back and corrupts the alt screen. nil (the
@@ -652,6 +666,30 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// type is the host's.
 		return m.handleHostEvent(msg.ev)
 
+	case toolViewMsg:
+		// One view frame from a call's attachment (spec §4.9). Both the "call
+		// still alive?" and the sequence checks re-arm the reader: a frame that
+		// arrived after the call ended must not start a read on the dead handle
+		// (that would block forever on a nil channel), while an out-of-order frame
+		// is only this frame to drop.
+		att, alive := m.attachments[msg.callID]
+		if !alive {
+			return m, nil
+		}
+		if msg.frame.Seq <= m.lastSeq[msg.callID] {
+			return m, waitToolView(msg.callID, att.Views)
+		}
+		m.lastSeq[msg.callID] = msg.frame.Seq
+		m.renderToolView(msg.callID, msg.frame)
+		return m, waitToolView(msg.callID, att.Views)
+
+	case toolViewsClosedMsg:
+		// The stream closed: the call ended, this front-end detached, or the host
+		// closed. Everything about the attachment goes through the one cleanup
+		// point, so the focus stack cannot keep a dead call.
+		m.dropAttachment(msg.callID)
+		return m, nil
+
 	case questionAskedMsg:
 		// The question tool is blocked on the run goroutine until the operator
 		// answers: show the batch, make the composer the free-text field, and keep
@@ -739,6 +777,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.toolCards[msg.id] = card
 		m.lastToolCard = card
 		m.transcript.addToolCard(card)
+		// Attach at once and start consuming Views: the front-end's default is to
+		// be there, so a tool that waits for one (WaitAttached) finds it instead of
+		// degrading because nobody clicked. A failure is silent — the call may have
+		// ended already — and the card simply stays a plain record.
+		attach := m.attachTool(msg.id)
 		// A `task` tool call dispatches a sub-agent: open a status-panel row keyed by
 		// the tool-call id (matching the later progress/end events) and record its
 		// start so elapsed can be shown live (SPEC 4.4).
@@ -746,7 +789,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.subagents.add(msg.id, taskDescription(msg.input), time.Now())
 			m.relayout() // the new panel row shrinks the transcript to fit
 		}
-		return m, m.waitHostEvent()
+		return m, tea.Batch(m.waitHostEvent(), attach)
 
 	case subagentProgressMsg:
 		// Activity-boundary snapshots keep the wire cheap; per-token detail comes
@@ -772,6 +815,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.waitHostEvent()
 
 	case toolEndMsg:
+		// The call is over: drop the attachment through the one cleanup point, so
+		// the attachment map, the sequence map, the focus stack and the focus itself
+		// move together. This runs whether or not a view stream close arrived: the
+		// host does not order the two faces, so a front-end that only saw the end
+		// frame must still clean up.
+		m.dropAttachment(msg.id)
 		// Flip the card's state and attach the parsed response tree. The card is
 		// held by pointer in the transcript, so a reflow re-renders it in place.
 		if card, ok := m.toolCards[msg.id]; ok {
@@ -1263,6 +1312,15 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	// "other" answer. The review stage only navigates and submits.
 	if m.ask != nil {
 		return m.handleAskKey(msg)
+	}
+
+	// A live tool panel owns the keyboard while one is focused: its keys become
+	// opaque input for the tool, and Esc hands the keyboard back to the composer
+	// (spec §4.9「键盘归属是前端本地状态」). The global exits, the card navigation
+	// and the transcript paging are excluded inside and keep working, so the panel
+	// is never a keyboard trap.
+	if model, cmd, handled := m.handleToolViewKey(msg); handled {
+		return model, cmd
 	}
 
 	// With the autocomplete popup open, the arrow / Tab / Esc keys drive the

@@ -45,6 +45,14 @@ type ToolExecutorConfig struct {
 	// negative value disables retrying (a single attempt). Mirrors the
 	// MaxResultBytes sentinel convention.
 	MaxToolRetries int
+	// OnToolCall is the host's port for the tool-interaction surface
+	// (spec §4.9): the executor asks for one attachment per tool call and only
+	// ever holds the interface. nil means "no attachment" — headless runs, the
+	// legacy drivers and tests take that path, and the tool finds no session in
+	// its context. It is a function, not an attachment, because the host hands
+	// over one attachment per call. The executor is tool-agnostic here too: it
+	// passes the call along as a key, never branching on the tool's name.
+	OnToolCall func(call agentcore.AgentToolCall) agentcore.ToolCallAttachment
 }
 
 // executeToolCall runs one tool call through prepare → execute → finalize and
@@ -56,19 +64,53 @@ func executeToolCall(ctx context.Context, cfg ToolExecutorConfig, call agentcore
 	tool, args, prep, isError := prepareToolCall(ctx, cfg, call)
 	if prep != nil {
 		// Prepare short-circuited (unknown tool / prepare error / validation /
-		// block / abort): finalize the error result without executing.
+		// block / abort): finalize the error result without executing. Nothing
+		// was registered — a call that never runs has no attachment to hand out.
 		return finalizeToolCall(ctx, cfg, call, *prep, isError, emit)
 	}
 
-	// 2. execute.
+	// 2. register the attachment BEFORE the start event. A front-end attaches
+	// the moment it sees ToolExecutionStartEvent, so registering afterwards
+	// would make that attach fail with "no such call". The registration is
+	// inside the emit != nil guard below: with no emitter nobody can learn about
+	// this call, so an attachment would only be something nobody attaches to and
+	// nobody closes. The deferred End() is the backstop for every return path —
+	// including the emit failure below, which is how a registered attachment is
+	// withdrawn when the call never runs.
+	var att agentcore.ToolCallAttachment
+	if cfg.OnToolCall != nil && emit != nil {
+		att = cfg.OnToolCall(call)
+	}
+	if att != nil {
+		ctx = att.Wrap(ctx)
+		defer func() {
+			if att != nil {
+				att.End()
+			}
+		}()
+	}
+
+	// 3. execute.
 	if emit != nil {
 		if err := emit(ctx, agentcore.ToolExecutionStartEvent{ToolCallID: call.ID, ToolName: call.Name, Args: args}); err != nil {
+			// The start frame never reached the stream (the run was cancelled, or
+			// the stream is already closed): the tool never runs, and the deferred
+			// End() withdraws the registration so no attachment outlives the call.
 			return errorToolResult(call, "aborted before execution: "+err.Error()), false
 		}
 	}
-	result, isError := runToolWithRetry(ctx, cfg, tool, call, args, emit)
+	result, isError := runToolWithRetry(ctx, cfg, tool, call, args, emit, att)
 
-	// 3. finalize: afterToolCall overrides.
+	// The attachment closes before the end event: a front-end treats "Views
+	// closed" as the end of this call, so ending it after ToolExecutionEndEvent
+	// leaves a window in which the tool has ended but can still be attached.
+	// Clearing att makes the deferred End() above a no-op (End is idempotent).
+	if att != nil {
+		att.End()
+		att = nil
+	}
+
+	// 4. finalize: afterToolCall overrides.
 	return finalizeToolCall(ctx, cfg, call, result, isError, emit)
 }
 
@@ -143,13 +185,13 @@ func prepareToolCall(ctx context.Context, cfg ToolExecutorConfig, call agentcore
 // never retried). Retries are capped by toolRetryCap and separated by a small
 // backoff. Context cancellation short-circuits immediately: a cancelled/expired
 // outer ctx is never retried.
-func runToolWithRetry(ctx context.Context, cfg ToolExecutorConfig, tool agentcore.AgentTool, call agentcore.AgentToolCall, args json.RawMessage, emit agentcore.EmitFunc) (agentcore.AgentToolResult, bool) {
+func runToolWithRetry(ctx context.Context, cfg ToolExecutorConfig, tool agentcore.AgentTool, call agentcore.AgentToolCall, args json.RawMessage, emit agentcore.EmitFunc, att agentcore.ToolCallAttachment) (agentcore.AgentToolResult, bool) {
 	retryCap := toolRetryCap(cfg.MaxToolRetries)
 
 	var lastResult agentcore.AgentToolResult
 	var lastIsError bool
 	for attempt := 0; attempt <= retryCap; attempt++ {
-		result, err, isError := runTool(ctx, tool, call, args, emit)
+		result, err, isError := runTool(ctx, tool, call, args, emit, att)
 		if err == nil {
 			// Execute returned (result, nil): terminal success regardless of
 			// the result's own IsError flag. Done, no retry.
@@ -179,7 +221,7 @@ func runToolWithRetry(ctx context.Context, cfg ToolExecutorConfig, tool agentcor
 // shaped error result, the raw error (nil on success), and the isError flag.
 // The raw error is surfaced so the caller can classify it for retry; on success
 // err is nil even if the result itself carries IsError semantics.
-func runTool(ctx context.Context, tool agentcore.AgentTool, call agentcore.AgentToolCall, args json.RawMessage, emit agentcore.EmitFunc) (result agentcore.AgentToolResult, rawErr error, isError bool) {
+func runTool(ctx context.Context, tool agentcore.AgentTool, call agentcore.AgentToolCall, args json.RawMessage, emit agentcore.EmitFunc, att agentcore.ToolCallAttachment) (result agentcore.AgentToolResult, rawErr error, isError bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			result = errorResult(fmt.Sprintf("tool %q panicked: %v", call.Name, r))
@@ -188,7 +230,16 @@ func runTool(ctx context.Context, tool agentcore.AgentTool, call agentcore.Agent
 		}
 	}()
 
+	// Every tool's partial updates reach the front-end through one of two paths:
+	// a tool that claimed its session publishes its own views, and a tool that
+	// never touched the session gets its partials bridged as plain-text views.
+	// The attachment decides which, by looking at whether the tool claimed the
+	// session — the executor does not judge, and a tool that claimed nothing
+	// still gets a live view without changing a line.
 	onUpdate := func(partial agentcore.AgentToolResult) {
+		if att != nil {
+			att.OnUpdate(partial)
+		}
 		if emit == nil {
 			return
 		}

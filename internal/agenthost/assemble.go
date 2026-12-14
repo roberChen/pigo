@@ -409,6 +409,13 @@ func (h *agentHost) buildConfig(b *binding) (*turnConfig, runtime.RunConfig) {
 		Batch: agenttool.BatchConfig{
 			ToolExecutorConfig: agenttool.ToolExecutorConfig{
 				Registry: b.reg,
+				// The one and only place the tool-interaction surface is wired
+				// (spec §4.9): the executor asks the host for one attachment per
+				// call, and the host's implementation is tool-agnostic — it uses
+				// the call only as a key. The executor's emit is the runtime's
+				// stream emitter, not something the host owns, so a publish
+				// failure is observed by the executor, never here.
+				OnToolCall: h.newToolCallAttachment,
 			},
 		},
 		Reminders:  shared.reminders,

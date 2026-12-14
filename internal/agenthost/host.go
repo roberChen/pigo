@@ -150,10 +150,8 @@ type agentHost struct {
 
 	// emitMu guards closed and the send group's Add, so finalize can close drop
 	// and start the drainer without racing a sender that is between the check and
-	// the select. Lock order is stateMu → emitMu; a third lock for the tool
-	// attachment table slots in between once the tool-interaction surface lands
-	// (P7), giving stateMu → attachmentMu → emitMu. Nothing that holds emitMu
-	// ever takes stateMu.
+	// the select. Lock order is stateMu → attachmentMu → emitMu; nothing that
+	// holds emitMu ever takes stateMu or attachmentMu.
 	emitMu sync.Mutex
 	// closed is set by finalize (not by the 3a0 Close skeleton): once set, emit
 	// returns immediately and no new sender joins sendWG.
@@ -161,6 +159,19 @@ type agentHost struct {
 	// sendWG tracks senders that passed the closed check and have not yet left
 	// their select. finalize waits on it before close(events).
 	sendWG sync.WaitGroup
+
+	// attachmentMu guards attachments and every attachment's own slot, sequence
+	// number, flags and channels. One lock for the table and the slots on purpose:
+	// with one lock per attachment, "look the slot up" and "remove it on End()"
+	// would race, which is exactly how an attachment ends up registered with
+	// nobody left to close it. Lock order is stateMu → attachmentMu, and nothing
+	// holding attachmentMu ever takes stateMu. It is never held across a blocking
+	// channel operation.
+	attachmentMu sync.Mutex
+	// attachments is the live tool-call attachments, keyed by tool-call id. It is
+	// a runtime resource of the host, not session state: it never enters the
+	// snapshot and Close sweeps it.
+	attachments map[string]*attachment
 
 	// binding is the session-scoped grouping, swapped only while no run is in
 	// flight.
@@ -250,15 +261,16 @@ type agentHost struct {
 // non-blockingly; stopDrain and drained stop and join the drain side.
 func New(spec Spec, p Prompter) (Host, error) {
 	h := &agentHost{
-		spec:       spec,
-		prompter:   p,
-		events:     make(chan Event, eventChanCap),
-		txSignal:   make(chan struct{}, 1),
-		stopDrain:  make(chan struct{}),
-		drained:    make(chan struct{}),
-		drop:       make(chan struct{}),
-		closeDone:  make(chan struct{}),
-		reportIdle: make(chan struct{}),
+		spec:        spec,
+		prompter:    p,
+		events:      make(chan Event, eventChanCap),
+		txSignal:    make(chan struct{}, 1),
+		stopDrain:   make(chan struct{}),
+		drained:     make(chan struct{}),
+		drop:        make(chan struct{}),
+		closeDone:   make(chan struct{}),
+		reportIdle:  make(chan struct{}),
+		attachments: make(map[string]*attachment),
 	}
 	close(h.reportIdle) // idle until the first report takes the window
 	if err := h.assemble(); err != nil {
@@ -268,19 +280,39 @@ func New(spec Spec, p Prompter) (Host, error) {
 	return h, nil
 }
 
-// AttachTool attaches a front-end to one live tool call. The attachment table
-// arrives with the tool-interaction surface (P7); an empty table's honest
-// answer is "no such call". A closing host answers ErrClosed instead: the
-// finalizer has already detached (or is about to detach) every attachment, so a
-// new one could never be served.
+// AttachTool attaches a front-end to one live tool call.
+//
+// It holds stateMu and attachmentMu together, in that order, so "the call is
+// still there" and "nobody attached yet" are decided in one critical section: a
+// concurrent End() either removes the call before this runs (ErrNoSuchCall) or
+// waits, and cannot slip between the lookup and the attach.
+//
+// The error priority is fixed: a closing host answers ErrClosed always, before
+// ErrNoSuchCall, because the finalizer has already detached (or is about to
+// detach) every attachment and a new one could never be served; a call that is
+// unknown or already ended answers ErrNoSuchCall; a call somebody already
+// attached to answers ErrAttached. `attached` is never cleared — a detach does
+// not make the call attachable again, since the tool may already be winding
+// down on Detached() and re-entering would give one call two lifetimes.
 func (h *agentHost) AttachTool(callID string) (ToolAttachment, error) {
 	h.stateMu.Lock()
-	closing := h.closing
-	h.stateMu.Unlock()
-	if closing {
+	defer h.stateMu.Unlock()
+	if h.closing {
 		return ToolAttachment{}, ErrClosed
 	}
-	return ToolAttachment{}, ErrNoSuchCall
+	h.attachmentMu.Lock()
+	defer h.attachmentMu.Unlock()
+	a := h.attachments[callID]
+	if a == nil || a.ended {
+		return ToolAttachment{}, ErrNoSuchCall
+	}
+	if a.attached {
+		return ToolAttachment{}, ErrAttached
+	}
+	a.attached = true
+	// Closed exactly once: only the false→true transition above reaches here.
+	close(a.attachCh)
+	return ToolAttachment{Views: a.views, Send: a.sendInput, Detach: a.shutdown}, nil
 }
 
 // Events returns the channel every frame is delivered on.

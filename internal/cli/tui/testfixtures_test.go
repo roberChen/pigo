@@ -291,3 +291,12 @@ func (f *fakeHost) Rebuild(_ context.Context) (agenthost.RebuildResult, error) {
 func (f *fakeHost) Reload(_ context.Context) (agenthost.ReloadResult, error) {
 	return f.reloadRes, f.reloadErr
 }
+
+// AttachTool answers "no such call" unless a test scripts an attachment: the
+// model attaches to every call whose start frame it folds in, and a host with
+// no live calls has nothing to hand over. Leaving it to the embedded interface
+// would panic on that routine path instead of degrading the way the real host
+// does.
+func (f *fakeHost) AttachTool(string) (agenthost.ToolAttachment, error) {
+	return agenthost.ToolAttachment{}, agenthost.ErrNoSuchCall
+}

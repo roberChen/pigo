@@ -155,6 +155,18 @@ type toolCard struct {
 	// shape also eats the leading indentation that carries Markdown's meaning — so
 	// the Markdown renderer reads this field instead. Only a context block fills it.
 	body string
+
+	// interactive is true while this front-end is attached to the call, and
+	// focused is true while that attachment is the one the keyboard belongs to
+	// (spec §4.9, P7 step 5) — two calls can be attached at once, but only one
+	// takes keys. viewText and viewKind are the newest ToolView the call published:
+	// the live half of an interactive panel. The card renders the text for every
+	// Kind it does not know — and this front-end knows none — because the contract
+	// forbids dropping a frame.
+	interactive bool
+	focused     bool
+	viewKind    string
+	viewText    string
 }
 
 // newToolCard builds a card for a tool call from its untyped arguments. When the
@@ -231,6 +243,36 @@ func (c *toolCard) completeText(state cardState, result, diff string) {
 // bumping the render revision so the transcript re-renders the card.
 func (c *toolCard) toggleExpanded() {
 	c.expanded = !c.expanded
+	c.rev++
+}
+
+// setInteractive marks the card as attached (or clears it when the attachment
+// goes away). It bumps the render revision only on a change, so an unrelated
+// reflow keeps the cached render.
+func (c *toolCard) setInteractive(on bool) {
+	if c.interactive == on {
+		return
+	}
+	c.interactive = on
+	c.rev++
+}
+
+// setFocused marks the card as the panel the keyboard currently belongs to. It
+// is separate from attached: a second call can be attached (so it still gets a
+// view) without taking keys away from the one the operator is typing into.
+func (c *toolCard) setFocused(on bool) {
+	if c.focused == on {
+		return
+	}
+	c.focused = on
+	c.rev++
+}
+
+// applyView adopts one ToolView frame from the call's stream. The Kind is kept
+// only so a future front-end can dispatch on it; this one renders the text.
+func (c *toolCard) applyView(v agentcore.ToolView) {
+	c.viewKind = v.Kind
+	c.viewText = v.Text
 	c.rev++
 }
 
@@ -673,15 +715,57 @@ func (c toolCard) summaryArg() string {
 	return clipLine(fmt.Sprintf("%v", c.input[keys[0]]), 80)
 }
 
-// bodyLines builds the card body: extra arguments, a todo checklist, the response
-// preview, and the diff. Each section is capped, and a capped section ends with a
-// line saying how much is hidden.
+// bodyLines builds the card body: extra arguments, a todo checklist, the live
+// view of a call with a front-end attached, the response preview, and the diff.
+// Each section is capped, and a capped section ends with a line saying how much
+// is hidden.
 func (c toolCard) bodyLines(inner int) []cardLine {
 	var out []cardLine
 	out = append(out, c.argumentLines(inner)...)
 	out = append(out, c.todoLines()...)
+	out = append(out, c.viewLines()...)
 	out = append(out, c.responseLines()...)
 	out = append(out, c.diffLines()...)
+	return out
+}
+
+// viewLines renders the newest ToolView of a live call: the panel's content
+// while the tool is still running.
+//
+// This front-end has no widget for any Kind, so every view falls back to
+// View.Text. That fallback is the contract, not a shortcut: an unknown Kind
+// must still be rendered rather than dropped, and View.Text is the part the
+// tool guarantees is always usable. While a front-end is attached the card says
+// so and names the key that gives the keyboard back, because the operator has
+// to know where their typing is going.
+func (c toolCard) viewLines() []cardLine {
+	if c.viewText == "" && !c.interactive {
+		return nil
+	}
+	var out []cardLine
+	switch {
+	case c.focused:
+		out = append(out, cardLine{text: "interactive · keys go to this tool · Esc leaves", kind: lineAccent})
+	case c.interactive:
+		out = append(out, cardLine{text: "attached · the keyboard is on another panel", kind: lineAccent})
+	}
+	text := strings.TrimRight(c.viewText, "\n")
+	if text == "" {
+		return out
+	}
+	limit := cardPreviewLines
+	if c.expanded {
+		limit = cardExpandedLines
+	}
+	// The tail is what matters for a live view: a terminal or a long build log is
+	// read from the bottom.
+	clamped, hidden := clampStrings(strings.Split(text, "\n"), limit, true)
+	if hidden > 0 {
+		out = append(out, cardLine{text: fmt.Sprintf("… %d earlier lines · Ctrl+O", hidden), kind: lineDim})
+	}
+	for _, ln := range clamped {
+		out = append(out, cardLine{text: ln, kind: lineBody})
+	}
 	return out
 }
 
