@@ -1,9 +1,13 @@
 package agenthost
 
-// Tests for the command face (host.go): *agentHost satisfies Host, the
-// interface's method set is exactly the thirty-one methods of the spec, New
-// builds the skeleton and its five channels without starting anything, and every
-// method but AttachTool and Events is still a stub that panics by name.
+// Tests for the command face (host.go): *agentHost satisfies Host, and the
+// interface's method set is exactly the thirty-one methods of the spec.
+//
+// The phase-1 skeleton assertions (a nil binding, panic stubs for every method)
+// were replaced when the migration landed the assembly in P3: New now assembles
+// a session and publishes its first snapshot, and the stubs give way
+// method-by-method. What survives is the shape guard — the interface does not
+// grow, shrink or gain a Prompter() accessor.
 
 import (
 	"context"
@@ -13,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/roberChen/pigo/internal/agentcore"
 )
@@ -90,7 +95,8 @@ func TestP1_HostImplemented(t *testing.T) {
 		}
 	})
 
-	t.Run("New builds the skeleton", func(t *testing.T) {
+	t.Run("New assembles a session and publishes", func(t *testing.T) {
+		t.Setenv("PIGO_HOME", t.TempDir())
 		h, err := New(Spec{}, nil)
 		if err != nil {
 			t.Fatalf("New(Spec{}, nil) returned error %v", err)
@@ -128,7 +134,8 @@ func TestP1_HostImplemented(t *testing.T) {
 			t.Fatalf("drop capacity = %d, want an unbuffered channel", got)
 		}
 
-		// Nothing may be produced or consumed yet: no dispatcher, no drainer.
+		// New assembles and publishes: the snapshot is readable at once, the
+		// binding exists, and the five channels start empty.
 		if got := len(hh.events); got != 0 {
 			t.Fatalf("len(events) = %d right after New, want 0", got)
 		}
@@ -147,19 +154,25 @@ func TestP1_HostImplemented(t *testing.T) {
 			t.Fatal("drop was closed by New")
 		default:
 		}
-		// The spec and prompter are kept as given.
-		if hh.prompter != nil {
-			t.Fatal("prompter was not kept as given")
+		if hh.binding == nil {
+			t.Fatal("New did not assemble a binding")
 		}
-		if hh.binding != nil {
-			t.Fatalf("binding = %v right after New, want nil", hh.binding)
+		if hh.desired.Load() == nil || hh.applied.Load() == nil {
+			t.Fatal("New must publish both the desired and the applied generation")
 		}
-		if hh.desired.Load() != nil || hh.applied.Load() != nil {
-			t.Fatal("desired/applied must be empty right after New")
+		if hh.snapshot.Load() == nil {
+			t.Fatal("New must publish the first snapshot")
+		}
+		if got := h.Snapshot().Operation; got != OpIdle {
+			t.Fatalf("Snapshot().Operation = %q, want idle", got)
+		}
+		if !h.Snapshot().InputQueueable {
+			t.Fatal("idle must be input-queueable")
 		}
 	})
 
 	t.Run("prompter is kept", func(t *testing.T) {
+		t.Setenv("PIGO_HOME", t.TempDir())
 		p := &fakePrompter{}
 		h, err := New(Spec{Model: "m"}, p)
 		if err != nil {
@@ -175,6 +188,7 @@ func TestP1_HostImplemented(t *testing.T) {
 	})
 
 	t.Run("Events returns the created channel", func(t *testing.T) {
+		t.Setenv("PIGO_HOME", t.TempDir())
 		h, err := New(Spec{}, nil)
 		if err != nil {
 			t.Fatalf("New returned error %v", err)
@@ -194,6 +208,7 @@ func TestP1_HostImplemented(t *testing.T) {
 	})
 
 	t.Run("AttachTool reports no such call", func(t *testing.T) {
+		t.Setenv("PIGO_HOME", t.TempDir())
 		h, err := New(Spec{}, nil)
 		if err != nil {
 			t.Fatalf("New returned error %v", err)
@@ -202,81 +217,11 @@ func TestP1_HostImplemented(t *testing.T) {
 		if !isErr(err, ErrNoSuchCall) {
 			t.Fatalf("AttachTool error = %v, want ErrNoSuchCall", err)
 		}
-		// AttachTool must not panic: it is the one method with real (if trivial)
-		// behaviour in this phase, because nothing registers attachments yet and
-		// "no such call" is the honest answer for an empty table.
 		if att.Views != nil || att.Send != nil || att.Detach != nil {
 			t.Fatalf("AttachTool returned a non-zero attachment on failure: %+v", att)
 		}
 		if _, err := h.AttachTool(""); !isErr(err, ErrNoSuchCall) {
 			t.Fatalf("AttachTool(\"\") error = %v, want ErrNoSuchCall", err)
-		}
-	})
-
-	t.Run("remaining methods are panic stubs", func(t *testing.T) {
-		h, err := New(Spec{}, nil)
-		if err != nil {
-			t.Fatalf("New returned error %v", err)
-		}
-		hh := h.(*agentHost)
-
-		stubs := []struct {
-			name string
-			call func()
-		}{
-			{"Snapshot", func() { hh.Snapshot() }},
-			{"SubAgentsSnapshot", func() { hh.SubAgentsSnapshot() }},
-			{"ResumeHint", func() { hh.ResumeHint() }},
-			{"ResumeHintBeforeClose", func() { hh.ResumeHintBeforeClose() }},
-			{"Commands", func() { hh.Commands() }},
-			{"SessionView", func() { hh.SessionView() }},
-			{"StatusReport", func() { hh.StatusReport() }},
-			{"SessionReport", func() { hh.SessionReport() }},
-			{"MemoryReport", func() { hh.MemoryReport() }},
-			{"PerfReport", func() { hh.PerfReport(true) }},
-			{"Submit", func() { hh.Submit(nil, SubmitRequest{Raw: "hi"}) }},
-			{"Cancel", func() { hh.Cancel() }},
-			{"NewSession", func() { hh.NewSession(nil) }},
-			{"Resume", func() { hh.Resume(nil, "id") }},
-			{"ListSessions", func() { hh.ListSessions(nil, 5) }},
-			{"Close", func() { hh.Close(nil) }},
-			{"Compact", func() { hh.Compact(nil) }},
-			{"Rebuild", func() { hh.Rebuild(nil) }},
-			{"Reload", func() { hh.Reload(nil) }},
-			{"SetModel", func() { hh.SetModel(nil, "m") }},
-			{"SetThinking", func() { hh.SetThinking(nil, agentcore.ThinkingHigh) }},
-			{"SetMCP", func() { hh.SetMCP(nil, "srv", true) }},
-			{"FetchModels", func() { hh.FetchModels(nil) }},
-			{"ListModels", func() { hh.ListModels(nil) }},
-			{"ListSkills", func() { hh.ListSkills() }},
-			{"Skills", func() { hh.Skills() }},
-			{"SkillDetail", func() { hh.SkillDetail("s") }},
-			{"ComposePrompt", func() { hh.ComposePrompt("p", nil) }},
-			{"Invoke", func() { hh.Invoke(nil, "/help") }},
-		}
-		if len(stubs)+2 != len(hostMethodNames) {
-			t.Fatalf("stub table has %d entries; with AttachTool and Events the total must be %d",
-				len(stubs), len(hostMethodNames))
-		}
-		seen := map[string]bool{"AttachTool": true, "Events": true}
-		for _, stub := range stubs {
-			if seen[stub.name] {
-				t.Fatalf("method %s appears twice in the stub table", stub.name)
-			}
-			seen[stub.name] = true
-			if got := panicMessage(stub.call); !strings.Contains(got, "not implemented before P3") {
-				t.Fatalf("%s did not panic as a stub: got %q", stub.name, got)
-			} else if !strings.Contains(got, stub.name) {
-				t.Fatalf("%s panic message %q does not name the method", stub.name, got)
-			}
-		}
-		// Every method of the interface is accounted for, either as a stub or as
-		// one of the two implemented ones. This is what stops a method being
-		// added to Host and silently left unimplemented-and-untested.
-		for _, name := range hostMethodNames {
-			if !seen[name] {
-				t.Fatalf("Host method %s is neither a stub nor an implemented method", name)
-			}
 		}
 	})
 }
@@ -297,7 +242,7 @@ func panicMessage(fn func()) (msg string) {
 		}
 	}()
 	fn()
-	return ""
+	return msg
 }
 
 // isErr reports whether err matches target.
@@ -306,4 +251,51 @@ func isErr(err, target error) bool {
 		return false
 	}
 	return errors.Is(err, target)
+}
+
+// TestP3_RunWithoutProviderReportsAFailure pins the guard in pump: a host whose
+// model never resolved a provider (no credentials, or a host assembled without
+// one) must end the run with an explanatory Done error. The alternative is a nil
+// dereference inside the stream adapter on the run goroutine, which takes the
+// whole process down instead of reporting one failed turn.
+func TestP3_RunWithoutProviderReportsAFailure(t *testing.T) {
+	t.Setenv("PIGO_HOME", t.TempDir())
+	h, err := New(Spec{Model: "no-such-model", ProviderName: "no-such-provider"}, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Close(context.Background()) })
+
+	done := make(chan Event, 8)
+	go func() {
+		for ev := range h.Events() {
+			if _, ok := ev.(Done); ok {
+				done <- ev
+				return
+			}
+		}
+	}()
+
+	res, err := h.Submit(context.Background(), SubmitRequest{Raw: "hello"})
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	if res.State != SubmitStarted {
+		t.Fatalf("Submit state = %v, want SubmitStarted", res.State)
+	}
+	select {
+	case ev := <-done:
+		d, ok := ev.(Done)
+		if !ok {
+			t.Fatalf("frame = %T, want Done", ev)
+		}
+		if d.Err == nil {
+			t.Fatal("a run with no provider must report an error")
+		}
+		if !strings.Contains(d.Err.Error(), "no provider configured") {
+			t.Errorf("Done error = %q, want it to name the missing provider", d.Err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the run never finished")
+	}
 }

@@ -1,7 +1,8 @@
 package tui
 
 import (
-	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
@@ -13,16 +14,12 @@ import (
 	"charm.land/lipgloss/v2"
 
 	"github.com/roberChen/pigo/internal/agentcore"
+	"github.com/roberChen/pigo/internal/agenthost"
 	"github.com/roberChen/pigo/internal/cli"
-	"github.com/roberChen/pigo/internal/cli/memstatus"
-	"github.com/roberChen/pigo/internal/cli/perfcmd"
 	"github.com/roberChen/pigo/internal/cli/prompts"
-	"github.com/roberChen/pigo/internal/cli/status"
 	"github.com/roberChen/pigo/internal/cli/ui"
 	"github.com/roberChen/pigo/internal/diag"
-	"github.com/roberChen/pigo/internal/memory"
 	"github.com/roberChen/pigo/internal/perf"
-	"github.com/roberChen/pigo/internal/runtime"
 )
 
 // Model is the root Bubble Tea model for the full-screen TUI. It composes a
@@ -52,10 +49,6 @@ type Model struct {
 	// submitted prompts enter the steering queue instead of a concurrent run.
 	input input
 
-	// queue is the session's thread-safe prompt FIFO. A session-less model gets a
-	// local queue so its keyboard/test path has the same behavior.
-	queue *promptQueue
-
 	// history holds previously submitted inputs (prompts and slash commands, in
 	// order), and histIdx is the browse cursor into it: len(history) means "not
 	// browsing — on the live draft", any smaller index points at a recalled entry.
@@ -66,33 +59,27 @@ type Model struct {
 	histIdx   int
 	histDraft string
 
-	// running is true while an agent run is draining through runCh. Additional
-	// prompts are queued for steering/follow-up rather than starting another run.
+	// h is the host that owns the session: the model drives it and reads its
+	// projections, and never reaches into the runtime, the store or the MCP
+	// manager itself. It is nil only in a pure-rendering test model, where every
+	// host read degrades to a zero value.
+	h agenthost.Host
+	// askCh is the long-lived ask channel Run created. Each batch arrives as an
+	// agenthost.AskMsg; the model answers it and re-arms waitAsk, so the next
+	// question (later run, another child) is delivered too. nil with no host.
+	askCh <-chan agenthost.AskMsg
+	// commands is the host's slash-command catalog, read once at construction and
+	// refreshed after a session switch or a reload. Completion and /help read it;
+	// execution goes through Host.Invoke.
+	commands []agenthost.CommandInfo
+	// queueItems is the last QueueUpdate the host published: the pending-input
+	// preview. The queue itself lives in the host.
+	queueItems []agenthost.QueuedPrompt
+
+	// running is true while an agent run is in flight (the host's RunStarted
+	// arrived and its Done has not). Additional prompts are queued for
+	// steering/follow-up rather than starting another run.
 	running bool
-	// runCh is the bridge channel for the in-flight run, or nil when idle. Update
-	// re-issues waitForEvent(runCh) after every bridged msg except runEndMsg.
-	runCh chan tea.Msg
-
-	// startRunFn launches an agent run for the submitted prompt, returning the
-	// bridge channel and the first waitForEvent Cmd (see bridge.startRun). It is
-	// bound to runSession.startRun by withSession (#392): the real binding
-	// constructs an AgentContext + RunConfig from opts and the live session. It is
-	// nil for a session-less model (the pure constructor / tests), in which case a
-	// submit records the prompt but starts no run.
-	startRunFn func(prompt string) (chan tea.Msg, tea.Cmd)
-
-	// session is the assembled run/persistence state (store, header, growing
-	// context, live config). It is nil for a session-less model; when set, the
-	// model persists the conversation to ~/.pigo/sessions after each turn ends.
-	session *runSession
-
-	// interruptFn cancels the in-flight run (the first stage of the two-stage
-	// interrupt, FR-14): pressing Esc / Ctrl+C while running signals the run to
-	// stop rather than quitting the program. It is a seam wired alongside
-	// startRunFn by session assembly (#392) — typically the run ctx's cancel
-	// func. Until then it may be nil, in which case an interrupt while running is
-	// a safe no-op (the pump keeps draining until it ends on its own).
-	interruptFn func()
 
 	// quitting is set when a quit key (Ctrl+C / Ctrl+D) is seen, so View can be a
 	// no-op on the final frame while the program tears down and restores the
@@ -121,16 +108,6 @@ type Model struct {
 	// the git probe and the status bar's path display.
 	cwd string
 
-	// slash is the shared slash-command registry (#383) the TUI consults exactly
-	// as the REPL does: /model, /help, user templates, plugin commands and skills.
-	// It is bound to live so a /model switch mutates the same config the run loop
-	// reads. Built in NewModel (built-ins + disk templates) and rebuilt in
-	// withSession against the session's live config.
-	slash *runtime.SlashRegistry
-	// live is the mutable run configuration the /model command switches. In a
-	// session-bound model it is the SAME pointer the run loop reads (set by
-	// withSession), so a switch takes effect on the next turn.
-	live *cli.LiveConfig
 	// menu is the autocomplete popup shown while a "/name" is being typed (#391).
 	// It filters slash by the typed prefix; the model intercepts arrow/Tab/Enter
 	// keys to drive it before delegating to the textarea.
@@ -246,39 +223,32 @@ type Model struct {
 	compacting compactState
 }
 
-// NewModel builds the root model from the assembled Options. It reads the
-// current working directory (for the status bar's path display and git probe)
-// and assembles the shared slash-command registry (#391), which reads the user
-// prompt-template dirs (~/.pigo/{commands,prompts}) and the pre-loaded skills;
-// missing dirs are not an error. The registry is bound here to a live config
-// derived from Options; withSession rebinds it to the session's live config so a
-// /model switch reaches the run loop.
-func NewModel(opts Options) Model {
+// NewModel builds the root model over a host. history is a resumed session's
+// conversation (nil for a fresh one): when it is non-nil the transcript is
+// replayed, the recall list is seeded from it and the context readout starts
+// from the conversation rather than from zero — the first screen of a resumed
+// session already shows where the operator left off.
+//
+// The host owns the session; the model reads its projections (Snapshot,
+// Commands, Skills) and drives it (Submit, Invoke, NewSession, Resume, ...). A
+// nil host is the pure-rendering test model: every host read degrades to a zero
+// value and a submit records the prompt without starting a run.
+func NewModel(opts Options, h agenthost.Host, history agentcore.MessageList, askCh <-chan agenthost.AskMsg) Model {
 	cwd, err := os.Getwd()
 	if err != nil {
 		cwd = ""
 	}
 	theme := DefaultTheme()
-	live := &cli.LiveConfig{
-		Model:         opts.Model,
-		ProviderName:  opts.ProviderName,
-		Provider:      opts.Provider,
-		BaseURL:       opts.BaseURL,
-		Protocol:      opts.Protocol,
-		ThinkingLevel: opts.ThinkingLevel,
-	}
-	live.RefreshCompaction()
 	m := Model{
 		opts:         opts,
 		theme:        theme,
+		h:            h,
+		askCh:        askCh,
 		transcript:   newTranscript(theme),
 		input:        newInput(),
-		queue:        &promptQueue{},
 		cwd:          cwd,
-		statusBar:    newStatusBar(theme, opts, cwd),
+		statusBar:    newStatusBar(theme, cwd),
 		toolCards:    make(map[string]*toolCard),
-		slash:        newSlashRegistry(opts, live),
-		live:         live,
 		menu:         newSlashMenu(theme),
 		picker:       newSessionPicker(theme),
 		modelPicker:  newModelPicker(theme),
@@ -289,31 +259,31 @@ func NewModel(opts Options) Model {
 		pastes:       make(map[int]string),
 		images:       make(map[int]string),
 	}
+	if h != nil {
+		m.commands = h.Commands()
+	}
 	// --image seeds the composer with the references (not a submitted prompt) so
 	// the user writes the question around them, matching the REPL's prefill.
 	if opts.InitialInput != "" {
 		m.input.SetValue(opts.InitialInput)
 	}
+	m.transcript.addBanner(renderBanner(m.theme, m.opts.Version, m.snapshot(), m.cwd))
+	m.syncFromSnapshot()
+	// The host may already be doing something: attaching to it mid-flight is rare
+	// but real (a session swapped in while its predecessor's compaction was
+	// settling), and the screen must show it from the first frame.
+	m.adoptHostOperation()
+	if history != nil {
+		m = m.withHistory(history)
+	}
 	return m
 }
 
-// withSession binds the assembled run session to the model: it wires the real
-// run seam (startRunFn) and, for a resumed session, replays the prior history
-// into the transcript (tool cards included) so the user sees the conversation so
-// far before entering interactive mode. Run calls it right after NewModel; the
-// session-less constructor path (tests, pure construction) leaves startRunFn nil.
-func (m Model) withSession(s *runSession, history []agentcore.Message) Model {
-	m.session = s
-	m.queue = &s.queue
-	m.startRunFn = s.startRun
-	m.interruptFn = s.interrupt
-	// Rebind the registry to the session's own one (assembled against s.live, the
-	// very config the run loop reads via buildConfig) so /model mutates the live
-	// config, /trust reaches the session's trust manager (registered in
-	// newRunSessionWithStore), and /status can list skill/plugin/user commands.
-	m.live = s.live
-	m.slash = s.slash
-	m.transcript.addBanner(renderBanner(m.theme, m.opts, m.cwd))
+// withHistory replays a resumed conversation into the transcript and seeds the
+// recall list and the context readout from it. Tool cards are rebuilt from the
+// persisted calls and results, and Ctrl+O lands on the last replayed call the
+// way a live run leaves it on the most recently started one.
+func (m Model) withHistory(history agentcore.MessageList) Model {
 	// Point Ctrl+O at the last replayed tool card, the way a live run leaves it on
 	// the most recently started call.
 	m.lastToolCard = seedTranscript(&m.transcript, history)
@@ -330,6 +300,117 @@ func (m Model) withSession(s *runSession, history []agentcore.Message) Model {
 	// replays the transcript, and recall must cover the same turns.
 	m = m.seedInputHistory(history)
 	return m
+}
+
+// snapshot reads the host's published state. A nil host (the pure-rendering
+// test model) yields the zero snapshot, which every reader treats as "unknown"
+// — an idle session with no model and no tools.
+func (m Model) snapshot() agenthost.Snapshot {
+	if m.h == nil {
+		return agenthost.Snapshot{Operation: agenthost.OpIdle, InputQueueable: true}
+	}
+	return m.h.Snapshot()
+}
+
+// displayModel is the configuration the next turn will use: the pending target
+// when the operator has changed something, otherwise the applied generation. A
+// UI that showed the applied one would look like a /model switch had been
+// ignored until the next run finished.
+func (m Model) displayModel() agenthost.ModelInfo {
+	snap := m.snapshot()
+	if snap.Pending != nil {
+		return *snap.Pending
+	}
+	return snap.Model
+}
+
+// syncFromSnapshot pushes the intended model, thinking level and skill count
+// into the status bar. Every /model switch, /think switch and reload ends here,
+// so the bar cannot show a generation the host has already replaced.
+func (m *Model) syncFromSnapshot() {
+	snap := m.snapshot()
+	shown := m.displayModel()
+	m.statusBar.SetModel(shown.ID)
+	m.statusBar.SetThinking(string(shown.Thinking))
+	m.statusBar.SetSkills(len(snap.Skills))
+}
+
+// adoptHostOperation folds the host's published operation into the display state
+// the UI keeps: the working spinner and the sticky compacting state. Spec §4.3
+// makes everything the screen says about an operation in flight a function of
+// Snapshot.Operation — a turning spinner, the "Compacting conversation" label
+// when the loop is summarizing, and the between-attempts status row — so a UI
+// that opens over a host which is already mid-flight paints the rows one that
+// watched the frames arrive would paint.
+//
+// It is the *attach* path only, and that is deliberate. Live transitions are
+// driven by what the host publishes frame by frame (CompactionStart/Compaction →
+// the model's own sticky state, RunStarted → the spinner) and by the front-end's
+// own maintenance commands (/compact → compactDoneMsg). Re-deriving the spinner
+// from Snapshot on every paint would be wrong for a window that really happens:
+// the host clears its run slot *after* Done is on the wire (turn.go emits Done,
+// then the finish closure publishes the idle snapshot), so a UI that believed a
+// snapshot read right after Done would keep the spinner turning on a session
+// that has already finished. The local flags are the leading edge; the snapshot
+// is what catches a UI up when it did not see the frames at all.
+func (m *Model) adoptHostOperation() {
+	if m.h == nil {
+		return
+	}
+	snap := m.h.Snapshot()
+	switch snap.Operation {
+	case agenthost.OpPrompt, agenthost.OpAutoCompact:
+		// Something is in flight, so the spinner turns for as long as it is. A
+		// prompt carries the ordinary cycling verb; the loop's own compaction is
+		// the same interaction with a different label, which is the only
+		// difference the operator has to see.
+		if !m.running {
+			m.running = true
+			m.spinner.begin(time.Now(), m.thinkingLabel())
+		}
+		if snap.Operation == agenthost.OpAutoCompact {
+			m.beginAutomaticCompact(snap.Gate.Attempt)
+			m.compacting.lastErr = snap.Gate.LastErr
+			m.spinner.pin(compactingSpinnerLabel(snap.Gate.Attempt))
+		} else {
+			m.spinner.unpin()
+		}
+	case agenthost.OpCompactAttempt:
+		// A manual attempt is in flight: the same row and label, but the
+		// front-end owns this one (it started it and it retries it).
+		if !m.running {
+			m.running = true
+			m.spinner.begin(time.Now(), m.thinkingLabel())
+		}
+		if !m.compacting.active {
+			m.beginCompact()
+		}
+		m.compacting.automatic = false
+		if snap.Gate.Attempt > 0 {
+			m.compacting.attempt = snap.Gate.Attempt
+		}
+		m.compacting.lastErr = snap.Gate.LastErr
+		m.spinner.pin(compactingSpinnerLabel(m.compacting.attempt))
+	case agenthost.OpAttemptsBetween:
+		// The sticky gate with no attempt running: nothing is in flight, so the
+		// spinner stops and the composer wakes up for commands, but the session is
+		// still gated — the status row takes the spinner's slot and explains what
+		// failed and how to get out.
+		m.running = false
+		m.spinner.unpin()
+		m.spinner.stop()
+		m.compacting.active = true
+		m.compacting.automatic = false
+		m.compacting.attempt = snap.Gate.Attempt
+		if m.compacting.attempt < 1 {
+			m.compacting.attempt = 1
+		}
+		m.compacting.lastErr = snap.Gate.LastErr
+	case agenthost.OpIdle:
+		// Nothing in flight and nothing gated. The model's own state is left alone:
+		// a manual /compact waiting for Enter is held by the front-end, and while it
+		// is real the host publishes OpAttemptsBetween for it, not OpIdle.
+	}
 }
 
 // refreshStatusCounts re-reads the inventory the status bar summarizes — how many
@@ -356,8 +437,12 @@ func (m *Model) refreshStatusCounts() {
 // requested declaratively via the AltScreen field on the View returned by View.
 // It also arms the diagnostic drain, so a message queued during assembly (before
 // the first frame) is rendered instead of lost.
+//
+// It also arms the two host-side readers: waitHostEvent pulls the next frame
+// from the host's event channel, and waitAsk the next question batch. Both
+// re-arm themselves from Update, so this is the only place either chain starts.
 func (m Model) Init() tea.Cmd {
-	return tea.Batch(fetchGitCmd(m.cwd), m.input.Focus(), waitDiag(m.diags), func() tea.Msg {
+	return tea.Batch(fetchGitCmd(m.cwd), m.input.Focus(), waitDiag(m.diags), m.waitHostEvent(), m.waitAsk(), func() tea.Msg {
 		return tea.RequestBackgroundColor()
 	})
 }
@@ -561,6 +646,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// open the picker overlay (or report why nothing can be resumed).
 		return m.applySessionList(msg)
 
+	case hostEventMsg:
+		// One frame from the host's event channel (spec-tui-host-split §4.1). The
+		// model translates it into its own message and lets the existing case
+		// handle it, so the rendering state machines stay in one place and the wire
+		// type is the host's.
+		return m.handleHostEvent(msg.ev)
+
 	case questionAskedMsg:
 		// The question tool is blocked on the run goroutine until the operator
 		// answers: show the batch, make the composer the free-text field, and keep
@@ -570,7 +662,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.menu.close()
 		m.spinner.pin("Waiting for your answer")
 		m.relayout()
-		return m, tea.Batch(m.input.Focus(), m.pumpNext())
+		// Re-arm the ask reader: the channel is long-lived, so a later batch (this
+		// run's second question, or a child's) must still be delivered.
+		return m, tea.Batch(m.input.Focus(), m.waitAsk())
 
 	case spinnerTickMsg:
 		// Children outlive one foreground stream (background ones outlive every run).
@@ -593,7 +687,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// echoed to a remote viewer: the client shows the answer, not the model's
 		// internal deliberation.
 		m.transcript.setThinking(msg.text)
-		return m, m.pumpNext()
+		return m, m.waitHostEvent()
 
 	case textDeltaMsg:
 		m.spinner.addTokens(msg.delta)
@@ -602,7 +696,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// during a long turn rather than only when it ends.
 		m.ctxMeter.addStream(msg.delta)
 		m.statusBar.SetContext(m.contextView())
-		return m, m.pumpNext()
+		return m, m.waitHostEvent()
 
 	case turnEndMsg:
 		m.transcript.finalizeTurn(msg.msg)
@@ -637,7 +731,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					"Check that --model, --base-url and --protocol match the same provider.")
 			}
 		}
-		return m, m.pumpNext()
+		return m, m.waitHostEvent()
 
 	case toolStartMsg:
 		// Create a rich tool-call card, index it by id for the later end event, and
@@ -653,12 +747,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.subagents.add(msg.id, taskDescription(msg.input), time.Now())
 			m.relayout() // the new panel row shrinks the transcript to fit
 		}
-		return m, m.pumpNext()
+		return m, m.waitHostEvent()
 
 	case toolUpdateMsg:
 		// Child text remains available through the ordinary tool result card. The
 		// inspector deliberately consumes only SubAgentProgressEvent metadata.
-		return m, m.pumpNext()
+		return m, m.waitHostEvent()
 
 	case subagentProgressMsg:
 		// Activity-boundary snapshots keep the wire cheap; per-token detail comes
@@ -670,7 +764,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}, time.Now()) {
 			m.relayout()
 		}
-		return m, m.pumpNext()
+		return m, m.waitHostEvent()
 
 	case subagentDoneMsg:
 		// The sub-agent settled: retire its panel row. This is the only retire signal
@@ -681,7 +775,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.subagents.retire(msg.id) {
 			m.relayout()
 		}
-		return m, m.pumpNext()
+		return m, m.waitHostEvent()
 
 	case toolEndMsg:
 		// Flip the card's state and attach the parsed response tree. The card is
@@ -716,20 +810,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.subagents.remove(msg.id) {
 			m.relayout()
 		}
-		return m, m.pumpNext()
+		return m, m.waitHostEvent()
 
 	case telemetryMsg:
 		// Adopt the run-end summary (authoritative: the loop computed it from the
-		// settled context after any compaction) into the context readout, and retain
-		// the event on the session's telemetry holder so /status can render the
-		// cumulative + last-run telemetry report (US-002, #292). Then keep the pump
-		// running.
+		// settled context after any compaction) into the context readout. The host
+		// has already folded the same event into the session's telemetry holder
+		// (inside stateMu, where the holder is safe), so /status sees it without
+		// the UI doing anything.
 		m.ctxMeter.observeTelemetry(msg.ev)
 		m.statusBar.SetContext(m.contextView())
-		if m.session != nil && m.session.telemetry != nil {
-			m.session.telemetry.Fold(msg.ev)
-		}
-		return m, m.pumpNext()
+		return m, m.waitHostEvent()
 
 	case compactionStartMsg:
 		m.beginAutomaticCompact(msg.attempt)
@@ -737,12 +828,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// carries the counter rather than restarting at "compacting" each time: a
 		// summarizer that is failing shows a climbing attempt number, which is the
 		// difference between "still working" and "wedged".
-		if msg.attempt > 1 {
-			m.spinner.pin(fmt.Sprintf("Compacting conversation (attempt %d)", msg.attempt))
-		} else {
-			m.spinner.pin("Compacting conversation")
-		}
-		return m, m.pumpNext()
+		m.spinner.pin(compactingSpinnerLabel(msg.attempt))
+		return m, m.waitHostEvent()
 
 	case compactionMsg:
 		if msg.ev.Retrying {
@@ -752,7 +839,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// card per attempt would bury the conversation under identical failures
 			// for a compaction that has not happened yet.
 			m.spinner.pin("Compacting conversation (retrying)")
-			return m, m.pumpNext()
+			return m, m.waitHostEvent()
 		}
 		m.spinner.unpin()
 		if msg.ev.ErrorMessage != "" {
@@ -765,18 +852,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.transcript.addSystem("compaction failed: " + msg.ev.ErrorMessage + " (context left unchanged)")
 			m.addCompactionCard(msg.ev)
 			m.endCompact()
-			return m, m.pumpNext()
+			return m, m.waitHostEvent()
 		}
 		m.endCompact()
-		if m.session != nil {
-			m.session.compacted = true
-		}
 		// The context just shrank: reflect the loop's post-compaction count right
 		// away instead of waiting for the run-end telemetry.
 		m.ctxMeter.observeCompaction(msg.ev)
 		m.statusBar.SetContext(m.contextView())
 		m.addCompactionCard(msg.ev)
-		return m, m.pumpNext()
+		return m, m.waitHostEvent()
 
 	case diagMsg:
 		return m.handleDiag(msg)
@@ -790,17 +874,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.running = false
 		if msg.err != nil {
 			m.transcript.addSystem("config reload failed: " + msg.err.Error() + " (still using the previous configuration)")
-		} else if m.session != nil && msg.res != nil {
-			m.session.applyReload(msg.res)
-			m.live = m.session.live
-			m.slash = m.session.slash
-			// Skills may have been added or removed by the reload: drop chips that
-			// no longer resolve (arguments included) so the next message never
-			// claims a skill that is gone.
+		} else if msg.res != nil {
+			// The host has already applied the reload (tools, prompt, hooks, skills,
+			// MCP, the configuration generation and the slash catalog); the UI only
+			// has to catch up on what it caches.
 			if len(m.selectedSkills) > 0 {
+				// Skills may have been added or removed by the reload: drop chips that
+				// no longer resolve (arguments included) so the next message never
+				// claims a skill that is gone.
 				kept := m.selectedSkills[:0]
 				for _, sel := range m.selectedSkills {
-					if prompts.FindSkill(m.session.skills, sel.Name) != nil {
+					if prompts.FindSkill(m.availableSkills(), sel.Name) != nil {
 						kept = append(kept, sel)
 					}
 				}
@@ -809,6 +893,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			for _, line := range msg.res.Summary {
 				m.transcript.addSystem(line)
 			}
+			m.commands = m.commandsOfHost()
+			m.syncFromSnapshot()
+			m.syncContextWindow()
 			// The reload swapped skills and the MCP manager: refresh what the bar
 			// summarizes and the drawers list.
 			m.refreshStatusCounts()
@@ -831,10 +918,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.name != "" {
 			delete(m.mcpPicker.pending, msg.name)
 		}
-		if m.session != nil {
-			m.session.syncMCPTools()
-		}
-		// The active count on the bar and the mcp drawer both follow the manager.
+		// The host's SetMCP already realigned the tool set and published the new
+		// status, so the bar and the drawer follow the snapshot.
 		m.refreshStatusCounts()
 		if m.mcpPicker.active {
 			m.mcpPicker.setStatuses(m.mcpStatuses())
@@ -881,26 +966,29 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.ctxMeter.observeCompaction(msg.ev)
 			m.statusBar.SetContext(m.contextView())
 			m.addCompactionCard(msg.ev)
-			// Persist now rather than waiting for the next turn end: the session file
-			// is what a resume replays, and compacting then quitting is a normal thing
-			// to do.
-			if m.session != nil {
-				if err := m.session.persist(); err != nil {
-					m.transcript.addSystem("Session save failed: " + err.Error())
-				}
+			// The host persisted the compacted context before returning (that is what
+			// SaveWarning reports); a failure is surfaced without masking the result.
+			if msg.saveWarning != nil {
+				m.transcript.addSystem("Session save failed: " + msg.saveWarning.Error())
 			}
 		}
 		m.relayout()
-		if next, cmd, ok := m.startNextQueuedPrompt(); ok {
-			return next, cmd
-		}
+		// No frame reader is armed here. A queued prompt resumed by the host does
+		// arrive as a RunStarted frame, but the chain that will deliver it is
+		// already armed (Init armed it, and every frame re-arms it): this message
+		// is a tea reply to an off-loop /compact call, not part of that chain.
+		// Arming here would leave a second reader racing the first for every
+		// later frame — frames would be delivered out of order, and each /compact
+		// would add one more permanent reader.
 		return m, nil
 
 	case rebuildDoneMsg:
 		// A manual /rebuild finished: clear the pinned "Preparing conversation
 		// context…" spinner (no run is pumping, so stop it and drop out of the
-		// running state) and report the outcome. rebuild() already applied the
-		// rebuilt messages and set session.compacted on success.
+		// running state) and report the outcome. The host already applied the
+		// rebuilt messages on success and flagged them for the next persist (its
+		// binding's compacted cursor), so the rewritten context is what the next
+		// save writes.
 		m.spinner.unpin()
 		m.spinner.stop()
 		m.running = false
@@ -921,17 +1009,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.relayout()
 		return m, nil
 
-	case noticeMsg:
-		// A session-level note queued ahead of a run's first event (e.g. the prompt
-		// carried an image the selected model cannot accept). It is informational,
-		// so it must not disturb the running spinner.
-		m.transcript.addSystem("note: " + msg.text)
-		m.relayout()
-		return m, nil
-
 	case runEndMsg:
 		m.running = false
-		m.runCh = nil
 		m.ask = nil
 		m.spinner.stop()
 		// Rows are keyed by the id the child's registry entry uses. Anything the
@@ -956,29 +1035,20 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			m.transcript.addSystem("Run ended: " + msg.err.Error())
 		}
-		// Persist the turn's new messages as a branch so the conversation survives
-		// exit and can be resumed (FR-16). This is race-free: the pump goroutine
-		// owns agentCtx.Messages during the run and only sends runEndMsg after
-		// DrainStream returns (loop done), so no goroutine is still writing the
-		// context when persist reads it here on the tea goroutine. A save failure
-		// is surfaced but non-fatal.
-		if m.session != nil {
-			if err := m.session.persist(); err != nil {
-				m.transcript.addSystem("Session save failed: " + err.Error())
-			}
-			// Re-seed from the settled message list: the run goroutine is done, so
-			// reading the context here is safe and gives the most accurate figure
-			// (it also covers runs whose provider never reported usage).
-			m.seedContextMeter()
+		// The host persisted the run's tail before emitting Done, and a failed save
+		// arrived as its own warning: a save that failed is not a reason the run
+		// failed, so it is reported beside the answer.
+		if msg.saveWarning != nil {
+			m.transcript.addSystem("Session save failed: " + msg.saveWarning.Error())
 		}
-		// Re-probe git since a run may have changed the working tree. If input
-		// arrived after the runtime's final follow-up poll, continue immediately.
-		if next, cmd, ok := m.startNextQueuedPrompt(); ok {
-			return next, tea.Batch(cmd, fetchGitCmd(m.cwd))
-		}
-		// The tick armed when the run started is still pending; it now doubles as
-		// the background-inspector clock. Arming another here would fork the loop.
-		return m, fetchGitCmd(m.cwd)
+		// Re-seed the readout from the host's settled usage: the run goroutine is
+		// done, so the snapshot's figure is the final one (it also covers runs whose
+		// provider never reported usage).
+		m.seedContextMeter()
+		// Re-probe git since a run may have changed the working tree. The next
+		// queued prompt, if any, starts from the host (its RunStarted is a frame), so
+		// there is nothing to schedule here.
+		return m, tea.Batch(fetchGitCmd(m.cwd), m.waitHostEvent())
 
 	}
 	return m, nil
@@ -1468,19 +1538,23 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
-// submit accepts the current buffer. Idle input starts a run; during a run it
-// enters the session FIFO and is injected after the next tool batch, or before
-// the current run settles. The editor is cleared but never locked.
+// submit accepts the current buffer. The host decides what happens to it: a
+// prompt sent while nothing owns the session starts a run, and one sent while a
+// run, the gate or a report owns it joins the host's queue (the preview above
+// the composer shows it). The editor is cleared but never locked.
 func (m Model) submit() (tea.Model, tea.Cmd) {
 	raw := strings.TrimSpace(m.input.Value())
 	prompt := strings.TrimSpace(m.expandImages(m.expandPastes(m.input.Value())))
 	if prompt == "" {
 		return m, nil
 	}
-	// Control operations (MCP switching, reload, manual compaction) also use the
-	// running flag, but have no run channel. Keep their existing busy guard; only
-	// an actual agent run accepts queued input.
-	if m.running && m.runCh == nil {
+	// The host publishes whether input belongs to it right now. During its
+	// maintenance operations (an MCP switch, a reload, a rebuild, a model fetch,
+	// /new /resume) a bare prompt is dropped locally and the draft stays in the
+	// composer: Submit would refuse it, and the echo of a turn that never ran is
+	// worse than doing nothing. Slash commands are unaffected — they still reach
+	// Invoke, which is what refuses them with its own message.
+	if snap := m.snapshot(); !snap.InputQueueable || snap.ShellBusy {
 		return m, nil
 	}
 	// Submitting anything dismisses an open status-bar drawer: what the user wants
@@ -1492,9 +1566,8 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 	// bodies and image paths are consumed; drop them (the id counters keep climbing).
 	m.pastes = make(map[int]string)
 	m.images = make(map[int]string)
-	// A "/name ..." line is a slash-command invocation, not a prompt: resolve it
-	// against the shared registry (same as the REPL) rather than sending it to the
-	// agent verbatim.
+	// A "/name ..." line is a slash-command invocation, not a prompt: hand it to
+	// the host rather than sending it to the agent verbatim.
 	if strings.HasPrefix(prompt, "/") {
 		return m.runSlash(prompt)
 	}
@@ -1502,51 +1575,32 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 	// transcript keeps what the user actually typed). The selection is one-shot:
 	// it is cleared as the message is sent, so a later turn does not inherit it.
 	display := prompt
-	composed := m.composeWithSkills(prompt)
+	skills := m.selectedSkillSelections()
 	m.transcript.addUser(display)
 	m.clearSelectedSkills()
 	m.input.Clear()
 	m.menu.close()
-	if m.running || m.compacting.active {
-		m.enqueuePrompt(composed, display)
-		m.relayout()
-		return m, nil
-	}
 	m.relayout()
-	return m.startPrompt(composed)
+	return m.startPromptWith(prompt, skills, display)
 }
 
-// enqueuePrompt accepts input without touching AgentContext. The run goroutine
-// drains it at a steering/follow-up boundary; runEnd is the final race-safe
-// fallback when the run settled just before this enqueue.
-func (m *Model) enqueuePrompt(prompt, display string) {
-	if m.queue == nil {
-		m.queue = &promptQueue{}
-	}
-	m.queue.add(prompt, display)
-}
-
-func (m Model) queuedPrompts() []queuedPrompt {
-	if m.queue == nil {
+// selectedSkillSelections projects the chip set into the host's selection type.
+// The host expands each skill's body with these arguments, so the model never
+// composes a prompt itself.
+func (m Model) selectedSkillSelections() []agenthost.SkillSelection {
+	if len(m.selectedSkills) == 0 {
 		return nil
 	}
-	return m.queue.snapshot()
+	out := make([]agenthost.SkillSelection, 0, len(m.selectedSkills))
+	for _, sel := range m.selectedSkills {
+		out = append(out, agenthost.SkillSelection{Name: sel.Name, Args: sel.Args})
+	}
+	return out
 }
 
-// startNextQueuedPrompt bridges the small race between the runtime's last
-// follow-up poll and a UI enqueue. It runs only after the old run has fully
-// drained and persisted, so starting the next run cannot overlap context writes.
-func (m Model) startNextQueuedPrompt() (tea.Model, tea.Cmd, bool) {
-	if m.compacting.active || m.queue == nil || m.startRunFn == nil {
-		return m, nil, false
-	}
-	item, ok := m.queue.pop()
-	if !ok {
-		return m, nil, false
-	}
-	next, cmd := m.startPrompt(item.prompt)
-	return next, cmd, true
-}
+// queuedPrompts is the pending-input preview: the last queue the host published.
+// The queue itself belongs to the host; the UI only mirrors it for display.
+func (m Model) queuedPrompts() []agenthost.QueuedPrompt { return m.queueItems }
 
 // completeSlash fills the buffer with the highlighted candidate's "/name " so the
 // user can go on to type arguments; the trailing space ends name-completion, so
@@ -1578,19 +1632,6 @@ func (m Model) submitSlashSelected() (tea.Model, tea.Cmd) {
 // renders as a system block; a prompt/skill command's expanded text starts a
 // run; a hybrid (plugin) command shows its notifications then runs its prompt.
 // An unknown command surfaces the resolver error as a system block.
-func slashNeedsIdleContext(line string) bool {
-	fields := strings.Fields(strings.TrimSpace(line))
-	if len(fields) == 0 {
-		return false
-	}
-	switch strings.ToLower(strings.TrimPrefix(fields[0], "/")) {
-	case "mcp", "memory", "status", "perf", "session", "compact", "rebuild", "reload", "resume", "new":
-		return true
-	default:
-		return false
-	}
-}
-
 func (m Model) runSlash(line string) (tea.Model, tea.Cmd) {
 	// /exit and /quit terminate the TUI, mirroring the REPL loop which intercepts
 	// them before slash resolution. They register only as no-op /help builtins, so
@@ -1599,17 +1640,23 @@ func (m Model) runSlash(line string) (tea.Model, tea.Cmd) {
 		m.quitting = true
 		return m, tea.Quit
 	}
-	// The run goroutine owns the live context and tool registry. Commands that
-	// read or replace those objects remain unavailable until runEnd; prompt-
-	// producing commands are still allowed and startPrompt queues their output.
-	if m.running && m.runCh != nil && slashNeedsIdleContext(line) {
+	// /help lists the catalog the composer offers. It is rendered here, not
+	// through the host's action, because the *visible* projection is the UI's
+	// (visibleCommands): what the menu completes and what /help prints are then
+	// one set. The row format is the host's own, so the two front-ends read the
+	// same for the same catalog.
+	if line == "/help" || strings.HasPrefix(line, "/help ") {
 		m.transcript.addUser(line)
 		m.input.Clear()
 		m.menu.close()
-		m.transcript.addSystem("(command unavailable while a run is in progress)")
+		m.transcript.addSystem(renderCommandHelp(visibleCommands(m.commands)))
 		m.relayout()
 		return m, nil
 	}
+	// No idle-context guard lives here: which commands a run in flight admits is
+	// the host's decision (its invokeGate and its per-method matrix), and the
+	// host answers ErrBusy, which showReport and slashErrorMessage render. The
+	// front-end keeps no copy of that rule, so the two cannot drift.
 	// A bare /model or /models opens the interactive chooser instead of printing
 	// the status / preset listing: this is the TUI counterpart of the REPL's text
 	// output, and it is intercepted here because an overlay (keyboard mode, rows
@@ -1669,94 +1716,71 @@ func (m Model) runSlash(line string) (tea.Model, tea.Cmd) {
 		m.transcript.addUser(line)
 		m.input.Clear()
 		m.menu.close()
-		var buf bytes.Buffer
-		var store *memory.Store
-		var memoryRoot, sessionID string
-		var msgs agentcore.MessageList
-		if m.session != nil {
-			store = m.session.memstore
-			memoryRoot = m.session.memoryRoot
-			sessionID = m.session.header.ID
-			msgs = m.session.agentCtx.Messages
-		}
-		// The trigger figures come from the same resolved plan buildConfig installs
-		// on the loop, so /memory cannot describe a threshold the run would ignore.
-		memstatus.RunMemory(&buf, store, memoryRoot, sessionID, msgs, m.live.CompactionDetail())
-		m.transcript.addSystem(strings.TrimRight(buf.String(), "\n"))
-		m.relayout()
+		m.showReport(line, func() (string, error) {
+			if m.h == nil {
+				return "", errNoHost
+			}
+			return m.h.MemoryReport()
+		})
 		return m, nil
 	}
-	// /status is intercepted before registry resolution (like /memory): it prints
-	// the shared runtime/context/project/credentials/telemetry report, which reads
-	// the session's live collaborators (live config, trust manager, telemetry
-	// holder, slash registry) that a slash Action closure (string→string) cannot
-	// reach. The rendering lives in the shared status package so the TUI and the
-	// REPL produce byte-identical output.
+	// /status prints the shared runtime/context/project/credentials/telemetry
+	// report. The host renders it (through the same cli/status package the REPL
+	// uses, so the two stay byte-identical) because it reads the session's live
+	// collaborators — none of which a slash Action closure can reach.
 	if line == "/status" || strings.HasPrefix(line, "/status ") {
 		m.transcript.addUser(line)
 		m.input.Clear()
 		m.menu.close()
-		if m.session == nil {
-			m.transcript.addSystem("(status unavailable: no active session)")
-			m.relayout()
-			return m, nil
-		}
-		var buf bytes.Buffer
-		status.RunStatus(&buf, m.session)
-		m.transcript.addSystem(strings.TrimRight(buf.String(), "\n"))
-		m.relayout()
+		m.showReport(line, func() (string, error) {
+			if m.h == nil {
+				return "", errNoHost
+			}
+			return m.h.StatusReport()
+		})
 		return m, nil
 	}
-	// /perf is intercepted before registry resolution (like /memory): it reads the
-	// process-wide stage measurements plus the live session's size (messages,
-	// context window), state a slash Action closure cannot reach. "/perf reset"
-	// clears the counters afterwards so the next reproduction starts from zero.
+	// /perf reports the process-wide stage measurements plus the session's size.
+	// The argument ("reset") is decided by the host's pure-value ResetArg, so the
+	// REPL's perfcmd and the TUI cannot disagree about it.
 	if line == "/perf" || strings.HasPrefix(line, "/perf ") {
 		m.transcript.addUser(line)
 		m.input.Clear()
 		m.menu.close()
-		in := perfcmd.Input{Reset: perfcmd.ResetArg(line)}
-		if m.session != nil {
-			in.SessionID = m.session.header.ID
-			in.Model = m.live.Model
-			in.Provider = m.live.ProviderName
-			in.Messages = len(m.session.agentCtx.Messages)
-			in.ContextWindow = m.live.ContextWindow
-		}
-		var buf bytes.Buffer
-		perfcmd.RunPerf(&buf, in)
-		m.transcript.addSystem(strings.TrimRight(buf.String(), "\n"))
-		m.relayout()
+		reset := agenthost.ResetArg(line)
+		m.showReport(line, func() (string, error) {
+			if m.h == nil {
+				return "", errNoHost
+			}
+			return m.h.PerfReport(reset)
+		})
 		return m, nil
 	}
-	// /session is intercepted before registry resolution (like /memory): it prints
-	// the conversation summary (session id, message count, estimated tokens, model/
-	// provider, created time, compaction count) from the live context — state a
-	// slash Action closure cannot reach. The rendering is shared with the REPL.
+	// /session prints the conversation summary (id, message count, estimated
+	// tokens, model/provider, created time, compaction count). The host renders it
+	// from the live context, so the TUI and the REPL share one output.
 	if line == "/session" {
 		m.transcript.addUser(line)
 		m.input.Clear()
 		m.menu.close()
-		if m.session == nil {
-			m.transcript.addSystem("(session unavailable: no active session)")
-			m.relayout()
-			return m, nil
-		}
-		var buf bytes.Buffer
-		m.session.renderSession(&buf)
-		m.transcript.addSystem(strings.TrimRight(buf.String(), "\n"))
-		m.relayout()
+		m.showReport(line, func() (string, error) {
+			if m.h == nil {
+				return "", errNoHost
+			}
+			return m.h.SessionReport()
+		})
 		return m, nil
 	}
-	// /compact is intercepted before registry resolution (like /rebuild): it runs
-	// the summarizer as an agent stream and replaces the message list in place,
-	// neither of which a string→string slash Action can do. Its registry entry
-	// exists only so /help lists it.
+	// /compact asks the host for one manual compaction attempt. It runs off the tea
+	// loop because the summarizer is a model call; compactDoneMsg folds the result
+	// in. The sticky compacting state is the UI's (compactstate.go): the host's
+	// gate decides what is admitted, but the waiting-for-retry screen belongs here.
 	//
-	// A mid-run request is refused rather than queued: during a run the pump
-	// goroutine owns agentCtx.Messages, so compacting it from here would race the
-	// loop. A typed command or a drawer click can reach this check while the run
-	// owns the context, so it is not decorative.
+	// A mid-run request is refused rather than queued. The host is still the
+	// authority — its gate answers ErrBusy for /compact while a run is in flight
+	// — but a refusal that arrived through compactDoneMsg would put the UI into
+	// the sticky compacting state, which is a lie: nothing is compacting. Saying
+	// so here, before spinning up the indicator, keeps the transcript honest.
 	if line == "/compact" || strings.HasPrefix(line, "/compact ") {
 		m.transcript.addUser(line)
 		m.input.Clear()
@@ -1773,7 +1797,7 @@ func (m Model) runSlash(line string) (tea.Model, tea.Cmd) {
 			m.relayout()
 			return m, nil
 		}
-		if m.session == nil {
+		if m.h == nil {
 			m.transcript.addSystem("(compact unavailable: no active session)")
 			m.relayout()
 			return m, nil
@@ -1783,19 +1807,16 @@ func (m Model) runSlash(line string) (tea.Model, tea.Cmd) {
 		m.spinner.pin("Compacting conversation (attempt 1)")
 		m.running = true
 		m.relayout()
-		return m, tea.Batch(m.session.compactCmd(), m.tickSpinner())
+		return m, tea.Batch(m.compactCmd(), m.tickSpinner())
 	}
-	// /rebuild is intercepted before registry resolution (like /exit): it
-	// reconstructs the shared context from a persisted checkpoint (or falls back
-	// to compaction) and replaces the message list in place — work a slash Action
-	// closure cannot do. It reuses the compacting-indicator: the spinner is armed
-	// and pinned to "Preparing conversation context…" while the rebuild runs off
-	// the tea loop, and rebuildDoneMsg clears it and reports the result.
+	// /rebuild asks the host to reconstruct the shared context from the persisted
+	// checkpoint (falling back to lossy compaction). It shares the spinner with
+	// /compact: the summarizer is a model call, so it must not block the tea loop.
 	if line == "/rebuild" {
 		m.transcript.addUser(line)
 		m.input.Clear()
 		m.menu.close()
-		if m.session == nil {
+		if m.h == nil {
 			m.transcript.addSystem("(rebuild unavailable: no active session)")
 			m.relayout()
 			return m, nil
@@ -1804,17 +1825,16 @@ func (m Model) runSlash(line string) (tea.Model, tea.Cmd) {
 		m.spinner.pin("Preparing conversation context")
 		m.running = true
 		m.relayout()
-		return m, tea.Batch(m.session.rebuildCmd(), m.tickSpinner())
+		return m, tea.Batch(m.rebuildCmd(), m.tickSpinner())
 	}
-	// /reload is intercepted before registry resolution (like /rebuild): it re-reads
-	// the config layers and swaps the session onto the newly assembled tools, prompt,
-	// hooks, skills and MCP connections — state a slash Action closure cannot reach.
-	// It runs off the tea loop because connecting MCP servers can block.
+	// /reload asks the host to re-read the config layers and swap the session onto
+	// the newly assembled tools, prompt, hooks, skills and MCP connections. It runs
+	// off the tea loop because connecting MCP servers can block.
 	if line == "/reload" {
 		m.transcript.addUser(line)
 		m.input.Clear()
 		m.menu.close()
-		if m.session == nil {
+		if m.h == nil {
 			m.transcript.addSystem("(reload unavailable: no active session)")
 			m.relayout()
 			return m, nil
@@ -1823,37 +1843,66 @@ func (m Model) runSlash(line string) (tea.Model, tea.Cmd) {
 		m.spinner.pin("Reloading configuration")
 		m.running = true
 		m.relayout()
-		return m, tea.Batch(m.session.reloadCmd(""), m.tickSpinner())
+		return m, tea.Batch(m.reloadCmd(""), m.tickSpinner())
 	}
-	m.transcript.addUser(line)
-	m.input.Clear()
-	m.menu.close()
-	m.relayout()
-	if m.slash == nil {
-		m.transcript.addSystem("Slash commands unavailable")
-		return m, nil
+	// Everything else goes through the host: it holds the command catalog and the
+	// registry the closures bind to, so resolving a slash line anywhere else would
+	// mutate a configuration generation the host never publishes.
+	return m.runSlashFallback(line)
+}
+
+// errNoHost is what a report returns when the model has no host (the
+// pure-rendering test model).
+var errNoHost = fmt.Errorf("no active session")
+
+// slashErrorMessage renders a host error the way the transcript words it: the
+// busy and closed sentinels get their own lines, because "unavailable while a
+// run is in progress" and "not a command" mean very different things to the
+// operator.
+func slashErrorMessage(err error) string {
+	switch {
+	case errors.Is(err, agenthost.ErrBusy):
+		return "(command unavailable while a run is in progress)"
+	case errors.Is(err, agenthost.ErrClosed):
+		return "(the session is closing)"
+	case errors.Is(err, agenthost.ErrNotACommand):
+		return "unknown command"
+	case errors.Is(err, agenthost.ErrUnsupported):
+		return "(this command is only available in the line REPL)"
+	default:
+		return err.Error()
 	}
-	outcome, err := m.slash.ResolveOutcome(line)
+}
+
+// showReport renders one host report into the transcript. A failure (typically
+// ErrBusy while a run owns the session) is reported in the same system line the
+// report itself would have used, so the operator always gets an answer.
+func (m *Model) showReport(line string, render func() (string, error)) {
+	text, err := render()
 	if err != nil {
-		m.transcript.addSystem(err.Error())
-		return m, nil
+		// Name the command when there is no session at all: "status unavailable:
+		// no active session" tells the operator which report did not run, where a
+		// bare reason would read as the answer to the question they asked.
+		if errors.Is(err, errNoHost) {
+			m.transcript.addSystem(reportLabel(line) + " unavailable: " + err.Error())
+			m.relayout()
+			return
+		}
+		m.transcript.addSystem(slashErrorMessage(err))
+		m.relayout()
+		return
 	}
-	if outcome.Message != "" {
-		m.transcript.addSystem(outcome.Message)
+	m.transcript.addSystem(strings.TrimRight(text, "\n"))
+	m.relayout()
+}
+
+// reportLabel names the command behind a report line: "/status" is "status".
+func reportLabel(line string) string {
+	fields := strings.Fields(line)
+	if len(fields) == 0 {
+		return "report"
 	}
-	// A live-state command (/model, /think) may have mutated m.live; sync the
-	// status bar so the model/thinking segments reflect the switch immediately.
-	if m.live != nil {
-		m.statusBar.SetModel(m.live.Model)
-		m.statusBar.SetThinking(string(m.live.ThinkingLevel))
-		m.syncContextWindow()
-	}
-	// An action command is complete once its status is shown; a hybrid with no
-	// prompt (notifications only) likewise starts no run.
-	if outcome.Kind == runtime.SlashAction || outcome.Prompt == "" {
-		return m, nil
-	}
-	return m.startPrompt(outcome.Prompt)
+	return strings.TrimPrefix(fields[0], "/")
 }
 
 // seedInputHistory replaces the ↑/↓ recall list with the conversation's
@@ -1935,52 +1984,72 @@ func (m Model) historyNext(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 // tests) it records the pre-#392 system note and stays idle. It is shared by a
 // plain submit and by a slash prompt/skill command.
 func (m Model) startPrompt(prompt string) (tea.Model, tea.Cmd) {
-	// Registry-generated prompts (templates, plugins and skills) use the same
-	// queue as directly typed input. The caller has already rendered its command.
-	if m.running && m.runCh != nil {
-		m.enqueuePrompt(prompt, prompt)
-		m.relayout()
-		return m, nil
-	}
+	return m.startPromptWith(prompt, nil, prompt)
+}
+
+// startPromptWith hands one prompt (with its selected skills) to the host and
+// folds the answer into the UI. The host owns the decision: it starts a run when
+// nothing owns the session, queues the prompt when a run, the gate or a report
+// does, and parks it on a pending auto-reload when a config file changed. The
+// model only reflects the outcome; the run's own frames (RunStarted, deltas,
+// Done) arrive on the event channel.
+func (m Model) startPromptWith(prompt string, skills []agenthost.SkillSelection, display string) (tea.Model, tea.Cmd) {
 	// A run takes the screen back: any open status-bar drawer is dismissed so the
 	// answer streams into a full-height transcript.
 	m.statusPanel.close()
-	if m.startRunFn == nil {
-		m.transcript.addSystem("(run not wired up: see session assembly in #392)")
+	if m.h == nil {
+		m.transcript.addSystem("(run not wired up: no host)")
 		m.relayout()
 		return m, nil
-	}
-	// A config file changed since the last reload: apply it before this turn (a
-	// turn boundary is the only place a reload can land), then run the prompt.
-	if m.session != nil && m.session.configChanged() {
-		m.input.Blur()
-		m.spinner.begin(time.Now(), m.thinkingLabel())
-		m.spinner.pin("Reloading configuration")
-		m.running = true
-		m.relayout()
-		return m, tea.Batch(m.session.reloadCmd(prompt), m.tickSpinner())
 	}
 	// Count the prompt as it enters the conversation so the readout moves on
 	// submit, before the first turn has been generated.
 	m.ctxMeter.addUserPrompt(prompt)
 	m.statusBar.SetContext(m.contextView())
-	ch, cmd := m.startRunFn(prompt)
-	m.runCh = ch
-	m.running = true
-	m.spinner.begin(time.Now(), m.thinkingLabel())
-	m.relayout()
-	return m, tea.Batch(cmd, m.tickSpinner())
+	res, err := m.h.Submit(context.Background(), agenthost.SubmitRequest{
+		Raw:     prompt,
+		Skills:  skills,
+		Display: display,
+	})
+	if err != nil {
+		m.transcript.addSystem(slashErrorMessage(err))
+		m.relayout()
+		return m, nil
+	}
+	switch res.State {
+	case agenthost.SubmitStarted:
+		// RunStarted arrives as a frame too; marking the model running here keeps
+		// the spinner and the busy guards in step with what Submit already did.
+		m.running = true
+		m.spinner.begin(time.Now(), m.thinkingLabel())
+		m.relayout()
+		return m, m.tickSpinner()
+	case agenthost.SubmitAwaitingReload:
+		// A config file changed, so the host is applying it before this turn. The
+		// spinner names that work; the run starts (and RunStarted arrives) when the
+		// reload finishes, whichever way it went.
+		m.input.Blur()
+		m.running = true
+		m.spinner.begin(time.Now(), m.thinkingLabel())
+		m.spinner.pin("Reloading configuration")
+		m.relayout()
+		return m, m.tickSpinner()
+	case agenthost.SubmitQueued:
+		// The host queued it; the QueueUpdate frame redraws the preview.
+		m.relayout()
+		return m, nil
+	default:
+		m.relayout()
+		return m, nil
+	}
 }
 
 // thinkingLabel returns the current thinking-effort label for the spinner stats
 // (e.g. "medium"), or "" when no thinking level is configured so the stat is
-// omitted. It reads the live config the /model command mutates, falling back to
-// the launch Options.
+// omitted. It reads the host's snapshot: the applied generation is what the run
+// actually requested.
 func (m Model) thinkingLabel() string {
-	if m.live != nil && m.live.ThinkingLevel != "" {
-		return string(m.live.ThinkingLevel)
-	}
-	return string(m.opts.ThinkingLevel)
+	return string(m.displayModel().Thinking)
 }
 
 // taskDescription pulls the human-readable "description" out of a `task` tool
@@ -2007,14 +2076,31 @@ func (m Model) tickSpinner() tea.Cmd {
 // program, or quits when idle.
 func (m Model) interruptOrQuit() (tea.Model, tea.Cmd) {
 	if m.running {
-		if m.interruptFn != nil {
-			m.interruptFn()
-		}
+		m.cancelRun()
 		m.transcript.addSystem("(interrupting the current run…)")
 		return m, nil
 	}
 	m.quitting = true
 	return m, tea.Quit
+}
+
+// cancelRun asks the host to stop the cancellable work in flight (the run, or a
+// manual compaction attempt). The host owns the context, so the UI never cancels
+// anything itself — it just reports that it asked.
+func (m Model) cancelRun() {
+	if m.h != nil {
+		m.h.Cancel()
+	}
+}
+
+// commandsOfHost reads the host's slash-command catalog. It is refreshed after
+// every session switch and reload, so completion and /help cannot describe a
+// command set the host no longer has.
+func (m Model) commandsOfHost() []agenthost.CommandInfo {
+	if m.h == nil {
+		return nil
+	}
+	return m.h.Commands()
 }
 
 // feedInput forwards a message (a paste payload) to the editor, then refreshes
@@ -2119,16 +2205,6 @@ func (m Model) expandImages(s string) string {
 		}
 		return tok
 	})
-}
-
-// pumpNext re-issues waitForEvent for the in-flight run so the next bridged msg
-// is pulled. It returns nil once the run has ended (runCh cleared), stopping the
-// pump.
-func (m Model) pumpNext() tea.Cmd {
-	if m.running && m.runCh != nil {
-		return waitForEvent(m.runCh)
-	}
-	return nil
 }
 
 // View implements tea.Model. It renders the shell on the alt-screen: the
@@ -2345,7 +2421,7 @@ func (m *Model) refreshMenu() {
 	if m.input.Fullscreen() {
 		return
 	}
-	m.menu.refresh(m.input.Value(), m.slash)
+	m.menu.refresh(m.input.Value(), visibleCommands(m.commands))
 }
 
 // fullscreenRows is the number of terminal rows the full-screen composer may
@@ -2448,4 +2524,121 @@ func transcriptHeight(total int) int {
 		h = 0
 	}
 	return h
+}
+
+// handleHostEvent folds one host frame into the model. Each frame becomes the
+// model's own tea message so the rendering state machines stay in one place;
+// what moved to the host is the *wire* type, not the UI's behaviour.
+//
+// RunStarted and the two session-scoped frames are handled here because they
+// have no pre-existing message of their own.
+func (m Model) handleHostEvent(ev agenthost.Event) (tea.Model, tea.Cmd) {
+	switch e := ev.(type) {
+	case agenthost.RunStarted:
+		// A run is live. The spinner may already be turning (a prompt submitted
+		// while a config reload was pending set it up), so only the label is
+		// cleared here.
+		m.running = true
+		m.spinner.unpin()
+		m.spinner.begin(time.Now(), m.thinkingLabel())
+		m.relayout()
+		return m, m.waitHostEvent()
+	case agenthost.TextDelta:
+		return m.Update(textDeltaMsg{delta: e.Delta})
+	case agenthost.ThinkingDelta:
+		return m.Update(thinkingDeltaMsg{text: e.Text})
+	case agenthost.TurnEnd:
+		return m.Update(turnEndMsg{msg: e.Message, results: e.Results})
+	case agenthost.ToolStart:
+		return m.Update(toolStartMsg{id: e.ID, name: e.Name, input: e.Input, rawArgs: e.RawArgs})
+	case agenthost.ToolEnd:
+		return m.Update(toolEndMsg{id: e.ID, ok: e.OK, result: e.Result, details: e.Details})
+	case agenthost.SubAgentProgress:
+		return m.Update(subagentProgressMsg{
+			id: e.ID, desc: e.Desc, activity: e.Activity, tokens: e.Tokens,
+			blocks: e.Blocks, startedAt: e.StartedAt,
+		})
+	case agenthost.SubAgentEnd:
+		return m.Update(subagentDoneMsg{id: e.ID})
+	case agenthost.CompactionStart:
+		return m.Update(compactionStartMsg{attempt: e.Attempt})
+	case agenthost.Compaction:
+		return m.Update(compactionMsg{ev: e.Ev})
+	case agenthost.Telemetry:
+		return m.Update(telemetryMsg{ev: e.Ev})
+	case agenthost.Done:
+		return m.Update(runEndMsg{err: e.Err, saveWarning: e.SaveWarning})
+	case agenthost.Notice:
+		// A session-scoped note: the up-front image warning, or a prompt a hook
+		// blocked. It has no RunID because it belongs to no run, and it is
+		// informational, so it must not disturb a run that is already streaming.
+		//
+		// The reader is re-armed here rather than through an intermediate tea
+		// message of its own. A Notice sits in the middle of a run's life — a
+		// blocked prompt is followed by its Done — so a branch that returned no
+		// command would sever the chain and leave the UI stuck in the running
+		// state. Note also that a Note is published while the pump holds a run, so
+		// the chain is already armed: this is a re-arm, never the first arm.
+		m.transcript.addSystem("note: " + e.Text)
+		m.relayout()
+		return m, m.waitHostEvent()
+	case agenthost.QueueUpdate:
+		// The host's whole queue, republished: the preview above the composer is
+		// the only consumer, and it never mutates the host's copy.
+		m.queueItems = e.Items
+		m.relayout()
+		return m, m.waitHostEvent()
+	case agenthost.ReloadNotice:
+		// A session-scoped line about a reload (an explicit /reload or the
+		// automatic one before a turn). It is informational, so it must not
+		// disturb a run that is already streaming.
+		m.transcript.addSystem(e.Text)
+		// The automatic reload has no reloadDoneMsg of its own: the host swapped the
+		// assembly before starting the turn and says so with this frame, so the
+		// caches the UI holds have to follow here. A prompt template or a plugin
+		// command that appeared on disk is in the host's catalog from this point on,
+		// and a menu and /help that still listed the previous generation would make
+		// the operator's own new command look missing.
+		m.commands = m.commandsOfHost()
+		m.syncFromSnapshot()
+		m.refreshStatusCounts()
+		m.relayout()
+		return m, m.waitHostEvent()
+	default:
+		return m, m.waitHostEvent()
+	}
+}
+
+// compactCmd runs one manual compaction attempt through the host, off the tea
+// loop (it is a summarization model call). The host owns the maintenance slot,
+// the gate and the persistence, so the result message carries only what the UI
+// renders.
+func (m Model) compactCmd() tea.Cmd {
+	h := m.h
+	return func() tea.Msg {
+		res, err := h.Compact(context.Background())
+		if err != nil {
+			return compactDoneMsg{err: err}
+		}
+		msg := compactDoneMsg{
+			summary:     res.Summary,
+			applied:     res.Applied,
+			noop:        res.NoOp,
+			saveWarning: res.SaveWarning,
+		}
+		if res.Event != nil {
+			msg.ev = *res.Event
+		}
+		return msg
+	}
+}
+
+// rebuildCmd runs one /rebuild through the host, off the tea loop (the
+// no-checkpoint fallback makes a summarization call).
+func (m Model) rebuildCmd() tea.Cmd {
+	h := m.h
+	return func() tea.Msg {
+		res, err := h.Rebuild(context.Background())
+		return rebuildDoneMsg{summary: res.Summary, body: res.Body, err: err}
+	}
 }

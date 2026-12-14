@@ -108,11 +108,36 @@ type compactionStartMsg struct{ attempt int }
 type compactionMsg struct{ ev agentcore.CompactionEvent }
 
 // runEndMsg is the final message: the run has fully drained. err is non-nil when
-// the run ended in error (or was interrupted).
-type runEndMsg struct{ err error }
+// the run ended in error (or was interrupted). saveWarning carries the host's
+// end-of-run persist failure, which is reported beside a successful answer
+// rather than as a run error.
+type runEndMsg struct {
+	err         error
+	saveWarning error
+}
 
-// noticeMsg is a one-off operator-facing note the session emits before a run
-// starts (e.g. the prompt attached an image the selected model cannot accept).
-// It lands in the transcript as a system line so the turn that follows is not
-// mistaken for having seen the picture.
-type noticeMsg struct{ text string }
+// compactDoneMsg reports the outcome of one manual /compact attempt through the
+// host: summary is the status line for the transcript, ev is the compaction in
+// the loop's event shape (for the card, the context meter and the PreCompact
+// hook), applied says whether the context was actually replaced, noop says the
+// cut point left nothing to summarize, saveWarning is the host's persist failure
+// (reported beside a successful attempt), and err is set when the attempt failed
+// — in which case the context is unchanged and the attempt can be retried.
+type compactDoneMsg struct {
+	summary     string
+	ev          agentcore.CompactionEvent
+	applied     bool
+	noop        bool
+	saveWarning error
+	err         error
+}
+
+// rebuildDoneMsg reports the outcome of a manual /rebuild: summary is the status
+// line to show in the transcript, body is the checkpoint text the context now
+// starts from (empty for a no-op or a failure), and err is set when the rebuild
+// failed (the context is then left unchanged).
+type rebuildDoneMsg struct {
+	summary string
+	body    string
+	err     error
+}

@@ -14,6 +14,7 @@
 package tui
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 	"strings"
@@ -23,7 +24,6 @@ import (
 
 	"github.com/roberChen/pigo/internal/agentcore"
 	"github.com/roberChen/pigo/internal/builtinskills"
-	"github.com/roberChen/pigo/internal/cli/prompts"
 	"github.com/roberChen/pigo/internal/cli/ui"
 	"github.com/roberChen/pigo/internal/compaction"
 )
@@ -118,13 +118,10 @@ var thinkingLevels = []struct {
 	{agentcore.ThinkingMax, "exhaustive"},
 }
 
-// currentThinking is the reasoning-effort level in use, or "" when no live config
-// is bound (a session-less model built by a test).
+// currentThinking is the reasoning-effort level in use, from the host's
+// snapshot. It is "" when no host is bound (a pure-rendering test model).
 func (m Model) currentThinking() string {
-	if m.live == nil {
-		return ""
-	}
-	return string(m.live.ThinkingLevel)
+	return string(m.displayModel().Thinking)
 }
 
 // statusPanelRows builds the drawer's data rows from live state. An empty result
@@ -153,10 +150,16 @@ func (m Model) statusPanelRows() []statusPanelRow {
 // modelDrawerRows lists the switchable models, the same catalog "/models" prints
 // and the /model overlay shows.
 func (m Model) modelDrawerRows() []statusPanelRow {
-	if m.live == nil {
+	if m.h == nil {
 		return nil
 	}
-	choices := prompts.ModelChoices(m.live)
+	choices, err := m.h.ListModels(context.Background())
+	if err != nil {
+		return nil
+	}
+	// The desired configuration, so a switch made from this very drawer is marked
+	// current the next time it opens — the same value the bar shows.
+	current := m.displayModel().ID
 	rows := make([]statusPanelRow, 0, len(choices))
 	for _, c := range choices {
 		// Same "label  ·  provider" shape the /model overlay draws; the marker
@@ -170,7 +173,7 @@ func (m Model) modelDrawerRows() []statusPanelRow {
 		}
 		rows = append(rows, statusPanelRow{
 			label:   label,
-			current: c.ID == m.live.Model,
+			current: c.ID == current,
 			action:  rowSwitchModel,
 			value:   c.ID,
 		})
@@ -420,11 +423,19 @@ func humanizePercent(f float64) string {
 // consistent — a threshold computed from a different window than the one printed
 // above it is a number the user cannot check.
 func (m Model) compactionTrigger() compaction.TriggerDetail {
-	settings := compaction.DefaultCompactionSettings
-	if m.live != nil {
-		settings = m.live.CompactionSettings()
+	// The snapshot already carries the resolved trigger (Window, Budget, Reserve,
+	// Fraction, Point and the cap that decided it), projected from the same plan
+	// the loop runs. Rebuilding it here from a second settings source is what
+	// would let the drawer and the loop disagree.
+	b := m.displayModel().Budget
+	return compaction.TriggerDetail{
+		Window:   b.LoopWindow,
+		Budget:   b.InputBudget,
+		Reserve:  b.Reserve,
+		Fraction: b.Fraction,
+		Point:    b.TriggerPoint,
+		Source:   compaction.TriggerSource(b.TriggerSource),
 	}
-	return compaction.ExplainTrigger(m.contextWindow(), settings)
 }
 
 // appendContextProvenanceRows adds the two rows that say where the count came from
@@ -514,8 +525,8 @@ func (m Model) contextSummary() string {
 // precedence would let a stale seed pin the drawer to a budget the run no longer
 // uses — the exact drift this drawer exists to rule out.
 func (m Model) contextWindow() int {
-	if m.live != nil && m.live.ContextWindow > 0 {
-		return m.live.ContextWindow
+	if w := m.displayModel().Budget.LoopWindow; w > 0 {
+		return w
 	}
 	return m.ctxMeter.window
 }
@@ -538,7 +549,7 @@ func (m Model) contextPercent() int {
 // loop has no budget at all and auto-compaction cannot fire — the drawer must not
 // present the meter's fallback budget as if the loop used it.
 func (m Model) contextWindowKnown() bool {
-	return m.live != nil && m.live.ContextWindow > 0
+	return m.displayModel().Budget.LoopWindow > 0
 }
 
 // statusPanelCapacity is how many data rows the drawer may draw: at most

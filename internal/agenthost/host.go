@@ -6,11 +6,22 @@ import (
 	"sync/atomic"
 
 	"github.com/roberChen/pigo/internal/agentcore"
+	"github.com/roberChen/pigo/internal/agenttool"
+	"github.com/roberChen/pigo/internal/cli"
+	"github.com/roberChen/pigo/internal/cli/run"
+	"github.com/roberChen/pigo/internal/hooks"
+	"github.com/roberChen/pigo/internal/mcp"
+	"github.com/roberChen/pigo/internal/memory"
+	"github.com/roberChen/pigo/internal/plugin"
+	"github.com/roberChen/pigo/internal/provider"
 	"github.com/roberChen/pigo/internal/runtime"
+	"github.com/roberChen/pigo/internal/session"
+	"github.com/roberChen/pigo/internal/sessionshell"
+	"github.com/roberChen/pigo/internal/trust"
 )
 
 // This file defines the command face (spec-tui-host-split §4.3): the Host
-// interface a front-end drives, the host implementation's skeleton, and the
+// interface a front-end drives, the host implementation's state, and the
 // in-flight state types the state matrix is expressed in.
 //
 // A host owns one session. It holds at most one foreground run, at most one
@@ -20,10 +31,14 @@ import (
 // the derived states below, never from Snapshot.Operation (which is a display
 // projection only).
 //
-// In this phase only the shape exists: New builds the skeleton and its
-// channels, AttachTool reports "no such call" because nothing registers
-// attachments yet, and every other method is a stub that panics. The behaviour
-// lands with the migration.
+// The migration is staged (P3 steps 1-8). Step 1 (3a) moved the session state,
+// the assembly, the slash registry and the four reports here, so the host can
+// assemble on its own and answer Commands() and the reports. Step 2 (3b-i)
+// added the execution side: buildConfig, the pump, the translation table, the
+// event channel and its sequencer. Step 3 (3a0) made the host the entry point:
+// Submit/Cancel/the session switch/Close, the configuration setters and
+// ComposePrompt. Step 7 (3d) added the queue and its gate (gate.go), the
+// seven-step close finalizer (close.go) and the automatic-compaction phase.
 
 // Host is the front-end's whole view of a session.
 type Host interface {
@@ -81,7 +96,11 @@ type Host interface {
 	Events() <-chan Event
 }
 
-// Compile-time proof that the implementation satisfies the contract.
+// Compile-time proof that the implementation satisfies the contract. The host
+// also satisfies cli.Host, which is what lets the four reports reuse the shared
+// status/memstatus/perfcmd renderers without a second implementation; the
+// adapter is reportHost (report.go), built from a report window rather than
+// from live host state.
 var _ Host = (*agentHost)(nil)
 
 // eventChanCap is the buffer of the host event channel. It is bounded and
@@ -101,11 +120,11 @@ type agentHost struct {
 	prompter Prompter
 
 	// stateMu guards the run, maintenance and shell slots, the compaction gate,
-	// the queue, the revision counter and transmit queue, the binding, and the
-	// reporting counters. The two configuration pointers are atomics read and
-	// written with Load/Store; stateMu only makes a read-modify-write of them
-	// pair up with a publish. It is never held across a provider request, an MCP
-	// call, a disk read, or an event send.
+	// the queue, the revision counter and transmit queue, the binding, the
+	// command catalog and the reporting counters. The two configuration pointers
+	// are atomics read and written with Load/Store; stateMu only makes a
+	// read-modify-write of them pair up with a publish. It is never held across a
+	// provider request, an MCP call, a disk read, or an event send.
 	stateMu sync.Mutex
 
 	// rev is the monotonically increasing revision of session-scoped frames.
@@ -115,12 +134,33 @@ type agentHost struct {
 	// nextQueueID allocates QueuedPrompt ids. It increments once per new pending
 	// prompt and never again for that prompt's later transitions.
 	nextQueueID uint64
+	// queue is the pending-input FIFO: prompts submitted while a run, the gate or
+	// a report owns the session wait here until the runtime's steering or
+	// follow-up seam drains them (or until the run before them ends).
+	queue []QueuedPrompt
+	// runSeq names runs: each RunID is allocated in the critical section that
+	// registers the run, so a front-end can correlate a Done with its RunStarted.
+	runSeq uint64
 
 	events    chan Event    // the one event channel a front-end reads
 	txSignal  chan struct{} // dispatcher wake-up, capacity one
 	stopDrain chan struct{} // closed to stop the dispatcher and drainer
 	drained   chan struct{} // closed when the drainer has exited
 	drop      chan struct{} // closed at close time to release blocked senders
+
+	// emitMu guards closed and the send group's Add, so finalize can close drop
+	// and start the drainer without racing a sender that is between the check and
+	// the select. Lock order is stateMu → emitMu; a third lock for the tool
+	// attachment table slots in between once the tool-interaction surface lands
+	// (P7), giving stateMu → attachmentMu → emitMu. Nothing that holds emitMu
+	// ever takes stateMu.
+	emitMu sync.Mutex
+	// closed is set by finalize (not by the 3a0 Close skeleton): once set, emit
+	// returns immediately and no new sender joins sendWG.
+	closed bool
+	// sendWG tracks senders that passed the closed check and have not yet left
+	// their select. finalize waits on it before close(events).
+	sendWG sync.WaitGroup
 
 	// binding is the session-scoped grouping, swapped only while no run is in
 	// flight.
@@ -137,12 +177,71 @@ type agentHost struct {
 	// gate is the compaction gate. It travels inside the snapshot, never as an
 	// event of its own.
 	gate GateSnapshot
+
+	// snapshot is the last published Snapshot; frozen is the copy taken by
+	// finalize, after which Snapshot() stops reading the live fields.
+	snapshot atomic.Pointer[Snapshot]
+	frozen   atomic.Pointer[Snapshot]
+
+	// closed reports the finalizer has run to completion (closeDone) and carries
+	// its error.
+	closeOnce sync.Once
+	closeDone chan struct{}
+	closeErr  error
+
+	// --- shared collaborators (spec §5): they survive a binding swap -------
+	store     SessionStore
+	creds     *provider.CredentialStore
+	cwd       string
+	trust     *trust.Manager
+	reloader  Reloader
+	mcp       *mcp.Manager
+	plugins   *plugin.Manager
+	memstore  *memory.Store
+	jobs      *runtime.SubAgentJobs
+	schedule  *agenttool.Schedule
+	reminders *runtime.ReminderRegistry
+
+	// --- host-held per-binding projections (spec §5) -----------------------
+	// toolsSnapshot is the only truth for Snapshot.Tools; agentCtx.Tools is the
+	// run goroutine's private execution copy and is rewritten mid-run.
+	toolsSnapshot []agentcore.AgentTool
+	mcpStatus     []ServerStatus
+	// shellInst is the session shell (nil when tools are disabled); shell is the
+	// in-flight /sh registration, a different thing (see the field above).
+	shellInst *sessionshell.Shell
+	bashJobs  *agenttool.BashJobStore
+	// skillRefs is the frozen lightweight projection built at assembly, so a
+	// snapshot publish never recomputes a skill's parameter hint.
+	skillRefs []SkillRef
+
+	// commandCatalog is the pure-value metadata of every slash command
+	// (Commands() and completion read it; it holds no closure).
+	commandCatalog []CommandInfo
+
+	// --- guarded bookkeeping ----------------------------------------------
+	closing      bool
+	reporting    int
+	reportIdle   chan struct{}
+	usageInfo    UsageInfo
+	trustInfo    TrustInfo
+	reloadState  ReloadState
+	resumeHint   string
+	resumeFrozen string
+	// replayHistory is the full conversation a resumed session replays, which is
+	// wider than the agent context after a compaction checkpoint (the context
+	// starts at the summary, the replay shows everything). nil for a fresh
+	// session, where the context itself is the history.
+	replayHistory agentcore.MessageList
+	// lastBtw / lastBtwBase exist for the cli.Host surface only; the TUI does
+	// not run /btw, so they stay zero.
+	lastBtw     *agentcore.AgentContext
+	lastBtwBase int
 }
 
-// New builds a host from spec and prompter. In this phase it creates the
-// skeleton and the five channels and nothing else: it starts no goroutine and
-// reads nothing from disk, so a caller can construct a host without side
-// effects.
+// New builds a host from spec and prompter: it assembles the session (store,
+// binding, tools, trust, hooks, telemetry, compaction plan, slash registry),
+// publishes the first snapshot and starts the session-scoped dispatcher.
 //
 // The five channels are all required. drop is closed by the finalizer, so a nil
 // drop would make every Close panic and would leave a blocked sender with
@@ -151,21 +250,36 @@ type agentHost struct {
 // non-blockingly; stopDrain and drained stop and join the drain side.
 func New(spec Spec, p Prompter) (Host, error) {
 	h := &agentHost{
-		spec:      spec,
-		prompter:  p,
-		events:    make(chan Event, eventChanCap),
-		txSignal:  make(chan struct{}, 1),
-		stopDrain: make(chan struct{}),
-		drained:   make(chan struct{}),
-		drop:      make(chan struct{}),
+		spec:       spec,
+		prompter:   p,
+		events:     make(chan Event, eventChanCap),
+		txSignal:   make(chan struct{}, 1),
+		stopDrain:  make(chan struct{}),
+		drained:    make(chan struct{}),
+		drop:       make(chan struct{}),
+		closeDone:  make(chan struct{}),
+		reportIdle: make(chan struct{}),
 	}
+	close(h.reportIdle) // idle until the first report takes the window
+	if err := h.assemble(); err != nil {
+		return nil, err
+	}
+	go h.dispatch()
 	return h, nil
 }
 
-// AttachTool attaches a front-end to one live tool call. Nothing registers
-// attachments in this phase, so every call reports "no such call" — which is the
-// correct answer for an empty attachment table, not a placeholder.
+// AttachTool attaches a front-end to one live tool call. The attachment table
+// arrives with the tool-interaction surface (P7); an empty table's honest
+// answer is "no such call". A closing host answers ErrClosed instead: the
+// finalizer has already detached (or is about to detach) every attachment, so a
+// new one could never be served.
 func (h *agentHost) AttachTool(callID string) (ToolAttachment, error) {
+	h.stateMu.Lock()
+	closing := h.closing
+	h.stateMu.Unlock()
+	if closing {
+		return ToolAttachment{}, ErrClosed
+	}
 	return ToolAttachment{}, ErrNoSuchCall
 }
 
@@ -174,126 +288,54 @@ func (h *agentHost) Events() <-chan Event {
 	return h.events
 }
 
-// The remaining Host methods are stubs for the current phase: their behaviour
-// (the pump, the queue, the gate, the close protocol, the reports) arrives with
-// the migration, and inventing a partial answer now would only hide which of
-// them is real. Each panics with its own name so a front-end wired too early
-// fails loudly and names the method.
-
+// Snapshot returns the last published snapshot: a value copy of everything a
+// front-end renders. It never derives Operation from the live slots and never
+// samples MCP or the job registry.
 func (h *agentHost) Snapshot() Snapshot {
-	panic("agenthost: Snapshot not implemented before P3")
+	if f := h.frozen.Load(); f != nil {
+		return *f
+	}
+	if s := h.snapshot.Load(); s != nil {
+		return *s
+	}
+	return Snapshot{Operation: OpIdle, InputQueueable: true}
 }
 
-func (h *agentHost) SubAgentsSnapshot() ([]SubAgentSnapshot, uint64) {
-	panic("agenthost: SubAgentsSnapshot not implemented before P3")
-}
-
+// ResumeHint returns the command that reopens this session, or "" when there is
+// nothing to reopen. After closing it returns the frozen value: a closed host
+// does not look at the store again.
 func (h *agentHost) ResumeHint() string {
-	panic("agenthost: ResumeHint not implemented before P3")
+	h.stateMu.Lock()
+	defer h.stateMu.Unlock()
+	if h.frozen.Load() != nil || h.closing {
+		return h.resumeFrozen
+	}
+	return h.resumeHint
 }
 
+// ResumeHintBeforeClose returns the hint captured when the host started closing
+// — the value ResumeHint reports from then on. It is the empty string until
+// Close runs (nothing is frozen yet), and it is what a caller compares against
+// ResumeHint() after Close: the two agree, and neither re-reads the store.
 func (h *agentHost) ResumeHintBeforeClose() string {
-	panic("agenthost: ResumeHintBeforeClose not implemented before P3")
+	h.stateMu.Lock()
+	defer h.stateMu.Unlock()
+	return h.resumeFrozen
 }
 
+// Commands returns the frozen slash-command catalog: every command a front-end
+// lists and completes, including the four late-installed ones (/mcp /jobs /sh
+// /trust). It holds no closure — Invoke rebuilds a registry per call.
 func (h *agentHost) Commands() []CommandInfo {
-	panic("agenthost: Commands not implemented before P3")
-}
-
-func (h *agentHost) SessionView() (SessionView, error) {
-	panic("agenthost: SessionView not implemented before P3")
-}
-
-func (h *agentHost) StatusReport() (string, error) {
-	panic("agenthost: StatusReport not implemented before P3")
-}
-
-func (h *agentHost) SessionReport() (string, error) {
-	panic("agenthost: SessionReport not implemented before P3")
-}
-
-func (h *agentHost) MemoryReport() (string, error) {
-	panic("agenthost: MemoryReport not implemented before P3")
-}
-
-func (h *agentHost) PerfReport(reset bool) (string, error) {
-	panic("agenthost: PerfReport not implemented before P3")
-}
-
-func (h *agentHost) Submit(ctx context.Context, req SubmitRequest) (SubmitResult, error) {
-	panic("agenthost: Submit not implemented before P3")
-}
-
-func (h *agentHost) Cancel() bool {
-	panic("agenthost: Cancel not implemented before P3")
-}
-
-func (h *agentHost) NewSession(ctx context.Context) (SessionResult, error) {
-	panic("agenthost: NewSession not implemented before P3")
-}
-
-func (h *agentHost) Resume(ctx context.Context, id string) (SessionResult, error) {
-	panic("agenthost: Resume not implemented before P3")
-}
-
-func (h *agentHost) ListSessions(ctx context.Context, limit int) ([]SessionSummary, error) {
-	panic("agenthost: ListSessions not implemented before P3")
-}
-
-func (h *agentHost) Close(ctx context.Context) error {
-	panic("agenthost: Close not implemented before P3")
-}
-
-func (h *agentHost) Compact(ctx context.Context) (CompactResult, error) {
-	panic("agenthost: Compact not implemented before P3")
-}
-
-func (h *agentHost) Rebuild(ctx context.Context) (RebuildResult, error) {
-	panic("agenthost: Rebuild not implemented before P3")
-}
-
-func (h *agentHost) Reload(ctx context.Context) (ReloadResult, error) {
-	panic("agenthost: Reload not implemented before P3")
-}
-
-func (h *agentHost) SetModel(ctx context.Context, id string) (SetResult, error) {
-	panic("agenthost: SetModel not implemented before P3")
-}
-
-func (h *agentHost) SetThinking(ctx context.Context, l agentcore.ThinkingLevel) (SetResult, error) {
-	panic("agenthost: SetThinking not implemented before P3")
-}
-
-func (h *agentHost) SetMCP(ctx context.Context, name string, on bool) (SetResult, error) {
-	panic("agenthost: SetMCP not implemented before P3")
-}
-
-func (h *agentHost) FetchModels(ctx context.Context) (FetchResult, error) {
-	panic("agenthost: FetchModels not implemented before P3")
-}
-
-func (h *agentHost) ListModels(ctx context.Context) ([]ModelChoice, error) {
-	panic("agenthost: ListModels not implemented before P3")
-}
-
-func (h *agentHost) ListSkills() []SkillRef {
-	panic("agenthost: ListSkills not implemented before P3")
-}
-
-func (h *agentHost) Skills() []*runtime.Skill {
-	panic("agenthost: Skills not implemented before P3")
-}
-
-func (h *agentHost) SkillDetail(name string) (SkillInfo, bool) {
-	panic("agenthost: SkillDetail not implemented before P3")
-}
-
-func (h *agentHost) ComposePrompt(prompt string, skills []SkillSelection) (ComposedPrompt, error) {
-	panic("agenthost: ComposePrompt not implemented before P3")
-}
-
-func (h *agentHost) Invoke(ctx context.Context, line string) (Outcome, error) {
-	panic("agenthost: Invoke not implemented before P3")
+	h.stateMu.Lock()
+	cat := h.commandCatalog
+	h.stateMu.Unlock()
+	if cat == nil {
+		return nil
+	}
+	out := make([]CommandInfo, len(cat))
+	copy(out, cat)
+	return out
 }
 
 // replOnly is the set of slash commands that exist in the shared registry only
@@ -336,6 +378,10 @@ type activeRun struct {
 	cancel context.CancelFunc
 	phase  runPhase
 	done   chan struct{}
+	// ctx is the run's own context, the one cancel cancels. The pump hands it to
+	// the loop, so one cancellation reaches the provider request, the compaction
+	// it triggers and the question tool alike.
+	ctx context.Context
 }
 
 // maintKind names the single maintenance operation that may be in flight. There
@@ -387,21 +433,32 @@ type activeShell struct {
 // objects the four reports and SessionView actually touch off-lock, so the host
 // can hand them over without also handing over its own state.
 //
-// The fields arrive with the migration:
-//
-//	store     SessionStore          — session reads and the resume hint
-//	reg       *agenttool.ToolRegistry — the tool list in /status
-//	telemetry *cli.TelemetryHolder   — the /status and /perf counters
-//	memstore  *memory.Store          — the /memory report
-//	header    session.SessionHeader  — the session identity in /session
-//	reminders *runtime.ReminderRegistry — the reminder list in /session
-//	cwd       string                 — the working directory every report names
-//	desired   *turnConfig            — the target configuration
-//	applied   *turnConfig            — the running configuration
-//	trustInfo TrustInfo              — the directory trust state
-//	history   agentcore.MessageList  — SessionView only, deep-copied under the
-//	                                    lock because the run goroutine keeps
-//	                                    appending to the live list
-//
-// The struct is empty in this phase; the fields land with withReport.
-type reportInputs struct{}
+// agentCtx is shared rather than copied because a report only runs while no run
+// and no maintenance op is in flight (withReport refuses otherwise), so the
+// message list has no concurrent writer. history is the one exception: it is
+// deep-copied inside the lock because SessionView hands it to a front-end that
+// keeps it while later runs append to the live list.
+type reportInputs struct {
+	store      SessionStore
+	creds      *provider.CredentialStore
+	agentCtx   *agentcore.AgentContext
+	reg        *agenttool.ToolRegistry
+	telemetry  *cli.TelemetryHolder
+	memstore   *memory.Store
+	header     session.SessionHeader
+	reminders  *runtime.ReminderRegistry
+	cwd        string
+	desired    *turnConfig
+	applied    *turnConfig
+	trustInfo  TrustInfo
+	trustMgr   *trust.Manager
+	memoryRoot string
+	skills     []*runtime.Skill
+	slashReg   *runtime.SlashRegistry
+	hookDeps   run.HookDeps
+	dispatcher *hooks.Dispatcher
+	onEvent    func(agentcore.AgentEvent)
+	curLeaf    string
+	persisted  int
+	history    agentcore.MessageList
+}

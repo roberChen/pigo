@@ -8,14 +8,12 @@ package tui
 // committed chips, and the one-shot injection into the submitted prompt.
 
 import (
-	"context"
-	"io"
 	"strings"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
 
-	"github.com/roberChen/pigo/internal/mcp"
+	"github.com/roberChen/pigo/internal/agenthost"
 	"github.com/roberChen/pigo/internal/runtime"
 )
 
@@ -27,17 +25,26 @@ func skillFixture() []*runtime.Skill {
 	}
 }
 
-// skillTestModel builds a sized model holding the fixture skills in its launch
-// options and a stub run seam that records the composed prompt.
+// skillTestModel builds a sized model holding the fixture skills and a host
+// that records the composed prompt it is submitted.
 func skillTestModel(t *testing.T) (Model, *string) {
 	t.Helper()
-	m := NewModel(Options{Skills: skillFixture()})
+	m := newModel(t, testOptions{Skills: skillFixture()})
 	m = apply(t, m, tea.WindowSizeMsg{Width: 100, Height: 30})
 	var ran string
-	m.startRunFn = func(prompt string) (chan tea.Msg, tea.Cmd) {
-		ran = prompt
-		return make(chan tea.Msg, 1), func() tea.Msg { return nil }
-	}
+	// Wrap the real host so the skills/commands projection stays real and only
+	// Submit is intercepted. The composed prompt is produced by the host's
+	// ComposePrompt — the very function Submit calls — so the assertion is on the
+	// text the model would actually receive.
+	real := m.h
+	m.h = &submitSpy{Host: real, onSubmit: func(req agenthost.SubmitRequest) (agenthost.SubmitResult, error) {
+		composed, err := real.ComposePrompt(req.Raw, req.Skills)
+		if err != nil {
+			return agenthost.SubmitResult{}, err
+		}
+		ran = composed.Prompt
+		return agenthost.SubmitResult{State: agenthost.SubmitStarted}, nil
+	}}
 	return m, &ran
 }
 
@@ -186,9 +193,9 @@ func TestSkillChipsReserveLayoutRow(t *testing.T) {
 // renders each server's on/off state, and that Enter just closes it (the switch
 // itself happens on Space, applied immediately).
 func TestMCPPickerRendersServerState(t *testing.T) {
-	m := NewModel(Options{})
+	m := newModel(t, testOptions{})
 	m = apply(t, m, tea.WindowSizeMsg{Width: 100, Height: 30})
-	m.mcpPicker.open([]mcp.ServerStatus{
+	m.mcpPicker.open([]agenthost.ServerStatus{
 		{Name: "github", Active: true, Tools: 3},
 		{Name: "search", Active: false, Error: "boom"},
 	})
@@ -210,9 +217,9 @@ func TestMCPPickerRendersServerState(t *testing.T) {
 // in-flight marker, prints the status line and rewires the session's tools (a
 // session-less model is used, so only the UI bookkeeping is observable).
 func TestMCPToggleDoneAppliesResult(t *testing.T) {
-	m := NewModel(Options{})
+	m := newModel(t, testOptions{})
 	m = apply(t, m, tea.WindowSizeMsg{Width: 100, Height: 30})
-	m.mcpPicker.open([]mcp.ServerStatus{{Name: "github", Active: false}})
+	m.mcpPicker.open([]agenthost.ServerStatus{{Name: "github", Active: false}})
 	m.mcpPicker.pending["github"] = true
 	m.running = true
 
@@ -232,7 +239,7 @@ func TestMCPToggleDoneAppliesResult(t *testing.T) {
 // TestMCPCommandWithoutManagerReportsUnavailable verifies /mcp degrades to a
 // note (not a panic) when no session/manager is wired, e.g. in tests.
 func TestMCPCommandWithoutManagerReportsUnavailable(t *testing.T) {
-	m := NewModel(Options{})
+	m := newModel(t, testOptions{})
 	m = apply(t, m, tea.WindowSizeMsg{Width: 100, Height: 30})
 	next, _ := m.runSlash("/mcp")
 	m = next.(Model)
@@ -246,11 +253,16 @@ func TestMCPCommandWithoutManagerReportsUnavailable(t *testing.T) {
 // for its duration: a prompt cannot start while the switch mutates the live tool
 // set on the UI goroutine, and the completion message ends the busy state.
 func TestMCPPickerToggleBlocksSubmit(t *testing.T) {
-	mgr := mcp.Connect(context.Background(), nil, io.Discard)
-	m := NewModel(Options{})
+	m := newModel(t, testOptions{})
 	m = apply(t, m, tea.WindowSizeMsg{Width: 100, Height: 30})
-	m.session = &runSession{mcp: mgr}
-	m.mcpPicker.open([]mcp.ServerStatus{{Name: "github"}})
+	// The host is mid-switch: maintenance excludes input, which is what keeps the
+	// composer from sending a prompt into a tool set that is being replaced.
+	host := &fakeHost{snapshot: agenthost.Snapshot{
+		Operation: agenthost.OpMCP,
+		MCP:       []agenthost.ServerStatus{{Name: "github"}},
+	}}
+	m.h = host
+	m.mcpPicker.open([]agenthost.ServerStatus{{Name: "github"}})
 	m.relayout()
 
 	next, _ := m.Update(tea.KeyPressMsg{Code: tea.KeySpace, Text: " "})

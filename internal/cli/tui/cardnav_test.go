@@ -17,7 +17,7 @@ import (
 // are on screen.
 func twoCardModel(t *testing.T) Model {
 	t.Helper()
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 60, Height: 40})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 60, Height: 40})
 	m = apply(t, m, toolStartMsg{id: "c1", name: "bash", input: map[string]any{"command": "seq 1 10"}})
 	m = apply(t, m, toolEndMsg{id: "c1", ok: true, result: longOutput(10)})
 	m = apply(t, m, toolStartMsg{id: "c2", name: "bash", input: map[string]any{"command": "seq 20 30"}})
@@ -170,7 +170,7 @@ func TestReplayCardsAreSelectable(t *testing.T) {
 			Content:    agentcore.ContentList{agentcore.NewTextContent(longOutput(20))},
 		},
 	})
-	m := NewModel(Options{})
+	m := newModel(t, testOptions{})
 	m.transcript = tr
 	m.indexTranscriptCards()
 	if !m.selectCard("call-1") {
@@ -228,7 +228,7 @@ func cardRowsOnScreen(t *testing.T, m Model, header string) (rows []int, ok bool
 // the first was attributed a row late: by the third card a click landed on the
 // previous card, and the top border of every card after the first was dead.
 func TestEveryCardRowMapsToItsCard(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 60, Height: 40})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 60, Height: 40})
 	m.transcript.addUser("run these")
 	m.transcript.reflow()
 	for i, name := range []string{"alpha", "beta", "gamma"} {
@@ -298,7 +298,7 @@ func TestClickWithPointerJitterToggles(t *testing.T) {
 // toggled whichever card had scrolled into that row, which is the "click selects the
 // neighbouring card" report.
 func TestClickUsesThePaintedFrame(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 60, Height: 20})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 60, Height: 20})
 	for i, name := range []string{"one", "two", "three"} {
 		id := fmt.Sprintf("c%d", i+1)
 		m = apply(t, m, toolStartMsg{id: id, name: "bash", input: map[string]any{"command": "echo " + name}})
@@ -340,7 +340,7 @@ func TestClickUsesThePaintedFrame(t *testing.T) {
 // can be checked against both.
 func thinkingModel(t *testing.T, height, lines int) Model {
 	t.Helper()
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 60, Height: height})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 60, Height: height})
 	var b strings.Builder
 	for i := 0; i < lines; i++ {
 		fmt.Fprintf(&b, "reason-%02d\n", i)
@@ -499,7 +499,7 @@ func TestExpandingThinkingKeepsTheHeaderInPlace(t *testing.T) {
 // thought already fits the preview is not clickable: flipping it would only change
 // the chevron and reveal nothing.
 func TestShortThinkingBlockIsNotAClickTarget(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 60, Height: 30})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 60, Height: 30})
 	m = apply(t, m, thinkingDeltaMsg{text: "one thought\ntwo thoughts"})
 	m = apply(t, m, turnEndMsg{msg: agentcore.AssistantMessage{RoleField: agentcore.RoleAssistant}})
 
@@ -520,7 +520,7 @@ func TestShortThinkingBlockIsNotAClickTarget(t *testing.T) {
 // TestThinkingBlocksAreClickableWhenReplayed verifies a resumed session's reasoning
 // is clickable too: replay seeds blocks directly, so it must mint ids as well.
 func TestThinkingBlocksAreClickableWhenReplayed(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 60, Height: 40})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 60, Height: 40})
 	var b strings.Builder
 	for i := 0; i < thinkingPreviewLines+6; i++ {
 		fmt.Fprintf(&b, "reason-%02d\n", i)
@@ -551,7 +551,7 @@ func TestThinkingBlocksAreClickableWhenReplayed(t *testing.T) {
 // content row differ.
 func scrolledCardModel(t *testing.T) Model {
 	t.Helper()
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 60, Height: 16})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 60, Height: 16})
 	m.transcript.addUser("run these")
 	m.transcript.reflow()
 	for i, name := range []string{"alpha", "beta", "gamma", "delta", "epsilon", "zeta"} {

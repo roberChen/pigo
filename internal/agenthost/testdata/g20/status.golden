@@ -1,0 +1,29 @@
+
+runtime config:
+  model: test-model
+  provider: test-provider
+  base URL: (default)
+  protocol: (default)
+  images: supported (unknown provider)
+  thinking: medium
+  context window: 128000 tokens
+
+context:
+  current: 4 / 128000 tokens
+  utilization: 0%
+  compactions: 0
+  before compact: 102396 tokens remaining (threshold: 102400, reserve: 16384; decided by the 80% threshold ladder)
+
+project & environment:
+  cwd: <CWD>
+  trust: prompt
+  skills: 0
+  plugins: 0
+
+credentials & connectivity:
+  api key: not set
+  endpoint: (default)
+
+telemetry:
+  since session start: no telemetry yet
+  last run: no telemetry yet

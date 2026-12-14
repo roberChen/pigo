@@ -17,7 +17,7 @@ import (
 // and restores the terminal from the alt-screen.
 func TestModelQuitKeys(t *testing.T) {
 	for _, key := range []string{"ctrl+c", "ctrl+d"} {
-		m := NewModel(Options{})
+		m := newModel(t, testOptions{})
 		got, cmd := m.Update(keyPress(key))
 		if cmd == nil {
 			t.Fatalf("%s: expected a quit command, got nil", key)
@@ -36,7 +36,7 @@ func TestModelQuitKeys(t *testing.T) {
 // + status bar + input line), with the real status bar (#386) painting its
 // fields.
 func TestModelViewShell(t *testing.T) {
-	m := NewModel(Options{Model: "test-model"})
+	m := newModel(t, testOptions{Model: "test-model"})
 	next, _ := m.Update(tea.WindowSizeMsg{Width: 60, Height: 10})
 	view := next.View()
 	if !view.AltScreen {
@@ -57,7 +57,7 @@ func TestModelViewShell(t *testing.T) {
 // Kitty disambiguate protocol, which Bubble Tea enables by default); Ctrl+J and
 // Alt+Enter are fallbacks for terminals that collapse Shift+Enter to a bare CR.
 func TestModelNewlineKeys(t *testing.T) {
-	var mm tea.Model = NewModel(Options{})
+	var mm tea.Model = newModel(t, testOptions{})
 	mm, _ = mm.Update(tea.WindowSizeMsg{Width: 60, Height: 10})
 	for _, r := range "abc" {
 		mm, _ = mm.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
@@ -74,7 +74,7 @@ func TestModelNewlineKeys(t *testing.T) {
 // TestModelSelectionCopy drives a mouse selection over a transcript line and
 // asserts Ctrl+C copies the selected text (over OSC52) and clears the selection.
 func TestModelSelectionCopy(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 40, Height: 12})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 40, Height: 12})
 	m.transcript.addUser("hello world")
 
 	// Locate the rendered screen cell where the text begins so the test does not
@@ -110,7 +110,7 @@ func TestModelSelectionCopy(t *testing.T) {
 // TestModelCtrlCFallsBackToQuit verifies Ctrl+C with no selection keeps its
 // interrupt/quit role (idle → quit).
 func TestModelCtrlCFallsBackToQuit(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 40, Height: 12})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 40, Height: 12})
 	next, cmd := m.Update(keyPress("ctrl+c"))
 	if cmd == nil || cmd() != (tea.QuitMsg{}) {
 		t.Fatal("ctrl+c without a selection should quit when idle")
@@ -125,7 +125,7 @@ func TestModelCtrlCFallsBackToQuit(t *testing.T) {
 // placeholder, and that expandImages swaps it for an "@image:<path>" reference at
 // submit so BuildUserContent attaches it as multimodal content.
 func TestModelImagePasteInsertsPlaceholder(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 40, Height: 12})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 40, Height: 12})
 	next, _ := m.Update(clipboardImageMsg{path: "/tmp/pigo-clip-1.png", ok: true})
 	m = next.(Model)
 
@@ -140,7 +140,7 @@ func TestModelImagePasteInsertsPlaceholder(t *testing.T) {
 // TestModelImagePasteFallsBackToText verifies an empty clipboard image reply
 // (ok=false) falls back to an OSC52 text read rather than inserting anything.
 func TestModelImagePasteFallsBackToText(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 40, Height: 12})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 40, Height: 12})
 	next, cmd := m.Update(clipboardImageMsg{ok: false})
 	if cmd == nil {
 		t.Fatal("no image on the clipboard should fall back to a text read command")
@@ -152,7 +152,7 @@ func TestModelImagePasteFallsBackToText(t *testing.T) {
 
 // TestModelExpandImagesUnknownID verifies an unknown image id is left untouched.
 func TestModelExpandImagesUnknownID(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 40, Height: 12})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 40, Height: 12})
 	m = apply(t, m, clipboardImageMsg{path: "/tmp/a.png", ok: true})
 
 	got := m.expandImages("see [Image #1] and [Image #7]")
@@ -184,7 +184,7 @@ func keyPress(s string) tea.KeyPressMsg {
 // TestModelPasteSingleLineInsertsVerbatim verifies a single-line bracketed paste
 // is inserted into the editor as-is (no placeholder collapsing).
 func TestModelPasteSingleLineInsertsVerbatim(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 40, Height: 12})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 40, Height: 12})
 	m = apply(t, m, tea.PasteMsg{Content: "hello world"})
 	if got := m.input.Value(); got != "hello world" {
 		t.Errorf("input after paste = %q, want %q", got, "hello world")
@@ -195,7 +195,7 @@ func TestModelPasteSingleLineInsertsVerbatim(t *testing.T) {
 // compact "[Pasted text #N +M lines]" placeholder in the composer (Claude Code
 // style) while the full body is stashed and expanded back at submit.
 func TestModelPasteMultilineCollapses(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 40, Height: 12})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 40, Height: 12})
 	m = apply(t, m, tea.PasteMsg{Content: "line1\nline2\nline3"})
 
 	if got, want := m.input.Value(), "[Pasted text #1 +3 lines]"; got != want {
@@ -209,7 +209,7 @@ func TestModelPasteMultilineCollapses(t *testing.T) {
 // TestModelExpandPastesMultiple verifies several collapsed pastes each expand
 // back to their own body, and an unknown id is left untouched.
 func TestModelExpandPastesMultiple(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 40, Height: 12})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 40, Height: 12})
 	m = apply(t, m, tea.PasteMsg{Content: "aaa\nbbb"})
 	m = apply(t, m, tea.PasteMsg{Content: "ccc\nddd"})
 
@@ -223,7 +223,7 @@ func TestModelExpandPastesMultiple(t *testing.T) {
 // TestModelClipboardReadInsertsIntoInput verifies an OSC52 clipboard read reply
 // (tea.ClipboardMsg, the response to Ctrl+V) is inserted into the editor.
 func TestModelClipboardReadInsertsIntoInput(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 40, Height: 12})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 40, Height: 12})
 	m = apply(t, m, tea.ClipboardMsg{Content: "pasted"})
 	if got := m.input.Value(); got != "pasted" {
 		t.Errorf("input after clipboard read = %q, want %q", got, "pasted")
@@ -233,7 +233,7 @@ func TestModelClipboardReadInsertsIntoInput(t *testing.T) {
 // TestModelCopyToClipboard verifies Ctrl+Y emits an OSC52 SetClipboard command
 // carrying the current buffer, and is a no-op on an empty buffer.
 func TestModelCopyToClipboard(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 40, Height: 12})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 40, Height: 12})
 
 	// Empty buffer: no command.
 	if _, cmd := m.Update(keyPress("ctrl+y")); cmd != nil {
@@ -256,7 +256,7 @@ func TestModelCopyToClipboard(t *testing.T) {
 // selection just like Ctrl+C, but with an empty buffer and no selection it is a
 // no-op rather than quitting — Cmd+C is "copy" on macOS, never interrupt/quit.
 func TestModelSuperCCopiesSelection(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 40, Height: 12})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 40, Height: 12})
 
 	// No selection, empty buffer: no-op, and never a quit command.
 	if next, cmd := m.Update(keyPress("super+c")); cmd != nil {
@@ -277,7 +277,7 @@ func TestModelSuperCCopiesSelection(t *testing.T) {
 // TestModelSuperVPastes verifies Cmd+V (super+v) requests the clipboard over
 // OSC52 when idle, like Ctrl+V.
 func TestModelSuperVPastes(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 40, Height: 12})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 40, Height: 12})
 	if _, cmd := m.Update(keyPress("super+v")); cmd == nil {
 		t.Fatal("super+v should emit a clipboard read command when idle")
 	}
@@ -288,7 +288,7 @@ func TestModelSuperVPastes(t *testing.T) {
 // a row, subagentProgressMsg refreshes it and it appears in the rendered View
 // above the input, and the task's toolEndMsg retires it (empty panel → no rows).
 func TestModelSubagentPanelLifecycle(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 80, Height: 20})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 80, Height: 20})
 	m.running = true
 	m.spinner.begin(time.Now(), "")
 
@@ -325,7 +325,7 @@ func TestModelSubagentPanelLifecycle(t *testing.T) {
 // "Compacting conversation…" while summarization runs, and compactionMsg clears
 // the label and reports the compaction in the transcript as a card.
 func TestModelCompactionIndicator(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 80, Height: 20})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 80, Height: 20})
 	m.running = true
 	m.spinner.begin(time.Now(), "")
 
@@ -360,7 +360,7 @@ func TestModelCompactionIndicator(t *testing.T) {
 	if got := card.headerText(); !strings.Contains(got, "summarized 9") {
 		t.Errorf("card header %q should show the summarized count", got)
 	}
-	if got := responseText(card); !strings.Contains(got, "ship the compaction card") {
+	if got := cardResponseText(card); !strings.Contains(got, "ship the compaction card") {
 		t.Errorf("card body should carry the checkpoint summary, got %q", got)
 	}
 }
@@ -369,7 +369,7 @@ func TestModelCompactionIndicator(t *testing.T) {
 // out of the transcript height so the total shell height is unchanged whether or
 // not sub-agents are active.
 func TestModelSubagentPanelHeightReservation(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 80, Height: 20})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 80, Height: 20})
 	m.running = true
 	m.spinner.begin(time.Now(), "")
 	m.relayout()
@@ -391,7 +391,7 @@ func TestModelSubagentPanelHeightReservation(t *testing.T) {
 // accumulated output inline (fed by tool-update deltas), and Esc collapses/clears
 // the selection rather than interrupting the run.
 func TestModelSubagentPanelNavigation(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 80, Height: 24})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 80, Height: 24})
 	m.running = true
 	m.spinner.begin(time.Now(), "")
 	m = apply(t, m, toolStartMsg{id: "a", name: "task", input: map[string]any{"description": "task A"}})
@@ -436,7 +436,7 @@ func TestModelSubagentPanelNavigation(t *testing.T) {
 // TestModelSubagentEscReturnsToInput verifies that Esc clears panel selection
 // without interrupting the run or requiring another key to return to the composer.
 func TestModelSubagentEscReturnsToInput(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 80, Height: 24})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 80, Height: 24})
 	m.running = true
 	m.spinner.begin(time.Now(), "")
 	m.input.Blur() // exercise restoration even if another surface blurred it
@@ -473,7 +473,7 @@ func TestModelSubagentEscReturnsToInput(t *testing.T) {
 // leaves the composer idle/focused, so the arrow keys route to historyPrev /
 // historyNext.
 func TestModelPromptHistoryNavigation(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 80, Height: 12})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 80, Height: 12})
 
 	submit := func(s string) {
 		for _, r := range s {
@@ -513,7 +513,7 @@ func TestModelPromptHistoryNavigation(t *testing.T) {
 // a consecutive-duplicate submit is not stored twice, and an in-progress draft is
 // stashed when browsing begins so ↓ past the newest entry brings it back.
 func TestModelPromptHistoryDedupsAndStashesDraft(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 80, Height: 12})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 80, Height: 12})
 
 	submit := func(s string) {
 		for _, r := range s {
@@ -550,7 +550,7 @@ func TestModelPromptHistoryDedupsAndStashesDraft(t *testing.T) {
 // frozen) until the whole run ended — which read as "the sub-agent is still
 // running until Ctrl-C".
 func TestModelSubagentBackgroundJobRetires(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 80, Height: 20})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 80, Height: 20})
 	m.running = true
 	m.spinner.begin(time.Now(), "")
 
@@ -576,4 +576,15 @@ func TestModelSubagentBackgroundJobRetires(t *testing.T) {
 	if got := m.subagents.active(); got != 0 {
 		t.Errorf("late progress resurrected the retired row: active = %d, want 0", got)
 	}
+}
+
+// cardResponseText joins a card's parsed response nodes, so a test can assert the
+// body a rendered card carries without poking at the renderer.
+func cardResponseText(c *toolCard) string {
+	var b strings.Builder
+	for _, n := range c.response {
+		b.WriteString(n.text)
+		b.WriteByte('\n')
+	}
+	return b.String()
 }

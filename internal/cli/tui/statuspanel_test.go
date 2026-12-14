@@ -6,19 +6,17 @@ package tui
 // slash command performs, and Esc/toggle/second click closes it again.
 
 import (
-	"context"
 	"fmt"
-	"io"
 	"strings"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/roberChen/pigo/internal/agentcore"
+	"github.com/roberChen/pigo/internal/agenthost"
 	"github.com/roberChen/pigo/internal/builtinskills"
 	"github.com/roberChen/pigo/internal/cli"
 	"github.com/roberChen/pigo/internal/cli/ui"
-	"github.com/roberChen/pigo/internal/mcp"
 	"github.com/roberChen/pigo/internal/runtime"
 )
 
@@ -26,7 +24,19 @@ import (
 // already applied, so the bar has every clickable block.
 func statusPanelTestModel(t *testing.T, startModel string) Model {
 	t.Helper()
-	m := NewModel(Options{Model: startModel, ProviderName: "openrouter", ThinkingLevel: agentcore.ThinkingMedium, Skills: skillFixture()})
+	return statusPanelModel(t, startModel, 0)
+}
+
+// statusPanelModel builds the drawer's model over a real host whose compaction
+// plan was resolved for window tokens (0 leaves the host to infer it from the
+// model), so the drawer renders the budget the host published rather than one a
+// test made up.
+func statusPanelModel(t *testing.T, startModel string, window int) Model {
+	t.Helper()
+	m := newModel(t, testOptions{
+		Model: startModel, ProviderName: "openrouter", ThinkingLevel: agentcore.ThinkingMedium,
+		Skills: skillFixture(), ContextWindow: window,
+	})
 	m = apply(t, m, tea.WindowSizeMsg{Width: 120, Height: 30})
 	m.statusBar.SetGit(gitInfoMsg{branch: "main", ok: true, files: []gitFile{
 		{path: "a.go", code: " M", added: 4, removed: 1, counts: true},
@@ -167,8 +177,8 @@ func TestStatusBarDrawerSwitchesModel(t *testing.T) {
 	if next.statusPanel.open() {
 		t.Error("switching a model should close the drawer")
 	}
-	if next.live.Model != rows[target].value {
-		t.Errorf("live.Model = %q, want %q", next.live.Model, rows[target].value)
+	if got := next.displayModel().ID; got != rows[target].value {
+		t.Errorf("displayed model = %q, want %q", got, rows[target].value)
 	}
 	if next.statusBar.model != rows[target].value {
 		t.Errorf("the bar should show the new model immediately, got %q", next.statusBar.model)
@@ -198,8 +208,8 @@ func TestStatusBarDrawerSwitchesThinking(t *testing.T) {
 	y := drawerTopRow(m) + 1 + target
 
 	next := apply(t, m, tea.MouseClickMsg{X: 2, Y: y, Button: tea.MouseLeft})
-	if got := next.live.ThinkingLevel; got != agentcore.ThinkingLow {
-		t.Errorf("live thinking = %q, want low", got)
+	if got := next.displayModel().Thinking; got != agentcore.ThinkingLow {
+		t.Errorf("displayed thinking = %q, want low", got)
 	}
 	if next.statusBar.thinking != string(agentcore.ThinkingLow) {
 		t.Errorf("bar thinking = %q, want low", next.statusBar.thinking)
@@ -242,7 +252,7 @@ func TestStatusBarDrawerRowsOutsideAreIgnored(t *testing.T) {
 // TestStatusBarDrawerEmptyListShowsNote verifies a section with nothing to list
 // draws an explicit line instead of an empty box.
 func TestStatusBarDrawerEmptyListShowsNote(t *testing.T) {
-	m := NewModel(Options{Model: "openai/gpt-4o"})
+	m := newModel(t, testOptions{Model: "openai/gpt-4o"})
 	m = apply(t, m, tea.WindowSizeMsg{Width: 100, Height: 30})
 	m.statusPanel.section = sectionSkills
 	m.relayout()
@@ -261,7 +271,7 @@ func TestStatusBarDrawerEmptyListShowsNote(t *testing.T) {
 // used when [skills] override_builtin lists it — a user editing that copy needs to
 // see which kind the loaded skill is.
 func TestStatusBarDrawerMarksBuiltinSkills(t *testing.T) {
-	m := NewModel(Options{Skills: []*runtime.Skill{
+	m := newModel(t, testOptions{Skills: []*runtime.Skill{
 		{Frontmatter: runtime.SkillFrontmatter{Name: "pigorc", Description: "configure pigo"},
 			Path: builtinskills.VirtualPath("pigorc", "SKILL.md")},
 		{Frontmatter: runtime.SkillFrontmatter{Name: "mine", Description: "my own skill"},
@@ -363,17 +373,24 @@ func TestThinkingLevelsCoverEveryLevel(t *testing.T) {
 // TestRefreshStatusCounts verifies the bar's skill and MCP counts are derived from
 // the session sources rather than staying at their construction values.
 func TestRefreshStatusCounts(t *testing.T) {
-	m := NewModel(Options{Model: "openai/gpt-4o", Skills: nil})
+	m := newModel(t, testOptions{Model: "openai/gpt-4o", Skills: nil})
 	if m.statusBar.skills != 0 {
 		t.Fatalf("skills = %d, want 0 before refresh", m.statusBar.skills)
 	}
-	m.opts.Skills = skillFixture()
+	// The counts are the host's projection: a reload that loads skills and
+	// connects servers must show up on the bar after the next refresh.
+	host := &fakeHost{snapshot: agenthost.Snapshot{
+		Skills: []agenthost.SkillRef{{Name: "commit"}, {Name: "review-it"}},
+		MCP:    []agenthost.ServerStatus{{Name: "github", Active: true, Tools: 3}},
+	}}
+	host.skills = skillFixture()
+	m.h = host
 	m.refreshStatusCounts()
 	if m.statusBar.skills != len(skillFixture()) {
 		t.Errorf("skills = %d, want %d", m.statusBar.skills, len(skillFixture()))
 	}
-	if m.statusBar.mcpTotal != 0 {
-		t.Errorf("mcp total = %d, want 0 with no manager", m.statusBar.mcpTotal)
+	if m.statusBar.mcpActive != 1 || m.statusBar.mcpTotal != 1 {
+		t.Errorf("mcp = %d/%d, want 1/1", m.statusBar.mcpActive, m.statusBar.mcpTotal)
 	}
 }
 
@@ -381,11 +398,11 @@ func TestRefreshStatusCounts(t *testing.T) {
 // off-loop switch /mcp performs — busy until it lands, so a prompt cannot race the
 // live tool set — and leaves the drawer open so the new state shows in place.
 func TestStatusBarDrawerTogglesMCP(t *testing.T) {
-	mgr := mcp.Connect(context.Background(), []mcp.ServerConfig{{Name: "github", Disabled: true}}, io.Discard)
-	t.Cleanup(func() { _ = mgr.Close() })
-	m := NewModel(Options{Model: "openai/gpt-4o"})
+	m := newModel(t, testOptions{Model: "openai/gpt-4o"})
 	m = apply(t, m, tea.WindowSizeMsg{Width: 120, Height: 30})
-	m.session = &runSession{mcp: mgr}
+	m.h = &fakeHost{snapshot: agenthost.Snapshot{
+		MCP: []agenthost.ServerStatus{{Name: "github", Active: false}},
+	}}
 	m.refreshStatusCounts()
 	m = clickBar(t, m, sectionMCP)
 
@@ -414,10 +431,12 @@ func TestStatusBarDrawerTogglesMCP(t *testing.T) {
 func TestStatusBarDrawerClosesOnSubmit(t *testing.T) {
 	m := statusPanelTestModel(t, "openai/gpt-4o")
 	started := false
-	m.startRunFn = func(prompt string) (chan tea.Msg, tea.Cmd) {
+	host := &fakeHost{onSubmit: func(req agenthost.SubmitRequest) (agenthost.SubmitResult, error) {
 		started = true
-		return make(chan tea.Msg), nil
-	}
+		return agenthost.SubmitResult{State: agenthost.SubmitStarted}, nil
+	}}
+	m.h = host
+	m = apply(t, m, tea.WindowSizeMsg{Width: 120, Height: 30})
 	m = clickBar(t, m, sectionModel)
 	m.input.SetValue("hello")
 
@@ -736,8 +755,7 @@ func TestContextBlockOpensDrawer(t *testing.T) {
 // ladder rather than window-minus-reserve — which is what the loop compares
 // against and what a reader would otherwise compute and get wrong.
 func TestContextDrawerExplainsTheReadout(t *testing.T) {
-	m := statusPanelTestModel(t, "openai/gpt-4o")
-	m.live.ContextWindow = 128_000
+	m := statusPanelModel(t, "openai/gpt-4o", 128_000)
 	m.ctxMeter.reset(128_000)
 	m.ctxMeter.observeTurn(agentcore.AssistantMessage{
 		RoleField: agentcore.RoleAssistant,
@@ -783,8 +801,7 @@ func TestContextDrawerExplainsTheReadout(t *testing.T) {
 // reported as a warning with the overshoot in it, instead of silently showing a
 // percentage that is still under 100.
 func TestContextDrawerWarnsOverThreshold(t *testing.T) {
-	m := statusPanelTestModel(t, "openai/gpt-4o")
-	m.live.ContextWindow = 128_000
+	m := statusPanelModel(t, "openai/gpt-4o", 128_000)
 	m.ctxMeter.reset(128_000)
 	// 120K is past the 80% ladder (102,400) but still under window-minus-reserve,
 	// which is the case the old readout silently reported as "room left".
@@ -810,7 +827,9 @@ func TestContextDrawerWarnsOverThreshold(t *testing.T) {
 // so the drawer says so and omits the threshold figures.
 func TestContextDrawerWithoutWindowIsHonest(t *testing.T) {
 	m := statusPanelTestModel(t, "openai/gpt-4o")
-	m.live.ContextWindow = 0
+	// A host whose plan never resolved a window is what the loop uses when the
+	// model reports none: no budget, no threshold, no compaction to describe.
+	m.h = &fakeHost{}
 	m.ctxMeter.reset(0)
 	m.ctxMeter.usageTokens = 5_000
 	m.ctxMeter.measured = true

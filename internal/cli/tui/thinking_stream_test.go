@@ -200,7 +200,7 @@ func TestThinkingStreamExpandRelaysOut(t *testing.T) {
 // when it settles: a turn end (or a new prompt) must leave the reasoning readable,
 // not an empty block whose text only ever lived in the cursor.
 func TestThinkingSettlesWithItsStreamedText(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 60, Height: 30})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 60, Height: 30})
 	m = apply(t, m, thinkingDeltaMsg{text: "weighing the options"})
 	m = apply(t, m, thinkingDeltaMsg{text: "weighing the options, second pass"})
 	m = apply(t, m, turnEndMsg{msg: agentcore.AssistantMessage{

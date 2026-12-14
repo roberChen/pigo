@@ -10,6 +10,7 @@ import (
 	"charm.land/lipgloss/v2"
 
 	"github.com/roberChen/pigo/internal/agentcore"
+	"github.com/roberChen/pigo/internal/agenthost"
 	"github.com/roberChen/pigo/internal/agenttool"
 	"github.com/roberChen/pigo/internal/cli/ui"
 	"github.com/roberChen/pigo/internal/mcp"
@@ -152,8 +153,8 @@ type toolCard struct {
 // arguments are not a JSON object (malformed JSON as a model can stream), the raw
 // text is kept so the card can show it.
 func newToolCard(id, name string, args any) *toolCard {
-	input := argsToMap(args)
-	return &toolCard{id: id, name: name, input: input, rawArgs: rawToolArgs(args, input), state: cardRunning}
+	input, raw := agenthost.DecodeToolArgs(args)
+	return &toolCard{id: id, name: name, input: input, rawArgs: raw, state: cardRunning}
 }
 
 // compactionCardName is the card name a context compaction is filed under. It is
@@ -197,34 +198,6 @@ func compactionNote(before, after, summarized, kept int) string {
 		note += fmt.Sprintf(" · kept %d", kept)
 	}
 	return note
-}
-
-// rawToolArgs returns the raw argument text to display when input did not decode
-// (input == nil), clipped to cardRawArgsLimit. Payloads with no textual form, and
-// the empty object a call may legitimately carry, yield "".
-func rawToolArgs(args any, input map[string]any) string {
-	if input != nil {
-		return ""
-	}
-	var s string
-	switch v := args.(type) {
-	case json.RawMessage:
-		s = string(v)
-	case []byte:
-		s = string(v)
-	case string:
-		s = v
-	default:
-		return ""
-	}
-	s = strings.TrimSpace(s)
-	if s == "" || s == "{}" || s == "null" {
-		return ""
-	}
-	if runes := []rune(s); len(runes) > cardRawArgsLimit {
-		s = string(runes[:cardRawArgsLimit]) + "…"
-	}
-	return s
 }
 
 // complete attaches the finished call's outcome (status, parsed response tree

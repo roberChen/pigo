@@ -13,22 +13,86 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/roberChen/pigo/internal/agentcore"
-	"github.com/roberChen/pigo/internal/provider"
+	"github.com/roberChen/pigo/internal/agenthost"
 )
 
+// errCompact is the failure a failed attempt reports.
+type errCompact string
+
+func (e errCompact) Error() string { return string(e) }
+
 // compactingModel builds a sized model stuck in the compacting state after one
-// failed attempt, which is the state the operator actually sits in.
-func compactingModel(t *testing.T) (Model, *runSession) {
+// failed attempt, which is the state the operator actually sits in. The host is
+// a fake so the test can see what the model asked it to do.
+func compactingModel(t *testing.T) (Model, *fakeHost) {
 	t.Helper()
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 80, Height: 24})
-	s := compactSession(t)
-	m = m.withSession(s, nil)
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 80, Height: 24})
+	host := &fakeHost{reportText: "session: s\nmessages: 40\n"}
+	m.h = host
 	m.beginCompact()
 	m = apply(t, m, compactDoneMsg{err: errCompact("summarizer down")})
 	if !m.compacting.active {
 		t.Fatal("the failed attempt should leave the compacting state on")
 	}
-	return m, s
+	return m, host
+}
+
+// findCompactDone runs a compaction Cmd and returns the compactDoneMsg it
+// produced, unwrapping a batch.
+func findCompactDone(t *testing.T, cmd tea.Cmd) compactDoneMsg {
+	t.Helper()
+	return drainForCompactDone(t, cmd())
+}
+
+func drainForCompactDone(t *testing.T, msg tea.Msg) compactDoneMsg {
+	t.Helper()
+	switch v := msg.(type) {
+	case compactDoneMsg:
+		return v
+	case tea.BatchMsg:
+		for _, c := range v {
+			if c == nil {
+				continue
+			}
+			if got, ok := tryCompactDone(c()); ok {
+				return got
+			}
+		}
+	}
+	t.Fatalf("no compactDoneMsg produced, last msg %T", msg)
+	return compactDoneMsg{}
+}
+
+// tryCompactDone reports whether msg is (or carries) a compactDoneMsg.
+func tryCompactDone(msg tea.Msg) (compactDoneMsg, bool) {
+	switch v := msg.(type) {
+	case compactDoneMsg:
+		return v, true
+	case tea.BatchMsg:
+		for _, c := range v {
+			if c == nil {
+				continue
+			}
+			if got, ok := tryCompactDone(c()); ok {
+				return got, true
+			}
+		}
+	}
+	return compactDoneMsg{}, false
+}
+
+// fakeCompactionResult is what the fake host answers a successful compaction
+// with: a checkpoint-bearing result the model can file a card for.
+func fakeCompactionResult() agenthost.CompactResult {
+	ev := agentcore.CompactionEvent{
+		Reason: "manual", Attempt: 1, TokensBefore: 90000, TokensAfter: 12000,
+		SummarizedCount: 39, KeptCount: 1, Summary: "## Goal\nfolded",
+	}
+	return agenthost.CompactResult{
+		Applied: true,
+		Summary: "context compacted: 90,000 → 12,000 tokens, summarized 39 messages, kept 1",
+		Event:   &ev,
+	}
 }
 
 // typeKey builds a printable key press carrying its text, which is how the
@@ -57,7 +121,7 @@ func TestCompactingStateAcceptsPromptDraftAndRetriesWhenEmpty(t *testing.T) {
 // are stuck in), while anything that replaces the session or sends a prompt is
 // refused.
 func TestCompactingStateAllowsReadOnlyCommands(t *testing.T) {
-	m, _ := compactingModel(t)
+	m, host := compactingModel(t)
 
 	// "/" opens a command even though arbitrary typing is refused.
 	m = apply(t, m, typeKey('/'))
@@ -83,6 +147,9 @@ func TestCompactingStateAllowsReadOnlyCommands(t *testing.T) {
 	if cmd != nil {
 		t.Error("a session-replacing command must not run while compacting")
 	}
+	if host.newSession != 0 {
+		t.Error("/new must not reach the host while compacting")
+	}
 	if !strings.Contains(transcriptText(m.transcript), "only /status") {
 		t.Errorf("the refusal should list what is allowed:\n%s", transcriptText(m.transcript))
 	}
@@ -94,25 +161,25 @@ func TestCompactingStateAllowsReadOnlyCommands(t *testing.T) {
 // TestCompactingStateQueuesPromptSubmission verifies waiting input is accepted
 // without touching the over-budget context or starting a run.
 func TestCompactingStateQueuesPromptSubmission(t *testing.T) {
-	m, s := compactingModel(t)
-	before := len(s.agentCtx.Messages)
-	starts := 0
-	m.startRunFn = func(string) (chan tea.Msg, tea.Cmd) {
-		starts++
-		return make(chan tea.Msg), nil
-	}
+	m, host := compactingModel(t)
+	// The host queues the prompt (the gate is on): it answers SubmitQueued and
+	// publishes the queue, which the model mirrors for the preview.
+	host.submitRes = agenthost.SubmitResult{State: agenthost.SubmitQueued, QueueID: 1}
 
 	m = m.withInputValue("please keep going")
 	next, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m = next.(Model)
-	if cmd != nil || starts != 0 || m.running {
+	if cmd != nil || m.running {
 		t.Fatal("a queued prompt must not start a run while compacting")
 	}
-	if len(s.agentCtx.Messages) != before {
-		t.Fatal("a queued prompt must not touch the context")
+	if len(host.submitted) != 1 || host.submitted[0].Raw != "please keep going" {
+		t.Fatalf("the host did not receive the prompt: %+v", host.submitted)
 	}
+	m = apply(t, m, hostEventMsg{ev: agenthost.QueueUpdate{Items: []agenthost.QueuedPrompt{
+		{ID: 1, Text: "please keep going", Display: "please keep going"},
+	}}})
 	items := m.queuedPrompts()
-	if len(items) != 1 || items[0].prompt != "please keep going" {
+	if len(items) != 1 || items[0].Display != "please keep going" {
 		t.Fatalf("queued prompts = %+v", items)
 	}
 	if !strings.Contains(stripANSI(m.View().Content), "held until compaction succeeds") {
@@ -127,10 +194,9 @@ func TestCompactingStateQueuesPromptSubmission(t *testing.T) {
 // run is what made the composer look dead — startNextQueuedPrompt refuses while
 // the gate is on, so every later prompt sat in a queue nothing would drain.
 func TestAutoCompactionGateLastsExactlyAsLongAsItsRun(t *testing.T) {
-	m, _ := compactingModel(t)
+	m, host := compactingModel(t)
 	m.endCompact()
 	m.running = true
-	m.runCh = make(chan tea.Msg)
 	m.spinner.begin(time.Now(), "")
 
 	m = apply(t, m, compactionStartMsg{attempt: 1})
@@ -155,17 +221,13 @@ func TestAutoCompactionGateLastsExactlyAsLongAsItsRun(t *testing.T) {
 		t.Fatal("the composer is still owned by the compacting state after the run ended")
 	}
 
-	// Input now starts a turn instead of disappearing into a queue.
-	starts := 0
-	m.startRunFn = func(string) (chan tea.Msg, tea.Cmd) {
-		starts++
-		return make(chan tea.Msg), nil
-	}
+	// Input now reaches the host instead of disappearing into a queue.
+	host.submitRes = agenthost.SubmitResult{State: agenthost.SubmitStarted, RunID: "run-2"}
 	m = m.withInputValue("after compaction")
 	next, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m = next.(Model)
-	if starts != 1 || m.queue.len() != 0 {
-		t.Fatalf("input after a finished run did not reach the model: starts=%d queue=%d", starts, m.queue.len())
+	if len(host.submitted) != 1 || host.submitted[0].Raw != "after compaction" {
+		t.Fatalf("input after a finished run did not reach the host: %+v", host.submitted)
 	}
 }
 
@@ -173,7 +235,7 @@ func TestAutoCompactionGateLastsExactlyAsLongAsItsRun(t *testing.T) {
 // loop reports a failure it will not retry while the run is still alive. Nothing
 // is left to resolve the gate, so it must come down there and then.
 func TestAutoCompactionFinalFailureReleasesGate(t *testing.T) {
-	m := NewModel(Options{})
+	m := newModel(t, testOptions{})
 	m.running = true
 	m = apply(t, m, compactionStartMsg{attempt: 1})
 	m = apply(t, m, compactionMsg{ev: agentcore.CompactionEvent{
@@ -197,7 +259,7 @@ func TestAutoCompactionFinalFailureReleasesGate(t *testing.T) {
 
 func TestAutoCompactionSuccessAndNoOpResolveState(t *testing.T) {
 	t.Run("success", func(t *testing.T) {
-		m := NewModel(Options{})
+		m := newModel(t, testOptions{})
 		m.running = true
 		m = apply(t, m, compactionStartMsg{attempt: 1})
 		m = apply(t, m, compactionMsg{ev: agentcore.CompactionEvent{Summary: "checkpoint", Attempt: 1}})
@@ -206,7 +268,7 @@ func TestAutoCompactionSuccessAndNoOpResolveState(t *testing.T) {
 		}
 	})
 	t.Run("no-op", func(t *testing.T) {
-		m := NewModel(Options{})
+		m := newModel(t, testOptions{})
 		m.running = true
 		m = apply(t, m, compactionStartMsg{attempt: 1})
 		m = apply(t, m, runEndMsg{})
@@ -221,7 +283,8 @@ func TestAutoCompactionSuccessAndNoOpResolveState(t *testing.T) {
 // cleared, and the summarizer runs again over the whole history — the partial
 // output of the failed attempt is gone, not appended to.
 func TestCompactingStateRetryDiscardsFailedAttempt(t *testing.T) {
-	m, s := compactingModel(t)
+	m, host := compactingModel(t)
+	host.compactRes = fakeCompactionResult()
 	waiting := m.compacting
 	if waiting.lastErr == "" {
 		t.Fatal("the waiting state should carry the failure")
@@ -235,21 +298,27 @@ func TestCompactingStateRetryDiscardsFailedAttempt(t *testing.T) {
 	if m.compacting.attempt != waiting.attempt+1 {
 		t.Errorf("attempt = %d, want %d", m.compacting.attempt, waiting.attempt+1)
 	}
-	// The retry runs against the untouched history: a failed attempt installs
-	// nothing, so the new attempt summarizes the same messages from scratch.
-	if len(s.agentCtx.Messages) != 40 {
-		t.Errorf("the failed attempt left %d messages, want the original 40", len(s.agentCtx.Messages))
-	}
 	msg := findCompactDone(t, cmd)
 	if msg.err != nil {
 		t.Fatalf("the retry should succeed: %v", msg.err)
+	}
+	if !msg.applied {
+		t.Fatal("the host reported an applied compaction; the message must carry it")
 	}
 	m = apply(t, m, msg)
 	if m.compacting.active {
 		t.Error("a successful retry should end the compacting state")
 	}
-	if got := s.agentCtx.Messages[0].Role(); got != agentcore.RoleCompaction {
-		t.Errorf("context[0] role = %q, want the checkpoint", got)
+	// The checkpoint is filed as a card so the operator can read what replaced
+	// the summarized turns; the card body carries the summarizer's text.
+	var body string
+	for _, card := range m.toolCards {
+		if card.toolFamily() == compactionCardName {
+			body = cardResponseText(card)
+		}
+	}
+	if !strings.Contains(body, "folded") {
+		t.Errorf("the checkpoint should be filed as a card the operator can read, body = %q", body)
 	}
 }
 
@@ -258,10 +327,7 @@ func TestCompactingStateRetryDiscardsFailedAttempt(t *testing.T) {
 // and a cut point with no prefix means there is nothing left to do. Leaving the
 // operator stuck there would be a trap with no way out but exit.
 func TestCompactingStateNoOpAlsoEndsIt(t *testing.T) {
-	m, s := compactingModel(t)
-	s.agentCtx.Messages = agentcore.MessageList{
-		agentcore.UserMessage{RoleField: agentcore.RoleUser, Content: agentcore.ContentList{agentcore.NewTextContent("hi")}},
-	}
+	m, _ := compactingModel(t)
 	m = apply(t, m, compactDoneMsg{
 		summary: "nothing to compact (12 tokens, 1 messages)",
 		ev:      agentcore.CompactionEvent{Reason: "manual", TokensBefore: 12, TokensAfter: 12},
@@ -277,9 +343,7 @@ func TestCompactingStateNoOpAlsoEndsIt(t *testing.T) {
 // budget); with nothing in flight the same key quits. Being stuck in a failing
 // compaction must never require killing the terminal.
 func TestCompactingStateInterruptIsTwoStage(t *testing.T) {
-	m, _ := compactingModel(t)
-	interrupted := 0
-	m.interruptFn = func() { interrupted++ }
+	m, host := compactingModel(t)
 
 	// Attempt in flight: the press aborts the attempt, not the program.
 	m.running = true
@@ -288,8 +352,8 @@ func TestCompactingStateInterruptIsTwoStage(t *testing.T) {
 	if cmd != nil {
 		t.Error("aborting an attempt must not quit the program")
 	}
-	if interrupted != 1 {
-		t.Errorf("interruptFn called %d times, want 1", interrupted)
+	if host.cancelled != 1 {
+		t.Errorf("host.Cancel called %d times, want 1", host.cancelled)
 	}
 	if !m.compacting.active {
 		t.Error("aborting an attempt is not the same as being done compacting")
@@ -398,60 +462,6 @@ func TestCompactingCommandAllowlist(t *testing.T) {
 	}
 }
 
-// TestCompactingAttemptIsCancellable verifies the session records a cancel func
-// for the in-flight manual attempt, so the interrupt above actually has
-// something to cancel instead of a request that keeps running unseen.
-func TestCompactingAttemptIsCancellable(t *testing.T) {
-	s := compactSession(t)
-	// A summarizer that blocks until its context is cancelled, so the attempt is
-	// genuinely in flight when the interrupt lands.
-	started := make(chan struct{})
-	s.live.Provider = blockingProvider{started: started}
-	cmd := s.compactCmd()
-	done := make(chan tea.Msg, 1)
-	go func() { done <- cmd() }()
-
-	select {
-	case <-started:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the summarizer never started")
-	}
-	if s.cancelCompact == nil {
-		t.Fatal("an in-flight attempt should record a cancel func")
-	}
-	s.interrupt()
-
-	select {
-	case msg := <-done:
-		if got, ok := msg.(compactDoneMsg); !ok || got.err == nil {
-			t.Errorf("an aborted attempt should report an error, got %#v", msg)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("interrupting the attempt should end it")
-	}
-}
-
-// blockingProvider is a Provider whose stream blocks until the run's context is
-// cancelled, so a test can observe an attempt that is genuinely in flight.
-type blockingProvider struct{ started chan struct{} }
-
-func (p blockingProvider) Name() string             { return "fake" }
-func (p blockingProvider) Models() []provider.Model { return nil }
-
-func (p blockingProvider) StreamCompletion(ctx context.Context, _ provider.CompletionRequest) (*provider.AssistantMessageEventStream, error) {
-	close(p.started)
-	s := provider.NewAssistantMessageEventStream(0)
-	go func() {
-		<-ctx.Done()
-		_ = s.Emit(ctx, provider.StreamDoneEvent{Message: agentcore.AssistantMessage{
-			RoleField:  agentcore.RoleAssistant,
-			StopReason: agentcore.StopReasonAborted,
-		}})
-		s.Close()
-	}()
-	return s, nil
-}
-
 // withInputValue sets the composer's text the way a drawer click or a remote line
 // does, bypassing the keystroke gate.
 func (m Model) withInputValue(v string) Model {
@@ -465,8 +475,9 @@ func (m Model) withInputValue(v string) Model {
 // left to retry it, every later prompt was queued by submit() and never drained
 // by startNextQueuedPrompt(), so typing produced no response at all.
 func TestAutoCompactionFailureDoesNotWedgedComposer(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 80, Height: 24})
-	m = m.withSession(compactSession(t), nil)
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 80, Height: 24})
+	host := &fakeHost{submitRes: agenthost.SubmitResult{State: agenthost.SubmitStarted, RunID: "run-2"}}
+	m.h = host
 	m.running = true
 	m = apply(t, m, compactionStartMsg{attempt: 1})
 	m = apply(t, m, compactionMsg{ev: agentcore.CompactionEvent{
@@ -477,17 +488,12 @@ func TestAutoCompactionFailureDoesNotWedgedComposer(t *testing.T) {
 	if m.compactingOwnsKeyboard() {
 		t.Fatalf("the compacting state still owns the keyboard: %+v", m.compacting)
 	}
-	starts := 0
-	m.startRunFn = func(string) (chan tea.Msg, tea.Cmd) {
-		starts++
-		return make(chan tea.Msg), nil
-	}
 	for _, r := range "hello" {
 		m = apply(t, m, typeKey(r))
 	}
 	next, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m = next.(Model)
-	if starts != 1 || m.queue.len() != 0 {
-		t.Fatalf("a prompt typed after a failed compaction must start a turn: starts=%d queue=%d", starts, m.queue.len())
+	if len(host.submitted) != 1 || host.submitted[0].Raw != "hello" {
+		t.Fatalf("a prompt typed after a failed compaction must reach the host: %+v", host.submitted)
 	}
 }

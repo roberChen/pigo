@@ -11,6 +11,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/roberChen/pigo/internal/agenthost"
 	"github.com/roberChen/pigo/internal/runtime"
 )
 
@@ -24,17 +25,26 @@ func skillParamFixture() []*runtime.Skill {
 	}
 }
 
-// paramTestModel builds a sized model over skillParamFixture with a run seam
-// that records the composed prompt.
+// paramTestModel builds a sized model over skillParamFixture with a host that
+// records the composed prompt it is submitted.
 func paramTestModel(t *testing.T) (Model, *string) {
 	t.Helper()
-	m := NewModel(Options{Skills: skillParamFixture()})
+	m := newModel(t, testOptions{Skills: skillParamFixture()})
 	m = apply(t, m, tea.WindowSizeMsg{Width: 100, Height: 30})
 	var ran string
-	m.startRunFn = func(prompt string) (chan tea.Msg, tea.Cmd) {
-		ran = prompt
-		return make(chan tea.Msg, 1), func() tea.Msg { return nil }
-	}
+	// Wrap the real host so the skills/commands projection stays real and only
+	// Submit is intercepted. The composed prompt is produced by the host's
+	// ComposePrompt — the very function Submit calls — so the assertion is on the
+	// text the model would actually receive.
+	real := m.h
+	m.h = &submitSpy{Host: real, onSubmit: func(req agenthost.SubmitRequest) (agenthost.SubmitResult, error) {
+		composed, err := real.ComposePrompt(req.Raw, req.Skills)
+		if err != nil {
+			return agenthost.SubmitResult{}, err
+		}
+		ran = composed.Prompt
+		return agenthost.SubmitResult{State: agenthost.SubmitStarted}, nil
+	}}
 	return m, &ran
 }
 

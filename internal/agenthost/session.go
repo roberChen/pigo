@@ -1,0 +1,647 @@
+package agenthost
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/roberChen/pigo/internal/agentcore"
+	"github.com/roberChen/pigo/internal/cli"
+	"github.com/roberChen/pigo/internal/cli/run"
+	"github.com/roberChen/pigo/internal/cli/ui"
+	"github.com/roberChen/pigo/internal/compaction"
+	"github.com/roberChen/pigo/internal/provider"
+	"github.com/roberChen/pigo/internal/session"
+)
+
+// This file implements the host's session and execution face
+// (spec-tui-host-split §4.3, §4.4, §4.6): Submit and the queue, Cancel, the
+// session switch (/new and /resume), and the persistence that keeps a session
+// resumable. The close protocol lives in close.go: its seven-step finalizer has
+// its own lifetime and is not part of the ordinary method matrix.
+//
+// The sequencing rule that shapes everything here is the one critical section:
+// a run is registered, the queue entry is popped and the RunID is allocated in
+// the same stateMu block, so there is never a window where run == nil and
+// maint == nil and a report could slip in and strand the head of the queue.
+// `go h.pump(run)` is the only thing the lock is held across.
+
+// Submit accepts one prompt. The prompt is composed (skills expanded) and parsed
+// into content off the lock, then the queue/run decision is made under stateMu:
+// a run starts when nothing else owns the session, and otherwise the prompt
+// joins the queue (or the pending auto-reload's payload).
+//
+// BuildUserContent returns an error only for a bad image reference. That must
+// not swallow the message: the prompt falls back to plain text, so the operator
+// sees "the picture was not attached" instead of "submit failed".
+func (h *agentHost) Submit(ctx context.Context, req SubmitRequest) (SubmitResult, error) {
+	composed, err := h.ComposePrompt(req.Raw, req.Skills)
+	if err != nil {
+		return SubmitResult{}, err
+	}
+	content, cerr := ui.BuildUserContent(composed.Prompt)
+	if cerr != nil {
+		content = agentcore.ContentList{agentcore.NewTextContent(composed.Prompt)}
+	}
+	display := req.Display
+	if display == "" {
+		display = req.Raw
+	}
+	p := QueuedPrompt{Text: composed.Prompt, Content: content, Display: display}
+
+	if h.spec.QueueBarrier != nil {
+		h.spec.QueueBarrier(BarrierBeforeEnqueue)
+	}
+	changed := h.reloader != nil && h.reloader.Changed()
+
+	h.stateMu.Lock()
+	// The id is allocated exactly here, once per new prompt, and reused through
+	// every later transition (merge into a reload payload, back onto the queue).
+	h.nextQueueID++
+	p.ID = h.nextQueueID
+	state, run, queueID, err := h.startRunLocked(changed, &p)
+	h.stateMu.Unlock()
+	if err != nil {
+		return SubmitResult{State: SubmitRefused}, err
+	}
+	res := SubmitResult{State: state, QueueID: queueID}
+	if run != nil {
+		res.RunID = run.runID
+	}
+	return res, nil
+}
+
+// startRunLocked is the single exit every path that starts a run goes through:
+// Submit, the pop after Done, the auto-reload (success or failure), the
+// post-compaction resume, a report window closing and /sh finishing. The caller
+// holds stateMu.
+//
+// pending is non-nil when the prompt came from Submit (so the idle branch must
+// not take the "queue is empty" exit); nil means the caller wants the head of
+// the queue. The returned queue id is non-zero only for SubmitQueued.
+func (h *agentHost) startRunLocked(changed bool, pending *QueuedPrompt) (SubmitState, *activeRun, uint64, error) {
+	if h.closing {
+		return SubmitRefused, nil, 0, ErrClosed
+	}
+	// A report in flight may only be joined by a prompt that queues: the report
+	// reads the message list, and appending to the queue does not touch it.
+	if h.reporting > 0 && h.shell == nil {
+		if pending != nil {
+			h.enqueueLocked(*pending)
+			return SubmitQueued, nil, pending.ID, nil
+		}
+		return SubmitRefused, nil, 0, nil
+	}
+	if h.maint != nil {
+		switch h.maint.kind {
+		case maintAutoReload:
+			// A later Submit replaces the pending reload payload wholesale (it is
+			// the newer, complete prompt) but keeps the first id, so a front-end
+			// can still correlate it.
+			if pending != nil {
+				h.mergeReloadPayloadLocked(*pending)
+				return SubmitAwaitingReload, nil, 0, nil
+			}
+			return SubmitRefused, nil, 0, nil
+		case maintCompactAttempt:
+			// The gate admits prompts (they queue) but not a second operation.
+			if pending != nil {
+				h.enqueueLocked(*pending)
+				return SubmitQueued, nil, pending.ID, nil
+			}
+			return SubmitRefused, nil, 0, nil
+		default:
+			// /reload, /rebuild, /mcp, /models fetch and /new /resume are not
+			// receiving prompts: refuse rather than silently queue behind them.
+			return SubmitRefused, nil, 0, ErrBusy
+		}
+	}
+	if h.run != nil {
+		if pending != nil {
+			h.enqueueLocked(*pending)
+			return SubmitQueued, nil, pending.ID, nil
+		}
+		return SubmitRefused, nil, 0, nil
+	}
+	// /sh holds the foreground shell. It may coexist with a run, so this check
+	// sits after run's: a prompt sent during a run queues instead of failing.
+	if h.shell != nil {
+		if pending != nil {
+			return SubmitRefused, nil, 0, ErrBusy
+		}
+		return SubmitRefused, nil, 0, nil
+	}
+	if h.gate.Active {
+		if pending != nil {
+			h.enqueueLocked(*pending)
+			return SubmitQueued, nil, pending.ID, nil
+		}
+		return SubmitRefused, nil, 0, nil
+	}
+	if pending == nil && len(h.queue) == 0 {
+		return SubmitRefused, nil, 0, nil
+	}
+
+	// A changed configuration file applies before this run. The prompt is parked
+	// in the auto-reload's payload (not the queue), and the reload starts the run
+	// when it finishes. The pop happens only here, so a prompt is never in two
+	// places at once.
+	if changed && h.reloader != nil {
+		var p QueuedPrompt
+		popped := false
+		if pending != nil {
+			p = *pending
+		} else {
+			p, popped = h.popLocked()
+		}
+		m := &activeMaint{kind: maintAutoReload, done: make(chan struct{}), payload: &p}
+		h.maint = m
+		if popped {
+			h.publishQueueLocked()
+		}
+		h.publishSnapshotLocked()
+		go h.runAutoReload(m)
+		return SubmitAwaitingReload, nil, 0, nil
+	}
+
+	var p QueuedPrompt
+	popped := false
+	if pending != nil {
+		p = *pending
+	} else {
+		p, popped = h.popLocked()
+	}
+	h.runSeq++
+	ctx, cancel := context.WithCancel(context.Background())
+	run := &activeRun{
+		runID:  fmt.Sprintf("run-%d", h.runSeq),
+		prompt: p,
+		cancel: cancel,
+		phase:  phasePrompt,
+		done:   make(chan struct{}),
+		ctx:    ctx,
+	}
+	h.run = run
+	if popped {
+		// The queue just lost its head, so a front-end showing "queued" must be
+		// told in the same critical section that started the run.
+		h.publishQueueLocked()
+	}
+	h.publishSnapshotLocked()
+	go h.pump(run)
+	return SubmitStarted, run, 0, nil
+}
+
+// maybeResumeLocked starts the head of the queue when nothing else owns the
+// session. Its guard list mirrors startRunLocked's precedence exactly, including
+// /sh: a resume that ignored one of them would collide with the op that is
+// finishing right now.
+func (h *agentHost) maybeResumeLocked(changed bool) {
+	if h.closing || h.reporting > 0 || h.run != nil || h.maint != nil || h.gate.Active || h.shell != nil {
+		return
+	}
+	if len(h.queue) == 0 {
+		return
+	}
+	h.startRunLocked(changed, nil)
+}
+
+// enqueueLocked appends one prompt and republishes the queue. The caller holds
+// stateMu.
+func (h *agentHost) enqueueLocked(p QueuedPrompt) {
+	h.queue = append(h.queue, p)
+	h.publishQueueLocked()
+}
+
+// popLocked removes the head of the queue. The caller holds stateMu and must
+// publish the QueueUpdate itself (some paths pop and then start a run in the
+// same critical section).
+func (h *agentHost) popLocked() (QueuedPrompt, bool) {
+	if len(h.queue) == 0 {
+		return QueuedPrompt{}, false
+	}
+	p := h.queue[0]
+	copy(h.queue, h.queue[1:])
+	h.queue[len(h.queue)-1] = QueuedPrompt{}
+	h.queue = h.queue[:len(h.queue)-1]
+	return p, true
+}
+
+// publishQueueLocked republishes the whole queue as one session-scoped frame.
+// The caller holds stateMu.
+func (h *agentHost) publishQueueLocked() {
+	items := append([]QueuedPrompt(nil), h.queue...)
+	h.publishLocked(QueueUpdate{Items: items})
+}
+
+// mergeReloadPayloadLocked replaces the pending auto-reload's prompt wholesale.
+// The content, text and display are the newer Submit's complete product, not a
+// concatenation; the id stays so the front-end can still correlate it.
+func (h *agentHost) mergeReloadPayloadLocked(p QueuedPrompt) {
+	if h.maint == nil || h.maint.payload == nil {
+		h.maint.payload = &QueuedPrompt{}
+	}
+	keep := h.maint.payload.ID
+	merged := p
+	merged.ID = keep
+	h.maint.payload = &merged
+}
+
+// drainQueuedPrompts converts the queued prompts into user messages. It runs on
+// the run goroutine (the seam is the loop's steering/follow-up hook), so the
+// AgentContext is never mutated by the UI goroutine.
+func (h *agentHost) drainQueuedPrompts() []agentcore.AgentMessage {
+	h.stateMu.Lock()
+	if len(h.queue) == 0 {
+		h.stateMu.Unlock()
+		return nil
+	}
+	items := h.queue
+	h.queue = nil
+	h.publishQueueLocked()
+	h.stateMu.Unlock()
+
+	msgs := make([]agentcore.AgentMessage, 0, len(items))
+	for _, item := range items {
+		content := item.Content
+		if content == nil {
+			content = agentcore.ContentList{agentcore.NewTextContent(item.Text)}
+		}
+		msgs = append(msgs, agentcore.UserMessage{RoleField: agentcore.RoleUser, Content: content})
+	}
+	return msgs
+}
+
+// Cancel stops the cancellable work in flight: the foreground run (whatever its
+// phase) or a manual compaction attempt or rebuild. It never touches the queue —
+// input the operator already sent survives an interrupt — and it returns false
+// when there is nothing cancellable (the sticky gate between two attempts, an
+// uncancellable maintenance op, or a closing host).
+func (h *agentHost) Cancel() bool {
+	h.stateMu.Lock()
+	if h.closing {
+		h.stateMu.Unlock()
+		return false
+	}
+	var cancel context.CancelFunc
+	switch {
+	case h.run != nil:
+		cancel = h.run.cancel
+	case h.maint != nil && (h.maint.kind == maintCompactAttempt || h.maint.kind == maintRebuild):
+		cancel = h.maint.cancel
+	}
+	h.stateMu.Unlock()
+	if cancel == nil {
+		return false
+	}
+	cancel()
+	return true
+}
+
+// NewSession starts a fresh session, persisting the outgoing one first.
+func (h *agentHost) NewSession(ctx context.Context) (SessionResult, error) {
+	return h.switchSession("")
+}
+
+// Resume loads a stored session, persisting the outgoing one first.
+func (h *agentHost) Resume(ctx context.Context, id string) (SessionResult, error) {
+	if id == "" {
+		return SessionResult{}, fmt.Errorf("agenthost: resume needs a session id")
+	}
+	return h.switchSession(id)
+}
+
+// switchSession is the one session-swap path: /new is the empty resume id. A
+// save failure of the outgoing session is reported in PreviousSaveErr and does
+// not stop the switch (the operator asked to leave, and the new session is
+// independent); an assembly failure leaves the current session untouched.
+func (h *agentHost) switchSession(resumeID string) (res SessionResult, err error) {
+	// The maintenance slot keeps every other operation out for the duration: a
+	// run, a report or a /sh that slipped in would be reading the binding while
+	// it is replaced.
+	_, fin, err := h.startMaint(maintNewResume)
+	if err != nil {
+		return SessionResult{}, err
+	}
+	defer func() { fin(err == nil, err) }()
+
+	// 1. The outgoing session's unsaved tail. A failure is the warning, not the
+	// end: the switch still happens.
+	saveErr := h.persist()
+
+	// 2. The new binding, assembled off the lock from everything the session does
+	// not own (the configuration generation, the tool set, the prompt, the skills
+	// and the shared collaborators).
+	h.stateMu.Lock()
+	prev := h.binding
+	h.stateMu.Unlock()
+	if prev == nil {
+		return SessionResult{}, ErrBusy
+	}
+	var tools []agentcore.AgentTool
+	sysPrompt := ""
+	if prev.agentCtx != nil {
+		tools = prev.agentCtx.Tools
+		sysPrompt = prev.agentCtx.SystemPrompt
+	}
+	if len(tools) == 0 {
+		tools = prev.tools
+	}
+
+	b, history, err := h.buildBinding(resumeID, tools, sysPrompt)
+	if err != nil {
+		return SessionResult{}, err
+	}
+	b.telemetry = cli.NewTelemetryHolder()
+	// A new session starts a new reminder registry: the providers the previous
+	// session's hooks registered must not follow the operator into this one. It
+	// is built here and installed under stateMu — the registry is a host field the
+	// pump reads through remindersSnapshot, so writing it unlocked would race that
+	// reader. wireHooks below reuses this instance rather than creating another.
+	freshReminders := run.TodoReminders(tools)
+	h.stateMu.Lock()
+	h.reminders = freshReminders
+	h.stateMu.Unlock()
+	h.wireHooks(b, resumeID != "")
+	// The image gate is re-attached to this session's tool set: a /new or /resume
+	// replaces agentCtx, and the tools' gate must keep reading the applied model.
+	run.AttachImageCapability(tools, h.imageCap)
+
+	tc, _ := h.buildConfig(b)
+	shared := h.sharedSnapshot()
+	slashReg, catalog := h.buildCommandSurface(tc, b, shared)
+	// Both projections come from collaborators with locks of their own (the MCP
+	// manager and the trust store), so they are sampled before stateMu is taken:
+	// the two locks never nest.
+	mcpStatus := sampleMCPStatus(shared.mcp)
+	var mcpTools []agentcore.AgentTool
+	if shared.mcp != nil {
+		mcpTools = shared.mcp.Tools()
+	}
+	trustInfo := sampleTrustInfo(h.trust, h.cwd)
+
+	h.stateMu.Lock()
+	h.binding = b
+	h.replayHistory = history
+	h.applied.Store(tc)
+	h.commandCatalog = catalog
+	h.skillRefs = projectSkills(b.skills)
+	h.toolsSnapshot = append([]agentcore.AgentTool(nil), tools...)
+	h.syncMCPToolsLocked(b, mcpTools)
+	h.mcpStatus = mcpStatus
+	h.trustInfo = trustInfo
+	b.slashReg = slashReg
+	// The hint belongs to the session the operator is now on. A fresh session has
+	// nothing on disk yet, so it has no hint; a resumed one is already there.
+	h.resumeHint = computeResumeHint(h.store, b.header)
+	h.publishSnapshotLocked()
+	view := SessionView{Snapshot: h.Snapshot(), History: cloneMessageList(history)}
+	h.stateMu.Unlock()
+
+	return SessionResult{View: view, PreviousSaveErr: saveErr}, nil
+}
+
+// runAutoReload runs one automatic reload and then starts the prompt that was
+// waiting for it. Both the success and the failure path continue that prompt:
+// the operator's message is never dropped because a config file changed.
+//
+// The applied-changed flag is false on the failure path: recordStamps does not
+// run when a reload fails, so reporting "changed" would register another
+// auto-reload and loop forever.
+func (h *agentHost) runAutoReload(m *activeMaint) {
+	if h.spec.ReloadBarrier != nil {
+		h.spec.ReloadBarrier("before")
+	}
+	out, reloadErr := h.reloader.Reload()
+	if h.spec.ReloadBarrier != nil {
+		h.spec.ReloadBarrier("after")
+	}
+	applied := false
+	switch {
+	case reloadErr != nil:
+		h.stateMu.Lock()
+		h.reloadState.LastErr = reloadErr.Error()
+		h.reloadState.At = time.Now()
+		h.publishLocked(ReloadNotice{Text: fmt.Sprintf("config reload failed: %v", reloadErr)})
+		h.publishSnapshotLocked()
+		h.stateMu.Unlock()
+	default:
+		if _, err := h.applyReload(out); err != nil {
+			h.stateMu.Lock()
+			h.reloadState.LastErr = err.Error()
+			h.reloadState.At = time.Now()
+			h.publishLocked(ReloadNotice{Text: fmt.Sprintf("config reload failed: %v", err)})
+			h.publishSnapshotLocked()
+			h.stateMu.Unlock()
+			break
+		}
+		applied = true
+		h.stateMu.Lock()
+		h.reloadState.LastErr = ""
+		h.reloadState.Summary = append([]string(nil), out.Summary...)
+		h.reloadState.At = time.Now()
+		h.publishLocked(ReloadNotice{Text: reloadNoticeText(out.Summary)})
+		h.publishSnapshotLocked()
+		h.stateMu.Unlock()
+	}
+
+	// Clear the slot and publish the final state, then (off the lock) compute
+	// changed and continue the pending prompt exactly once.
+	h.stateMu.Lock()
+	payload := m.payload
+	if h.maint == m {
+		h.maint = nil
+	}
+	h.publishSnapshotLocked()
+	h.stateMu.Unlock()
+	close(m.done)
+
+	// appliedChanged answers one question only: did the reload we just ran leave
+	// the disk differing from what is applied *again*? On the success path the
+	// reloader recorded its stamps, so this is normally false and the pending
+	// prompt starts immediately. On the failure path it must be false outright:
+	// recordStamps never ran, so Changed() would still be true and re-checking it
+	// would register another auto-reload, and another, forever — the prompt would
+	// never start.
+	appliedChanged := false
+	if applied && h.reloader != nil {
+		appliedChanged = h.reloader.Changed()
+	}
+
+	h.stateMu.Lock()
+	state, _, _, err := h.startRunLocked(appliedChanged, payload)
+	if state == SubmitRefused && !errors.Is(err, ErrClosed) && payload != nil {
+		// Something else took the slot while the reload ran (a /reload, or a /sh):
+		// put this prompt back at the tail of the queue and let the resume hook
+		// pick it up. What goes back is the payload's own value — the same ID (no
+		// fresh one is allocated, nextQueueID does not move), the same Text,
+		// Content and Display, appended last — so the front-end keeps correlating
+		// the row it was already shown. A closing host abandons it: the queue is
+		// already void.
+		h.enqueueLocked(*payload)
+		h.maybeResumeLocked(appliedChanged)
+	}
+	h.stateMu.Unlock()
+}
+
+// persist writes the messages produced since the last save, advancing the leaf
+// and the persisted cursor. It is a no-op when nothing new was produced, so an
+// idle turn end never regenerates entry ids, and it never advances the cursor
+// before the write succeeded.
+//
+// The three steps are inlined here rather than delegated to cli's helper: that
+// helper takes the concrete *session.Store, and persistence must go through the
+// narrow SessionStore so a test can inject a failure.
+func (h *agentHost) persist() error {
+	h.stateMu.Lock()
+	b := h.binding
+	if b == nil || b.agentCtx == nil || h.store == nil {
+		h.stateMu.Unlock()
+		return nil
+	}
+	store := h.store
+	header := b.header
+	msgs := b.agentCtx.Messages
+	curLeaf, persisted, compacted := b.curLeaf, b.persisted, b.compacted
+	tc := h.desired.Load()
+	suppressHint := h.maint != nil && h.maint.kind == maintNewResume
+	h.stateMu.Unlock()
+
+	changed := false
+	var newLeaf string
+	compactionPath := compacted || persisted > len(msgs)
+	if compactionPath {
+		if tc != nil {
+			header.Model, header.Provider = tc.Model, tc.ProviderName
+		}
+		header.UpdatedAt = time.Now().UTC()
+		leaf, err := h.persistCompacted(store, header, curLeaf, msgs)
+		if err != nil {
+			return err
+		}
+		newLeaf, changed = leaf, true
+	} else {
+		tail := msgs[persisted:]
+		if len(tail) == 0 {
+			return nil
+		}
+		if tc != nil {
+			header.Model, header.Provider = tc.Model, tc.ProviderName
+		}
+		header.UpdatedAt = time.Now().UTC()
+		leaf, err := store.AppendBranch(header, curLeaf, tail)
+		if err != nil {
+			return err
+		}
+		newLeaf, changed = leaf, true
+	}
+
+	h.stateMu.Lock()
+	defer h.stateMu.Unlock()
+	if h.binding != b {
+		// A session switch replaced the binding while we were writing: the cursor
+		// belongs to a session nobody is on any more.
+		return nil
+	}
+	b.header = header
+	if changed {
+		b.curLeaf = newLeaf
+		b.persisted = len(msgs)
+		b.compacted = false
+		// The resume hint is recomputed when a persist of the session that is
+		// still current actually moved a cursor — not when the switch saved the
+		// session being left.
+		if !suppressHint && (newLeaf != curLeaf || len(msgs) != persisted) {
+			h.resumeHint = computeResumeHint(store, header)
+		}
+	}
+	return nil
+}
+
+// persistCompacted writes a context that begins with a compaction checkpoint.
+// It attaches the checkpoint to the session tree when it records a cut point,
+// and falls back to a linear Save (with the cursor recomputed from the file)
+// when it does not.
+func (h *agentHost) persistCompacted(store SessionStore, header session.SessionHeader, curLeaf string, msgs agentcore.MessageList) (string, error) {
+	leaf, appended, err := store.AppendCompactedContext(header, curLeaf, msgs)
+	if err != nil {
+		return "", err
+	}
+	if appended {
+		return leaf, nil
+	}
+	if err := store.Save(header, msgs); err != nil {
+		return "", err
+	}
+	// The rewritten file is linear: its tip is the last entry, which is also the
+	// leaf the next turn descends from. A read failure leaves the cursor empty
+	// rather than failing the save that already succeeded.
+	if _, entries, err := store.LoadEntries(header.ID); err == nil {
+		return session.TipLeaf(entries), nil
+	}
+	return "", nil
+}
+
+// settleUsage computes the run's context usage once, at the end of the run, and
+// stores it for the next snapshot publish. There is no streaming field on
+// purpose: a per-delta publish would make every text increment republish the
+// whole snapshot.
+func (h *agentHost) settleUsage(b *binding) {
+	if b == nil || b.agentCtx == nil {
+		return
+	}
+	msgs := b.agentCtx.Messages
+	est := compaction.EstimateContextTokens(msgs).Tokens
+	usage := UsageInfo{
+		Known:    true,
+		Used:     est,
+		Appended: est,
+	}
+	compactions := 0
+	var lastCompaction *CompactionInfo
+	for _, m := range msgs {
+		if cm, ok := m.(agentcore.CompactionMessage); ok {
+			compactions++
+			lastCompaction = &CompactionInfo{
+				Reason: "checkpoint",
+				Before: cm.TokensBefore,
+				After:  est,
+			}
+		}
+	}
+	usage.Compactions = compactions
+	usage.LastCompaction = lastCompaction
+	if last := lastAssistantUsage(msgs); last != nil {
+		usage.Measured = true
+		usage.Provider = last.InputTokens + last.OutputTokens
+	}
+	h.stateMu.Lock()
+	h.usageInfo = usage
+	h.publishSnapshotLocked()
+	h.stateMu.Unlock()
+}
+
+// lastAssistantUsage returns the newest assistant message's usage block, if any
+// carried one.
+func lastAssistantUsage(msgs agentcore.MessageList) *agentcore.Usage {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if am, ok := msgs[i].(agentcore.AssistantMessage); ok && am.Usage != nil {
+			return am.Usage
+		}
+	}
+	return nil
+}
+
+// imageNoticeFor renders the up-front warning for a prompt that attached an
+// image the selected model cannot accept. The request layer strips the image, so
+// without this the operator would think it had been read.
+func (h *agentHost) imageNoticeFor(content agentcore.ContentList, tc *turnConfig) string {
+	if tc == nil || !agentcore.ContentHasImage(content) {
+		return ""
+	}
+	if provider.ModelSupportsImages(tc.ProviderName, tc.Model) {
+		return ""
+	}
+	return tc.Model + " does not accept image input; the attached image was not sent"
+}

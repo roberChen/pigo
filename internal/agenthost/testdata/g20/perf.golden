@@ -1,0 +1,32 @@
+
+performance: (over <span>, snapshot <clock>)
+
+  session: session-fixed
+  model: test-provider/test-model
+  messages: 2
+  context window: 128,000 tokens
+
+stages:
+    no stages recorded yet — interact with pigo, then run /perf again
+
+how to read this:
+  stream.ttft / stream.gap / stream.turn — the provider. High ttft = slow to start
+    answering; high gap = stalls between chunks; low stream.turn throughput with
+    low gaps means the endpoint itself is slow.
+  tui.reflow (+ render_all, viewport_set) — laying the transcript out. It runs
+    on every delta, so its mean multiplied by the delta rate is the frame budget
+    it steals. The per-delta path re-wraps only the streaming block's new text and
+    re-splices only the rows from that block on, so it should stay flat as
+    transcript.bytes grows; a mean that tracks transcript.bytes means the layout was
+    recomputed from scratch (a width change, a scrollbar column appearing, or a
+    cache-invalidating reload), which is the case worth investigating.
+  tui.bridge.send_wait — time the run goroutine spent blocked handing deltas to
+    the UI. Large totals mean the UI cannot keep up with the stream.
+  drain.on_text — time the consumer took per delta; without send_wait it is the
+    consumer's own rendering/writing cost.
+  context.estimate / llm.build_request / session.append — per-turn work that
+    scales with the message count, incurred once per turn rather than per delta.
+
+tip: /perf reset clears the counters; PIGO_PERF=1 reports at the end of
+every run (visible with PIGO_DEBUG=1 or in the TUI) and PIGO_PERF_LOG=<path> appends
+each run's report as one JSON line.

@@ -1,8 +1,8 @@
 // This file implements the interactive model picker of the full-screen TUI: a
 // filterable overlay over the same catalog "/models" lists, opened with a bare
 // "/model" (or "/models"). Choosing a row performs exactly the switch that
-// "/model <id>" performs — both go through prompts.ApplyModelSwitch — so the
-// picker cannot drift from the command.
+// "/model <id>" performs — both go through Host.SetModel — so the picker cannot
+// drift from the command.
 //
 // It mirrors the /resume overlay (resume.go): a plain value stored on the Model,
 // rendering nothing while inactive (so the shell layout is unchanged when
@@ -10,12 +10,13 @@
 package tui
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
 
-	"github.com/roberChen/pigo/internal/cli/prompts"
+	"github.com/roberChen/pigo/internal/agenthost"
 )
 
 // maxModelPickerRows caps how many model rows the overlay shows at once; a
@@ -33,8 +34,8 @@ const modelPickerHeaderRows = 2
 type modelPicker struct {
 	theme    Theme
 	active   bool
-	all      []prompts.ModelChoice
-	filtered []prompts.ModelChoice
+	all      []agenthost.ModelChoice
+	filtered []agenthost.ModelChoice
 	selected int
 	filter   string
 	current  string
@@ -47,7 +48,7 @@ func newModelPicker(theme Theme) modelPicker { return modelPicker{theme: theme} 
 // open shows the picker over the given catalog, with the cursor on the current
 // model when it is in the list (or the first row otherwise). It is a no-op that
 // leaves the picker closed when there is nothing to choose from.
-func (p *modelPicker) open(choices []prompts.ModelChoice, current string) {
+func (p *modelPicker) open(choices []agenthost.ModelChoice, current string) {
 	if len(choices) == 0 {
 		return
 	}
@@ -182,9 +183,9 @@ func (p *modelPicker) backspaceFilter() {
 
 // currentChoice returns the highlighted choice, or ok=false when the picker is
 // inactive or the filter matched nothing.
-func (p modelPicker) currentChoice() (prompts.ModelChoice, bool) {
+func (p modelPicker) currentChoice() (agenthost.ModelChoice, bool) {
 	if !p.active || p.selected < 0 || p.selected >= len(p.filtered) {
-		return prompts.ModelChoice{}, false
+		return agenthost.ModelChoice{}, false
 	}
 	return p.filtered[p.selected], true
 }
@@ -289,38 +290,48 @@ func (m Model) openModelPicker(line string) (tea.Model, tea.Cmd) {
 	m.input.Clear()
 	m.menu.close()
 	m.picker.close()
-	if m.live == nil {
+	if m.h == nil {
 		m.transcript.addSystem("(model picker unavailable: no active run configuration — type /model <id> instead)")
 		m.relayout()
 		return m, nil
 	}
-	choices := prompts.ModelChoices(m.live)
+	choices, err := m.h.ListModels(context.Background())
+	if err != nil {
+		m.transcript.addSystem("(model picker unavailable: " + err.Error() + ")")
+		m.relayout()
+		return m, nil
+	}
 	if len(choices) == 0 {
 		m.transcript.addSystem("(no preset models to choose from — type /model <id> to switch by id)")
 		m.relayout()
 		return m, nil
 	}
-	m.modelPicker.open(choices, m.live.Model)
+	m.modelPicker.open(choices, m.displayModel().ID)
 	m.transcript.addSystem(fmt.Sprintf("choose a model from %d presets — type to filter, Enter to switch, Esc to cancel", len(choices)))
 	m.relayout()
 	return m, nil
 }
 
 // submitModelPick switches to the highlighted model and closes the overlay. The
-// switch goes through prompts.ApplyModelSwitch (the /model action), so both
-// surfaces resolve providers identically — including the fetched-catalog and
-// bare-provider-name special cases. The status bar is refreshed immediately;
-// the new model takes effect on the next turn because the run loop reads live.
+// switch goes through Host.SetModel — the same path "/model <id>" takes — so
+// both surfaces resolve providers identically, including the fetched-catalog and
+// bare-provider-name special cases. The new model takes effect on the next run:
+// the host writes its desired generation, not the run in flight.
 func (m Model) submitModelPick() (tea.Model, tea.Cmd) {
 	choice, ok := m.modelPicker.currentChoice()
 	m.modelPicker.close()
 	m.relayout()
-	if !ok || m.live == nil {
+	if !ok || m.h == nil {
 		return m, nil
 	}
-	m.transcript.addSystem(prompts.ApplyModelSwitch(m.live, choice.ID))
-	m.statusBar.SetModel(m.live.Model)
-	m.statusBar.SetThinking(string(m.live.ThinkingLevel))
+	res, err := m.h.SetModel(context.Background(), choice.ID)
+	if err != nil {
+		m.transcript.addSystem(slashErrorMessage(err))
+		m.relayout()
+		return m, nil
+	}
+	m.transcript.addSystem(res.Text)
+	m.syncFromSnapshot()
 	m.syncContextWindow()
 	// Round-trip the prompt so the TUI does not fire image/clipboard reads for a
 	// selection; there is nothing to run.

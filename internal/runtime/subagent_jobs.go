@@ -99,6 +99,40 @@ func (r *SubAgentJobs) Shutdown() {
 	}
 }
 
+// ShutdownAndWait cancels every background job belonging to this session and
+// then waits for the children already registered to settle, or until ctx is
+// done. It is the bounded counterpart of Shutdown: a caller that is tearing the
+// session down (the host's close protocol) needs to know whether the children
+// actually exited rather than just that they were signalled, and needs a way out
+// when one of them refuses to.
+//
+// The set of jobs is snapshotted before waiting, so a child launched after the
+// call is not part of this barrier — the same rule task_output's batch wait
+// follows. An expired ctx returns an error wrapping ctx.Err(); the jobs keep
+// running and a later call waits for them again. A nil registry is a no-op, so
+// a session with no sub-agent tools can call it unconditionally.
+func (r *SubAgentJobs) ShutdownAndWait(ctx context.Context) error {
+	if r == nil {
+		return nil
+	}
+	r.Shutdown()
+	r.mu.Lock()
+	jobs := make([]*subAgentJob, 0, len(r.order))
+	for _, id := range r.order {
+		if job, ok := r.jobs[id]; ok {
+			jobs = append(jobs, job)
+		}
+	}
+	r.mu.Unlock()
+	if len(jobs) == 0 {
+		return nil
+	}
+	if !r.waitJobs(ctx, jobs) {
+		return fmt.Errorf("runtime: sub-agent jobs did not settle before shutdown: %w", ctx.Err())
+	}
+	return nil
+}
+
 // detach keeps session/progress values but removes the foreground run's cancel
 // signal. The returned cleanup only unlinks the registry shutdown hook; normal
 // job completion must not mark its context cancelled or its report would be

@@ -5,6 +5,8 @@ package tui
 
 import (
 	"time"
+
+	"github.com/roberChen/pigo/internal/agentcore"
 )
 
 // refreshLiveChildren applies one registry snapshot and retires rows whose child
@@ -13,14 +15,18 @@ import (
 // reports whether the panel changed, and relayouts in that case so reserved rows
 // are reclaimed on the same frame the row disappears.
 func (m *Model) refreshLiveChildren() bool {
-	if m.session == nil || m.session.jobs == nil {
+	if m.h == nil {
 		return false
 	}
-	present := make(map[string]struct{})
+	items, _ := m.h.SubAgentsSnapshot()
+	present := make(map[string]struct{}, len(items))
 	changed := false
-	for _, snapshot := range m.session.jobs.LiveSnapshot() {
-		present[snapshot.ToolCallID] = struct{}{}
-		if m.subagents.observe(snapshot, time.Now()) {
+	for _, snapshot := range items {
+		present[snapshot.ID] = struct{}{}
+		if m.subagents.observe(agentcore.SubAgentProgressEvent{
+			ToolCallID: snapshot.ID, Description: snapshot.Desc, Activity: snapshot.Activity,
+			Tokens: snapshot.Tokens, Blocks: snapshot.Blocks, StartedAt: snapshot.StartedAt,
+		}, time.Now()) {
 			changed = true
 		}
 	}

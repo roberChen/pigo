@@ -76,7 +76,7 @@ func BenchmarkTranscriptAppendDelta(b *testing.B) {
 // in an idle model holding a long conversation. The composer is reset after each
 // op so the measured frame renders a normal one-character draft.
 func BenchmarkModelKeystroke(b *testing.B) {
-	m := benchUpdate(b, NewModel(Options{}), tea.WindowSizeMsg{Width: 100, Height: 30})
+	m := benchUpdate(b, newModel(b, testOptions{}), tea.WindowSizeMsg{Width: 100, Height: 30})
 	body := strings.Repeat("A paragraph of the answer with **bold** and `code`.\n\n", 12)
 	for i := range benchTurns {
 		m = benchUpdate(b, m, textDeltaMsg{delta: fmt.Sprintf("question %d", i)})

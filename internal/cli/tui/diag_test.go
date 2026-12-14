@@ -29,7 +29,7 @@ func TestWaitDiagInertWhenNotKeeping(t *testing.T) {
 // the redirect: the message is visible without writing to the terminal.
 func TestHandleDiagRendersIntoTranscript(t *testing.T) {
 	collector := diag.Collect(true)
-	m := NewModel(Options{Model: "test-model"}).withDiag(collector)
+	m := newModel(t, testOptions{Model: "test-model"}).withDiag(collector)
 	next, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 
 	got, cmd := next.Update(diagMsg{lines: []string{"pigo: hooks disabled", "pigo: mcp server down"}})

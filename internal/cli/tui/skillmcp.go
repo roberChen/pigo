@@ -9,6 +9,7 @@
 package tui
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -16,9 +17,9 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/roberChen/pigo/internal/agenthost"
 	"github.com/roberChen/pigo/internal/builtinskills"
 	"github.com/roberChen/pigo/internal/cli/prompts"
-	"github.com/roberChen/pigo/internal/mcp"
 	"github.com/roberChen/pigo/internal/runtime"
 )
 
@@ -283,7 +284,7 @@ func (p skillPicker) view(width int) string {
 type mcpPicker struct {
 	theme    Theme
 	active   bool
-	all      []mcp.ServerStatus
+	all      []agenthost.ServerStatus
 	filtered []int
 	selected int
 	filter   string
@@ -293,7 +294,7 @@ type mcpPicker struct {
 func newMCPPicker(theme Theme) mcpPicker { return mcpPicker{theme: theme} }
 
 // open shows the picker over the configured servers.
-func (p *mcpPicker) open(statuses []mcp.ServerStatus) {
+func (p *mcpPicker) open(statuses []agenthost.ServerStatus) {
 	if len(statuses) == 0 {
 		return
 	}
@@ -317,7 +318,7 @@ func (p *mcpPicker) close() {
 
 // setStatuses replaces the rows with fresh manager state, keeping the filter,
 // cursor position and in-flight markers.
-func (p *mcpPicker) setStatuses(statuses []mcp.ServerStatus) {
+func (p *mcpPicker) setStatuses(statuses []agenthost.ServerStatus) {
 	name := ""
 	if cur, ok := p.current(); ok {
 		name = cur.Name
@@ -395,9 +396,9 @@ func (p *mcpPicker) backspaceFilter() {
 }
 
 // current returns the highlighted server.
-func (p mcpPicker) current() (mcp.ServerStatus, bool) {
+func (p mcpPicker) current() (agenthost.ServerStatus, bool) {
 	if !p.active || p.selected < 0 || p.selected >= len(p.filtered) {
-		return mcp.ServerStatus{}, false
+		return agenthost.ServerStatus{}, false
 	}
 	return p.all[p.filtered[p.selected]], true
 }
@@ -497,23 +498,26 @@ func firstLineOf(s string) string {
 	return strings.TrimSpace(s)
 }
 
-// availableSkills returns the skill set the current session was assembled with
-// (refreshed by a reload), falling back to the launch options for a session-less
-// model (tests, pure construction).
+// availableSkills returns the raw skill slice the host's session was assembled
+// with (refreshed by a reload). The projection a UI renders is ListSkills; this
+// keeps the runtime's own type because skill expansion (ExpandArgs, Frontmatter)
+// is what the chips and the argument form need.
 func (m Model) availableSkills() []*runtime.Skill {
-	if m.session != nil {
-		return m.session.skills
-	}
-	return m.opts.Skills
-}
-
-// mcpStatuses returns the configured MCP servers and their state, or nil when
-// no manager is wired.
-func (m Model) mcpStatuses() []mcp.ServerStatus {
-	if m.session == nil || m.session.mcp == nil {
+	if m.h == nil {
 		return nil
 	}
-	return m.session.mcp.Statuses()
+	return m.h.Skills()
+}
+
+// mcpStatuses returns the configured MCP servers and their state, from the
+// host's published snapshot. The rows are the host's own ServerStatus DTO
+// (spec-tui-host-split §6), never mcp.ServerStatus: the picker renders the
+// projection, and the host owns the manager.
+func (m Model) mcpStatuses() []agenthost.ServerStatus {
+	if m.h == nil {
+		return nil
+	}
+	return m.snapshot().MCP
 }
 
 // openSkillPicker replaces the composer buffer with the multi-select skill
@@ -764,8 +768,8 @@ func (m Model) toggleMCPAtCursor() (tea.Model, tea.Cmd) {
 	if !ok || m.mcpPicker.pending[st.Name] {
 		return m, nil
 	}
-	if m.session == nil || m.session.mcp == nil {
-		m.transcript.addSystem("(MCP switching unavailable: no active session)")
+	if m.h == nil || len(m.mcpStatuses()) == 0 {
+		m.transcript.addSystem("(MCP switching unavailable: no MCP servers configured)")
 		return m, nil
 	}
 	m.mcpPicker.pending[st.Name] = true
@@ -785,8 +789,8 @@ func (m Model) toggleMCPFromDrawer(name string, active bool) (tea.Model, tea.Cmd
 	if name == "" || m.running {
 		return m, nil
 	}
-	if m.session == nil || m.session.mcp == nil {
-		m.transcript.addSystem("(MCP switching unavailable: no active session)")
+	if m.h == nil || len(m.mcpStatuses()) == 0 {
+		m.transcript.addSystem("(MCP switching unavailable: no MCP servers configured)")
 		return m, nil
 	}
 	m.spinner.begin(time.Now(), m.thinkingLabel())
@@ -796,12 +800,18 @@ func (m Model) toggleMCPFromDrawer(name string, active bool) (tea.Model, tea.Cmd
 	return m, tea.Batch(m.toggleMCPCmd(name, active), m.tickSpinner())
 }
 
-// toggleMCPCmd switches one server off the tea loop and reports the result.
+// toggleMCPCmd switches one server off the tea loop through the host and reports
+// the result. Host.SetMCP owns the whole three-step change (drive the manager,
+// sample its status, realign the tool list and publish), which is why a switch
+// made here lands in the next turn's request and in the drawer at once.
 func (m Model) toggleMCPCmd(name string, active bool) tea.Cmd {
-	mgr := m.session.mcp
+	h := m.h
 	return func() tea.Msg {
-		msg := prompts.SetMCPActive(mgr, name, active)
-		return mcpToggleDoneMsg{name: name, active: active, message: msg}
+		res, err := h.SetMCP(context.Background(), name, active)
+		if err != nil {
+			return mcpToggleDoneMsg{name: name, active: active, message: "mcp: " + err.Error()}
+		}
+		return mcpToggleDoneMsg{name: name, active: active, message: res.Text}
 	}
 }
 
@@ -809,7 +819,7 @@ func (m Model) toggleMCPCmd(name string, active bool) tea.Cmd {
 // switch asynchronously behind the spinner (connecting can block) and then
 // reports the status, mirroring the picker's immediate behavior.
 func (m Model) runMCPCommand(line string) (tea.Model, tea.Cmd) {
-	if m.session == nil || m.session.mcp == nil {
+	if m.h == nil || len(m.mcpStatuses()) == 0 {
 		return m.runSlashFallback(line)
 	}
 	m.transcript.addUser(line)
@@ -819,39 +829,45 @@ func (m Model) runMCPCommand(line string) (tea.Model, tea.Cmd) {
 	m.spinner.pin("Switching MCP server")
 	m.running = true
 	m.relayout()
-	mgr := m.session.mcp
-	args := strings.TrimSpace(strings.TrimPrefix(line, "/mcp"))
+	h := m.h
 	return m, tea.Batch(func() tea.Msg {
-		return mcpToggleDoneMsg{message: prompts.ApplyMCPCommand(mgr, args)}
+		out, err := h.Invoke(context.Background(), line)
+		if err != nil {
+			return mcpToggleDoneMsg{message: "(mcp: " + err.Error() + ")"}
+		}
+		return mcpToggleDoneMsg{message: out.Text}
 	}, m.tickSpinner())
 }
 
-// runSlashFallback resolves a command through the shared registry, for the case
-// where the TUI cannot handle it interactively (no session).
+// runSlashFallback runs a command through the host's Invoke path, for the case
+// where the TUI has no interactive handler for it. It is the one execution path
+// left: the model never resolves a slash line itself, because the registry's
+// closures capture the live configuration the host owns.
 func (m Model) runSlashFallback(line string) (tea.Model, tea.Cmd) {
-	if m.slash == nil {
-		m.transcript.addUser(line)
+	m.transcript.addUser(line)
+	m.input.Clear()
+	m.menu.close()
+	if m.h == nil {
 		m.transcript.addSystem("Slash commands unavailable")
 		m.relayout()
 		return m, nil
 	}
-	outcome, err := m.slash.ResolveOutcome(line)
-	m.transcript.addUser(line)
-	m.input.Clear()
-	m.menu.close()
+	out, err := m.h.Invoke(context.Background(), line)
 	if err != nil {
-		m.transcript.addSystem(err.Error())
+		m.transcript.addSystem(slashErrorMessage(err))
 		m.relayout()
 		return m, nil
 	}
-	if outcome.Message != "" {
-		m.transcript.addSystem(outcome.Message)
+	if out.Text != "" {
+		m.transcript.addSystem(out.Text)
 	}
-	if outcome.Kind == runtime.SlashAction || outcome.Prompt == "" {
+	m.syncFromSnapshot()
+	m.syncContextWindow()
+	if out.Action || out.Prompt == "" {
 		m.relayout()
 		return m, nil
 	}
-	return m.startPrompt(outcome.Prompt)
+	return m.startPrompt(out.Prompt)
 }
 
 // mcpToggleDoneMsg reports a finished MCP switch: message is the status line to

@@ -153,7 +153,7 @@ func TestCompactionWarnCardShowsReason(t *testing.T) {
 // TestCompactionMessageRendersWithoutBorder covers the live path end to end: the
 // event the loop emits reaches the transcript as a borderless context block.
 func TestCompactionMessageRendersWithoutBorder(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 80, Height: 24})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 80, Height: 24})
 	m = apply(t, m, compactionMsg{ev: agentcore.CompactionEvent{
 		Reason:       "threshold",
 		TokensBefore: 40_000,

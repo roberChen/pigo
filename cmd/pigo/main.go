@@ -29,6 +29,7 @@ import (
 
 	flag "github.com/spf13/pflag"
 
+	"github.com/roberChen/pigo/internal/agenthost"
 	"github.com/roberChen/pigo/internal/cli"
 	"github.com/roberChen/pigo/internal/cli/config"
 	"github.com/roberChen/pigo/internal/cli/headless"
@@ -698,13 +699,17 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 			// startup (US-004). No-ops for dev builds or a fresh cache.
 			selfupdate.StartBackgroundCheck(version)
 			if err := tui.Run(tui.Options{
+				Version: version,
+				// --image pre-fills the composer (references only) instead of
+				// submitting; the interactive modes still need the question.
+				InitialInput: ui.AttachImages("", opts.images),
+			}, agenthost.Spec{
 				Model:             opts.model,
 				ProviderName:      env.ProviderName,
 				Provider:          env.Provider,
 				BaseURL:           opts.baseURL,
 				APIKey:            opts.apiKey,
 				Protocol:          opts.protocol,
-				Version:           version,
 				ThinkingLevel:     thinking,
 				Tools:             env.Tools,
 				SysPrompt:         env.SysPrompt,
@@ -716,10 +721,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 				ConfigPrompts:     opts.configPrompts,
 				CliPrompts:        opts.promptTemplates,
 				NoPromptTemplates: opts.noPromptTemplates,
-				Reloader:          opts.reloader,
-				// --image pre-fills the composer (references only) instead of
-				// submitting; the interactive modes still need the question.
-				InitialInput: ui.AttachImages("", opts.images),
+				Reloader:          agenthost.NewRunReloader(opts.reloader),
 			}); err != nil {
 				fmt.Fprintf(errOut, "pigo: %v\n", err)
 				return 1

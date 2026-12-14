@@ -109,7 +109,7 @@ func TestSpinnerAdvanceRerollsVerb(t *testing.T) {
 // spinner occupies its own row above the input and the shell still fills exactly
 // the terminal height (relayout shrinks the transcript by the spinner row).
 func TestModelRunningShowsSpinnerRow(t *testing.T) {
-	m := apply(t, NewModel(Options{Model: "test-model"}), tea.WindowSizeMsg{Width: 60, Height: 10})
+	m := apply(t, newModel(t, testOptions{Model: "test-model"}), tea.WindowSizeMsg{Width: 60, Height: 10})
 	m.running = true
 	m.spinner.begin(time.Now(), "medium")
 	m.relayout()

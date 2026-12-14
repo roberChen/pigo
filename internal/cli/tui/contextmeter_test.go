@@ -7,6 +7,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/roberChen/pigo/internal/agentcore"
+	"github.com/roberChen/pigo/internal/agenthost"
 	"github.com/roberChen/pigo/internal/cli"
 )
 
@@ -154,12 +155,7 @@ func TestContextMeterUnknownIsNotZero(t *testing.T) {
 // status bar's context segment tracks turns and streamed text rather than only
 // the end-of-run telemetry.
 func TestStatusBarUpdatesOnTurnEnd(t *testing.T) {
-	store := newTestStore(t)
-	s, _, err := newRunSessionWithStore(store, Options{Model: "meter-model", ProviderName: "meter-provider"})
-	if err != nil {
-		t.Fatalf("newRunSessionWithStore: %v", err)
-	}
-	m := NewModel(Options{}).withSession(s, nil)
+	m := newModel(t, testOptions{Model: "meter-model", ProviderName: "meter-provider", ContextWindow: 128_000})
 	m = apply(t, m, tea.WindowSizeMsg{Width: 200, Height: 40})
 
 	// Before any turn the permanent segment shows its placeholder.
@@ -170,7 +166,6 @@ func TestStatusBarUpdatesOnTurnEnd(t *testing.T) {
 
 	// Streaming text moves the readout immediately.
 	m.running = true
-	m.runCh = make(chan tea.Msg)
 	m = apply(t, m, textDeltaMsg{delta: strings.Repeat("a", 400)})
 	if bar := stripANSI(m.statusBar.Render(200, m.statusPanel.section)); !strings.Contains(bar, glyphCtx) {
 		t.Fatalf("context segment vanished while streaming: %q", bar)
@@ -196,8 +191,7 @@ func TestStatusBarUpdatesOnTurnEnd(t *testing.T) {
 // TestStatusBarContextSurvivesModelSwitch verifies a /model switch keeps the
 // measured tokens while adopting the (default) window budget.
 func TestStatusBarContextSurvivesModelSwitch(t *testing.T) {
-	m := NewModel(Options{})
-	m.live.ContextWindow = cli.DefaultContextWindow
+	m := newModel(t, testOptions{ContextWindow: cli.DefaultContextWindow})
 	m.ctxMeter.reset(cli.DefaultContextWindow)
 	m.ctxMeter.addUserPrompt(strings.Repeat("q", 4000)) // 1000 tokens
 	m = apply(t, m, tea.WindowSizeMsg{Width: 200, Height: 40})
@@ -211,45 +205,17 @@ func TestStatusBarContextSurvivesModelSwitch(t *testing.T) {
 	}
 }
 
-// TestCompactionMsgCarriesEvent checks the bridge forwards the loop's
-// CompactionEvent (token counts and the checkpoint text) into compactionMsg.
-func TestCompactionMsgCarriesEvent(t *testing.T) {
-	ch := newEventChan()
-	h := newStreamHandler(ch, nil)
-	h.OnEvent(agentcore.CompactionEvent{
-		Reason:       "threshold",
-		TokensBefore: 90_000,
-		TokensAfter:  12_000,
-		Summary:      "## Goal\ncompacted",
-	})
-
-	msg, ok := (<-ch).(compactionMsg)
-	if !ok {
-		t.Fatalf("got %T, want compactionMsg", msg)
-	}
-	if msg.ev.TokensAfter != 12_000 {
-		t.Errorf("TokensAfter = %d, want 12000", msg.ev.TokensAfter)
-	}
-	if msg.ev.Summary != "## Goal\ncompacted" {
-		t.Errorf("Summary = %q, want the checkpoint text", msg.ev.Summary)
-	}
-}
-
 // TestSeedContextMeterFromResumedHistory verifies binding a session with prior
 // history seeds the readout immediately, so a resumed conversation shows its
 // usage without waiting for a new turn.
 func TestSeedContextMeterFromResumedHistory(t *testing.T) {
-	store := newTestStore(t)
-	s, _, err := newRunSessionWithStore(store, Options{Model: "m", ProviderName: "p"})
-	if err != nil {
-		t.Fatalf("newRunSessionWithStore: %v", err)
-	}
-	s.agentCtx.Messages = agentcore.MessageList{
-		agentcore.UserMessage{RoleField: agentcore.RoleUser, Content: agentcore.ContentList{agentcore.NewTextContent("q1")}},
-		usageAssistant("a1", 20_000, 500),
-	}
-
-	m := NewModel(Options{}).withSession(s, nil)
+	// The host settles the resumed conversation's usage and publishes it; the
+	// model seeds the readout from that figure when it binds the history.
+	h := &fakeHost{snapshot: agenthost.Snapshot{
+		Model: agenthost.ModelInfo{Budget: agenthost.BudgetInfo{LoopWindow: cli.DefaultContextWindow}},
+		Usage: agenthost.UsageInfo{Known: true, Measured: true, Used: 20_500},
+	}}
+	m := NewModel(Options{}, h, agentcore.MessageList{}, nil)
 	if got, want := m.statusBar.tokens, 20_500; got != want {
 		t.Fatalf("seeded tokens = %d, want %d from the resumed history", got, want)
 	}

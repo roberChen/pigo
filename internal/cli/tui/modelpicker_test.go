@@ -19,7 +19,7 @@ import (
 // startModel, so the picker has a real LiveConfig to mutate.
 func modelPickerTestModel(t *testing.T, startModel string) Model {
 	t.Helper()
-	m := NewModel(Options{Model: startModel, ProviderName: "openrouter"})
+	m := newModel(t, testOptions{Model: startModel, ProviderName: "openrouter"})
 	return apply(t, m, tea.WindowSizeMsg{Width: 100, Height: 30})
 }
 
@@ -99,11 +99,11 @@ func TestModelPickerFiltersAndSwitches(t *testing.T) {
 	if m.modelPicker.active {
 		t.Error("Enter should close the picker")
 	}
-	if m.live.Model != want.ID {
-		t.Errorf("live.Model = %q, want %q", m.live.Model, want.ID)
+	if got := m.displayModel().ID; got != want.ID {
+		t.Errorf("displayed model = %q, want %q", got, want.ID)
 	}
-	if m.statusBar.model != m.live.Model {
-		t.Errorf("status bar model = %q, want %q", m.statusBar.model, m.live.Model)
+	if m.statusBar.model != m.displayModel().ID {
+		t.Errorf("status bar model = %q, want %q", m.statusBar.model, m.displayModel().ID)
 	}
 	if content := stripANSI(m.View().Content); !strings.Contains(content, "model switched to "+want.ID) {
 		t.Errorf("switch outcome not reported:\n%s", content)
@@ -129,8 +129,8 @@ func TestModelPickerFilterBackspace(t *testing.T) {
 	if m.modelPicker.active {
 		t.Error("Enter on an empty result should close the picker")
 	}
-	if m.live.Model != "openai/gpt-4o" {
-		t.Errorf("live.Model = %q, want it unchanged", m.live.Model)
+	if got := m.displayModel().ID; got != "openai/gpt-4o" {
+		t.Errorf("displayed model = %q, want it unchanged", got)
 	}
 
 	// Backspace restores matches.
@@ -153,7 +153,7 @@ func TestModelPickerIsModal(t *testing.T) {
 	m := modelPickerTestModel(t, "openai/gpt-4o")
 	next, _ := m.runSlash("/model")
 	m = next.(Model)
-	liveBefore := *m.live
+	before := m.displayModel()
 
 	m = typeInto(t, m, "sonnet").(Model)
 	if got := m.input.Value(); got != "" {
@@ -164,8 +164,8 @@ func TestModelPickerIsModal(t *testing.T) {
 	if m.modelPicker.active {
 		t.Error("Esc should dismiss the picker")
 	}
-	if m.live.Model != liveBefore.Model || m.live.ProviderName != liveBefore.ProviderName {
-		t.Errorf("Esc must not switch models, got (%q, %q)", m.live.Model, m.live.ProviderName)
+	if got := m.displayModel(); got.ID != before.ID || got.Provider != before.Provider {
+		t.Errorf("Esc must not switch models, got (%q, %q)", got.ID, got.Provider)
 	}
 }
 
@@ -282,8 +282,8 @@ func TestModelPickerArrowNavigation(t *testing.T) {
 	if got := m.input.Value(); got != "" {
 		t.Errorf("composer changed while navigating: %q", got)
 	}
-	if m.live.Model != "openai/gpt-4o" {
-		t.Errorf("live.Model = %q, want it unchanged", m.live.Model)
+	if got := m.displayModel().ID; got != "openai/gpt-4o" {
+		t.Errorf("displayed model = %q, want it unchanged", got)
 	}
 }
 
@@ -416,7 +416,7 @@ func TestModelPickerFilterResetsNavigation(t *testing.T) {
 	// Enter switches to that filtered row, and the switch goes through the very
 	// same command path as "/model <id>".
 	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
-	if m.live.Model != want.ID {
-		t.Errorf("live.Model = %q, want %q", m.live.Model, want.ID)
+	if got := m.displayModel().ID; got != want.ID {
+		t.Errorf("displayed model = %q, want %q", got, want.ID)
 	}
 }

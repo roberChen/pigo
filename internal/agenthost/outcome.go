@@ -19,8 +19,10 @@ import (
 type Outcome struct {
 	Text   string
 	Prompt string
-	// Action is true when the command produced a prompt to submit rather than
-	// only a message to show (the REPL's /skill semantics).
+	// Action reports that the command ran as an action (the runtime's
+	// SlashAction kind): it performed its side effect and produced the message in
+	// Text, so no agent run starts from it. A false Action with a non-empty Prompt
+	// is the prompt-command form; a hybrid command sets both.
 	Action bool
 	// Structured results: at most one is non-nil, matching the command.
 	Compact *CompactResult // /compact

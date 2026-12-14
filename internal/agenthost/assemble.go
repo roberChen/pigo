@@ -1,0 +1,560 @@
+package agenthost
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/roberChen/pigo/internal/agentcore"
+	"github.com/roberChen/pigo/internal/agenttool"
+	"github.com/roberChen/pigo/internal/builtinskills"
+	"github.com/roberChen/pigo/internal/cli"
+	"github.com/roberChen/pigo/internal/cli/headless"
+	"github.com/roberChen/pigo/internal/cli/run"
+	"github.com/roberChen/pigo/internal/diag"
+	"github.com/roberChen/pigo/internal/hooks"
+	"github.com/roberChen/pigo/internal/mcp"
+	"github.com/roberChen/pigo/internal/memory"
+	"github.com/roberChen/pigo/internal/plugin"
+	"github.com/roberChen/pigo/internal/provider"
+	"github.com/roberChen/pigo/internal/runtime"
+	"github.com/roberChen/pigo/internal/session"
+	"github.com/roberChen/pigo/internal/sessionshell"
+	"github.com/roberChen/pigo/internal/trust"
+)
+
+// This file implements the host's assembly (spec-tui-host-split §4.7, §4.8, §5):
+// what New does to turn a Spec into a session, and the per-run buildConfig the
+// pump calls.
+//
+// The split between the two is the ownership rule of §5. Shared collaborators
+// (store, credentials, cwd, trust, reloader, plugins, MCP, memory, sub-agent
+// jobs, schedule, reminders) survive a re-assembly; the binding — session header,
+// agent context, tool registry, tool set, skills, memory root, hook deps and
+// dispatcher, slash registry, telemetry holder, observer, persistence cursor — is
+// replaced wholesale by /new, /resume and a reload. The host's own projection
+// sources (toolsSnapshot, mcpStatus, shell, bashJobs) are re-derived from the new
+// binding on every assembly.
+//
+// Everything that touches disk (the session store, the trust store, the slash
+// registry's template directories) happens here, off stateMu: publishSnapshotLocked
+// runs inside the lock and must never wait on I/O.
+
+// assemble builds the first session from the Spec and publishes it. It is the
+// only place New reads disk.
+func (h *agentHost) assemble() error {
+	store := h.spec.SessionStore
+	if store == nil {
+		st, err := headless.SessionStore()
+		if err != nil {
+			return err
+		}
+		store = st
+	}
+	h.store = store
+
+	h.creds = provider.NewCredentialStore(nil)
+	h.creds.SetOverride(h.spec.ProviderName, h.spec.APIKey)
+
+	cwd, _ := os.Getwd()
+	h.cwd = cwd
+
+	// Project trust (US-018): a load failure or an unresolvable cwd is
+	// non-fatal — trust is disabled (nil manager), /status reports it as
+	// "disabled" and the trust-gated hook layer is skipped.
+	mgr, mgrErr := trust.NewManager(trust.DefaultPath())
+	if mgrErr != nil {
+		diag.Diagf("trust store unavailable, trust disabled: %v", mgrErr)
+		mgr = nil
+	}
+	if cwd == "" && mgr != nil {
+		diag.Diagf("cannot resolve working directory, trust disabled")
+		mgr = nil
+	}
+	h.trust = mgr
+
+	// Shared collaborators: the ones a re-assembly carries over.
+	h.plugins = h.spec.Plugins
+	h.mcp = h.spec.MCP
+	h.reloader = h.spec.Reloader
+	h.jobs = runtime.SubAgentJobsFromTools(h.spec.Tools)
+	h.schedule = agenttool.ScheduleFromTools(h.spec.Tools)
+	h.memstore = run.MemoryStoreFromTools(h.spec.Tools)
+	h.shellInst = run.ShellFromTools(h.spec.Tools)
+	h.bashJobs = run.BashJobStoreFromTools(h.spec.Tools)
+	if h.reminders == nil {
+		h.reminders = run.TodoReminders(h.spec.Tools)
+	}
+
+	b, history, err := h.buildBinding(h.spec.ResumeID, h.spec.Tools, h.spec.SysPrompt)
+	if err != nil {
+		return err
+	}
+	b.telemetry = cli.NewTelemetryHolder()
+
+	// The first configuration generation is the Spec's: model, provider, wire
+	// protocol, thinking level and the compaction plan resolved for that model.
+	// The plan is resolved with the session shell and the declared context
+	// window, so a policy command runs on the same shell as everything else and
+	// Spec.ContextWindow actually reaches the loop.
+	desired := &turnConfig{
+		ProviderName: h.spec.ProviderName,
+		Model:        h.spec.Model,
+		BaseURL:      h.spec.BaseURL,
+		Protocol:     h.spec.Protocol,
+		Provider:     h.spec.Provider,
+		Thinking:     h.spec.ThinkingLevel,
+		Shell:        h.shellInst,
+		Plan:         h.planCompaction(h.spec.ProviderName, h.spec.Model, h.spec.ThinkingLevel),
+	}
+	h.desired.Store(desired)
+
+	// wire hooks (spec §4.8): resolve the trust-gated hook set, build the
+	// dispatcher, dispatch SessionStart once, and compose the plugin notifier
+	// with the session-end/pre-compact hook notifier. A malformed hook layer
+	// disables hooks with a warning rather than failing the launch.
+	h.wireHooks(b, h.spec.ResumeID != "")
+
+	// The image gate reads the applied configuration rather than a snapshot, so
+	// a /model switch to a text-only model stops read/view_image handing it a
+	// picture without rebuilding the tool set.
+	run.AttachImageCapability(b.tools, h.imageCap)
+
+	// The plan is resolved once more through buildConfig so the applied
+	// generation carries a fresh ResponseMeta and the seams the run needs; the
+	// returned turnConfig is what `applied` holds.
+	tc, _ := h.buildConfig(b)
+
+	// Slash surface: off-lock (it walks template directories), then installed in
+	// the same critical section as the binding swap.
+	slashReg, catalog := h.buildCommandSurface(desired, b, h.sharedSnapshot())
+	// The MCP statuses and the trust state each come from a collaborator that
+	// keeps its own lock. They are sampled here, before stateMu is taken, so the
+	// two locks never nest (spec §4.7) and the publish itself stays pure memory
+	// work.
+	mcpStatus := sampleMCPStatus(h.mcp)
+	trustInfo := sampleTrustInfo(h.trust, h.cwd)
+
+	h.stateMu.Lock()
+	h.binding = b
+	h.replayHistory = history
+	h.applied.Store(tc)
+	h.commandCatalog = catalog
+	h.skillRefs = projectSkills(b.skills)
+	h.toolsSnapshot = append([]agentcore.AgentTool(nil), b.tools...)
+	h.mcpStatus = mcpStatus
+	h.trustInfo = trustInfo
+	b.slashReg = slashReg
+	h.resumeHint = computeResumeHint(h.store, b.header)
+	h.publishSnapshotLocked()
+	h.stateMu.Unlock()
+	return nil
+}
+
+// sharedSnapshot takes the shared collaborators a per-run or per-command path
+// needs without holding stateMu while it uses them.
+type sharedSnapshot struct {
+	plugins   *plugin.Manager
+	mcp       *mcp.Manager
+	jobs      *runtime.SubAgentJobs
+	schedule  *agenttool.Schedule
+	shell     *sessionshell.Shell
+	bashJobs  *agenttool.BashJobStore
+	reminders *runtime.ReminderRegistry
+	memstore  *memory.Store
+}
+
+// sharedSnapshot reads the shared, host-held collaborators once.
+func (h *agentHost) sharedSnapshot() sharedSnapshot {
+	h.stateMu.Lock()
+	defer h.stateMu.Unlock()
+	return sharedSnapshot{
+		plugins:   h.plugins,
+		mcp:       h.mcp,
+		jobs:      h.jobs,
+		schedule:  h.schedule,
+		shell:     h.shellInst,
+		bashJobs:  h.bashJobs,
+		reminders: h.reminders,
+		memstore:  h.memstore,
+	}
+}
+
+// foldTelemetry folds one run's telemetry into the session's accumulator. It
+// runs inside stateMu because TelemetryHolder.Fold writes its maps without a
+// lock of its own (spec §4.8: "telemetry.Fold 只在 stateMu 内调用").
+func (h *agentHost) foldTelemetry(ev agentcore.TelemetryEvent) {
+	h.stateMu.Lock()
+	defer h.stateMu.Unlock()
+	if b := h.binding; b != nil && b.telemetry != nil {
+		b.telemetry.Fold(ev)
+	}
+}
+
+// remindersSnapshot copies the reminder registry pointer under stateMu. The lock
+// protects the field assignment only: ReminderRegistry has no lock of its own,
+// and the safety argument is timing — providers register inside the pump before
+// StartRun, never while a run reads the registry.
+func (h *agentHost) remindersSnapshot() *runtime.ReminderRegistry {
+	h.stateMu.Lock()
+	defer h.stateMu.Unlock()
+	return h.reminders
+}
+
+// planCompaction resolves the compaction plan for a model on the session shell,
+// honouring a declared context window.
+func (h *agentHost) planCompaction(providerName, model string, _ agentcore.ThinkingLevel) run.CompactionPlan {
+	opts := []run.Option{run.WithShell(h.shellInst)}
+	if h.spec.ContextWindow > 0 {
+		opts = append(opts, run.WithContextWindow(h.spec.ContextWindow))
+	}
+	return run.PlanCompaction(providerName, model, opts...)
+}
+
+// buildBinding creates the session-scoped grouping: a fresh session, or the
+// resumed one when resumeID is set. It also returns the resumed history (nil for
+// a fresh session), which the caller uses for the replay view.
+//
+// tools and sysPrompt are parameters rather than Spec fields because a session
+// switch (/new, /resume) carries over the tool set and prompt of the session
+// being left — which may have been reloaded since launch — instead of
+// resurrecting the launch-time copy.
+func (h *agentHost) buildBinding(resumeID string, tools []agentcore.AgentTool, sysPrompt string) (*binding, []agentcore.Message, error) {
+	now := time.Now().UTC()
+	var (
+		agentCtx *agentcore.AgentContext
+		header   session.SessionHeader
+		history  []agentcore.Message
+		curLeaf  string
+	)
+	if resumeID != "" {
+		// Resume the active branch (not every abandoned branch in the file) and
+		// continue from the last compaction checkpoint: history replays the whole
+		// conversation, the agent's context starts where the summary left off.
+		hh, path, err := h.store.LoadPath(resumeID)
+		if err != nil {
+			return nil, nil, err
+		}
+		if hh.IsSubAgent() {
+			return nil, nil, fmt.Errorf("session %s: %w", resumeID, session.ErrNotResumableSubAgent)
+		}
+		history = session.Messages(path)
+		curLeaf = session.TipLeaf(path)
+		header = hh
+		resumedPrompt := hh.SystemPrompt
+		if resumedPrompt == "" {
+			resumedPrompt = sysPrompt
+		}
+		agentCtx = &agentcore.AgentContext{
+			SystemPrompt: resumedPrompt,
+			Messages:     session.MessagesSinceLastCompaction(history),
+			Tools:        tools,
+		}
+	} else {
+		agentCtx = &agentcore.AgentContext{SystemPrompt: sysPrompt, Tools: tools}
+		// Stamp the launch directory onto a fresh session so it is attributed to a
+		// project (an unresolvable cwd yields "" rather than aborting).
+		header = session.SessionHeader{
+			ID:           session.NewID(now),
+			CreatedAt:    now,
+			UpdatedAt:    now,
+			Model:        h.spec.Model,
+			Provider:     h.spec.ProviderName,
+			SystemPrompt: sysPrompt,
+			Cwd:          h.cwd,
+		}
+	}
+
+	reg := run.ToolRegistry(tools)
+	// Bind the tool registry to the MCP manager so /mcp can register a server's
+	// tools the moment it connects, and so Disable can unregister them.
+	if h.mcp != nil {
+		h.mcp.BindRegistry(reg)
+	}
+	b := &binding{
+		header:     header,
+		agentCtx:   agentCtx,
+		reg:        reg,
+		tools:      tools,
+		skills:     h.spec.Skills,
+		memoryRoot: run.MemoryRootFromTools(tools),
+		curLeaf:    curLeaf,
+		// The persisted cursor indexes the agent's context, which after a resumed
+		// compaction starts at the checkpoint (history is the full replay).
+		persisted: len(agentCtx.Messages),
+	}
+	return b, history, nil
+}
+
+// wireHooks resolves the trust-gated hook set, builds the dispatcher, dispatches
+// SessionStart once, and composes the plugin notifier with the hook notifier into
+// the binding's observer.
+func (h *agentHost) wireHooks(b *binding, resume bool) {
+	b.hookDeps = run.HookDeps{
+		SessionID:  b.header.ID,
+		ProjectDir: h.cwd,
+		WarnLog:    diag.Writer(),
+		Shell:      h.shellInst,
+	}
+	trusted := h.spec.Approve || (h.trust != nil && h.trust.IsTrusted(h.cwd))
+	var base func(agentcore.AgentEvent)
+	if n := plugin.NewEventNotifier(h.plugins, diag.Writer()); n != nil {
+		base = n.Handle
+	}
+	set, err := run.ResolveHookSet(h.cwd, trusted)
+	if err != nil {
+		diag.Diagf("hooks disabled: %v", err)
+		b.onEvent = base
+		return
+	}
+	d := run.BuildDispatcher(set, b.hookDeps)
+	if d == nil {
+		b.onEvent = base
+		return
+	}
+	b.dispatcher = d
+	// The reminder registry is a host field the pump reads under stateMu
+	// (remindersSnapshot), so it is read and written under the lock here too.
+	// An existing registry is reused — SessionStart may register context
+	// providers into it — and one is created only when the session has none.
+	h.stateMu.Lock()
+	reminders := h.reminders
+	if reminders == nil {
+		reminders = runtime.NewReminderRegistry()
+	}
+	h.stateMu.Unlock()
+	ssCfg := runtime.RunConfig{Reminders: reminders}
+	run.DispatchSessionStart(context.Background(), d, &ssCfg, b.hookDeps, sessionStartSource(resume))
+	h.stateMu.Lock()
+	h.reminders = ssCfg.Reminders
+	h.stateMu.Unlock()
+	n := hooks.NewHookNotifier(d, b.hookDeps.SessionID, b.hookDeps.ProjectDir)
+	b.onEvent = chainEvent(base, n.Handle)
+}
+
+// sessionStartSource maps resume-vs-fresh to the SessionStart source tag the hook
+// contract uses.
+func sessionStartSource(resume bool) string {
+	if resume {
+		return "resume"
+	}
+	return "startup"
+}
+
+// chainEvent composes two observers into one; a nil operand is identity.
+func chainEvent(prev, next func(agentcore.AgentEvent)) func(agentcore.AgentEvent) {
+	if prev == nil {
+		return next
+	}
+	if next == nil {
+		return prev
+	}
+	return func(ev agentcore.AgentEvent) {
+		prev(ev)
+		next(ev)
+	}
+}
+
+// imageCap reports whether the applied model accepts images. It reads the applied
+// generation, so a /model switch changes the answer on the next run without
+// rebuilding the tool set (and a reload's new tools get the same closure).
+func (h *agentHost) imageCap() bool {
+	cfg := h.applied.Load()
+	return cfg != nil && provider.ModelSupportsImages(cfg.ProviderName, cfg.Model)
+}
+
+// buildConfig resolves one run's configuration from the desired generation and
+// the binding it will run under. It returns the applied turnConfig (for
+// `applied` and the snapshot) and the runtime config handed to StartRun.
+//
+// It must be called with stateMu released: it reads the reminder registry
+// through remindersSnapshot, which takes the lock.
+func (h *agentHost) buildConfig(b *binding) (*turnConfig, runtime.RunConfig) {
+	d := h.desired.Load()
+	if d == nil {
+		d = &turnConfig{}
+	}
+	// The response-tracking accumulator is minted per run and never shared:
+	// PlanCompaction fills one at construction, and AttachCompaction installs
+	// whatever the plan carries, so a copy still holding it would let the
+	// transport reuse one accumulator across runs.
+	plan := d.Plan
+	plan.ResponseMeta = nil
+	if plan.PolicyCommand != "" {
+		plan.ResponseMeta = agentcore.NewResponseMeta()
+	}
+	tc := &turnConfig{
+		ProviderName: d.ProviderName,
+		Model:        d.Model,
+		BaseURL:      d.BaseURL,
+		Protocol:     d.Protocol,
+		Provider:     d.Provider,
+		Thinking:     d.Thinking,
+		Shell:        d.Shell,
+		Plan:         plan,
+		Fetched:      d.Fetched,
+		FetchedAt:    d.FetchedAt,
+	}
+	shared := h.sharedSnapshot()
+	cfg := runtime.RunConfig{
+		LoopConfig: runtime.LoopConfig{
+			Model:         tc.Model,
+			Provider:      tc.ProviderName,
+			ThinkingLevel: tc.Thinking,
+			Stream:        provider.StreamFnFromProvider(tc.Provider),
+			GetAPIKey:     h.creds.GetAPIKey,
+		},
+		Batch: agenttool.BatchConfig{
+			ToolExecutorConfig: agenttool.ToolExecutorConfig{
+				Registry: b.reg,
+			},
+		},
+		Reminders:  shared.reminders,
+		SessionID:  b.header.ID,
+		MemoryRoot: b.memoryRoot,
+	}
+	run.AttachCompaction(&cfg, plan)
+	// Per-turn wiring of the tool-execution + Stop seams. Installed here, once
+	// per run: InstallSeams chains, so installing it on a shared RunConfig twice
+	// would dispatch every hook twice. PrepareNextTurn cannot carry it (its
+	// signature never sees the RunConfig).
+	if b.dispatcher != nil {
+		run.InstallSeams(&cfg, b.dispatcher, b.hookDeps)
+	}
+	// Background sub-agent reports and due reminders ride the follow-up seam.
+	cfg.GetFollowUpMessages = run.FollowUps(shared.jobs, shared.schedule)
+	// Human input wins over background follow-ups at both boundaries: right after
+	// a tool batch (steering) and before the run would settle (follow-up). The
+	// drains run on the run goroutine, so the AgentContext still has one owner.
+	cfg.GetSteeringMessages = func(context.Context) []agentcore.AgentMessage {
+		return h.drainQueuedPrompts()
+	}
+	previousFollowUps := cfg.GetFollowUpMessages
+	cfg.GetFollowUpMessages = func(ctx context.Context, agentCtx *agentcore.AgentContext) []agentcore.AgentMessage {
+		if msgs := h.drainQueuedPrompts(); len(msgs) > 0 {
+			return msgs
+		}
+		if previousFollowUps != nil {
+			return previousFollowUps(ctx, agentCtx)
+		}
+		return nil
+	}
+	run.AttachMCP(&cfg, shared.mcp)
+	return tc, cfg
+}
+
+// syncMCPTools rewires the binding's live tool set to exactly the tools of the
+// currently active MCP servers: inactive servers' tools are unregistered, newly
+// connected servers' tools are registered, and agentCtx.Tools is rebuilt in
+// manager order so the next turn advertises the change immediately.
+//
+// mcpTools is sampled by the caller before it takes stateMu, so the MCP
+// manager's own lock is never nested inside the host's.
+func (h *agentHost) syncMCPToolsLocked(b *binding, mcpTools []agentcore.AgentTool) {
+	if b == nil || b.agentCtx == nil {
+		return
+	}
+	keep := make(map[string]bool, len(mcpTools))
+	for _, t := range mcpTools {
+		keep[t.Name()] = true
+	}
+	kept := make([]agentcore.AgentTool, 0, len(b.agentCtx.Tools)+len(mcpTools))
+	present := make(map[string]bool, cap(kept))
+	for _, t := range b.agentCtx.Tools {
+		present[t.Name()] = true
+		if strings.HasPrefix(t.Name(), mcp.ToolNamePrefix) {
+			if keep[t.Name()] {
+				delete(keep, t.Name())
+				kept = append(kept, t)
+			} else {
+				delete(present, t.Name())
+				if b.reg != nil {
+					b.reg.Unregister(t.Name())
+				}
+			}
+			continue
+		}
+		kept = append(kept, t)
+	}
+	for _, t := range mcpTools {
+		if !keep[t.Name()] {
+			continue
+		}
+		delete(keep, t.Name())
+		if present[t.Name()] {
+			continue // a retained tool already claims this name
+		}
+		if b.reg != nil {
+			if _, ok := b.reg.Get(t.Name()); !ok {
+				_ = b.reg.Register(t)
+			}
+		}
+		kept = append(kept, t)
+		present[t.Name()] = true
+	}
+	b.agentCtx.Tools = kept
+	h.toolsSnapshot = append([]agentcore.AgentTool(nil), kept...)
+}
+
+// sampleMCPStatus reads the MCP manager's statuses. It runs outside stateMu
+// because Statuses takes the manager's own lock.
+func sampleMCPStatus(mgr *mcp.Manager) []ServerStatus {
+	if mgr == nil {
+		return nil
+	}
+	raw := mgr.Statuses()
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]ServerStatus, 0, len(raw))
+	for _, st := range raw {
+		out = append(out, ServerStatus{Name: st.Name, Active: st.Active, Tools: st.Tools, Error: st.Error})
+	}
+	return out
+}
+
+// sampleTrustInfo reads the directory trust state for cwd.
+func sampleTrustInfo(mgr *trust.Manager, cwd string) TrustInfo {
+	if mgr == nil {
+		return TrustInfo{}
+	}
+	res := mgr.NearestTrustDecision(cwd)
+	return TrustInfo{Enabled: true, Found: res.Found, Decision: res.Decision}
+}
+
+// projectSkills freezes the lightweight skill projection: its parameter hint is
+// computed once, here, so a snapshot publish never re-parses a skill body.
+func projectSkills(skills []*runtime.Skill) []SkillRef {
+	if len(skills) == 0 {
+		return nil
+	}
+	out := make([]SkillRef, 0, len(skills))
+	for _, s := range skills {
+		if s == nil {
+			continue
+		}
+		out = append(out, SkillRef{
+			Name:                   s.Frontmatter.Name,
+			Description:            s.Frontmatter.Description,
+			Builtin:                builtinskills.IsVirtual(s.Path),
+			DisableModelInvocation: s.Frontmatter.DisableModelInvocation,
+			Hint:                   s.ParamHint(),
+		})
+	}
+	return out
+}
+
+// computeResumeHint renders the command that reopens the session, or "" when
+// there is nothing to reopen (no session id, a sub-agent session, or a session
+// that has not been persisted yet).
+func computeResumeHint(store SessionStore, header session.SessionHeader) string {
+	if store == nil || header.ID == "" || header.IsSubAgent() {
+		return ""
+	}
+	if !store.Exists(header.ID) {
+		return ""
+	}
+	return cli.ResumeCommand(header.ID)
+}

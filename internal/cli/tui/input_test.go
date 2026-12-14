@@ -138,7 +138,7 @@ func TestInputClearBlurFocus(t *testing.T) {
 // composer. With no startRunFn wired the model stays idle and records the
 // pre-#392 system note.
 func TestModelEnterSubmits(t *testing.T) {
-	m := NewModel(Options{})
+	m := newModel(t, testOptions{})
 	var model tea.Model = m
 	for _, r := range "你好世界" {
 		model, _ = model.Update(runeKey(r))
@@ -156,7 +156,7 @@ func TestModelEnterSubmits(t *testing.T) {
 }
 
 // TestModelTwoStageInterrupt verifies FR-14: while running, Esc / Ctrl+C
-// interrupts the in-flight run (calls interruptFn) and does NOT quit; while
+// interrupts the in-flight run (through Host.Cancel) and does NOT quit; while
 // idle, the same keys quit the program.
 func TestModelTwoStageInterrupt(t *testing.T) {
 	for _, key := range []tea.KeyPressMsg{
@@ -164,13 +164,13 @@ func TestModelTwoStageInterrupt(t *testing.T) {
 		{Code: 'c', Mod: tea.ModCtrl},
 	} {
 		// Running: first press interrupts, no quit.
-		interrupted := false
-		running := NewModel(Options{})
+		host := &fakeHost{}
+		running := newModel(t, testOptions{})
+		running.h = host
 		running.running = true
-		running.interruptFn = func() { interrupted = true }
 		next, cmd := running.Update(key)
-		if !interrupted {
-			t.Errorf("%s while running: interruptFn was not called", key.String())
+		if host.cancelled == 0 {
+			t.Errorf("%s while running: host.Cancel was not called", key.String())
 		}
 		if next.(Model).quitting {
 			t.Errorf("%s while running: model should not be quitting", key.String())
@@ -182,7 +182,7 @@ func TestModelTwoStageInterrupt(t *testing.T) {
 		}
 
 		// Idle: the same key quits.
-		idle := NewModel(Options{})
+		idle := newModel(t, testOptions{})
 		got, cmd := idle.Update(key)
 		if cmd == nil {
 			t.Fatalf("%s while idle: expected a quit command", key.String())

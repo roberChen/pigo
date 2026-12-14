@@ -7,6 +7,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/roberChen/pigo/internal/agentcore"
+	"github.com/roberChen/pigo/internal/agenthost"
 )
 
 // typeCommand feeds "/name" into the model and presses Enter, mirroring how a
@@ -26,24 +27,14 @@ func typeCommand(t *testing.T, m Model, cmd string) Model {
 	return got.(Model)
 }
 
-// TestStatusWithSessionRendersSections drives /status on a session-bound model
-// and asserts every report section appears in the transcript, with the model
-// staying idle (no run is started).
-func TestStatusWithSessionRendersSections(t *testing.T) {
-	store := newTestStore(t)
-	s, _, err := newRunSessionWithStore(store, Options{
-		Model:         "status-model",
-		ProviderName:  "status-provider",
-		ThinkingLevel: agentcore.ThinkingLevel("low"),
-	})
-	if err != nil {
-		t.Fatalf("newRunSessionWithStore: %v", err)
-	}
-	// The /status environment section keys off the launch directory; keep it
-	// deterministic rather than depending on the test's cwd.
-	s.cwd = "/tmp/tui-status"
-
-	m := NewModel(Options{}).withSession(s, nil)
+// TestStatusRendersHostReport drives /status and asserts the host's report lands
+// in the transcript verbatim, the composer clears, and no run starts. The report
+// text itself is the host's (and shared with the REPL), so the UI test only owns
+// the transport: ask the host, print what it says.
+func TestStatusRendersHostReport(t *testing.T) {
+	m := newModel(t, testOptions{})
+	host := &fakeHost{reportText: "runtime config:\nmodel: status-model"}
+	m.h = host
 	m = typeCommand(t, m, "/status")
 
 	if m.running {
@@ -52,33 +43,23 @@ func TestStatusWithSessionRendersSections(t *testing.T) {
 	if m.input.Value() != "" {
 		t.Errorf("after executing /status, input = %q, want cleared", m.input.Value())
 	}
+	if len(host.reports) != 1 || host.reports[0] != "status" {
+		t.Fatalf("StatusReport calls = %v, want [status]", host.reports)
+	}
 	joined := strings.Join(blockTexts(m.transcript), "\n")
-	for _, want := range []string{
-		"runtime config:",
-		"model: status-model",
-		"provider: status-provider",
-		"context:",
-		"project & environment:",
-		"cwd: /tmp/tui-status",
-		"credentials & connectivity:",
-		"telemetry:",
-		"no telemetry yet",
-	} {
-		if !strings.Contains(joined, want) {
-			t.Errorf("/status output missing %q; transcript:\n%s", want, joined)
-		}
+	if !strings.Contains(joined, "runtime config:\nmodel: status-model") {
+		t.Errorf("/status output did not reach the transcript:\n%s", joined)
 	}
 }
 
-// TestStatusWithoutSessionNotice verifies a session-less model reports the
-// unavailable notice rather than panicking on nil collaborators, and still
-// clears the input.
-func TestStatusWithoutSessionNotice(t *testing.T) {
-	m := NewModel(Options{})
+// TestStatusWithoutHostNotice verifies a host-less model reports the unavailable
+// notice rather than panicking on nil collaborators, and still clears the input.
+func TestStatusWithoutHostNotice(t *testing.T) {
+	m := newBareModel(Options{})
 	m = typeCommand(t, m, "/status")
 
 	if m.running {
-		t.Error("/status must not start a run on a session-less model")
+		t.Error("/status must not start a run without a host")
 	}
 	if m.input.Value() != "" {
 		t.Errorf("after executing /status, input = %q, want cleared", m.input.Value())
@@ -89,51 +70,30 @@ func TestStatusWithoutSessionNotice(t *testing.T) {
 	}
 }
 
-// TestSessionCommandRendersSummary drives /session on a session-bound model and
-// asserts the summary lines (session id, message count, tokens, model/provider,
-// compactions) match the REPL's /session format.
+// TestSessionCommandRendersSummary drives /session and asserts the host's
+// summary lands in the transcript and no run starts.
 func TestSessionCommandRendersSummary(t *testing.T) {
-	store := newTestStore(t)
-	s, _, err := newRunSessionWithStore(store, Options{
-		Model:        "session-model",
-		ProviderName: "session-provider",
-	})
-	if err != nil {
-		t.Fatalf("newRunSessionWithStore: %v", err)
-	}
-	// Simulate two user/assistant turns in the live context (unsaved messages are
-	// counted too, mirroring the REPL's in-memory source of truth).
-	s.agentCtx.Messages = agentcore.MessageList{
-		agentcore.UserMessage{RoleField: agentcore.RoleUser, Content: agentcore.ContentList{agentcore.NewTextContent("q1")}},
-		agentcore.AssistantMessage{RoleField: agentcore.RoleAssistant, Content: agentcore.ContentList{agentcore.NewTextContent("a1")}},
-		agentcore.UserMessage{RoleField: agentcore.RoleUser, Content: agentcore.ContentList{agentcore.NewTextContent("q2")}},
-		agentcore.AssistantMessage{RoleField: agentcore.RoleAssistant, Content: agentcore.ContentList{agentcore.NewTextContent("a2")}},
-	}
-
-	m := NewModel(Options{}).withSession(s, nil)
+	m := newModel(t, testOptions{})
+	host := &fakeHost{reportText: "session:      20260710-120000-000001\nmessages:     4"}
+	m.h = host
 	m = typeCommand(t, m, "/session")
 
 	if m.running {
 		t.Error("/session is an action command; model should stay idle")
 	}
+	if len(host.reports) != 1 || host.reports[0] != "session" {
+		t.Fatalf("SessionReport calls = %v, want [session]", host.reports)
+	}
 	joined := strings.Join(blockTexts(m.transcript), "\n")
-	for _, want := range []string{
-		"session:      " + s.header.ID,
-		"messages:     4",
-		"tokens (est):",
-		"model:        session-model (provider: session-provider)",
-		"compactions:  0",
-	} {
-		if !strings.Contains(joined, want) {
-			t.Errorf("/session output missing %q; transcript:\n%s", want, joined)
-		}
+	if !strings.Contains(joined, "messages:     4") {
+		t.Errorf("/session output did not reach the transcript:\n%s", joined)
 	}
 }
 
-// TestSessionWithoutSessionNotice verifies a session-less model reports the
+// TestSessionWithoutHostNotice verifies a host-less model reports the
 // unavailable notice for /session.
-func TestSessionWithoutSessionNotice(t *testing.T) {
-	m := NewModel(Options{})
+func TestSessionWithoutHostNotice(t *testing.T) {
+	m := newBareModel(Options{})
 	m = typeCommand(t, m, "/session")
 
 	joined := strings.Join(blockTexts(m.transcript), "\n")
@@ -142,25 +102,14 @@ func TestSessionWithoutSessionNotice(t *testing.T) {
 	}
 }
 
-// TestTelemetryFoldingFeedsStatus verifies a telemetryMsg from the bridge is
-// folded into the session's telemetry holder, so /status renders the cumulative
-// and last-run telemetry blocks instead of "no telemetry yet".
-func TestTelemetryFoldingFeedsStatus(t *testing.T) {
-	store := newTestStore(t)
-	s, _, err := newRunSessionWithStore(store, Options{Model: "m", ProviderName: "p"})
-	if err != nil {
-		t.Fatalf("newRunSessionWithStore: %v", err)
-	}
-	if s.telemetry == nil {
-		t.Fatal("session telemetry holder should be initialized")
-	}
-
-	m := NewModel(Options{}).withSession(s, nil)
-	// A telemetryMsg is bridged while a run is pumping; set up that state so
-	// Update keeps the pump running (pumpNext) exactly as during a real run.
-	m.running = true
-	m.runCh = make(chan tea.Msg)
-	next, cmd := m.Update(telemetryMsg{ev: agentcore.TelemetryEvent{
+// TestTelemetryFeedsContextMeter verifies a telemetryMsg from the bridge updates
+// the context readout the drawer and status bar draw from. The session-side
+// folding that /status reports on happens in the host, which receives the same
+// event.
+func TestTelemetryFeedsContextMeter(t *testing.T) {
+	m := newModel(t, testOptions{})
+	m = apply(t, m, tea.WindowSizeMsg{Width: 100, Height: 30})
+	m = apply(t, m, telemetryMsg{ev: agentcore.TelemetryEvent{
 		Turns:              3,
 		TruncationCount:    1,
 		CompactionCount:    1,
@@ -168,40 +117,9 @@ func TestTelemetryFoldingFeedsStatus(t *testing.T) {
 		ContextWindow:      200000,
 		ContextUtilization: 0.005,
 	}})
-	if cmd == nil {
-		t.Fatal("telemetryMsg should return a pump cmd while a run is in flight")
-	}
-	m = next.(Model)
 
-	// The event must be retained on the session's holder (not just the status
-	// bar), otherwise /status could not render the telemetry section.
-	if !s.telemetry.HasTelemetry() {
-		t.Fatal("telemetry event should be folded into the session holder")
-	}
-	if s.telemetry.CumulativeTurns() != 3 {
-		t.Errorf("CumulativeTurns = %d, want 3", s.telemetry.CumulativeTurns())
-	}
-
-	// The run has since ended, returning the model to idle so the user can
-	// issue /status (key presses are dropped while a run is in flight).
-	m.running = false
-	m.runCh = nil
-
-	m = typeCommand(t, m, "/status")
-	joined := strings.Join(blockTexts(m.transcript), "\n")
-	for _, want := range []string{
-		"telemetry:",
-		"since session start:",
-		"turns: 3",
-		"truncations: 1",
-		"last run:",
-	} {
-		if !strings.Contains(joined, want) {
-			t.Errorf("/status output missing %q after telemetry fold; transcript:\n%s", want, joined)
-		}
-	}
-	if strings.Contains(joined, "no telemetry yet") {
-		t.Error("/status should render real telemetry after a fold, not 'no telemetry yet'")
+	if got := m.ctxMeter.view(); !got.known || got.window != 200000 || got.tokens != 1000 {
+		t.Errorf("context readout = %+v, want 1000 tokens of a 200000 window", got)
 	}
 }
 
@@ -209,11 +127,17 @@ func TestTelemetryFoldingFeedsStatus(t *testing.T) {
 // as /status (mirroring the REPL's guard), so it resolves as an unknown command
 // rather than rendering the status report.
 func TestStatusNotInterceptedForStatusFoo(t *testing.T) {
-	m := NewModel(Options{})
+	m := newModel(t, testOptions{})
+	host := &fakeHost{invokeErr: agenthost.ErrNotACommand}
+	m.h = host
+
 	m = typeCommand(t, m, "/statusfoo")
 
+	if len(host.reports) != 0 {
+		t.Errorf("/statusfoo must not request the status report: %v", host.reports)
+	}
 	joined := strings.Join(blockTexts(m.transcript), "\n")
-	if strings.Contains(joined, "runtime config:") {
-		t.Errorf("/statusfoo must not run the status command; transcript:\n%s", joined)
+	if !strings.Contains(joined, "unknown command") {
+		t.Errorf("unknown command should be reported:\n%s", joined)
 	}
 }

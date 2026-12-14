@@ -11,7 +11,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/roberChen/pigo/internal/agentcore"
-	"github.com/roberChen/pigo/internal/provider"
+	"github.com/roberChen/pigo/internal/agenthost"
 )
 
 // TestUserTurnHasGutter verifies a human turn is visually marked and its wrapped
@@ -136,7 +136,7 @@ func TestThinkingExpandedShowsWholeChain(t *testing.T) {
 // block (the provider resends the whole partial), the answer then streams into its own
 // block, and the turn end closes both.
 func TestThinkingStreamsThenAnswer(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 60, Height: 30})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 60, Height: 30})
 	m = apply(t, m, thinkingDeltaMsg{text: "first consideration"})
 	m = apply(t, m, thinkingDeltaMsg{text: "first consideration, second thought"})
 	m = apply(t, m, textDeltaMsg{delta: "the answer"})
@@ -187,27 +187,20 @@ func TestReplaySeedsThinking(t *testing.T) {
 	}
 }
 
-// TestBridgeEmitsThinking verifies the event bridge turns a thinking update into a
-// thinkingDeltaMsg (and carries the accumulated text, not a delta).
-func TestBridgeEmitsThinking(t *testing.T) {
-	ch := newEventChan()
-	h := newStreamHandler(ch, nil)
-	partial := agentcore.AssistantMessage{RoleField: agentcore.RoleAssistant, Content: agentcore.ContentList{
-		agentcore.NewThinkingContent("thinking hard"),
-	}}
-	h.OnEvent(agentcore.MessageUpdateEvent{Message: partial, AssistantMessageEvent: provider.StreamThinkingEvent{Partial: partial}})
-
-	select {
-	case msg := <-ch:
-		td, ok := msg.(thinkingDeltaMsg)
-		if !ok {
-			t.Fatalf("bridge emitted %T, want thinkingDeltaMsg", msg)
-		}
-		if td.text != "thinking hard" {
-			t.Errorf("thinking text = %q, want the accumulated partial", td.text)
-		}
-	default:
-		t.Fatal("bridge emitted nothing for a thinking update")
+// TestHostThinkingDeltaAccumulates verifies a thinking delta from the host —
+// which carries the accumulated partial, not a per-token delta — lands in the
+// transcript's reasoning block, so /status and the replayed transcript show the
+// reasoning the model actually produced.
+func TestHostThinkingDeltaAccumulates(t *testing.T) {
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 80, Height: 24})
+	m = apply(t, m, hostEventMsg{ev: agenthost.ThinkingDelta{Text: "thinking hard"}})
+	if got := countBlocks(m.transcript, roleThinking); got != 1 {
+		t.Fatalf("thinking blocks = %d, want 1", got)
+	}
+	// The reasoning text reaches the screen streamed: a live block is drawn from
+	// its streaming cursor and only settles into blk.text at turn end.
+	if out := stripANSI(m.View().Content); !strings.Contains(out, "thinking hard") {
+		t.Errorf("thinking text missing from the rendered view:\n%s", out)
 	}
 }
 

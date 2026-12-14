@@ -20,14 +20,7 @@ package tui
 import (
 	"strings"
 
-	"github.com/roberChen/pigo/internal/cli"
-	"github.com/roberChen/pigo/internal/cli/prompts"
-	"github.com/roberChen/pigo/internal/cli/run"
-	"github.com/roberChen/pigo/internal/diag"
-	"github.com/roberChen/pigo/internal/mcp"
-	"github.com/roberChen/pigo/internal/plugin"
-	"github.com/roberChen/pigo/internal/provider"
-	"github.com/roberChen/pigo/internal/runtime"
+	"github.com/roberChen/pigo/internal/agenthost"
 )
 
 // maxMenuRows caps how many candidate rows the popup shows at once; a longer
@@ -35,52 +28,18 @@ import (
 // lines tall regardless of how many commands are registered.
 const maxMenuRows = 8
 
-// newSlashRegistry assembles the shared slash-command registry for the TUI the
-// same way the REPL does: built-ins seeded from runtime, the live-state /model
-// and /help commands bound to live (so a /model switch mutates the very config
-// the run loop reads), user/plugin/skill/template commands from disk. A load
-// error is non-fatal — BuildSlashRegistry still returns a registry with the
-// built-ins, so the TUI stays usable and the failure is surfaced on stderr.
-func newSlashRegistry(opts Options, live *cli.LiveConfig) *runtime.SlashRegistry {
-	return newSlashRegistryFor(opts, live, opts.Skills, opts.Plugins, opts.MCP)
-}
-
-// newSlashRegistryFor is newSlashRegistry with an explicit skill/plugin/MCP set,
-// so a config reload can rebuild the registry against the sources it just
-// discovered while keeping every other source (templates, project dir, tiers)
-// identical.
-func newSlashRegistryFor(opts Options, live *cli.LiveConfig, skills []*runtime.Skill, plugins *plugin.Manager, mcpMgr *mcp.Manager) *runtime.SlashRegistry {
-	// A credentials store resolved from the same flags the run uses, so
-	// "/models fetch" (issue #566) can authenticate against the live endpoint.
-	creds := provider.NewCredentialStore(nil)
-	creds.SetOverride(opts.ProviderName, opts.APIKey)
-	reg, err := prompts.BuildSlashRegistry(live, creds, skills, plugins, prompts.PromptTemplateSources{
-		Settings: opts.ConfigPrompts,
-		CLI:      opts.CliPrompts,
-		Disable:  opts.NoPromptTemplates,
-	})
-	if err != nil {
-		diag.Diagf("slash-commands: %v", err)
-	}
-	prompts.RegisterMCPCommand(reg, mcpMgr)
-	// /jobs closes over the background registries. A reload rebuilds the tool set
-	// but the assembly carries these registries over (rebindStatefulTools), so the
-	// launch tool set still resolves the live stores.
-	prompts.RegisterJobsCommand(reg, run.BashJobStoreFromTools(opts.Tools), runtime.SubAgentJobsFromTools(opts.Tools))
-	// /sh runs a command on the session's shell — the same one the bash tool and
-	// the hooks use. A reload keeps that shell (ToolState carries it).
-	prompts.RegisterShellCommand(reg, run.ShellFromTools(opts.Tools))
-	return reg
-}
-
 // slashMenu is the autocomplete popup state. It holds the candidates matching
 // the current "/prefix" and the highlighted row; it is inactive (rendered as
 // nothing) whenever the buffer is not a slash-command being typed or no command
 // matches the prefix.
+//
+// The candidates are the host's CommandInfo rows: metadata only, with the tier
+// and source labels pre-rendered, so the popup never touches a runtime enum and
+// never needs a live registry.
 type slashMenu struct {
 	theme    Theme
 	active   bool
-	filtered []runtime.SlashCommand
+	filtered []agenthost.CommandInfo
 	selected int
 }
 
@@ -103,18 +62,18 @@ func slashToken(buffer string) (token string, ok bool) {
 	return rest, true
 }
 
-// refresh recomputes the menu from the current buffer and registry. It activates
-// only when the buffer is a "/name" prefix that matches at least one command;
-// otherwise it deactivates and clears its candidates. The selection is clamped
-// so it stays in range as the filtered set shrinks.
-func (mn *slashMenu) refresh(buffer string, reg *runtime.SlashRegistry) {
+// refresh recomputes the menu from the current buffer and the host's command
+// catalog. It activates only when the buffer is a "/name" prefix that matches at
+// least one command; otherwise it deactivates and clears its candidates. The
+// selection is clamped so it stays in range as the filtered set shrinks.
+func (mn *slashMenu) refresh(buffer string, commands []agenthost.CommandInfo) {
 	token, ok := slashToken(buffer)
-	if !ok || reg == nil {
+	if !ok || commands == nil {
 		mn.close()
 		return
 	}
-	var out []runtime.SlashCommand
-	for _, c := range reg.List() {
+	var out []agenthost.CommandInfo
+	for _, c := range commands {
 		if strings.HasPrefix(c.Name, token) {
 			out = append(out, c)
 		}
@@ -171,9 +130,9 @@ func (mn *slashMenu) moveDown() {
 
 // current returns the highlighted candidate, or ok=false when the menu is
 // inactive / empty.
-func (mn slashMenu) current() (runtime.SlashCommand, bool) {
+func (mn slashMenu) current() (agenthost.CommandInfo, bool) {
 	if !mn.active || mn.selected < 0 || mn.selected >= len(mn.filtered) {
-		return runtime.SlashCommand{}, false
+		return agenthost.CommandInfo{}, false
 	}
 	return mn.filtered[mn.selected], true
 }

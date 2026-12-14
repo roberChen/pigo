@@ -1,7 +1,6 @@
 package tui
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -101,7 +100,7 @@ func TestToolCardExpandTruncation(t *testing.T) {
 // card is created, transitions running→success, and that a failed tool yields
 // warn.
 func TestModelToolCardFlow(t *testing.T) {
-	m := NewModel(Options{})
+	m := newModel(t, testOptions{})
 	next, _ := m.Update(toolStartMsg{id: "t1", name: "read_file", input: map[string]any{"path": "a.go"}})
 	mm := next.(Model)
 	card, ok := mm.toolCards["t1"]
@@ -234,7 +233,7 @@ func TestStripDiffTail(t *testing.T) {
 // edit-style Details, and verifies the model stores the diff on the card and
 // keeps only the summary in the response (no duplicated diff).
 func TestModelToolEndDiff(t *testing.T) {
-	m := NewModel(Options{})
+	m := newModel(t, testOptions{})
 	next, _ := m.Update(toolStartMsg{id: "e1", name: "edit", input: map[string]any{"path": "f.txt"}})
 	mm := next.(Model)
 
@@ -278,7 +277,7 @@ func TestModelToolEndDiff(t *testing.T) {
 // TestModelCtrlOTogglesExpanded verifies Ctrl+O flips the most-recent card's
 // expanded flag so more response lines become visible.
 func TestModelCtrlOTogglesExpanded(t *testing.T) {
-	m := NewModel(Options{})
+	m := newModel(t, testOptions{})
 	next, _ := m.Update(tea.WindowSizeMsg{Width: 60, Height: 24})
 	mm := next.(Model)
 
@@ -327,29 +326,6 @@ func TestToolCardRendersUnparsedArguments(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("render missing %q\n%s", want, out)
 		}
-	}
-}
-
-// TestRawToolArgs verifies which payloads are kept for display: a parsed object
-// needs no raw fallback, the empty-object forms are not noise, and a long
-// malformed payload is clipped.
-func TestRawToolArgs(t *testing.T) {
-	parsed := map[string]any{"path": "a.go"}
-	if got := rawToolArgs(map[string]any{"path": "a.go"}, parsed); got != "" {
-		t.Errorf("parsed arguments should not keep raw text, got %q", got)
-	}
-	for _, empty := range []any{[]byte(`{}`), `null`, json.RawMessage("  "), nil} {
-		if got := rawToolArgs(empty, nil); got != "" {
-			t.Errorf("rawToolArgs(%v) = %q, want empty", empty, got)
-		}
-	}
-	if got := rawToolArgs(`{"path":`, nil); got != `{"path":` {
-		t.Errorf("rawToolArgs = %q, want the payload verbatim", got)
-	}
-	long := strings.Repeat("x", cardRawArgsLimit+50)
-	got := rawToolArgs(long, nil)
-	if runes := []rune(got); len(runes) != cardRawArgsLimit+1 || runes[len(runes)-1] != '…' {
-		t.Errorf("long payload not clipped with an ellipsis: len=%d", len(runes))
 	}
 }
 

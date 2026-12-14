@@ -15,7 +15,7 @@ import (
 // compaction-family card carrying the rebuilt checkpoint, alongside the status
 // line, so an operator can see what /rebuild collapsed the history into.
 func TestModelRebuildShowsCheckpointCard(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 80, Height: 20})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 80, Height: 20})
 	m.running = true
 
 	m = apply(t, m, rebuildDoneMsg{
@@ -39,7 +39,7 @@ func TestModelRebuildShowsCheckpointCard(t *testing.T) {
 	if got := card.headerText(); !strings.Contains(got, "rebuilt from checkpoint") {
 		t.Errorf("card header %q should carry the rebuild's own accounting", got)
 	}
-	if got := responseText(card); !strings.Contains(got, "rebuilt from the persisted checkpoint") {
+	if got := cardResponseText(card); !strings.Contains(got, "rebuilt from the persisted checkpoint") {
 		t.Errorf("card body should carry the checkpoint text, got %q", got)
 	}
 	// The status line stays in the transcript as plain text (it is what the REPL
@@ -53,7 +53,7 @@ func TestModelRebuildShowsCheckpointCard(t *testing.T) {
 // invent a card: there is no new checkpoint to show, only the status line (or the
 // error), so the transcript should stay as terse as before.
 func TestModelRebuildNoBodyAddsNoCard(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 80, Height: 20})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 80, Height: 20})
 
 	m = apply(t, m, rebuildDoneMsg{summary: "nothing to rebuild (1,200 tokens, 4 messages)"})
 	if len(m.toolCards) != 0 {

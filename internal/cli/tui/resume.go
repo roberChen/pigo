@@ -6,15 +6,15 @@
 package tui
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
 
-	"github.com/roberChen/pigo/internal/agentcore"
+	"github.com/roberChen/pigo/internal/agenthost"
 	"github.com/roberChen/pigo/internal/cli"
-	"github.com/roberChen/pigo/internal/session"
 )
 
 // resumeListLimit caps how many recent sessions the picker offers, so a long
@@ -29,15 +29,16 @@ const maxPickerRows = 10
 // runs as a tea.Cmd (loadSessionsCmd) because it reads a file per session, and
 // blocking the Update loop on that would stall the UI.
 type sessionListMsg struct {
-	sums []session.SessionSummary
+	sums []agenthost.SessionSummary
 	err  error
 }
 
 // loadSessionsCmd reads the recent sessions — headers plus first-prompt
-// previews — off the tea loop.
-func loadSessionsCmd(store *session.Store) tea.Cmd {
+// previews — off the tea loop, through the host. The rows are the host's value
+// DTO, so the picker never touches the session store.
+func loadSessionsCmd(h agenthost.Host) tea.Cmd {
 	return func() tea.Msg {
-		sums, err := store.Summaries(resumeListLimit)
+		sums, err := h.ListSessions(context.Background(), resumeListLimit)
 		return sessionListMsg{sums: sums, err: err}
 	}
 }
@@ -48,7 +49,7 @@ func loadSessionsCmd(store *session.Store) tea.Cmd {
 type sessionPicker struct {
 	theme    Theme
 	active   bool
-	sums     []session.SessionSummary
+	sums     []agenthost.SessionSummary
 	selected int
 	// currentID is the session the TUI is on now, so its row can be tagged and
 	// the user can tell where they already are.
@@ -61,7 +62,7 @@ func newSessionPicker(theme Theme) sessionPicker { return sessionPicker{theme: t
 
 // open shows the picker over the given sessions with the newest one
 // highlighted. currentID is the session currently loaded ("" when none).
-func (p *sessionPicker) open(sums []session.SessionSummary, currentID string) {
+func (p *sessionPicker) open(sums []agenthost.SessionSummary, currentID string) {
 	p.sums = sums
 	p.currentID = currentID
 	p.selected = 0
@@ -100,9 +101,9 @@ func (p *sessionPicker) moveDown() {
 
 // current returns the highlighted session, or ok=false when the picker is
 // inactive or empty.
-func (p sessionPicker) current() (session.SessionSummary, bool) {
+func (p sessionPicker) current() (agenthost.SessionSummary, bool) {
 	if !p.active || p.selected < 0 || p.selected >= len(p.sums) {
-		return session.SessionSummary{}, false
+		return agenthost.SessionSummary{}, false
 	}
 	return p.sums[p.selected], true
 }
@@ -134,8 +135,8 @@ func (p sessionPicker) view(width int) string {
 	now := time.Now()
 	var b strings.Builder
 	for i := start; i < end; i++ {
-		label := cli.DescribeSession(p.sums[i], now)
-		if p.currentID != "" && p.sums[i].Header.ID == p.currentID {
+		label := cli.DescribeSessionParts(p.sums[i].UpdatedAt, p.sums[i].Cwd, p.sums[i].Model, p.sums[i].Preview, now)
+		if p.currentID != "" && p.sums[i].ID == p.currentID {
 			label += " (current)"
 		}
 		line := TruncateToWidth(label, rowWidth)
@@ -178,7 +179,7 @@ func (m Model) runResume(line string) (tea.Model, tea.Cmd) {
 	m.menu.close()
 	m.picker.close()
 	m.relayout()
-	if m.session == nil {
+	if m.h == nil {
 		m.transcript.addSystem("(resume unavailable: no active session)")
 		m.relayout()
 		return m, nil
@@ -187,7 +188,7 @@ func (m Model) runResume(line string) (tea.Model, tea.Cmd) {
 	if arg != "" {
 		return m.resumeByArg(arg)
 	}
-	return m, loadSessionsCmd(m.session.store)
+	return m, loadSessionsCmd(m.h)
 }
 
 // applySessionList folds the loaded session list into the model: it either opens
@@ -203,10 +204,7 @@ func (m Model) applySessionList(msg sessionListMsg) (tea.Model, tea.Cmd) {
 		m.relayout()
 		return m, nil
 	}
-	currentID := ""
-	if m.session != nil {
-		currentID = m.session.header.ID
-	}
+	currentID := m.snapshot().Session.ID
 	m.picker.open(msg.sums, currentID)
 	m.transcript.addSystem("select a session to resume (↑/↓ to move, Enter to load, Esc to cancel)")
 	m.relayout()
@@ -216,13 +214,17 @@ func (m Model) applySessionList(msg sessionListMsg) (tea.Model, tea.Cmd) {
 // resumeByArg resolves a /resume argument (a 1-based index into the recent list,
 // a session id, or a unique id prefix) and switches to it.
 func (m Model) resumeByArg(arg string) (tea.Model, tea.Cmd) {
-	sums, err := m.session.store.Summaries(resumeListLimit)
+	sums, err := m.h.ListSessions(context.Background(), resumeListLimit)
 	if err != nil {
 		m.transcript.addSystem("resume failed: " + err.Error())
 		m.relayout()
 		return m, nil
 	}
-	id, ok := cli.ResolveSessionArg(arg, sums)
+	ids := make([]string, 0, len(sums))
+	for _, s := range sums {
+		ids = append(ids, s.ID)
+	}
+	id, ok := cli.ResolveSessionID(arg, ids)
 	if !ok {
 		m.transcript.addSystem(fmt.Sprintf("no session %q — run /resume to choose from %d stored sessions", arg, len(sums)))
 		m.relayout()
@@ -239,46 +241,35 @@ func (m Model) submitSessionPick() (tea.Model, tea.Cmd) {
 		m.relayout()
 		return m, nil
 	}
-	return m.resumeSession(choice.Header.ID)
+	return m.resumeSession(choice.ID)
 }
 
 func (m Model) resumeSession(id string) (tea.Model, tea.Cmd) {
-	// Persist the outgoing session's unsaved tail first (a no-op when everything
-	// was already written) so switching never drops a turn.
-	saveErr := m.session.persist()
-	opts := m.sessionOptions()
-	opts.ResumeID = id
-	s, history, err := newRunSessionWithStore(m.session.store, opts)
+	// The host persists the outgoing session's unsaved tail before switching (a
+	// no-op when everything was already written) and reports a save failure
+	// alongside the switch, so switching never drops a turn silently.
+	res, err := m.h.Resume(context.Background(), id)
 	if err != nil {
 		m.transcript.addSystem("resume failed: " + err.Error())
 		m.relayout()
 		return m, nil
 	}
-	m = m.swapToSession(s, history, saveErr)
-	// The recall list belongs to the conversation being entered, so /resume gets
-	// the same ↑/↓ history as resuming at startup.
-	m = m.seedInputHistory(history)
-	note := fmt.Sprintf("resumed session %s (%d messages)", s.header.ID, len(history))
-	if s.header.Cwd != "" && m.cwd != "" && s.header.Cwd != m.cwd {
-		// The session was recorded in another project: say so, since the tools
-		// keep operating on the launch directory (pigo does not cd).
-		note += fmt.Sprintf(" (recorded in %s; tools still run in %s)", s.header.Cwd, m.cwd)
-	}
-	m.transcript.addSystem(note)
+	m = m.swapToSession(res)
+	m.transcript.addSystem(sessionSwitchedNote(res, len(res.View.History), m.cwd))
 	m.relayout()
 	return m, m.input.Focus()
 }
 
-// swapToSession replaces the running conversation with s, whose history is
-// replayed into a fresh transcript. Everything that belonged to the conversation
-// being left — tool cards, sub-agent rows, mouse selection, LAN mirror, context
-// usage — is dropped, while the session machinery (store, hooks, memory, tools)
-// comes from s. A failure to save the outgoing session is reported without
-// blocking the switch.
-func (m Model) swapToSession(s *runSession, history []agentcore.Message, saveErr error) Model {
+// swapToSession resets the screen for the session the host just switched to.
+// Everything that belonged to the conversation being left — tool cards, sub-agent
+// rows, mouse selection, the pending-input preview, the context readout — is
+// dropped, while the session itself (tools, hooks, memory, skills, the slash
+// catalog) already came from the host's new binding. A failure to save the
+// outgoing session is reported without blocking the switch.
+func (m Model) swapToSession(res agenthost.SessionResult) Model {
 	m.endCompact()
 	m.transcript = newTranscript(m.theme)
-	m.transcript.addBanner(renderBanner(m.theme, m.opts, m.cwd))
+	m.transcript.addBanner(renderBanner(m.theme, m.opts.Version, res.View.Snapshot, m.cwd))
 	m.toolCards = make(map[string]*toolCard)
 	m.selectedCardID = ""
 	m.pressedTarget = rowTarget{}
@@ -289,26 +280,35 @@ func (m Model) swapToSession(s *runSession, history []agentcore.Message, saveErr
 	m.modelPicker.close()
 	m.menu.close()
 	m.running = false
-	m.runCh = nil
+	m.queueItems = nil
 	m.spinner.stop()
-	m.session = s
-	m.queue = &s.queue
-	m.startRunFn = s.startRun
-	m.interruptFn = s.interrupt
-	m.live = s.live
-	m.slash = s.slash
-	m.statusBar.SetModel(s.live.Model)
-	m.statusBar.SetThinking(string(s.live.ThinkingLevel))
+	// The command catalog and the configuration generation belong to the session
+	// the host just assembled.
+	m.commands = m.commandsOfHost()
+	m.syncFromSnapshot()
+	// The recall list belongs to the conversation being entered — the same ↑/↓
+	// history a launch resume seeds. It is set here rather than in the resume path
+	// because /new enters a session too: an empty one, whose recall list must come
+	// out empty. Offering a prompt typed in the session the operator just left
+	// would be offering a prompt belonging to somebody else's conversation.
+	m = m.seedInputHistory(res.View.History)
+	// Everything above was reset for the session being entered, so the screen is
+	// now exactly as fresh as a construction: whatever the host is doing for this
+	// session is what it has to show.
+	m.adoptHostOperation()
 	// The context-usage readout belongs to the conversation being left, so re-seed
-	// it from the conversation being entered (the idled session's history).
+	// it from the conversation being entered.
 	m.seedContextMeter()
 	// Replay the conversation, tool cards included, and leave Ctrl+O pointing at
 	// the last replayed call as a live run would.
-	m.lastToolCard = seedTranscript(&m.transcript, history)
-	m.indexTranscriptCards()
+	if len(res.View.History) > 0 {
+		m.lastToolCard = seedTranscript(&m.transcript, res.View.History)
+		m.indexTranscriptCards()
+	}
+	m.refreshStatusCounts()
 	m.relayout()
-	if saveErr != nil {
-		m.transcript.addSystem("warning: could not save the previous session: " + saveErr.Error())
+	if res.PreviousSaveErr != nil {
+		m.transcript.addSystem("Session save failed: " + res.PreviousSaveErr.Error())
 	}
 	return m
 }

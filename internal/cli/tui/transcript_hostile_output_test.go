@@ -31,7 +31,7 @@ const capturedTUIFrame = "\x1b[?1049h\x1b[H\x1b[2J" +
 // width as the frame, no control rune leaks, and the sequences that could move
 // the cursor are gone.
 func TestViewSurvivesHostileToolOutput(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 100, Height: 40})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 100, Height: 40})
 	m = apply(t, m, toolStartMsg{id: "b1", name: "bash", input: map[string]any{"command": "script -qc pigo /dev/null"}})
 	m = apply(t, m, toolEndMsg{id: "b1", ok: true, result: capturedTUIFrame})
 

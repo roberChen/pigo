@@ -6,6 +6,7 @@ import (
 
 	"charm.land/lipgloss/v2"
 
+	"github.com/roberChen/pigo/internal/agenthost"
 	"github.com/roberChen/pigo/internal/provider"
 	"github.com/roberChen/pigo/internal/selfupdate"
 )
@@ -13,8 +14,10 @@ import (
 // This file builds the startup splash shown at the top of the transcript: the
 // pigo braille logo painted in a vertical rainbow gradient, with the session's
 // basic configuration (model, provider, protocol, thinking effort, directory)
-// laid out beside it. It is seeded once by withSession so it scrolls up as the
-// conversation grows, like a shell's login banner.
+// laid out beside it. It is seeded once at construction (and again on a session
+// switch) so it scrolls up as the conversation grows, like a shell's login
+// banner. The configuration rows come from the host's snapshot: the panel shows
+// the generation the session is actually running.
 
 // logoLines is the pigo braille-art logo, one string per row.
 var logoLines = []string{
@@ -44,7 +47,7 @@ var logoColors = []string{
 // the session basics. Its only I/O is a single cheap read of the local
 // update-check cache (no network — CachedLatest); it never panics, so it is safe
 // to build eagerly at startup.
-func renderBanner(theme Theme, opts Options, cwd string) string {
+func renderBanner(theme Theme, version string, snap agenthost.Snapshot, cwd string) string {
 	var logo strings.Builder
 	for i, line := range logoLines {
 		if i > 0 {
@@ -59,11 +62,11 @@ func renderBanner(theme Theme, opts Options, cwd string) string {
 	value := lipgloss.NewStyle().Foreground(lipgloss.Color(colorUser)).Bold(true)
 
 	rows := [][2]string{
-		{"Version", firstNonEmpty(opts.Version, "dev")},
-		{"Model", firstNonEmpty(opts.Model, "—")},
-		{"Provider", firstNonEmpty(opts.ProviderName, "—")},
-		{"Protocol", firstNonEmpty(provider.ProtocolLabel(opts.Protocol), "—")},
-		{"Thinking", firstNonEmpty(string(opts.ThinkingLevel), "off")},
+		{"Version", firstNonEmpty(version, "dev")},
+		{"Model", firstNonEmpty(snap.Model.ID, "—")},
+		{"Provider", firstNonEmpty(snap.Model.Provider, "—")},
+		{"Protocol", firstNonEmpty(provider.ProtocolLabel(snap.Model.Protocol), "—")},
+		{"Thinking", firstNonEmpty(string(snap.Model.Thinking), "off")},
 		{"Directory", firstNonEmpty(cwd, "—")},
 	}
 
@@ -73,7 +76,7 @@ func renderBanner(theme Theme, opts Options, cwd string) string {
 	// it current for the next launch. dev/unparseable versions never trigger this.
 	upgradeHint := ""
 	if latest, _ := selfupdate.CachedLatest(); latest != "" {
-		if avail, comparable := selfupdate.UpdateAvailable(opts.Version, latest); comparable && avail {
+		if avail, comparable := selfupdate.UpdateAvailable(version, latest); comparable && avail {
 			newVer := lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Bold(true).Render(latest)
 			rows[0][1] = rows[0][1] + "  →  " + newVer
 			upgradeHint = label.Render(strings.Repeat(" ", 11)) +

@@ -20,7 +20,7 @@ import (
 // no-op and the bug hides.
 func resumedModel(t *testing.T, width, height int, filler int) Model {
 	t.Helper()
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: width, Height: height})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: width, Height: height})
 	history := []agentcore.Message{
 		// Exactly one block precedes the checkpoint, so the replayed card lands on
 		// "compaction-1" — the id the live counter hands to the first compaction

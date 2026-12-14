@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/roberChen/pigo/internal/agenthost"
 )
 
 // writeUpdateCache seeds the selfupdate cache under a temp PIGO_HOME so the
@@ -26,7 +28,7 @@ func writeUpdateCache(t *testing.T, latest string) {
 
 func TestRenderBannerShowsVersion(t *testing.T) {
 	t.Setenv("PIGO_HOME", t.TempDir()) // empty cache: no upgrade hint
-	out := renderBanner(DefaultTheme(), Options{Version: "v0.3.1"}, "/tmp/proj")
+	out := renderBanner(DefaultTheme(), "v0.3.1", agenthost.Snapshot{}, "/tmp/proj")
 	if !strings.Contains(out, "Version") || !strings.Contains(out, "v0.3.1") {
 		t.Errorf("banner missing Version row: %q", out)
 	}
@@ -37,7 +39,7 @@ func TestRenderBannerShowsVersion(t *testing.T) {
 
 func TestRenderBannerDevNoHint(t *testing.T) {
 	writeUpdateCache(t, "v9.9.9") // even with a newer tag cached...
-	out := renderBanner(DefaultTheme(), Options{Version: "dev"}, "/tmp/proj")
+	out := renderBanner(DefaultTheme(), "dev", agenthost.Snapshot{}, "/tmp/proj")
 	if !strings.Contains(out, "dev") {
 		t.Errorf("banner should show dev version: %q", out)
 	}
@@ -48,7 +50,7 @@ func TestRenderBannerDevNoHint(t *testing.T) {
 
 func TestRenderBannerUpgradeHint(t *testing.T) {
 	writeUpdateCache(t, "v0.4.0")
-	out := renderBanner(DefaultTheme(), Options{Version: "v0.3.1"}, "/tmp/proj")
+	out := renderBanner(DefaultTheme(), "v0.3.1", agenthost.Snapshot{}, "/tmp/proj")
 	if !strings.Contains(out, "v0.4.0") {
 		t.Errorf("banner should highlight newer version v0.4.0: %q", out)
 	}
@@ -59,7 +61,7 @@ func TestRenderBannerUpgradeHint(t *testing.T) {
 
 func TestRenderBannerUpToDate(t *testing.T) {
 	writeUpdateCache(t, "v0.3.1")
-	out := renderBanner(DefaultTheme(), Options{Version: "v0.3.1"}, "/tmp/proj")
+	out := renderBanner(DefaultTheme(), "v0.3.1", agenthost.Snapshot{}, "/tmp/proj")
 	if strings.Contains(out, "Run pigo update to upgrade") {
 		t.Error("up-to-date build must not show an upgrade hint")
 	}
@@ -82,7 +84,7 @@ func TestRenderBannerProtocolLabel(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Setenv("PIGO_HOME", t.TempDir())
-		out := renderBanner(DefaultTheme(), Options{Version: "dev", Protocol: c.protocol}, "/tmp/proj")
+		out := renderBanner(DefaultTheme(), "dev", agenthost.Snapshot{Model: agenthost.ModelInfo{Protocol: c.protocol}}, "/tmp/proj")
 		if !strings.Contains(out, c.want) {
 			t.Errorf("protocol %q: banner should show %q, got: %q", c.protocol, c.want, out)
 		}

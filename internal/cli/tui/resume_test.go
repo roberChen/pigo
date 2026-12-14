@@ -12,6 +12,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/roberChen/pigo/internal/agentcore"
+	"github.com/roberChen/pigo/internal/agenthost"
 	"github.com/roberChen/pigo/internal/session"
 )
 
@@ -39,12 +40,24 @@ func saveResumeSession(t *testing.T, store *session.Store, id string, updated ti
 // overlays and the transcript render normally.
 func resumeTestModel(t *testing.T, store *session.Store, resumeID string) Model {
 	t.Helper()
-	s, history, err := newRunSessionWithStore(store, Options{ResumeID: resumeID})
+	m := apply(t, newResumeModel(t, store, resumeID), tea.WindowSizeMsg{Width: 90, Height: 24})
+	return m
+}
+
+// newResumeModel builds a model over a real host resumed from resumeID, the way
+// Run does: the host assembles the session and the model replays its history.
+func newResumeModel(t *testing.T, store *session.Store, resumeID string) Model {
+	t.Helper()
+	t.Setenv("PIGO_HOME", t.TempDir())
+	h, err := agenthost.New(agenthost.Spec{SessionStore: store, ResumeID: resumeID}, nil)
 	if err != nil {
-		t.Fatalf("newRunSessionWithStore: %v", err)
+		t.Fatalf("agenthost.New(resume %s): %v", resumeID, err)
 	}
-	m := NewModel(Options{}).withSession(s, history)
-	return apply(t, m, tea.WindowSizeMsg{Width: 90, Height: 24})
+	view, err := h.SessionView()
+	if err != nil {
+		t.Fatalf("SessionView: %v", err)
+	}
+	return NewModel(Options{}, h, view.History, nil)
 }
 
 // TestResumePickerListsAndLoads opens the picker with a bare /resume, checks the
@@ -92,8 +105,8 @@ func TestResumePickerListsAndLoads(t *testing.T) {
 	if m.picker.active {
 		t.Error("picker should close once a session is loaded")
 	}
-	if m.session == nil || m.session.header.ID != olderID {
-		t.Fatalf("live session = %v, want %s", m.session, olderID)
+	if got := m.snapshot().Session.ID; got != olderID {
+		t.Fatalf("live session = %s, want %s", got, olderID)
 	}
 	content = stripANSI(m.View().Content)
 	if !strings.Contains(content, "older question") {
@@ -124,8 +137,8 @@ func TestResumeByID(t *testing.T) {
 	if m.picker.active {
 		t.Error("an id argument should not open the picker")
 	}
-	if m.session.header.ID != targetID {
-		t.Fatalf("live session = %s, want %s", m.session.header.ID, targetID)
+	if got := m.snapshot().Session.ID; got != targetID {
+		t.Fatalf("live session = %s, want %s", got, targetID)
 	}
 	if content := stripANSI(m.View().Content); !strings.Contains(content, "target question") {
 		t.Fatalf("resumed conversation is not in the transcript:\n%s", content)
@@ -134,8 +147,8 @@ func TestResumeByID(t *testing.T) {
 	// An unknown selection is reported instead of switching.
 	next, _ = m.runSlash("/resume no-such-session")
 	m = next.(Model)
-	if m.session.header.ID != targetID {
-		t.Errorf("an unknown id must not change the session, got %s", m.session.header.ID)
+	if got := m.snapshot().Session.ID; got != targetID {
+		t.Errorf("an unknown id must not change the session, got %s", got)
 	}
 	if content := stripANSI(m.View().Content); !strings.Contains(content, "no session") {
 		t.Errorf("unknown selection not reported:\n%s", content)
@@ -150,7 +163,7 @@ func TestResumePickerIsModal(t *testing.T) {
 	saveResumeSession(t, store, id, time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC), "q", "a")
 	m := resumeTestModel(t, store, id)
 
-	m.picker.open([]session.SessionSummary{{Header: session.SessionHeader{ID: id}, Preview: "q"}}, "")
+	m.picker.open([]agenthost.SessionSummary{{ID: id, Preview: "q"}}, "")
 	m = apply(t, m, tea.WindowSizeMsg{Width: 90, Height: 24})
 
 	m = apply(t, m, tea.KeyPressMsg{Code: 'x', Text: "x"})
@@ -162,15 +175,15 @@ func TestResumePickerIsModal(t *testing.T) {
 	if m.picker.active {
 		t.Error("Esc should dismiss the picker")
 	}
-	if m.session.header.ID != id {
-		t.Errorf("Esc must not switch sessions, got %s", m.session.header.ID)
+	if got := m.snapshot().Session.ID; got != id {
+		t.Errorf("Esc must not switch sessions, got %s", got)
 	}
 }
 
 // TestResumeWithoutSession checks a session-less model reports that resume is
 // unavailable instead of panicking.
 func TestResumeWithoutSession(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 60, Height: 16})
+	m := apply(t, newBareModel(Options{}), tea.WindowSizeMsg{Width: 60, Height: 16})
 	next, cmd := m.runSlash("/resume")
 	m = next.(Model)
 	if cmd != nil {
@@ -185,12 +198,12 @@ func TestResumeWithoutSession(t *testing.T) {
 // the transcript height, so the shell keeps exactly Height rows while the picker
 // is open (the same invariant the slash menu and sub-agent panel uphold).
 func TestResumePickerKeepsShellHeight(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 80, Height: 20})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 80, Height: 20})
 	base := m.transcript.viewportHeight()
 
-	sums := make([]session.SessionSummary, 4)
+	sums := make([]agenthost.SessionSummary, 4)
 	for i := range sums {
-		sums[i] = session.SessionSummary{Header: session.SessionHeader{ID: fmt.Sprintf("s%d", i)}, Preview: "p"}
+		sums[i] = agenthost.SessionSummary{ID: fmt.Sprintf("s%d", i), Preview: "p"}
 	}
 	m.picker.open(sums, "")
 	m.relayout()

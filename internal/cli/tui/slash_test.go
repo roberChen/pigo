@@ -6,8 +6,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"github.com/roberChen/pigo/internal/cli"
-	"github.com/roberChen/pigo/internal/runtime"
+	"github.com/roberChen/pigo/internal/agenthost"
 )
 
 // typeInto feeds each rune of s to the model as a key press, returning the
@@ -46,7 +45,7 @@ func containsAll(hay []string, needles ...string) bool {
 // TestSlashMenuOpensOnSlash verifies that typing a bare "/" opens the popup with
 // the built-in commands present (/model, /help among them).
 func TestSlashMenuOpensOnSlash(t *testing.T) {
-	m := typeInto(t, NewModel(Options{}), "/").(Model)
+	m := typeInto(t, newModel(t, testOptions{}), "/").(Model)
 	if !m.menu.active {
 		t.Fatalf("menu should be active after typing '/'")
 	}
@@ -59,7 +58,7 @@ func TestSlashMenuOpensOnSlash(t *testing.T) {
 // TestSlashMenuFiltersByPrefix verifies the popup narrows to the typed prefix:
 // "/mo" keeps /model and /models but drops /help.
 func TestSlashMenuFiltersByPrefix(t *testing.T) {
-	m := typeInto(t, NewModel(Options{}), "/mo").(Model)
+	m := typeInto(t, newModel(t, testOptions{}), "/mo").(Model)
 	if !m.menu.active {
 		t.Fatalf("menu should be active for '/mo'")
 	}
@@ -77,7 +76,7 @@ func TestSlashMenuFiltersByPrefix(t *testing.T) {
 // TestSlashMenuClosesOnSpace verifies name-completion stops once the buffer moves
 // on to arguments (a space after the command name closes the popup).
 func TestSlashMenuClosesOnSpace(t *testing.T) {
-	m := typeInto(t, NewModel(Options{}), "/model ").(Model)
+	m := typeInto(t, newModel(t, testOptions{}), "/model ").(Model)
 	if m.menu.active {
 		t.Errorf("menu should close once the command name is complete (buffer %q)", m.input.Value())
 	}
@@ -86,7 +85,7 @@ func TestSlashMenuClosesOnSpace(t *testing.T) {
 // TestSlashMenuNavigation verifies arrow keys move the highlighted candidate and
 // wrap at the ends.
 func TestSlashMenuNavigation(t *testing.T) {
-	m := typeInto(t, NewModel(Options{}), "/").(Model)
+	m := typeInto(t, newModel(t, testOptions{}), "/").(Model)
 	n := len(m.menu.filtered)
 	if n < 2 {
 		t.Fatalf("need at least two candidates to test navigation, got %d", n)
@@ -105,7 +104,7 @@ func TestSlashMenuNavigation(t *testing.T) {
 // TestSlashTabCompletes verifies Tab fills the buffer with the highlighted
 // command and closes the popup (ready for arguments).
 func TestSlashTabCompletes(t *testing.T) {
-	m := typeInto(t, NewModel(Options{}), "/hel").(Model)
+	m := typeInto(t, newModel(t, testOptions{}), "/hel").(Model)
 	got, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
 	gm := got.(Model)
 	if gm.input.Value() != "/help " {
@@ -120,7 +119,7 @@ func TestSlashTabCompletes(t *testing.T) {
 // command (/help) renders its output into the transcript as a system block —
 // listing the available commands — without requiring a live provider.
 func TestSlashHelpExecutesIntoTranscript(t *testing.T) {
-	m := typeInto(t, NewModel(Options{}), "/help").(Model)
+	m := typeInto(t, newModel(t, testOptions{}), "/help").(Model)
 	got, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	gm := got.(Model)
 	// No run is started for an action command.
@@ -146,7 +145,7 @@ func TestSlashHelpExecutesIntoTranscript(t *testing.T) {
 // TestSlashUnknownCommandReported verifies an unknown "/name" surfaces the
 // resolver error into the transcript rather than being sent to the agent.
 func TestSlashUnknownCommandReported(t *testing.T) {
-	m := typeInto(t, NewModel(Options{}), "/definitelynotacommand").(Model)
+	m := typeInto(t, newModel(t, testOptions{}), "/definitelynotacommand").(Model)
 	// The popup filters to nothing, so it is inactive; Enter routes through submit.
 	got, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	gm := got.(Model)
@@ -162,7 +161,7 @@ func TestSlashUnknownCommandReported(t *testing.T) {
 // TestSlashMenuRendersAboveInput verifies the popup appears in the View while
 // active, so the candidate list is visible above the input line.
 func TestSlashMenuRendersAboveInput(t *testing.T) {
-	m := NewModel(Options{})
+	m := newModel(t, testOptions{})
 	next, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 	m = typeInto(t, next, "/mo").(Model)
 	view := m.View()
@@ -171,26 +170,24 @@ func TestSlashMenuRendersAboveInput(t *testing.T) {
 	}
 }
 
-// TestSlashPromptCommandStartsRun verifies a prompt (Expand) command's expanded
-// text is fed to the run seam, not shown as a bare status. A stub startRunFn
-// stands in for the live provider.
+// TestSlashPromptCommandStartsRun verifies a prompt-producing command's outcome
+// is handed straight to the host as a submission, not shown as a bare status.
+// The host resolves the command (and expands it); the model only carries the
+// resulting prompt into Submit.
 func TestSlashPromptCommandStartsRun(t *testing.T) {
-	m := NewModel(Options{})
-	// Inject a user prompt command directly into the registry.
-	m.slash.AddUser(runtime.SlashCommand{
-		Name:   "greet",
-		Expand: func(args string) string { return "hello " + args },
-	})
-	var ran string
-	m.startRunFn = func(prompt string) (chan tea.Msg, tea.Cmd) {
-		ran = prompt
-		ch := make(chan tea.Msg, 1)
-		return ch, func() tea.Msg { return nil }
+	m := newModel(t, testOptions{})
+	host := &fakeHost{
+		invokeOut: agenthost.Outcome{Prompt: "hello world"},
+		submitRes: agenthost.SubmitResult{State: agenthost.SubmitStarted},
 	}
+	m.h = host
 	got, _ := m.runSlash("/greet world")
 	gm := got.(Model)
-	if ran != "hello world" {
-		t.Errorf("prompt command should start a run with expanded text; got %q", ran)
+	if len(host.invoked) != 1 || host.invoked[0] != "/greet world" {
+		t.Fatalf("the command did not reach the host: %+v", host.invoked)
+	}
+	if len(host.submitted) != 1 || host.submitted[0].Raw != "hello world" {
+		t.Fatalf("the expanded prompt was not submitted: %+v", host.submitted)
 	}
 	if !gm.running {
 		t.Errorf("model should be running after a prompt command")
@@ -202,7 +199,7 @@ func TestSlashPromptCommandStartsRun(t *testing.T) {
 // which intercepts them before slash resolution.
 func TestSlashExitQuits(t *testing.T) {
 	for _, cmd := range []string{"/exit", "/quit"} {
-		got, teaCmd := NewModel(Options{}).runSlash(cmd)
+		got, teaCmd := newModel(t, testOptions{}).runSlash(cmd)
 		gm := got.(Model)
 		if !gm.quitting {
 			t.Errorf("%s: model should be marked quitting", cmd)
@@ -216,16 +213,21 @@ func TestSlashExitQuits(t *testing.T) {
 	}
 }
 
-// The TUI registry must expose the same live-registry commands the REPL does:
-// /jobs is registered by the driver, not by BuildSlashRegistry, so a front-end
-// that forgets it silently loses the command.
-func TestSlashRegistryRegistersJobs(t *testing.T) {
-	live := &cli.LiveConfig{Model: "test", ProviderName: "test", ContextWindow: cli.DefaultContextWindow}
-	reg := newSlashRegistryFor(Options{}, live, nil, nil, nil)
-	if reg == nil {
-		t.Fatal("registry is nil")
+// TestSlashFallbackShowsReportText verifies a text-only command outcome lands in
+// the transcript, and that an action outcome (no prompt) does not start a run.
+func TestSlashFallbackShowsReportText(t *testing.T) {
+	m := newModel(t, testOptions{})
+	host := &fakeHost{invokeOut: agenthost.Outcome{Text: "usage: /jobs", Action: true}}
+	m.h = host
+	got, _ := m.runSlash("/jobs")
+	gm := got.(Model)
+	if len(host.submitted) != 0 {
+		t.Errorf("an action command must not submit a prompt: %+v", host.submitted)
 	}
-	if _, ok := reg.Lookup("jobs"); !ok {
-		t.Fatal("/jobs is not registered in the TUI slash registry")
+	if gm.running {
+		t.Error("an action command must not start a run")
+	}
+	if !strings.Contains(transcriptText(gm.transcript), "usage: /jobs") {
+		t.Errorf("command output missing from the transcript:\n%s", transcriptText(gm.transcript))
 	}
 }

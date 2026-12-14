@@ -11,9 +11,10 @@ import (
 // newTestStatusBar builds a status bar with a known cwd (already ~-abbreviated
 // by the caller's intent) so tests do not depend on the real $HOME.
 func newTestStatusBar() statusBar {
-	opts := Options{Model: "claude-opus", ThinkingLevel: agentcore.ThinkingHigh}
-	s := newStatusBar(DefaultTheme(), opts, "/tmp/project")
+	s := newStatusBar(DefaultTheme(), "/tmp/project")
 	s.cwd = "~/project"
+	s.SetModel("claude-opus")
+	s.SetThinking(string(agentcore.ThinkingHigh))
 	return s
 }
 

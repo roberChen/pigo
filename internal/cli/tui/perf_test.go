@@ -21,7 +21,7 @@ func TestReflowRecordsRenderStages(t *testing.T) {
 	perf.Reset()
 	t.Cleanup(perf.Reset)
 
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 60, Height: 20})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 60, Height: 20})
 	m = apply(t, m, textDeltaMsg{delta: "streaming text"})
 	// View is driven by the bubbletea runtime, not by Update; call it once so the
 	// frame-time stage is present.
@@ -49,33 +49,6 @@ func TestReflowRecordsRenderStages(t *testing.T) {
 	}
 }
 
-// TestBridgeSendRecordsWait proves every event handed to the UI is measured, and
-// that the measure is the blocking send (so a full channel with no consumer
-// would show up as a large wait).
-func TestBridgeSendRecordsWait(t *testing.T) {
-	perf.Reset()
-	t.Cleanup(perf.Reset)
-
-	ch := make(chan tea.Msg, 1)
-	h := newStreamHandler(ch, nil)
-	h.OnText("hi")
-	<-ch
-
-	rep := perf.Snapshot()
-	found := false
-	for _, st := range rep.Stages {
-		if st.Name == "tui.bridge.send_wait" {
-			found = true
-			if st.Count != 1 {
-				t.Fatalf("send_wait count = %d, want 1", st.Count)
-			}
-		}
-	}
-	if !found {
-		t.Fatalf("tui.bridge.send_wait not recorded (stages: %d)", len(rep.Stages))
-	}
-}
-
 // stageNames maps a stage map to its names for failure messages.
 func stageNames(m map[string]perf.Stage) []string {
 	names := make([]string, 0, len(m))
@@ -92,7 +65,7 @@ func TestSlashPerfRendersReport(t *testing.T) {
 	t.Cleanup(perf.Reset)
 	perf.Record("stream.turn", 5*time.Millisecond)
 
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 80, Height: 24})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 80, Height: 24})
 	next, cmd := m.runSlash("/perf")
 	if cmd != nil {
 		t.Fatalf("runSlash(/perf) returned a command, want nil")

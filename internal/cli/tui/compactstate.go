@@ -73,6 +73,18 @@ func (m *Model) beginAutomaticCompact(attempt int) {
 	m.compacting.lastErr = ""
 }
 
+// compactingSpinnerLabel is the pinned label for an attempt in flight. The
+// counter is part of it from the second attempt on: a summarizer that keeps
+// failing has to show a climbing number, which is the difference between "still
+// working" and "wedged". The first attempt reads as the plain label, because
+// "(attempt 1)" carries no information the operator does not already have.
+func compactingSpinnerLabel(attempt int) string {
+	if attempt > 1 {
+		return fmt.Sprintf("Compacting conversation (attempt %d)", attempt)
+	}
+	return "Compacting conversation"
+}
+
 // failAutomaticCompact records a failed attempt without releasing the gate.
 func (m *Model) failAutomaticCompact(attempt int, errText string) {
 	m.beginAutomaticCompact(attempt)
@@ -226,9 +238,7 @@ func (m Model) compactingEnter() (tea.Model, tea.Cmd) {
 // this a two-stage exit rather than a trap.
 func (m Model) compactingInterrupt() (tea.Model, tea.Cmd) {
 	if m.compactAttemptInFlight() {
-		if m.interruptFn != nil {
-			m.interruptFn()
-		}
+		m.cancelRun()
 		m.transcript.addSystem("(aborting this compaction attempt · the context is unchanged)")
 		m.relayout()
 		return m, nil
@@ -241,7 +251,7 @@ func (m Model) compactingInterrupt() (tea.Model, tea.Cmd) {
 // state. It is a no-op while an attempt is already in flight, so Enter cannot
 // stack attempts on top of each other.
 func (m Model) retryCompaction() (tea.Model, tea.Cmd) {
-	if m.session == nil || m.compactAttemptInFlight() {
+	if m.h == nil || m.compactAttemptInFlight() {
 		return m, nil
 	}
 	m.compacting.active = true
@@ -252,5 +262,5 @@ func (m Model) retryCompaction() (tea.Model, tea.Cmd) {
 	m.spinner.begin(time.Now(), m.thinkingLabel())
 	m.spinner.pin(fmt.Sprintf("Compacting conversation (attempt %d)", m.compacting.attempt))
 	m.relayout()
-	return m, tea.Batch(m.session.compactCmd(), m.tickSpinner())
+	return m, tea.Batch(m.compactCmd(), m.tickSpinner())
 }

@@ -1,0 +1,6 @@
+session:      session-fixed
+messages:     2
+tokens (est): 4
+model:        test-model (provider: test-provider)
+created:      2024-01-02T03:04:05Z
+compactions:  0

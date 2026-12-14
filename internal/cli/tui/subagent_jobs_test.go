@@ -2,7 +2,6 @@ package tui
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 	"sync"
 	"testing"
@@ -11,13 +10,12 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/roberChen/pigo/internal/agentcore"
-	"github.com/roberChen/pigo/internal/agenttool"
+	"github.com/roberChen/pigo/internal/agenthost"
 	"github.com/roberChen/pigo/internal/provider"
-	"github.com/roberChen/pigo/internal/runtime"
 )
 
 func TestModelClickExpandsSubagentMetadata(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 80, Height: 24})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 80, Height: 24})
 	m.running = true
 	m.spinner.begin(time.Now(), "")
 	m = apply(t, m, toolStartMsg{id: "task-1", name: "task", input: map[string]any{"description": "inspect"}})
@@ -83,50 +81,42 @@ func emitInspection(ctx context.Context, stream *provider.AssistantMessageEventS
 	return stream.Emit(ctx, event) == nil
 }
 
+// TestModelBackgroundDigestOutlivesForegroundRun verifies the idle view keeps a
+// background child on its panel after the foreground run ends: the host still
+// reports it, so the row the frame clock draws must not be swept away with the
+// run, and it is retired only once the host stops reporting it. The child's own
+// survival across the run is the runtime's concern; what the UI owns is drawing
+// what the host still reports.
 func TestModelBackgroundDigestOutlivesForegroundRun(t *testing.T) {
-	t.Setenv("PIGO_HOME", t.TempDir())
-	child := &inspectionProvider{streamed: make(chan struct{}), release: make(chan struct{})}
-	jobs := runtime.NewSubAgentJobs()
-	defer jobs.Shutdown()
-	task := runtime.NewTaskTool(func() runtime.RunConfig {
-		return runtime.RunConfig{
-			LoopConfig: runtime.LoopConfig{Model: "child", Stream: provider.StreamFnFromProvider(child)},
-			Batch:      agenttool.BatchConfig{ToolExecutorConfig: agenttool.ToolExecutorConfig{Registry: agenttool.NewToolRegistry()}},
-		}
-	}, nil, jobs)
-	s, _, err := newRunSessionWithStore(newTestStore(t), Options{Tools: []agentcore.AgentTool{task}})
-	if err != nil {
-		t.Fatalf("newRunSessionWithStore: %v", err)
+	row := agenthost.SubAgentSnapshot{
+		ID: "job-1", Desc: "background inspection", Activity: "Thinking",
+		Tokens: 420, Blocks: inspectorBlocks(),
 	}
-	if s.jobs != jobs {
-		t.Fatal("session did not retain the task registry")
-	}
-	if _, err := task.Execute(t.Context(), "call-bg", json.RawMessage(`{"prompt":"work","description":"background inspection","mode":"async"}`), nil); err != nil {
-		t.Fatalf("start background task: %v", err)
-	}
-	select {
-	case <-child.streamed:
-	case <-time.After(2 * time.Second):
-		t.Fatal("background child did not stream")
-	}
-
-	m := apply(t, NewModel(Options{}).withSession(s, nil), tea.WindowSizeMsg{Width: 80, Height: 20})
+	host := &fakeHost{subAgents: []agenthost.SubAgentSnapshot{row}}
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 80, Height: 20})
+	m.h = host
 	m.running = true
 	m.spinner.begin(time.Now(), "")
 	m = apply(t, m, runEndMsg{})
 	m = apply(t, m, spinnerTickMsg(time.Now()))
-	if m.running || m.subagents.expandedID() != "" {
-		t.Fatalf("unexpected run/selection state: running=%v expanded=%q", m.running, m.subagents.expandedID())
+	if m.running {
+		t.Fatal("runEnd should leave the model idle")
 	}
-	row := m.subagents.byID["job-1"]
-	if row == nil || row.tokens == 0 || len(row.blocks) != 2 {
-		t.Fatalf("live registry snapshot = %+v, want non-zero tokens and user+text blocks", row)
+	if m.subagents.expandedID() != "" {
+		t.Fatalf("a fresh row should not start expanded, got %q", m.subagents.expandedID())
+	}
+	got := m.subagents.byID["job-1"]
+	if got == nil || got.tokens != 420 || len(got.blocks) != len(inspectorBlocks()) {
+		t.Fatalf("live host snapshot row = %+v, want the host's tokens and blocks", got)
 	}
 	if !strings.Contains(m.renderContent(), "background inspection") {
 		t.Fatal("idle view does not show the background child")
 	}
 
-	close(child.release)
+	// The child settles: the host stops reporting it and the next frame retires
+	// the row, so the idle tick that drives the panel can stop.
+	host.subAgents = nil
+	m = apply(t, m, spinnerTickMsg(time.Now()))
 	deadline := time.After(2 * time.Second)
 	for m.subagents.active() != 0 {
 		select {

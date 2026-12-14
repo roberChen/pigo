@@ -1,102 +1,92 @@
-// Tests for the TUI's /new command: it starts a fresh empty session, keeps the
-// configuration that is live now (not the launch-time copy), leaves the previous
-// session on disk, and rejects a stray argument.
+// Tests for the TUI's /new command: it asks the host for a fresh session, resets
+// the screen to it, and rejects a stray argument. The session's own assembly
+// (new id, empty context, carry-over of the live configuration, the outgoing
+// save) belongs to the host and is covered there.
 package tui
 
 import (
 	"strings"
 	"testing"
 
+	tea "charm.land/bubbletea/v2"
+
 	"github.com/roberChen/pigo/internal/agentcore"
+	"github.com/roberChen/pigo/internal/agenthost"
 )
 
-// conversationSession builds a TUI session that already has a turn in it.
-func conversationSession(t *testing.T) *runSession {
-	t.Helper()
-	t.Setenv("PIGO_HOME", t.TempDir())
-	t.Setenv("PIGO_SKILLS_DIR", t.TempDir())
-	s, _, err := newRunSessionWithStore(newTestStore(t), Options{Model: "launch-model", ProviderName: "launch-provider"})
-	if err != nil {
-		t.Fatalf("newRunSessionWithStore: %v", err)
+// switchedTo builds the host result of a session switch to id, with history
+// replayed into the view.
+func switchedTo(id string, history agentcore.MessageList, saveErr error) agenthost.SessionResult {
+	return agenthost.SessionResult{
+		View: agenthost.SessionView{
+			Snapshot: agenthost.Snapshot{
+				Session:        agenthost.SessionInfo{ID: id},
+				Model:          agenthost.ModelInfo{ID: "launch-model", Provider: "launch-provider"},
+				Operation:      agenthost.OpIdle,
+				InputQueueable: true,
+			},
+			History: history,
+		},
+		PreviousSaveErr: saveErr,
 	}
-	s.agentCtx.Messages = agentcore.MessageList{agentcore.UserMessage{
-		RoleField: agentcore.RoleUser,
-		Content:   agentcore.ContentList{agentcore.NewTextContent("hi")},
-	}}
-	s.persisted = 0 // force the switch to flush this turn
-	s.curLeaf = "leaf-1"
-	return s
 }
 
-// TestNewSessionStartsEmpty verifies /new mints a new session with an empty
-// conversation, resets the branch cursor, and reports the new id.
+// TestNewSessionStartsEmpty verifies /new asks the host for a fresh session,
+// resets the screen to it (transcript, tool cards, sub-agent rows) and reports
+// the new id.
 func TestNewSessionStartsEmpty(t *testing.T) {
-	s := conversationSession(t)
-	oldID := s.header.ID
-	m := NewModel(Options{Model: "launch-model"}).withSession(s, nil)
+	m := newModel(t, testOptions{Model: "launch-model"})
+	host := &fakeHost{newRes: switchedTo("new-session-id", nil, nil)}
+	m.h = host
+	m = apply(t, m, tea.WindowSizeMsg{Width: 80, Height: 24})
+	m = apply(t, m, toolStartMsg{id: "call-1", name: "bash", input: map[string]any{"command": "ls"}})
 
 	next, _ := m.newSession("/new")
 	got := next.(Model)
 
-	if got.session == nil {
-		t.Fatal("the model should still have a session")
+	if host.newSession != 1 {
+		t.Fatalf("host.NewSession called %d times, want 1", host.newSession)
 	}
-	if got.session.header.ID == oldID {
-		t.Error("/new should mint a new session id")
+	if len(got.transcript.blocks) != 0 && strings.Contains(transcriptText(got.transcript), "call-1") {
+		t.Error("the previous conversation should be gone from the transcript")
 	}
-	if len(got.session.agentCtx.Messages) != 0 {
-		t.Errorf("the new session should be empty, got %d messages", len(got.session.agentCtx.Messages))
+	if len(got.toolCards) != 0 {
+		t.Errorf("tool cards survive /new: %d", len(got.toolCards))
 	}
-	if got.session.curLeaf != "" || got.session.persisted != 0 {
-		t.Errorf("branch cursor = (%q,%d), want a fresh start", got.session.curLeaf, got.session.persisted)
-	}
-	if got.startRunFn == nil || got.live != got.session.live || got.slash != got.session.slash {
-		t.Error("the model should be rebound to the new session")
-	}
-	if !strings.Contains(transcriptText(got.transcript), "new session "+got.session.header.ID) {
-		t.Error("the transcript should report the new session id")
-	}
-	// The previous session is still on disk and loadable.
-	if _, _, err := s.store.LoadEntries(oldID); err != nil {
-		t.Errorf("the previous session should remain loadable: %v", err)
+	if !strings.Contains(transcriptText(got.transcript), "new session new-session-id") {
+		t.Errorf("the transcript should report the new session id:\n%s", transcriptText(got.transcript))
 	}
 }
 
-// TestNewSessionKeepsLiveConfiguration verifies /new runs the configuration that is
-// in effect now — after a /model switch — instead of the launch-time options.
-func TestNewSessionKeepsLiveConfiguration(t *testing.T) {
-	s := conversationSession(t)
-	s.live.Model = "switched-model"
-	s.live.ProviderName = "switched-provider"
-	m := NewModel(Options{Model: "launch-model", ProviderName: "launch-provider"}).withSession(s, nil)
+// TestNewSessionReportsPreviousSaveFailure verifies a failed save of the outgoing
+// session is reported without blocking the switch.
+func TestNewSessionReportsPreviousSaveFailure(t *testing.T) {
+	m := newModel(t, testOptions{})
+	m.h = &fakeHost{newRes: switchedTo("new-session-id", nil, errCompact("disk full"))}
 
 	next, _ := m.newSession("/new")
 	got := next.(Model)
 
-	if got.session.live.Model != "switched-model" || got.session.live.ProviderName != "switched-provider" {
-		t.Errorf("new session runs %s/%s, want the switched config",
-			got.session.live.Model, got.session.live.ProviderName)
+	if !strings.Contains(transcriptText(got.transcript), "Session save failed:") {
+		t.Errorf("the failed save should be reported:\n%s", transcriptText(got.transcript))
 	}
-	if got.session.header.Model != "switched-model" {
-		t.Errorf("header model = %q, want the live model", got.session.header.Model)
+	if !strings.Contains(transcriptText(got.transcript), "new session new-session-id") {
+		t.Error("the switch must still happen after a failed save")
 	}
 }
 
 // TestNewSessionRejectsArguments verifies "/new <arg>" is reported as a usage error
-// and leaves the running session untouched.
+// and never reaches the host.
 func TestNewSessionRejectsArguments(t *testing.T) {
-	s := conversationSession(t)
-	oldID := s.header.ID
-	m := NewModel(Options{Model: "launch-model"}).withSession(s, nil)
+	m := newModel(t, testOptions{})
+	host := &fakeHost{newRes: switchedTo("new-session-id", nil, nil)}
+	m.h = host
 
 	next, _ := m.newSession("/new hello")
 	got := next.(Model)
 
-	if got.session.header.ID != oldID {
+	if host.newSession != 0 {
 		t.Error("a rejected /new must not switch sessions")
-	}
-	if len(got.session.agentCtx.Messages) == 0 {
-		t.Error("a rejected /new must not clear the conversation")
 	}
 	if !strings.Contains(transcriptText(got.transcript), "usage: /new") {
 		t.Error("the transcript should explain the usage")

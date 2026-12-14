@@ -106,6 +106,20 @@ func (m *contextMeter) seed(msgs []agentcore.Message, window int) {
 	}
 }
 
+// seedTokens seeds the meter from a host-computed token count (the settled usage
+// the host publishes at run end) rather than from a message list the UI would
+// have to walk. A conversation whose history already carries checkpoints reports
+// the compactions the host counted.
+func (m *contextMeter) seedTokens(tokens, window int) {
+	if window > 0 {
+		m.window = window
+	}
+	m.usageTokens = tokens
+	m.trailing = 0
+	m.streamBytes = 0
+	m.measured = true
+}
+
 // addUserPrompt accounts for a submitted prompt before the run starts, so the
 // bar moves the moment the user sends a message rather than only at the end of
 // the run.
@@ -228,20 +242,20 @@ func ctxPercent(v telemetryEventView) int {
 // (the accounting package keeps its own copy unexported).
 const charsPerToken = 4
 
-// seedContextMeter recomputes the status bar's context readout from the live
-// conversation and renders it. It must only run while no run is in flight (the
-// pump goroutine owns the message list during a run): it is called on session
-// bind, on /new and /resume, and after a manual /rebuild, all idle windows.
+// seedContextMeter re-seeds the status bar's context readout from the host's
+// settled figures and renders it. It runs on session bind, on /new and /resume,
+// after a manual /rebuild and at run end — all idle windows, where the host's
+// published Usage is the authoritative count (it estimates the same message list
+// the loop just finished with).
 func (m *Model) seedContextMeter() {
+	snap := m.snapshot()
 	window := cli.DefaultContextWindow
-	if m.session != nil && m.session.live != nil && m.session.live.ContextWindow > 0 {
-		window = m.session.live.ContextWindow
-	} else if m.live != nil && m.live.ContextWindow > 0 {
-		window = m.live.ContextWindow
+	if w := snap.Model.Budget.LoopWindow; w > 0 {
+		window = w
 	}
 	m.ctxMeter.reset(window)
-	if m.session != nil {
-		m.ctxMeter.seed(m.session.agentCtx.Messages, window)
+	if snap.Usage.Known && snap.Usage.Used > 0 {
+		m.ctxMeter.seedTokens(snap.Usage.Used, window)
 	}
 	m.statusBar.SetContext(m.contextView())
 }
@@ -270,10 +284,9 @@ func (m Model) contextView() telemetryEventView {
 // point at a model with a different window) without disturbing the token counts,
 // then refreshes the readout.
 func (m *Model) syncContextWindow() {
-	if m.live == nil {
-		return
+	if w := m.contextWindow(); w > 0 {
+		m.ctxMeter.setWindow(w)
 	}
-	m.ctxMeter.setWindow(m.live.ContextWindow)
 	m.statusBar.SetContext(m.contextView())
 }
 

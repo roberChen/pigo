@@ -7,6 +7,7 @@ package runtime
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -739,4 +740,78 @@ func jobToolOver(p provider.Provider, jobs *SubAgentJobs) *SubAgentTool {
 			Batch:      agenttool.BatchConfig{ToolExecutorConfig: agenttool.ToolExecutorConfig{Registry: agenttool.NewToolRegistry()}},
 		}
 	}, nil, jobs)
+}
+
+// TestSubAgentJobsShutdownAndWait is the seam the host's close protocol calls
+// (spec-tui-host-split §4.6 step 6): it cancels the children and waits for the
+// registered ones to settle, and it reports an expired budget instead of hanging
+// when a child ignores its context.
+func TestSubAgentJobsShutdownAndWait(t *testing.T) {
+	t.Run("nil registry and empty registry are no-ops", func(t *testing.T) {
+		var none *SubAgentJobs
+		if err := none.ShutdownAndWait(context.Background()); err != nil {
+			t.Fatalf("nil registry returned %v", err)
+		}
+		jobs := NewSubAgentJobs()
+		if err := jobs.ShutdownAndWait(context.Background()); err != nil {
+			t.Fatalf("empty registry returned %v", err)
+		}
+	})
+
+	t.Run("waits for a child that honours cancellation", func(t *testing.T) {
+		child := newGatedProvider("late reply")
+		tool, jobs, ctx := backgroundTool(t, child)
+		if _, err := tool.Execute(ctx, "call-1", json.RawMessage(`{"description":"wait","prompt":"wait","mode":"async"}`), nil); err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		<-child.started
+
+		waitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := jobs.ShutdownAndWait(waitCtx); err != nil {
+			t.Fatalf("ShutdownAndWait: %v", err)
+		}
+		job := mustJob(t, jobs, "job-1")
+		select {
+		case <-job.done:
+		default:
+			t.Fatal("ShutdownAndWait returned while the job was still running")
+		}
+		if status, _, _, _, _ := job.Snapshot(); status == JobRunning {
+			t.Fatalf("job status = %s after shutdown, want settled", status)
+		}
+	})
+
+	t.Run("an expired budget reports an error instead of hanging", func(t *testing.T) {
+		jobs := NewSubAgentJobs()
+		started := make(chan struct{})
+		release := make(chan struct{})
+		// The child deliberately ignores its context: only the test releases it,
+		// which is what makes the budget expire.
+		jobs.Start("task", "stubborn", "p", context.Background(), func(context.Context, string) (string, string, error) {
+			close(started)
+			<-release
+			return "done", "", nil
+		})
+		<-started
+
+		short, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
+		err := jobs.ShutdownAndWait(short)
+		if err == nil {
+			t.Fatal("ShutdownAndWait returned nil although the child never exited")
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("error = %v, want it to wrap context.DeadlineExceeded", err)
+		}
+
+		// The registry still converges once the child exits: a second call waits
+		// for it and succeeds, rather than reporting the earlier failure.
+		close(release)
+		long, cancelLong := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancelLong()
+		if err := jobs.ShutdownAndWait(long); err != nil {
+			t.Fatalf("ShutdownAndWait after release: %v", err)
+		}
+	})
 }

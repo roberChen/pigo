@@ -28,7 +28,7 @@ import (
 // would have while a question is pending.
 func askTestModel(t *testing.T) Model {
 	t.Helper()
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 80, Height: 20})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 80, Height: 20})
 	m.running = true
 	m.spinner.begin(time.Now(), "")
 	m.relayout()
@@ -255,14 +255,14 @@ func TestAskPanelReviewEditGoesBack(t *testing.T) {
 // run, which unblocks the question tool with a cancellation error.
 func TestAskPanelCancelInterruptsRun(t *testing.T) {
 	m, reply := askOneQuestion(t, "Delete the branch?")
-	interrupted := false
-	m.interruptFn = func() { interrupted = true }
+	host := &fakeHost{}
+	m.h = host
 
 	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyEscape})
 	if m.ask != nil {
 		t.Error("Esc should dismiss the panel")
 	}
-	if !interrupted {
+	if host.cancelled == 0 {
 		t.Error("Esc while a question is pending should interrupt the run")
 	}
 	notSubmitted(t, reply)
@@ -272,11 +272,11 @@ func TestAskPanelCancelInterruptsRun(t *testing.T) {
 // is up, instead of being swallowed as text input.
 func TestAskPanelCtrlCCancels(t *testing.T) {
 	m, _ := askOneQuestion(t, "Delete the branch?")
-	interrupted := false
-	m.interruptFn = func() { interrupted = true }
+	host := &fakeHost{}
+	m.h = host
 	m = apply(t, m, tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
-	if m.ask != nil || !interrupted {
-		t.Errorf("Ctrl+C should cancel the question (ask=%v interrupted=%v)", m.ask != nil, interrupted)
+	if m.ask != nil || host.cancelled == 0 {
+		t.Errorf("Ctrl+C should cancel the question (ask=%v cancelled=%d)", m.ask != nil, host.cancelled)
 	}
 }
 
@@ -293,7 +293,7 @@ func TestAskPanelClearedOnRunEnd(t *testing.T) {
 // TestAskPanelReservesRows verifies the panel takes exactly its rows out of the
 // transcript so the shell keeps exactly Height rows while it is up.
 func TestAskPanelReservesRows(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 80, Height: 20})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 80, Height: 20})
 	base := m.transcript.viewportHeight()
 
 	m.ask = newAskPrompt([]agentcore.AskQuestion{{Question: "Deploy now?", Options: []string{"yes", "no"}}}, make(chan agentcore.AskResponse, 1))
@@ -387,7 +387,7 @@ func TestAskPanelDigitRange(t *testing.T) {
 // channel, the answers flow back, and a canceled run unblocks it instead of waiting
 // forever.
 func TestAskViaChannelRoundTrip(t *testing.T) {
-	ch := newEventChan()
+	ch := make(chan agenthost.AskMsg, askChanCap)
 	ask := askViaChannel(ch)
 
 	done := make(chan agentcore.AskResponse, 1)
@@ -398,14 +398,11 @@ func TestAskViaChannelRoundTrip(t *testing.T) {
 		done <- resp
 	}()
 
-	msg, ok := (<-ch).(questionAskedMsg)
-	if !ok {
-		t.Fatalf("expected a questionAskedMsg on the run channel")
+	msg := <-ch
+	if len(msg.Req.Questions) != 1 || msg.Req.Questions[0].Question != "Which one?" {
+		t.Errorf("questions = %+v, want the asked question", msg.Req.Questions)
 	}
-	if len(msg.questions) != 1 || msg.questions[0].Question != "Which one?" {
-		t.Errorf("questions = %+v, want the asked question", msg.questions)
-	}
-	msg.reply <- agentcore.AskResponse{Answers: []agentcore.AskAnswer{{Selected: []string{"that one"}}}}
+	msg.Reply <- agentcore.AskResponse{Answers: []agentcore.AskAnswer{{Selected: []string{"that one"}}}}
 
 	select {
 	case resp := <-done:
@@ -628,25 +625,22 @@ func TestAskViaPrompterTool(t *testing.T) {
 	t.Run("channel prompter", func(t *testing.T) {
 		p := &askScriptProvider{}
 		ch := newEventChan()
-		// The production construction (bridge.startRun): the channelPrompter's
-		// Ask is the run's asker and its questionAskedMsg travels on the same
-		// bridge channel the panel reads.
-		prompter := newChannelPrompter(ch)
+		// The production construction (Run): the channelPrompter's Ask is the run's
+		// asker and each batch travels on the long-lived ask channel the model reads
+		// with waitAsk.
+		askCh := make(chan agenthost.AskMsg, askChanCap)
+		prompter := channelPrompter{ch: askCh}
 		go pump(agentcore.WithAskUser(context.Background(), prompter.Ask), ch, newAskToolContext(), newAskToolRunConfig(t, p), nil)
 
 		deadline := time.After(2 * time.Second)
 		answered := false
 		for !answered {
 			select {
-			case msg := <-ch:
-				ask, ok := msg.(questionAskedMsg)
-				if !ok {
-					continue
+			case ask := <-askCh:
+				if len(ask.Req.Questions) != 1 || ask.Req.Questions[0].Question != "Which database?" {
+					t.Fatalf("panel received %+v, want the question the tool asked", ask.Req.Questions)
 				}
-				if len(ask.questions) != 1 || ask.questions[0].Question != "Which database?" {
-					t.Fatalf("panel received %+v, want the question the tool asked", ask.questions)
-				}
-				ask.reply <- askAnswer("postgres")
+				ask.Reply <- askAnswer("postgres")
 				answered = true
 			case <-deadline:
 				t.Fatal("the question tool never reached the panel")
@@ -677,4 +671,100 @@ func TestAskViaPrompterTool(t *testing.T) {
 			t.Fatalf("the panel's answer did not reach the tool result the model saw:\n%s", answer)
 		}
 	})
+}
+
+// TestAskRearm covers the reader half of the ask bridge (spec-tui-host-split
+// §4.5, P3): the channel is long-lived and the model re-arms waitAsk after every
+// batch it folds in, so a second question — the same run's next question, or a
+// child's — is still delivered. Without the re-arm the first batch would be
+// answered and the tool would then block forever on a reader that no longer
+// exists.
+func TestAskRearm(t *testing.T) {
+	// NewModel over a host, exactly as Run does: the ask channel is the process's
+	// long-lived one, never closed and never replaced.
+	askCh := make(chan agenthost.AskMsg, askChanCap)
+	m := NewModel(Options{}, &fakeHost{}, nil, askCh)
+
+	// Init arms the reader alongside the rest of the process's commands.
+	q1 := nextQuestion(t, m.Init(), askCh, "Which database?")
+	if q1.reply == nil {
+		t.Fatal("the batch reached the model without a reply channel")
+	}
+	if m.ask != nil {
+		t.Fatal("no panel should be open before the first batch is folded in")
+	}
+
+	// Folding the batch in opens the panel and hands back the re-armed reader.
+	next, rearm := m.Update(q1)
+	m = next.(Model)
+	if m.ask == nil {
+		t.Fatal("the first batch should open the question panel")
+	}
+	if rearm == nil {
+		t.Fatal("the model must re-arm the ask reader after a batch")
+	}
+
+	// The second question — this time from the re-armed reader — arrives on the
+	// same channel and reaches the model with its own reply channel.
+	q2 := nextQuestion(t, rearm, askCh, "Which branch?")
+	if len(q2.questions) != 1 || q2.questions[0].Question != "Which branch?" {
+		t.Fatalf("second batch = %+v, want the second question", q2.questions)
+	}
+	if q2.reply == nil {
+		t.Fatal("the second batch arrived without a reply channel")
+	}
+	if q2.reply == q1.reply {
+		t.Fatal("the second batch reused the first batch's reply channel")
+	}
+}
+
+// nextQuestion delivers one ask batch the way channelPrompter does and returns
+// the questionAskedMsg the armed reader produces for it. A batch command is
+// expanded and every branch is run, because what the model arms alongside the
+// reader (the composer's focus, the git probe) is part of the same tea.Batch.
+func nextQuestion(t *testing.T, cmd tea.Cmd, askCh chan agenthost.AskMsg, question string) questionAskedMsg {
+	t.Helper()
+	if cmd == nil {
+		t.Fatal("the model armed no commands at all")
+	}
+	// Deliver first: the channel is buffered precisely so the tool can ask without
+	// waiting for the UI to be ready, and the reader is a blocking receive.
+	reply := make(chan agentcore.AskResponse, 1)
+	askCh <- agenthost.AskMsg{
+		Req:   agentcore.AskRequest{Questions: []agentcore.AskQuestion{{Question: question}}},
+		Reply: reply,
+	}
+	got := make(chan tea.Msg, 8)
+	// A batch expands into its branches without running them; a single command
+	// (tea.Batch compacts a one-branch batch into the branch itself) has already
+	// run by now, so its message is the only result there is.
+	msg := cmd()
+	batch, isBatch := msg.(tea.BatchMsg)
+	if isBatch {
+		for _, c := range batch {
+			if c == nil {
+				continue
+			}
+			go func(c tea.Cmd) { got <- c() }(c)
+		}
+	} else {
+		got <- msg
+	}
+	// A batch runs its branches concurrently; whichever one is the ask reader
+	// answers with the batch, and nothing else the model arms produces one.
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case msg := <-got:
+			if q, ok := msg.(questionAskedMsg); ok {
+				if q.reply != reply {
+					t.Fatal("the batch carried a reply channel the asker did not create")
+				}
+				return q
+			}
+		case <-deadline:
+			t.Fatalf("no armed command delivered the %q batch", question)
+			return questionAskedMsg{}
+		}
+	}
 }

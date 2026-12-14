@@ -91,12 +91,9 @@ type statusZone struct {
 // newStatusBar builds a status bar from the theme, resolved Options, and the
 // launch directory. contextPct starts at -1 (unknown) so the token segment stays
 // hidden until telemetry arrives.
-func newStatusBar(theme Theme, opts Options, cwd string) statusBar {
+func newStatusBar(theme Theme, cwd string) statusBar {
 	return statusBar{
 		theme:      theme,
-		model:      opts.Model,
-		thinking:   string(opts.ThinkingLevel),
-		skills:     len(opts.Skills),
 		cwd:        abbreviateHome(cwd),
 		contextPct: -1,
 	}

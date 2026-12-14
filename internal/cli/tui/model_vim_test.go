@@ -19,7 +19,7 @@ import (
 // editing lives) and types a draft in it.
 func newVimModel(t *testing.T, draft string) Model {
 	t.Helper()
-	next, _ := NewModel(Options{}).Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	next, _ := newModel(t, testOptions{}).Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 	m := next.(Model)
 	next, _ = m.Update(tea.KeyPressMsg{Code: 'e', Mod: tea.ModCtrl})
 	m = next.(Model)
@@ -100,14 +100,14 @@ func TestModelVimArrowsAreMotionsNotHistory(t *testing.T) {
 }
 
 func TestModelVimEscStillInterruptsRunningAgent(t *testing.T) {
-	interrupted := false
-	next, _ := NewModel(Options{}).Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	host := &fakeHost{}
+	next, _ := newModel(t, testOptions{}).Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 	m := next.(Model)
+	m.h = host
 	m.running = true
-	m.interruptFn = func() { interrupted = true }
 	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
 	got := next.(Model)
-	if !interrupted {
+	if host.cancelled == 0 {
 		t.Fatal("Esc during a run must still interrupt")
 	}
 	if got.quitting {
@@ -122,7 +122,7 @@ func TestModelVimEscStillInterruptsRunningAgent(t *testing.T) {
 // terminal (transcript hidden), shows the hint bar, and hands the screen back —
 // with the draft intact and inline editing non-modal again.
 func TestFullscreenToggleRoundTrip(t *testing.T) {
-	next, _ := NewModel(Options{}).Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	next, _ := newModel(t, testOptions{}).Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 	m := next.(Model)
 	for _, r := range "draft text" {
 		next, _ = m.Update(runeKey(r))
@@ -198,7 +198,7 @@ func TestFullscreenHintReflectsMode(t *testing.T) {
 // TestFullscreenNarrowTerminalKeepsOneHintLine verifies the hint bar degrades to
 // one line instead of spending rows on truncated noise.
 func TestFullscreenNarrowTerminalKeepsOneHintLine(t *testing.T) {
-	next, _ := NewModel(Options{}).Update(tea.WindowSizeMsg{Width: 40, Height: 20})
+	next, _ := newModel(t, testOptions{}).Update(tea.WindowSizeMsg{Width: 40, Height: 20})
 	m := next.(Model)
 	next, _ = m.Update(tea.KeyPressMsg{Code: 'e', Mod: tea.ModCtrl})
 	m = next.(Model)
@@ -304,7 +304,7 @@ func TestFullscreenUnknownColonCommandKeepsDraft(t *testing.T) {
 // TestFullscreenIgnoredWhileRunningOrAsking verifies the toggle never steals the
 // keyboard from a run or from the question tool's answer field.
 func TestFullscreenIgnoredWhileRunningOrAsking(t *testing.T) {
-	next, _ := NewModel(Options{}).Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	next, _ := newModel(t, testOptions{}).Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 	m := next.(Model)
 	m.running = true
 	next, _ = m.Update(tea.KeyPressMsg{Code: 'e', Mod: tea.ModCtrl})
@@ -345,7 +345,7 @@ func TestFullscreenEscAfterResize(t *testing.T) {
 // back when the inline composer returns, since a hidden menu would otherwise
 // steal normal-mode Enter.
 func TestFullscreenKeepsSlashMenuClosed(t *testing.T) {
-	next, _ := NewModel(Options{}).Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	next, _ := newModel(t, testOptions{}).Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 	m := next.(Model)
 	next, _ = m.Update(tea.KeyPressMsg{Code: 'e', Mod: tea.ModCtrl})
 	m = next.(Model)

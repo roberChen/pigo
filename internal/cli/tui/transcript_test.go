@@ -34,7 +34,7 @@ func apply(t *testing.T, m tea.Model, msg tea.Msg) Model {
 // asserts the assistant block accumulates the deltas in order and the joined
 // text is rendered in the View.
 func TestTranscriptStreamingConcat(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 40, Height: 12})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 40, Height: 12})
 
 	m = apply(t, m, textDeltaMsg{delta: "Hello "})
 	m = apply(t, m, textDeltaMsg{delta: "world"})
@@ -64,7 +64,7 @@ func TestTranscriptStreamingConcat(t *testing.T) {
 // message via TurnEndEvent, not as the run's result error — so without the
 // StopReason check in the turnEndMsg handler the TUI would show nothing at all.
 func TestTranscriptSurfacesTurnError(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 40, Height: 12})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 40, Height: 12})
 
 	m = apply(t, m, turnEndMsg{msg: agentcore.AssistantMessage{
 		StopReason:   agentcore.StopReasonError,
@@ -88,7 +88,7 @@ func TestTranscriptSurfacesTurnError(t *testing.T) {
 // TestTranscriptSurfacesAbortedTurn verifies a turn that ends with stopReason
 // aborted is flagged rather than returning silently.
 func TestTranscriptSurfacesAbortedTurn(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 40, Height: 12})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 40, Height: 12})
 
 	m = apply(t, m, turnEndMsg{msg: agentcore.AssistantMessage{
 		StopReason: agentcore.StopReasonAborted,
@@ -110,7 +110,7 @@ func TestTranscriptSurfacesAbortedTurn(t *testing.T) {
 // hint) instead of returning silently to the prompt — the shape produced when an
 // endpoint accepts the request with a 200 but returns nothing decodable.
 func TestTranscriptNotesEmptyResponse(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 40, Height: 12})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 40, Height: 12})
 
 	m = apply(t, m, turnEndMsg{msg: agentcore.AssistantMessage{
 		StopReason: agentcore.StopReasonEndTurn,
@@ -130,7 +130,7 @@ func TestTranscriptNotesEmptyResponse(t *testing.T) {
 // TestTranscriptCleanTurnNoNote verifies a normal turn with content does NOT add
 // a spurious error/empty system note.
 func TestTranscriptCleanTurnNoNote(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 40, Height: 12})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 40, Height: 12})
 
 	m = apply(t, m, turnEndMsg{msg: agentcore.AssistantMessage{
 		StopReason: agentcore.StopReasonEndTurn,
@@ -287,7 +287,7 @@ func TestTranscriptScrollToRow(t *testing.T) {
 // TestModelScrollbarDrag drives the model with mouse press/motion/release on the
 // scrollbar column and asserts the drag state toggles and the viewport scrolls.
 func TestModelScrollbarDrag(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 30, Height: 8})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 30, Height: 8})
 	for i := 0; i < 40; i++ {
 		m.transcript.addUser("line")
 	}
@@ -409,7 +409,7 @@ func TestTranscriptScrollbarColumnSticky(t *testing.T) {
 // result arrives later, so without the revision bump the transcript would keep
 // showing the empty running card.
 func TestToolCardCacheInvalidatedOnCompletion(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 60, Height: 20})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 60, Height: 20})
 	m = apply(t, m, toolStartMsg{id: "c1", name: "bash", input: map[string]any{"command": "ls"}})
 	m = apply(t, m, toolEndMsg{id: "c1", ok: true, result: "file-one.txt"})
 
@@ -422,7 +422,7 @@ func TestToolCardCacheInvalidatedOnCompletion(t *testing.T) {
 // card revision so the transcript re-renders the card with its full response
 // instead of reusing the capped preview.
 func TestToolCardExpandInvalidatesRender(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 60, Height: 30})
+	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 60, Height: 30})
 	m = apply(t, m, toolStartMsg{id: "c1", name: "bash", input: map[string]any{"command": "seq 1 10"}})
 	var lines []string
 	for i := 1; i <= 10; i++ {

@@ -20,14 +20,20 @@ import (
 // fields. now anchors the relative age so a listing looks consistent across
 // rows.
 func DescribeSession(sum session.SessionSummary, now time.Time) string {
-	parts := []string{relativeAge(sum.Header.UpdatedAt, now)}
-	if project := projectLabel(sum.Header.Cwd); project != "" {
+	return DescribeSessionParts(sum.Header.UpdatedAt, sum.Header.Cwd, sum.Header.Model, sum.Preview, now)
+}
+
+// DescribeSessionParts is DescribeSession over plain values instead of a store's
+// summary type, so a front-end that only holds a value DTO (the TUI's
+// SessionSummary) renders the identical row.
+func DescribeSessionParts(updatedAt time.Time, cwd, model, preview string, now time.Time) string {
+	parts := []string{relativeAge(updatedAt, now)}
+	if project := projectLabel(cwd); project != "" {
 		parts = append(parts, project)
 	}
-	if sum.Header.Model != "" {
-		parts = append(parts, sum.Header.Model)
+	if model != "" {
+		parts = append(parts, model)
 	}
-	preview := sum.Preview
 	if preview == "" {
 		preview = "(no prompt yet)"
 	}
@@ -40,26 +46,36 @@ func DescribeSession(sum session.SessionSummary, now time.Time) string {
 // unique id prefix is accepted for convenience. It returns ok=false when the
 // argument selects nothing or is an ambiguous prefix.
 func ResolveSessionArg(arg string, sums []session.SessionSummary) (string, bool) {
+	ids := make([]string, 0, len(sums))
+	for _, sum := range sums {
+		ids = append(ids, sum.Header.ID)
+	}
+	return ResolveSessionID(arg, ids)
+}
+
+// ResolveSessionID is ResolveSessionArg over the session ids alone, so a
+// front-end holding only a value DTO resolves an argument the same way.
+func ResolveSessionID(arg string, ids []string) (string, bool) {
 	arg = strings.TrimSpace(arg)
 	if arg == "" {
 		return "", false
 	}
 	if n, err := strconv.Atoi(arg); err == nil {
-		if n < 1 || n > len(sums) {
+		if n < 1 || n > len(ids) {
 			return "", false
 		}
-		return sums[n-1].Header.ID, true
+		return ids[n-1], true
 	}
 	match := ""
-	for _, sum := range sums {
-		if sum.Header.ID == arg {
+	for _, id := range ids {
+		if id == arg {
 			return arg, true
 		}
-		if strings.HasPrefix(sum.Header.ID, arg) {
+		if strings.HasPrefix(id, arg) {
 			if match != "" {
 				return "", false // ambiguous prefix
 			}
-			match = sum.Header.ID
+			match = id
 		}
 	}
 	return match, match != ""

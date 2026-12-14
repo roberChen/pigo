@@ -1,55 +1,32 @@
 // This file implements the TUI's /new command: start a fresh, empty session
 // without leaving pigo.
 //
-// It is the counterpart of /resume: a new session is assembled exactly as a launch
-// would (new id, empty context, SessionStart dispatched for the new id, blank
-// transcript), while the outgoing session's unsaved tail is persisted first. The
-// configuration that is live now — which may have been reloaded since launch — is
-// what the new session runs with, so /new never silently resurrects the launch-time
-// tool set.
+// It is the counterpart of /resume: the host assembles a new session exactly as
+// a launch would (new id, empty context, SessionStart dispatched for the new
+// id), while the outgoing session's unsaved tail is persisted first and its save
+// failure reported without blocking the switch. The configuration that is in
+// effect now — which may have been reloaded since launch — is what the new
+// session runs with, so /new never silently resurrects the launch-time tool set.
 package tui
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
+
+	"github.com/roberChen/pigo/internal/agenthost"
 )
 
-// sessionOptions derives the Options for a session switch from the running
-// session, so /new and /resume keep the configuration that is in effect now
-// (possibly reloaded) instead of the launch-time copy Model.opts still holds.
-// Everything the session does not own (prompt-template sources, approval, version,
-// dream settings) is inherited unchanged.
-func (m Model) sessionOptions() Options {
-	opts := m.opts
-	s := m.session
-	if s == nil {
-		return opts
-	}
-	opts.Model = s.live.Model
-	opts.ProviderName = s.live.ProviderName
-	opts.Provider = s.live.Provider
-	opts.BaseURL = s.live.BaseURL
-	opts.Protocol = s.live.Protocol
-	opts.ThinkingLevel = s.live.ThinkingLevel
-	opts.Tools = s.agentCtx.Tools
-	opts.SysPrompt = s.agentCtx.SystemPrompt
-	opts.Skills = s.skills
-	opts.Plugins = s.plugins
-	opts.MCP = s.mcp
-	opts.Reloader = s.reloader
-	return opts
-}
-
-// newSession handles /new: persist the outgoing conversation, then start a fresh
-// empty session and reset the screen to it. An argument is rejected rather than
-// ignored, so "/new hello" does not look like it started a conversation.
+// newSession handles /new: ask the host to switch to a fresh session, then reset
+// the screen to it. An argument is rejected rather than ignored, so "/new hello"
+// does not look like it started a conversation.
 func (m Model) newSession(line string) (tea.Model, tea.Cmd) {
 	m.transcript.addUser(line)
 	m.input.Clear()
 	m.menu.close()
-	if m.session == nil {
+	if m.h == nil {
 		m.transcript.addSystem("(new session unavailable: no active session)")
 		m.relayout()
 		return m, nil
@@ -59,17 +36,14 @@ func (m Model) newSession(line string) (tea.Model, tea.Cmd) {
 		m.relayout()
 		return m, nil
 	}
-	saveErr := m.session.persist()
-	opts := m.sessionOptions()
-	opts.ResumeID = ""
-	s, history, err := newRunSessionWithStore(m.session.store, opts)
+	res, err := m.h.NewSession(context.Background())
 	if err != nil {
 		m.transcript.addSystem("new session failed: " + err.Error())
 		m.relayout()
 		return m, nil
 	}
-	m = m.swapToSession(s, history, saveErr)
-	m.transcript.addSystem(fmt.Sprintf("new session %s (empty)", s.header.ID))
+	m = m.swapToSession(res)
+	m.transcript.addSystem(fmt.Sprintf("new session %s (empty)", res.View.Snapshot.Session.ID))
 	m.relayout()
 	return m, m.input.Focus()
 }
@@ -79,4 +53,16 @@ func (m Model) newSession(line string) (tea.Model, tea.Cmd) {
 func trimSlashArg(line, command string) string {
 	arg := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), command))
 	return arg
+}
+
+// sessionSwitchedNote renders the transcript line a successful switch prints,
+// naming the session, how much was replayed, and — when the session was recorded
+// in another directory — that the tools still operate on the launch directory
+// (pigo does not cd).
+func sessionSwitchedNote(res agenthost.SessionResult, replayLen int, cwd string) string {
+	note := fmt.Sprintf("resumed session %s (%d messages)", res.View.Snapshot.Session.ID, replayLen)
+	if scwd := res.View.Snapshot.Session.Cwd; scwd != "" && cwd != "" && scwd != cwd {
+		note += fmt.Sprintf(" (recorded in %s; tools still run in %s)", scwd, cwd)
+	}
+	return note
 }

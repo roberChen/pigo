@@ -1,84 +1,19 @@
-// This file implements the thread-safe FIFO behind run-time prompt steering.
-// The Bubble Tea goroutine enqueues while the run goroutine drains at the
-// runtime's steering/follow-up boundaries; AgentContext itself remains owned by
-// the run goroutine.
+// This file renders the pending-input preview shown above the composer. The
+// queue itself lives in the host (spec-tui-host-split §4.4): a front-end mirrors
+// the last QueueUpdate it was given and draws a bounded summary from it, so what
+// the operator sees and what the loop will drain are the same list.
 package tui
 
 import (
 	"fmt"
 	"strings"
-	"sync"
+
+	"github.com/roberChen/pigo/internal/agenthost"
 )
-
-// queuedPrompt is one accepted user input. prompt is the model-bound text (with
-// image references and one-shot skills expanded); display is what the operator
-// typed and what the transcript/queue preview shows.
-type queuedPrompt struct {
-	id      uint64
-	prompt  string
-	display string
-}
-
-// promptQueue is safe for concurrent enqueue, drain and snapshot. IDs are
-// monotonic so a UI can correlate snapshots without comparing message text.
-type promptQueue struct {
-	mu     sync.Mutex
-	nextID uint64
-	items  []queuedPrompt
-}
-
-func (q *promptQueue) add(prompt, display string) queuedPrompt {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	q.nextID++
-	item := queuedPrompt{id: q.nextID, prompt: prompt, display: display}
-	q.items = append(q.items, item)
-	return item
-}
-
-// pop removes the oldest prompt. It is used only when a run has already ended
-// and its first queued prompt must start the next run.
-func (q *promptQueue) pop() (queuedPrompt, bool) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if len(q.items) == 0 {
-		return queuedPrompt{}, false
-	}
-	item := q.items[0]
-	copy(q.items, q.items[1:])
-	q.items[len(q.items)-1] = queuedPrompt{}
-	q.items = q.items[:len(q.items)-1]
-	return item, true
-}
-
-// drain removes every currently queued prompt in submission order. Messages
-// submitted after this snapshot remain queued for the next runtime boundary.
-func (q *promptQueue) drain() []queuedPrompt {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if len(q.items) == 0 {
-		return nil
-	}
-	items := append([]queuedPrompt(nil), q.items...)
-	q.items = nil
-	return items
-}
-
-func (q *promptQueue) snapshot() []queuedPrompt {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	return append([]queuedPrompt(nil), q.items...)
-}
-
-func (q *promptQueue) len() int {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	return len(q.items)
-}
 
 // promptQueueView renders a bounded, always-visible summary above the composer.
 // Full prompts remain in the transcript and queue; only the preview is clipped.
-func promptQueueView(items []queuedPrompt, width int, compacting bool) string {
+func promptQueueView(items []agenthost.QueuedPrompt, width int, compacting bool) string {
 	if len(items) == 0 || width <= 0 {
 		return ""
 	}
@@ -93,7 +28,7 @@ func promptQueueView(items []queuedPrompt, width int, compacting bool) string {
 			lines = append(lines, fmt.Sprintf("… %d more", len(items)-maxPreview))
 			break
 		}
-		preview := strings.Join(strings.Fields(item.display), " ")
+		preview := strings.Join(strings.Fields(item.Display), " ")
 		if preview == "" {
 			preview = "(empty preview)"
 		}
@@ -105,7 +40,8 @@ func promptQueueView(items []queuedPrompt, width int, compacting bool) string {
 	return strings.Join(lines, "\n")
 }
 
-func promptQueueRows(items []queuedPrompt) int {
+// promptQueueRows reserves the rows the preview occupies in the shell layout.
+func promptQueueRows(items []agenthost.QueuedPrompt) int {
 	if len(items) == 0 {
 		return 0
 	}

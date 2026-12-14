@@ -18,6 +18,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/roberChen/pigo/internal/agentcore"
+	"github.com/roberChen/pigo/internal/agenthost"
 	"github.com/roberChen/pigo/internal/cli/ui"
 )
 
@@ -373,12 +374,12 @@ func (a *askPrompt) scrollText(delta, width, height int) {
 	}
 }
 
-// askViaChannel adapts the run's bridge channel to the loop's AskUserFunc. The
+// askViaChannel adapts the shared ask channel to the loop's AskUserFunc. The
 // implementation lives in channelPrompter (prompter.go) so there is one copy of
-// the ask round-trip; this wrapper keeps the existing call sites and tests on
-// the same path the run uses.
-func askViaChannel(ch chan tea.Msg) agentcore.AskUserFunc {
-	return newChannelPrompter(ch).Ask
+// the ask round-trip; this wrapper keeps the tests on the same path the host
+// uses when it installs the prompter on a run.
+func askViaChannel(ch chan<- agenthost.AskMsg) agentcore.AskUserFunc {
+	return channelPrompter{ch: ch}.Ask
 }
 
 // submitAnswers hands the reviewed answers to the blocked question tool and returns
@@ -418,9 +419,7 @@ func (m Model) cancelAsk() (tea.Model, tea.Cmd) {
 	m.input.Clear()
 	m.input.Blur()
 	m.relayout()
-	if m.interruptFn != nil {
-		m.interruptFn()
-	}
+	m.cancelRun()
 	return m, nil
 }
 
