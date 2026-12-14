@@ -217,7 +217,15 @@ func (m Model) compactingEnter() (tea.Model, tea.Cmd) {
 		return m.retryCompaction()
 	}
 	if !compactingCommandAllows(line, m.compactAttemptInFlight()) {
-		if m.compactAttemptInFlight() {
+		// /skill is the one command the host cannot refuse: the UI intercepts it
+		// before the registry (a bare /skill opens the picker, "/skill <name>"
+		// only seeds a draft prompt), so the gate has to be here. It reads with
+		// the host's own ErrBusy wording — same condition, same sentence — and
+		// names the operation the snapshot publishes, so the two compaction
+		// states are told apart.
+		if isSkillCommand(line) {
+			m.transcript.addSystem("(" + m.commandUnavailable() + ")")
+		} else if m.compactAttemptInFlight() {
 			m.transcript.addSystem("(compacting: a compaction attempt is in flight; Esc aborts it)")
 		} else {
 			m.transcript.addSystem("(compacting: only /status /session /memory /perf /help /exit can be run · Enter retries)")

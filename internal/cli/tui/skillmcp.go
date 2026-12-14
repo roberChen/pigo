@@ -18,7 +18,6 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/roberChen/pigo/internal/agenthost"
-	"github.com/roberChen/pigo/internal/runtime"
 )
 
 // maxSkillPickerRows caps how many skill rows the overlay shows at once; a
@@ -581,7 +580,7 @@ func (m Model) skillNamedArgs(line string) (tea.Model, tea.Cmd) {
 	}
 	var tokens []string
 	if rest != "" {
-		toks, err := runtime.SplitArgs(rest)
+		toks, err := agenthost.SplitArgs(rest)
 		if err != nil {
 			toks = []string{rest}
 		}
@@ -801,7 +800,7 @@ func (m Model) runSlashFallback(line string) (tea.Model, tea.Cmd) {
 	}
 	out, err := m.h.Invoke(context.Background(), line)
 	if err != nil {
-		m.transcript.addSystem(slashErrorMessage(err))
+		m.transcript.addSystem(m.slashErrorMessage(err))
 		m.relayout()
 		return m, nil
 	}

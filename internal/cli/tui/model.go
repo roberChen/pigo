@@ -1628,6 +1628,13 @@ func (m Model) submitSlashSelected() (tea.Model, tea.Cmd) {
 	return m.runSlash(line)
 }
 
+// isSkillCommand reports whether line invokes /skill: bare (the picker) or with
+// arguments ("/skill <name> [args]", "/skill clear"). The trailing-space guard
+// keeps a longer name like "/skills" from matching.
+func isSkillCommand(line string) bool {
+	return line == "/skill" || strings.HasPrefix(line, "/skill ")
+}
+
 // runSlash resolves a slash-command line against the shared registry and folds
 // its outcome into the transcript, mirroring the REPL's dispatch: the invocation
 // is echoed as a user block; an action command's status (e.g. /help, /model)
@@ -1857,20 +1864,41 @@ func (m Model) runSlash(line string) (tea.Model, tea.Cmd) {
 // pure-rendering test model).
 var errNoHost = fmt.Errorf("no active session")
 
+// commandUnavailable is the sentence a refused command gets (spec §4.3): the
+// operation that is in the way, as the host publishes it. A busy answer that
+// names no operation comes from the /sh slot or the report window, which are
+// both real refusals the operator has to be able to tell apart.
+//
+// It is one function because the refusal has two authors: the host answers
+// ErrBusy, and the UI refuses locally the commands it intercepts before the
+// registry (/skill only seeds a draft, so the host never sees it). Both must
+// read the same, because to the operator they are the same condition.
+func (m Model) commandUnavailable() string {
+	snap := m.snapshot()
+	op := snap.Operation
+	if op == "" || op == agenthost.OpIdle {
+		op = "report"
+		if snap.ShellBusy {
+			op = "shell"
+		}
+	}
+	return fmt.Sprintf("command unavailable: %s in progress", op)
+}
+
 // slashErrorMessage renders a host error the way the transcript words it: the
-// busy and closed sentinels get their own lines, because "unavailable while a
-// run is in progress" and "not a command" mean very different things to the
-// operator.
-func slashErrorMessage(err error) string {
+// busy, closed, unknown and unsupported sentinels get their own lines, because
+// "an operation is in progress", "the session is closing", "no such command"
+// and "the line REPL has this one" mean very different things to the operator.
+func (m Model) slashErrorMessage(err error) string {
 	switch {
 	case errors.Is(err, agenthost.ErrBusy):
-		return "(command unavailable while a run is in progress)"
+		return "(" + m.commandUnavailable() + ")"
 	case errors.Is(err, agenthost.ErrClosed):
 		return "(the session is closing)"
 	case errors.Is(err, agenthost.ErrNotACommand):
 		return "unknown command"
 	case errors.Is(err, agenthost.ErrUnsupported):
-		return "(this command is only available in the line REPL)"
+		return "(unsupported in the TUI)"
 	default:
 		return err.Error()
 	}
@@ -1890,7 +1918,7 @@ func (m *Model) showReport(line string, render func() (string, error)) {
 			m.relayout()
 			return
 		}
-		m.transcript.addSystem(slashErrorMessage(err))
+		m.transcript.addSystem(m.slashErrorMessage(err))
 		m.relayout()
 		return
 	}
@@ -2014,7 +2042,7 @@ func (m Model) startPromptWith(prompt string, skills []agenthost.SkillSelection,
 		Display: display,
 	})
 	if err != nil {
-		m.transcript.addSystem(slashErrorMessage(err))
+		m.transcript.addSystem(m.slashErrorMessage(err))
 		m.relayout()
 		return m, nil
 	}

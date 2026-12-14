@@ -14,7 +14,6 @@ import (
 	"strings"
 
 	"github.com/roberChen/pigo/internal/agenthost"
-	"github.com/roberChen/pigo/internal/runtime"
 )
 
 // maxSkillArgRows caps how many form rows are visible at once; a longer form
@@ -25,7 +24,7 @@ const maxSkillArgRows = 8
 // body declared, and the value being typed. Caret is a rune offset into Value.
 type skillArgField struct {
 	Skill string
-	Param runtime.SkillParam
+	Param agenthost.SkillParam
 	// FreeText marks the synthetic slot of a skill whose body declares no
 	// placeholders: whatever is typed is appended to the body.
 	FreeText bool
@@ -71,12 +70,12 @@ func (f *skillArgForm) open(h agenthost.Host, skills []agenthost.SkillRef, sels 
 			continue
 		}
 		f.names = append(f.names, info.Name)
-		params := runtime.SkillParams(info.Body)
+		params := agenthost.SkillParams(info.Body)
 		free := len(params) == 0
 		if free {
 			// No placeholders: one optional free-text field whose tokens the
 			// engine appends after the body.
-			params = []runtime.SkillParam{{Rest: true}}
+			params = []agenthost.SkillParam{{Rest: true}}
 		}
 		values := fillParamValues(params, sel.Args)
 		for i, p := range params {
@@ -116,7 +115,7 @@ func (f *skillArgForm) close() {
 func (f skillArgForm) selection() []selectedSkill {
 	out := make([]selectedSkill, 0, len(f.names))
 	for _, name := range f.names {
-		var params []runtime.SkillParam
+		var params []agenthost.SkillParam
 		var values []string
 		for _, fld := range f.fields {
 			if fld.Skill != name {
@@ -125,7 +124,7 @@ func (f skillArgForm) selection() []selectedSkill {
 			params = append(params, fld.Param)
 			values = append(values, fld.Value)
 		}
-		out = append(out, selectedSkill{Name: name, Args: runtime.SkillParamArgs(params, values)})
+		out = append(out, selectedSkill{Name: name, Args: agenthost.SkillParamArgs(params, values)})
 	}
 	return out
 }
@@ -133,7 +132,7 @@ func (f skillArgForm) selection() []selectedSkill {
 // fillParamValues maps previously carried tokens onto params: positional slots
 // take their token by index, the rest slot takes everything after the highest
 // positional slot. Empty values fall back to a declared default.
-func fillParamValues(params []runtime.SkillParam, tokens []string) []string {
+func fillParamValues(params []agenthost.SkillParam, tokens []string) []string {
 	vals := make([]string, len(params))
 	maxIdx := 0
 	for _, p := range params {

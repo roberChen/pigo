@@ -1,13 +1,15 @@
 // This file implements slash-commands and their autocomplete popup for the
 // full-screen TUI (US-008, FR-15). It is the TUI counterpart to the REPL's
-// slash handling (internal/cli/repl/repl.go): both front-ends consult the SAME
-// shared registry assembled by internal/cli/prompts.BuildSlashRegistry (#383),
-// so /model, /help, user-declared templates (~/.pigo/{commands,prompts}),
-// config/CLI prompt templates, plugin commands and the /skill and /mcp control
-// commands are identical across the two surfaces.
+// slash handling (internal/cli/repl/repl.go): both front-ends drive the same
+// command surface — /model, /help, user-declared templates
+// (~/.pigo/{commands,prompts}), config/CLI prompt templates, plugin commands and
+// the /skill and /mcp control commands — but the TUI reads it through the host
+// (Host.Commands for the catalog, Host.Invoke for execution) and never resolves
+// a slash line itself.
 //
-// tui deliberately imports prompts/runtime/cli (the shared lower layers), never
-// repl: prompts sits below both front-ends, so there is no import cycle.
+// The catalog is projected before it reaches the operator (commands.go): the
+// REPL-only builtins are hidden and the TUI-only ones appended inside the
+// popup. The popup itself knows nothing about that rule.
 //
 // The autocomplete popup (slashMenu) activates while the input buffer is a
 // "/name" being typed (a leading "/" with no whitespace yet). It filters the

@@ -326,7 +326,7 @@ func (m Model) submitModelPick() (tea.Model, tea.Cmd) {
 	}
 	res, err := m.h.SetModel(context.Background(), choice.ID)
 	if err != nil {
-		m.transcript.addSystem(slashErrorMessage(err))
+		m.transcript.addSystem(m.slashErrorMessage(err))
 		m.relayout()
 		return m, nil
 	}

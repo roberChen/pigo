@@ -8,6 +8,8 @@ package tui
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -33,13 +35,28 @@ type testOptions struct {
 	Skills            []*runtime.Skill
 	NoPromptTemplates bool
 	ContextWindow     int
+	// UserCommands writes prompt templates into $PIGO_HOME/commands before the
+	// host is assembled, so a test can exercise the dynamic half of the command
+	// catalog: a markdown template is a SourceUser command the registry loads
+	// from disk. Keys are command names, values are file bodies.
+	UserCommands map[string]string
 }
 
 // newModel builds a Model over a host assembled from o, in a private PIGO_HOME so
 // no test ever reads or writes the operator's own ~/.pigo.
 func newModel(tb testing.TB, o testOptions) Model {
 	tb.Helper()
-	tb.Setenv("PIGO_HOME", tb.TempDir())
+	home := tb.TempDir()
+	tb.Setenv("PIGO_HOME", home)
+	for name, body := range o.UserCommands {
+		dir := filepath.Join(home, "commands")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			tb.Fatalf("mkdir %s: %v", dir, err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name+".md"), []byte(body), 0o644); err != nil {
+			tb.Fatalf("write %s.md: %v", name, err)
+		}
+	}
 	h, err := agenthost.New(agenthost.Spec{
 		Model:             o.Model,
 		ProviderName:      o.ProviderName,
@@ -165,6 +182,11 @@ type fakeHost struct {
 	composed    string
 	// hint is what ResumeHint answers with.
 	hint string
+	// details answers SkillDetail; a lookup a test did not script reads as
+	// "unknown skill" instead of panicking on the embedded interface, and the
+	// recorded names let a test assert the UI never even asked.
+	details      map[string]agenthost.SkillInfo
+	skillLookups []string
 }
 
 func (f *fakeHost) Snapshot() agenthost.Snapshot {
@@ -183,6 +205,12 @@ func (f *fakeHost) Commands() []agenthost.CommandInfo { return f.commands }
 func (f *fakeHost) Skills() []*runtime.Skill { return f.skills }
 
 func (f *fakeHost) ListSkills() []agenthost.SkillRef { return f.snapshot.Skills }
+
+func (f *fakeHost) SkillDetail(name string) (agenthost.SkillInfo, bool) {
+	f.skillLookups = append(f.skillLookups, name)
+	info, ok := f.details[name]
+	return info, ok
+}
 
 func (f *fakeHost) SubAgentsSnapshot() ([]agenthost.SubAgentSnapshot, uint64) {
 	return f.subAgents, 0
