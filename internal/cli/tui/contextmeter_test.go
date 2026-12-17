@@ -281,6 +281,44 @@ func TestContextMeterSeedCountsExistingCheckpoints(t *testing.T) {
 	}
 }
 
+// TestSeedContextMeterCarriesCompactionHistory verifies a re-seed from the host's
+// settled usage keeps the compaction row's count and last before → after sizes
+// instead of regressing to "none yet" the moment the meter is reset (run end,
+// /resume, /rebuild).
+func TestSeedContextMeterCarriesCompactionHistory(t *testing.T) {
+	h := &fakeHost{snapshot: agenthost.Snapshot{
+		Model: agenthost.ModelInfo{Budget: agenthost.BudgetInfo{LoopWindow: cli.DefaultContextWindow}},
+		Usage: agenthost.UsageInfo{
+			Known: true, Measured: true, Used: 12_000,
+			Compactions:    2,
+			LastCompaction: &agenthost.CompactionInfo{Reason: "threshold", Before: 40_000, After: 6_000},
+		},
+	}}
+	m := apply(t, NewModel(Options{}, h, agentcore.MessageList{}, nil), tea.WindowSizeMsg{Width: 120, Height: 30})
+	m.statusPanel.section = sectionContext
+
+	rows := rowByLabel(m.contextDrawerRows())
+	if got, want := rows["compactions"].detail, "2 · last 40,000 → 6,000 tokens (threshold)"; got != want {
+		t.Fatalf("compactions row after seeding = %q, want %q", got, want)
+	}
+
+	// A later re-seed (run end, /resume, /rebuild) must not lose the history.
+	m.ctxMeter.observeCompaction(agentcore.CompactionEvent{
+		Reason: "manual", TokensBefore: 12_000, TokensAfter: 5_000, Summary: "folded",
+	})
+	m.seedContextMeter()
+	if got, want := m.ctxMeter.compactions, 2; got != want {
+		t.Errorf("compactions after re-seed = %d, want %d", got, want)
+	}
+	rows = rowByLabel(m.contextDrawerRows())
+	if got, want := rows["compactions"].detail, "2 · last 40,000 → 6,000 tokens (threshold)"; got != want {
+		t.Errorf("compactions row after re-seed = %q, want %q", got, want)
+	}
+	if got := m.statusBar.tokens; got != 12_000 {
+		t.Errorf("tokens after re-seed = %d, want 12000", got)
+	}
+}
+
 // TestContextMeterPartsSumToTotal pins the breakdown the drawer shows to the number
 // the bar shows: provider usage + appended + streaming must be exactly tokens().
 func TestContextMeterPartsSumToTotal(t *testing.T) {

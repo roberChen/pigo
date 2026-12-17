@@ -157,6 +157,7 @@ func (h *agentHost) startRunLocked(changed bool, pending *QueuedPrompt) (SubmitS
 		}
 		m := &activeMaint{kind: maintAutoReload, done: make(chan struct{}), payload: &p}
 		h.maint = m
+		h.reloadState.InProgress = true
 		if popped {
 			h.publishQueueLocked()
 		}
@@ -306,6 +307,9 @@ func (h *agentHost) NewSession(ctx context.Context) (SessionResult, error) {
 
 // Resume loads a stored session, persisting the outgoing one first.
 func (h *agentHost) Resume(ctx context.Context, id string) (SessionResult, error) {
+	if err := h.closedErr(); err != nil {
+		return SessionResult{}, err
+	}
 	if id == "" {
 		return SessionResult{}, fmt.Errorf("agenthost: resume needs a session id")
 	}
@@ -348,8 +352,9 @@ func (h *agentHost) switchSession(resumeID string) (res SessionResult, err error
 	if len(tools) == 0 {
 		tools = prev.tools
 	}
+	skills := prev.skills
 
-	b, history, err := h.buildBinding(resumeID, tools, sysPrompt)
+	b, replayPrefix, err := h.buildBinding(resumeID, tools, sysPrompt, skills)
 	if err != nil {
 		return SessionResult{}, err
 	}
@@ -380,10 +385,19 @@ func (h *agentHost) switchSession(resumeID string) (res SessionResult, err error
 		mcpTools = shared.mcp.Tools()
 	}
 	trustInfo := sampleTrustInfo(h.trust, h.cwd)
+	// The hint checks the store (os.Stat), so it is computed before the lock.
+	// The hint belongs to the session the operator is now on: a fresh session has
+	// nothing on disk yet, so it has no hint; a resumed one is already there.
+	resumeHint := computeResumeHint(h.store, b.header)
+	// The context-usage readout belongs to the conversation being entered, not the
+	// one being left: /new resets it to zero, /resume derives it from the resumed
+	// context (a resumed session with checkpoints has a known figure immediately).
+	usage := usageForMessages(b.agentCtx.Messages)
 
 	h.stateMu.Lock()
 	h.binding = b
-	h.replayHistory = history
+	h.replayPrefix = replayPrefix
+	h.usageInfo = usage
 	h.applied.Store(tc)
 	h.commandCatalog = catalog
 	h.skillRefs = projectSkills(b.skills)
@@ -392,11 +406,9 @@ func (h *agentHost) switchSession(resumeID string) (res SessionResult, err error
 	h.mcpStatus = mcpStatus
 	h.trustInfo = trustInfo
 	b.slashReg = slashReg
-	// The hint belongs to the session the operator is now on. A fresh session has
-	// nothing on disk yet, so it has no hint; a resumed one is already there.
-	h.resumeHint = computeResumeHint(h.store, b.header)
+	h.resumeHint = resumeHint
 	h.publishSnapshotLocked()
-	view := SessionView{Snapshot: h.Snapshot(), History: cloneMessageList(history)}
+	view := SessionView{Snapshot: h.Snapshot(), History: replayHistoryLocked(b, h.replayPrefix)}
 	h.stateMu.Unlock()
 
 	return SessionResult{View: view, PreviousSaveErr: saveErr}, nil
@@ -422,6 +434,7 @@ func (h *agentHost) runAutoReload(m *activeMaint) {
 	case reloadErr != nil:
 		h.stateMu.Lock()
 		h.reloadState.LastErr = reloadErr.Error()
+		h.reloadState.Summary = nil
 		h.reloadState.At = time.Now()
 		h.publishLocked(ReloadNotice{Text: fmt.Sprintf("config reload failed: %v", reloadErr)})
 		h.publishSnapshotLocked()
@@ -430,6 +443,7 @@ func (h *agentHost) runAutoReload(m *activeMaint) {
 		if _, err := h.applyReload(out); err != nil {
 			h.stateMu.Lock()
 			h.reloadState.LastErr = err.Error()
+			h.reloadState.Summary = nil
 			h.reloadState.At = time.Now()
 			h.publishLocked(ReloadNotice{Text: fmt.Sprintf("config reload failed: %v", err)})
 			h.publishSnapshotLocked()
@@ -453,6 +467,7 @@ func (h *agentHost) runAutoReload(m *activeMaint) {
 	if h.maint == m {
 		h.maint = nil
 	}
+	h.reloadState.InProgress = false
 	h.publishSnapshotLocked()
 	h.stateMu.Unlock()
 	close(m.done)
@@ -537,6 +552,14 @@ func (h *agentHost) persist() error {
 		newLeaf, changed = leaf, true
 	}
 
+	// The resume hint checks the store (os.Stat), so it is computed off-lock: a
+	// publish and every lock-taking entry point must never wait on disk I/O.
+	needHint := changed && !suppressHint && (newLeaf != curLeaf || len(msgs) != persisted)
+	var hint string
+	if needHint {
+		hint = computeResumeHint(store, header)
+	}
+
 	h.stateMu.Lock()
 	defer h.stateMu.Unlock()
 	if h.binding != b {
@@ -552,8 +575,8 @@ func (h *agentHost) persist() error {
 		// The resume hint is recomputed when a persist of the session that is
 		// still current actually moved a cursor — not when the switch saved the
 		// session being left.
-		if !suppressHint && (newLeaf != curLeaf || len(msgs) != persisted) {
-			h.resumeHint = computeResumeHint(store, header)
+		if needHint {
+			h.resumeHint = hint
 		}
 	}
 	return nil
@@ -591,7 +614,21 @@ func (h *agentHost) settleUsage(b *binding) {
 	if b == nil || b.agentCtx == nil {
 		return
 	}
-	msgs := b.agentCtx.Messages
+	usage := usageForMessages(b.agentCtx.Messages)
+	h.stateMu.Lock()
+	h.usageInfo = usage
+	h.publishSnapshotLocked()
+	h.stateMu.Unlock()
+}
+
+// usageForMessages computes the context-usage readout for a message list. It is
+// the one estimator shared by run-end settlement, assembly and the session switch,
+// so those paths cannot report different figures for the same conversation.
+// An empty history yields the zero value (nothing measured yet).
+func usageForMessages(msgs agentcore.MessageList) UsageInfo {
+	if len(msgs) == 0 {
+		return UsageInfo{}
+	}
 	est := compaction.EstimateContextTokens(msgs).Tokens
 	usage := UsageInfo{
 		Known:    true,
@@ -616,10 +653,7 @@ func (h *agentHost) settleUsage(b *binding) {
 		usage.Measured = true
 		usage.Provider = last.InputTokens + last.OutputTokens
 	}
-	h.stateMu.Lock()
-	h.usageInfo = usage
-	h.publishSnapshotLocked()
-	h.stateMu.Unlock()
+	return usage
 }
 
 // lastAssistantUsage returns the newest assistant message's usage block, if any

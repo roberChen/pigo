@@ -169,7 +169,7 @@ type ToolEnd struct {
 
 **`ToolUpdate` 已从事件面删除**（不是"保留但不用"）：`agentcore.ToolExecutionUpdateEvent`
 // 不翻译成任何 `agenthost.Event`。旧的 TUI 分支（`model.go:658`）本来就丢弃它，
-// 所以对用户无可感知变化；对第三方前端是 breaking change（CHANGELOG 记一条）。
+// 所以对用户无可感知变化；这是内部变更，不构成对外破坏：`internal/agenthost` 是新内部包，`internal/hostapi` 仍照常发出 `tool_update`（CHANGELOG 记一条）。
 // `agentcore.ToolExecutionUpdateEvent` 本身**保留**——它是 `EmitFunc` 的 wire 类型，
 // 由 §4.9 的 `onUpdate` 桥消费，不出 `Events()`。
 type SubAgentProgress struct{ RunID, ID, Desc, Activity string
@@ -613,7 +613,7 @@ type activeMaint struct {
 | `Close` | 执行 | 可调（幂等，返回同一 error） | 可调 | 可调 | 可调（幂等） |
 | `Events` | 读 | 读 | 读 | 读 | 读（关停后返回已关闭的 chan） |
 | `ListSessions` | 读 | 读 | 读 | 读 | 读（幂等） |
-| `ResumeHintBeforeClose` | 读 | 读 | 读 | 读 | 读（`closing` 前拍下的快照） |
+| `ResumeHintBeforeClose` | 读（Close 前为 `""`） | 读 | 读 | 读 | 读（Close 开始时拍下并冻结的值；Close 前未冻结，返回 `""`） |
 
 **`reporting > 0` overlay**：**所有会改写 host 状态的项**（写方法 + 启动 op）在 `reporting > 0` 时
 返回 `ErrBusy`——包括 `Compact`/`Rebuild`/`Reload`/`SetMCP`/`SetModel`/`SetThinking`/`FetchModels`/
@@ -1545,6 +1545,7 @@ type ToolSession interface {
 	WaitAttached(ctx context.Context, d time.Duration) bool
 }
 // 「是否已被工具认领」在 ToolSessionHolder 上，不在 ToolSession 上（见下）。
+// 取 session 不认领；工具首次调用返回值的 Send 才置位 claimed。
 func ToolSessionFromContext(ctx context.Context) (ToolSession, bool)   // 注入见下方 holder
 ```
 
@@ -1907,7 +1908,7 @@ conflating 的"先抽后投"不需要额外字段：两次非阻塞 `select` 即
 - 工具**没有认领** session → host 自动把它转成
   `agentcore.ToolView{Kind: "", Text: agentcore.ContentToText(partial.Content)}` 推进附件。**因此任何已经在 emit partial 的工具（`bash` 就是）不改一行就获得实时视图**，
   前端按 `Kind==""` 渲染纯文本。
-- 工具**认领了** session → host **不再桥接**（避免同一路输出被写两次），富视图由工具自己 `Send`。
+- 工具**认领了** session（即已经通过它 `Send` 过）→ host **不再桥接**（避免同一路输出被写两次），富视图由工具自己 `Send`。仅 `ToolSessionFromContext` 取到 session 不算认领，否则「先探测、后降级」的工具会静默掉光 host 的通用进度桥。
 
 **判据必须是可观察的，且能跨包**。用 `agentcore` 侧的 holder（host 建、工具取、host 读）：
 
@@ -1917,13 +1918,13 @@ type ToolSessionHolder struct{ inner ToolSession; claimed atomic.Bool }
 func NewToolSessionHolder(s ToolSession) *ToolSessionHolder
 func (h *ToolSessionHolder) Claimed() bool
 func WithToolSession(ctx context.Context, h *ToolSessionHolder) context.Context
-func ToolSessionFromContext(ctx context.Context) (ToolSession, bool)  // 返回 inner，并置位 claimed
+func ToolSessionFromContext(ctx context.Context) (ToolSession, bool)  // 返回包装后的 session，不置位 claimed；首次 Send 才置位
 ```
 
 host 自己 `NewToolSessionHolder` 并保留指针，桥接逻辑读 `holder.Claimed()`——
 **不能**靠再调一次 `ToolSessionFromContext`（那恒为 true，会把所有工具的桥接都跳过）。
-契约：工具应在 `Execute` 开头取 session；若它在首个 `onUpdate` 之后才取，前一帧会先走桥接
-（内容不丢，最多重复一帧，可接受）。
+契约：工具应在 `Execute` 开头取 session；取 session 本身不认领，所以即使它在首个 `onUpdate` 之后才取，
+桥接仍会继续，直到它真正 `Send` 出第一帧为止（自己的富视图开始后 host 才停止桥接，不丢内容也不翻倍）。
 
 #### 降级阶梯（本面唯一的"框架承诺"）
 
@@ -3288,7 +3289,7 @@ P6 只剩 `toolcard.go:298,310` 的 `ToolNamePrefix` → TUI 本地常量（值�
 - 更新 `docs/harness-capability-matrix.md`、`AGENTS.md` layout 表（新增 `internal/agenthost`）。
 - **README / AGENTS 需记 §4.9 的通用能力**（"工具可以向前端提供交互面板"，`Kind`/`Data` 由工具自定），
   并在 CHANGELOG 记一条：`ToolUpdate` 事件被移除（改为 §4.9 的附件通道），
-  对用户**无可感知变化**（TUI 此前本就丢弃该帧），但对第三方前端是 breaking change。
+  对用户**无可感知变化**（TUI 此前本就丢弃该帧），且属于内部变更（`internal/hostapi` 仍照常发出 `tool_update`），不构成对外破坏。
 
 ### P7 工具交互面（**依赖 P3**，与 P4–P6 无关）
 
@@ -3464,7 +3465,7 @@ G06 的产物是既有的 15 条 `TestAskPanel*` + `TestAskViaChannelRoundTrip`�
 | G18 | P4+P5/tui | TUI/Host 接线（**分阶段**） | `TestG18_Projection`（属 P5，`internal/cli/tui`）：同一份 `Commands()` 在最终版下剔除 REPL-only 并追加 `rebuild`/`memory`。P3 的「仍全量」基线另有专名 `TestVisibleCommands_P3Identity`，不在本项。`TestG18_Picker`（属 P4，**也在 `internal/cli/tui`**——它要断言渲染）：fake Host 断言选中后恰好一次 `SetModel(ctx,id)`，并渲染其 `SetResult.Text`/`Snapshot`（G16 只测 host 侧代际） |
 | G19 | P4+P5/agenthost+tui | 技能/信任投影等价 | `TestG19_Host` 与 `TestG19_SkillDetail`（**P4，agenthost**）：`SkillRef.Hint == (*runtime.Skill).ParamHint()`、`TrustInfo` 三值 + 两夹具（`PIGO_HOME`=临时目录：无 `trust.json` → 空 store ②`Enabled=true,Found=false,Undecided`；预置坏 JSON → `NewManager` 失败 → `trust==nil` ①`Enabled=false,Found=false,Undecided`；**不要**把 `Enabled` 写成 `!Found`）。`TestG19_Render`（**P5，tui**）：`SkillParam.Syntax()` 与 runtime 逐参等价、渲染文本等价 |
 | G20 | P4/agenthost | 报告正文 golden（`TestG20_ReportGolden`） | 四个报告**五份** golden（`PerfReport` 含 reset 变体）：`internal/agenthost/testdata/g20/{status,session,memory,perf,perf-reset}.golden`，**P3 删除旧实现前**从 `cli/status` / `tui/host.go:61-92 renderSession` / `cli/memstatus.RunMemory` / `cli/perfcmd` 抓取并人工审核。**禁止**在测试里直接调这四个包（那样比是恒真式）；`ListModels` 的 `Provider/Label` 补齐并入 `TestG18_Picker` |
-| G21 | P7/agenthost | 工具交互面（`TestG21_Interact`） | **附着握手三格（H1/H2/H3）**：H1 工具调 `WaitAttached(ctx, 1s)`，测试在 `ToolStart` 之后 **200ms** 才附着 → 返回 `true` 且进入交互路径（`TestG21_AutoAttach`）；H2 不附着 → 返回 `false` 且 **elapsed ≥ d**（证明等满了 1s，不是立即降级）；**上界不设墙钟阈值**——实现若永久阻塞会撞 `-timeout`，比脆弱的"< 1.2s"更可靠；H3 测试在 `ToolStart` 回调里**同步**调 `AttachTool` → 断言不返回 `ErrNoSuchCall`（`TestG21_AttachRace`，守"登记先于 `ToolStart`"）；**工具交互面（`TestG21_Interact`）**： **框架无关性**：用两个**假的** Kind（`"alpha"`/`"beta"`）驱动，断言 host 对二者行为完全一致（不读 Kind、不读 Data）。断言：①`Attached()==false` 时 `Recv` **立刻** `ErrDetached`——用**语义**断言而非墙钟：`Recv(ctx)` 传入一个 **1 小时**的 deadline，若实现是"阻塞到 ctx 结束"则测试会挂到 `-timeout` 而不是绿； 正常实现应在此前返回（**不**断言具体毫秒数，避免调度抖动假红）。`Send` 不报错、不阻塞、不 panic（它会写槽，但**没人读**，所以不影响任何观察）；②附着后 `Send` 推 `Views`，**缓冲 1 + 覆盖**（连发 100 条，收端只见最新一条，`ToolViewFrame.Seq` 严格单调且由 host 分配）；③`Recv` 收到 `ToolInput`：附件是**进程内 channel，不做 JSON 编解码**，所以 `Data` 里的 `[]byte` **原样**出来（同一个底层数组内容，不是 base64 字符串）；`Data` 必须 JSON 可序列化只是为了 **将来**跨进程/日志可编码，本格不断言编码（那条另有一条 `json.Marshal` 单测）；④`Detach()` 返回后：`ToolAttachment.Send` → `ErrDetached`、`ToolSession.Send` → **no-op 且不 panic**（它没有返回值）、`Recv` → `ErrDetached`、`Views` 与 `Detached()` **都已关闭**（并发 `Detach`×3 + `att.End()` 一起调：`-race` 下不 panic 且各只关一次；**在 `Detach` 返回后立即再发 100 次 `Send` 也不得 panic**——这是"`once.Do` 包住整个关闭"的断言）；⑤重复附着 → `ErrAttached`；call 结束后附着 → `ErrNoSuchCall`；**`AttachTool` 与 `att.End()` 并发**（`-race` 循环 1000 次；`End()` 是执行器侧那个，不是 host 的 `ToolEnd` 事件处理）→ 要么 `ErrNoSuchCall`、要么得到一个会被立刻关闭的附件，**不得出现"附着成功但没人关"**；⑥**`onUpdate` 桥 + conflating 两格**：(a)**有屏障**（每次 partial 后先读走一帧再 emit 下一帧）→ 不认领 session 的工具 emit 3 次 ⇒ 收到 3 帧 `Kind==""`、`Seq` 严格递增 1,2,3；(b)**无屏障**（连发 3 次后一次性读）⇒ 只读到 **1 帧**，且是**第 3 次**的内容（断言 `Text` 与 Seq 都等于最后一次）——这格才是 conflating 的定义，别把它写成收 3 帧；一个**认领了**（`holder.Claimed()==true`）的工具 → host 不桥接（收到次数与它 `Send` 的次数一致，不翻倍）；再补一格：工具在**首个 `onUpdate` 之后**才取 session → 第一帧走桥接、之后不桥接（不丢内容）；⑦**emit 失败即撤登记**（`TestG21_PublishFail`，白盒；做法见表下注）：断言①`Execute` 没被调用；②`len(h.attachments)==0`；③被 stash 的附件 `views`/`detachedCh` 都已关闭；④结果 `IsError=true` 且文本含 `aborted before execution`。**不要**用"cancel run ctx"制造失败——那个不确定。⑧`Send` 在无读者时**不阻塞**：在**同一个 goroutine** 里连发 1000 条后继续往下执行——若它会阻塞， 测试直接挂到 `-timeout`（不用墙钟阈值）； |
+| G21 | P7/agenthost | 工具交互面（`TestG21_Interact`） | **附着握手三格（H1/H2/H3）**：H1 工具调 `WaitAttached(ctx, 1s)`，测试在 `ToolStart` 之后 **200ms** 才附着 → 返回 `true` 且进入交互路径（`TestG21_AutoAttach`）；H2 不附着 → 返回 `false` 且 **elapsed ≥ d**（证明等满了 1s，不是立即降级）；**上界不设墙钟阈值**——实现若永久阻塞会撞 `-timeout`，比脆弱的"< 1.2s"更可靠；H3 测试在 `ToolStart` 回调里**同步**调 `AttachTool` → 断言不返回 `ErrNoSuchCall`（`TestG21_AttachRace`，守"登记先于 `ToolStart`"）；**工具交互面（`TestG21_Interact`）**： **框架无关性**：用两个**假的** Kind（`"alpha"`/`"beta"`）驱动，断言 host 对二者行为完全一致（不读 Kind、不读 Data）。断言：①`Attached()==false` 时 `Recv` **立刻** `ErrDetached`——用**语义**断言而非墙钟：`Recv(ctx)` 传入一个 **1 小时**的 deadline，若实现是"阻塞到 ctx 结束"则测试会挂到 `-timeout` 而不是绿； 正常实现应在此前返回（**不**断言具体毫秒数，避免调度抖动假红）。`Send` 不报错、不阻塞、不 panic（它会写槽，但**没人读**，所以不影响任何观察）；②附着后 `Send` 推 `Views`，**缓冲 1 + 覆盖**（连发 100 条，收端只见最新一条，`ToolViewFrame.Seq` 严格单调且由 host 分配）；③`Recv` 收到 `ToolInput`：附件是**进程内 channel，不做 JSON 编解码**，所以 `Data` 里的 `[]byte` **原样**出来（同一个底层数组内容，不是 base64 字符串）；`Data` 必须 JSON 可序列化只是为了 **将来**跨进程/日志可编码，本格不断言编码（那条另有一条 `json.Marshal` 单测）；④`Detach()` 返回后：`ToolAttachment.Send` → `ErrDetached`、`ToolSession.Send` → **no-op 且不 panic**（它没有返回值）、`Recv` → `ErrDetached`、`Views` 与 `Detached()` **都已关闭**（并发 `Detach`×3 + `att.End()` 一起调：`-race` 下不 panic 且各只关一次；**在 `Detach` 返回后立即再发 100 次 `Send` 也不得 panic**——这是"`once.Do` 包住整个关闭"的断言）；⑤重复附着 → `ErrAttached`；call 结束后附着 → `ErrNoSuchCall`；**`AttachTool` 与 `att.End()` 并发**（`-race` 循环 1000 次；`End()` 是执行器侧那个，不是 host 的 `ToolEnd` 事件处理）→ 要么 `ErrNoSuchCall`、要么得到一个会被立刻关闭的附件，**不得出现"附着成功但没人关"**；⑥**`onUpdate` 桥 + conflating 两格**：(a)**有屏障**（每次 partial 后先读走一帧再 emit 下一帧）→ 不认领 session 的工具 emit 3 次 ⇒ 收到 3 帧 `Kind==""`、`Seq` 严格递增 1,2,3；(b)**无屏障**（连发 3 次后一次性读）⇒ 只读到 **1 帧**，且是**第 3 次**的内容（断言 `Text` 与 Seq 都等于最后一次）——这格才是 conflating 的定义，别把它写成收 3 帧；一个**认领了**（`holder.Claimed()==true`）的工具 → host 不桥接（收到次数与它 `Send` 的次数一致，不翻倍）；再补一格：工具在**首个 `onUpdate` 之后**才取 session → 取 session 不认领，桥接照旧；直到工具首次 `Send` 之后才不再桥接（不丢内容、不翻倍）；⑦**emit 失败即撤登记**（`TestG21_PublishFail`，白盒；做法见表下注）：断言①`Execute` 没被调用；②`len(h.attachments)==0`；③被 stash 的附件 `views`/`detachedCh` 都已关闭；④结果 `IsError=true` 且文本含 `aborted before execution`。**不要**用"cancel run ctx"制造失败——那个不确定。⑧`Send` 在无读者时**不阻塞**：在**同一个 goroutine** 里连发 1000 条后继续往下执行——若它会阻塞， 测试直接挂到 `-timeout`（不用墙钟阈值）； |
 | G22 | P7/agenthost + tui | 交互的降级与关停（`TestG22_Degrade` 在 agenthost；`TestG22_Render` 在 tui） | ①**无附件（三格，别混）**：(a) **不调 `ToolSessionFromContext`** 的普通工具 → **零额外等待**，`ToolEnd.Result` 含文本；(b) **调了但 `ok==false`**（不登记附件的路径）→ 立即走非交互、**零等待**、不 panic；(c) **拿到 session** 的工具 → `WaitAttached` 等满 `d` 后返回 `false`、走非交互路径，断言 **`elapsed ≥ d`**（证明等满了、不是立即降级）且结果仍完整；**上界不设墙钟阈值**（与 G21 H2 同口径：永久阻塞由 `-timeout` 兜住，比 `< d+200ms` 稳）。别把 (b)(c) 混成一格，也别写成"没有额外等待"——(c) 的等待是契约的一部分，只要求它**有界**；②**tui 的未知 Kind**：`TestG22_Render` 用 fake 消费者喂 `ToolView{Kind:"nope", Text:"hi"}`，断言渲染出 `"hi"`（契约要求降级，不得丢弃）；③**关停**：工具卡在 `Recv` 时 `Close` 必须完成——断言 `Close` 在预算内返回、工具 `Recv` 得到 `ErrDetached`、`Views` 关闭、无 goroutine 泄漏；④`AttachTool` 在 `closing` 时返回 `ErrClosed`；⑤**`ToolEnd` 到达时** `Views`/`Detached()` 已关闭、再 `AttachTool` 得 `ErrNoSuchCall` （这不是时序巧合：§4.9「接线」要求 `att.End()` 在 `ToolExecutionEndEvent` **之前**执行） |
 | G23 | P3/agenthost | 接线（`TestG23_Wiring`） | ①`SessionStart` 分发 + 一次性 reminders 进首轮；②`UserPromptSubmit` 阻断 → `Notice` + `Done{Err}` 且不写会话；③`InstallSeams` 每 run 只装一次（一次工具调用只派发一次 hook）；④`/new` 后 `TodoReminders` 重建；⑤`SessionEnd`/`PreCompact`/插件观察链：每个 `AgentEvent` 先观察再翻译，手动 compact 也调（`AttachImageCapability` 的装配/reload 行为由 G16 覆盖，不在本条） |
 
@@ -3519,7 +3520,7 @@ assistant 必须**严格大于** `KeepRecentTokens=20000`，否则估算略低�
 ## 9.10 行为改动清单（有意为之）
 
 > §4.9（P7）**不改变任何现有用户可见行为**：它只新增能力；`ToolUpdate` 从事件面删除，
-> 但 TUI 此前就丢弃该帧（`model.go:658`），因此没有界面差异。对第三方前端是 breaking change。
+> 但 TUI 此前就丢弃该帧（`model.go:658`），因此没有界面差异。这是内部变更（`internal/hostapi` 仍照常发出 `tool_update`），不构成对外破坏。
 
 - **`/models fetch` 在 prompt 期改为 `ErrBusy`**：现状是允许的（`model.go:1614-1620` 明写
   `/models fetch|<provider>` "keep their command behavior"）。这是本次的主要收紧项。
@@ -3530,6 +3531,10 @@ assistant 必须**严格大于** `KeepRecentTokens=20000`，否则估算略低�
 - **退出会阻塞**：现状 Ctrl+D 立即返回（`run.go:54-56` 只 cancel 不等）；改后有两处**有界**等待
   （`JobGrace` 2s + `ShellGrace` 2s，合计 4s），其余等待（run/maint/`sendWG`）无界；生产入口
   用 13s 的 ctx 兜底，到点返回 `ErrCloseTimeout` 但仍 exit 0。
+- **`task` 的工具进度改为「每子轮重置 + 翻倍节流」**：`task` 的 `onUpdate` 在单个子轮内仍是累积全文（消费者按替换语义渲染），但进入下一子轮即重置，使实时卡片最后显示的文本与 `ToolEnd` 的最终报告一致，不再出现"看着 A+B、结束只剩 B"的收缩；输出按字节翻倍阈值节流（首帧、之后每翻倍一次、子轮结束强制刷新），长回答总写入量从 O(N²) 降到 O(N)。
+- **工具进度契约写明为替换式累积**：`internal/hostapi` 的 `tool_update`、SDK 的 `ToolExecutionUpdateEvent` 与 `onUpdate` 文档都明确 `result` 是截至当前时刻的完整可渲染状态（不是增量），外部消费者必须替换而不是追加。
+- **工具执行器补齐两处边界**：`OnToolCall` 返回 typed-nil 实现按无附件处理（不再让接口非 nil 判定通过后在 `Wrap` 处 panic）；`ToolExecutionStartEvent` 发布失败时仍运行 `AfterToolCall`，保持与已执行的 `PreToolCall` 成对（但不发孤立的 `ToolExecutionEndEvent`）。
+- **host 关闭时释放当前一代资源**：`Close` 的 finalizer 在子 Agent 任务退出后、快照冻结前关闭当前 `plugins`/`mcp`/`memstore`；此前 `/reload` 关闭的是旧一代，驱动层的 defer 只知道首代，当前一代会泄漏。
 - **maintenance 期输入由"静默丢弃"改为 host 返回 `ErrBusy`**：现状 `model.go:1483` 在
   `m.running && m.runCh == nil` 时直接 return（连 `/exit` `/help` 一起吞）。改后由 `Snapshot.InputQueueable && !Snapshot.ShellBusy` 决定**纯 prompt** 交给 host 还是本地丢弃（后者**不清空草稿**、提示 `<op> in progress`）；
   **斜杠命令与 `/help` 在任何状态下都转给 `Invoke`**，由 host 回 `ErrBusy`，UI 提示；`/exit` `/quit` 仍由 UI 直接退出，

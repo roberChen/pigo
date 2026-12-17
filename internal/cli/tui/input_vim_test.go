@@ -22,14 +22,6 @@ func newVimInput(t *testing.T) input {
 	return in
 }
 
-func keyMsg(r rune) tea.KeyPressMsg {
-	return tea.KeyPressMsg{Code: r, Text: string(r)}
-}
-
-func escMsg() tea.KeyPressMsg {
-	return tea.KeyPressMsg{Code: tea.KeyEscape}
-}
-
 // send feeds one key and returns the updated editor.
 func send(in input, msg tea.KeyPressMsg) input {
 	next, _ := in.Update(msg)

@@ -1,9 +1,12 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
+
+	"github.com/roberChen/pigo/internal/agentcore"
 )
 
 func TestSequenceAndStagesPreserveDependencies(t *testing.T) {
@@ -131,5 +134,76 @@ func TestBackgroundCommandForShell(t *testing.T) {
 				t.Fatalf("backgroundCommandFor = %q, want %q", got, test.want)
 			}
 		})
+	}
+}
+
+// TestWithCallDescriptionCoversPlannedCalls pins the description contract the
+// host enforces at schema validation: every planned call for a tool that is not
+// self-describing carries a non-empty `description`, while a self-describing
+// tool's arguments are left untouched. A missing field makes the host reject the
+// whole plan with "missing property 'description'", which longstay must never
+// mistake for a host defect.
+//
+// The exemption list is agentcore's (agentcore.SelfDescribingTool), not a copy:
+// TestWithCallDescriptionFollowsAgentcoreExemptions below pins that the harness
+// asks production instead of keeping its own list.
+func TestWithCallDescriptionCoversPlannedCalls(t *testing.T) {
+	for name, spec := range catalog {
+		args := spec.Arguments("desc-token")
+		got := withCallDescription(spec.Name, args)
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(got), &obj); err != nil {
+			t.Fatalf("%s: wrapped arguments are not a JSON object: %v (%s)", name, err, got)
+		}
+		desc, hasDesc := obj["description"].(string)
+		if agentcore.SelfDescribingTool(spec.Name) {
+			if got != args {
+				t.Errorf("%s: self-describing tool arguments were rewritten: %s -> %s", name, args, got)
+			}
+			continue
+		}
+		if !hasDesc || strings.TrimSpace(desc) == "" {
+			t.Errorf("%s: wrapped arguments lack a description: %s", name, got)
+		}
+	}
+}
+
+// TestWithCallDescriptionEdgeCases covers the two shapes the injection must NOT
+// touch: a task call that already carries its own `description`, and malformed
+// or non-object arguments, which must fail loudly on the host rather than be
+// silently rewritten.
+func TestWithCallDescriptionEdgeCases(t *testing.T) {
+	keep := `{"description":"mine","path":"notes.txt"}`
+	if got := withCallDescription("read", keep); got != keep {
+		t.Errorf("existing description overwritten: %s -> %s", keep, got)
+	}
+	for _, raw := range []string{`[]`, `not-json`} {
+		if got := withCallDescription("read", raw); got != raw {
+			t.Errorf("malformed arguments rewritten: %q -> %q", raw, got)
+		}
+	}
+	if got := withCallDescription("read", `{}`); !strings.Contains(got, `"description"`) {
+		t.Errorf("empty object not given a description: %s", got)
+	}
+}
+
+// TestWithCallDescriptionFollowsAgentcoreExemptions pins the single source of
+// truth for the exemption: for every tool name — in the catalog or not — the
+// injection decision is agentcore.SelfDescribingTool's. A harness-private copy
+// of the list that drifts from production makes the host reject the whole plan
+// for a property its own schema never required, which is the false failure the
+// injection exists to remove.
+func TestWithCallDescriptionFollowsAgentcoreExemptions(t *testing.T) {
+	const probe = `{"x":"1"}`
+	names := []string{"read", "bash", "todo", "question", "bash_output", "task_output", "mcp__srv__query", "a_tool_added_next_year"}
+	for _, spec := range catalog {
+		names = append(names, spec.Name)
+	}
+	for _, name := range names {
+		injected := withCallDescription(name, probe) != probe
+		if injected == agentcore.SelfDescribingTool(name) {
+			t.Errorf("%s: description injected=%v but agentcore.SelfDescribingTool=%v — the harness must ask production, not keep its own list",
+				name, injected, agentcore.SelfDescribingTool(name))
+		}
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -605,8 +606,10 @@ func TestG07_SnapshotFrozenAcrossClose(t *testing.T) {
 	// A command that blocks until its context is cancelled, so Close catches the
 	// registration while it is still in flight.
 	shDone := make(chan error, 1)
+	shOut := make(chan Outcome, 1)
 	go func() {
-		_, err := hh.Invoke(context.Background(), "/sh sleep 30")
+		out, err := hh.Invoke(context.Background(), "/sh sleep 30")
+		shOut <- out
 		shDone <- err
 	}()
 	waitFor(t, "the /sh registration", func() bool { return h.Snapshot().ShellBusy })
@@ -645,6 +648,9 @@ func TestG07_SnapshotFrozenAcrossClose(t *testing.T) {
 	}
 	if err := <-shDone; err != nil {
 		t.Fatalf("/sh returned %v", err)
+	}
+	if out := <-shOut; strings.Contains(out.Text, "timed out") || !strings.Contains(out.Text, "cancelled") {
+		t.Fatalf("/sh cancelled by Close = %q, want cancellation rather than a timeout", out.Text)
 	}
 
 	after := h.Snapshot()
@@ -815,4 +821,25 @@ func (h *agentHost) isClosing() bool {
 func newTestShell(t *testing.T) (*sessionshell.Shell, error) {
 	t.Helper()
 	return sessionshell.New(sessionshell.Options{Dir: t.TempDir()})
+}
+
+// TestG07_ClosedHostPreconditionsAnswerErrClosed pins the error priority for
+// entry points with a cheap precondition: after Close, Reload (even with no
+// reloader configured) and Resume (even with an empty id) answer ErrClosed
+// rather than their precondition message.
+func TestG07_ClosedHostPreconditionsAnswerErrClosed(t *testing.T) {
+	t.Setenv("PIGO_HOME", t.TempDir())
+	h, err := New(Spec{Model: "test-model", ProviderName: "test-provider"}, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := h.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := h.Reload(context.Background()); !errors.Is(err, ErrClosed) {
+		t.Errorf("Reload on a closed host = %v, want ErrClosed", err)
+	}
+	if _, err := h.Resume(context.Background(), ""); !errors.Is(err, ErrClosed) {
+		t.Errorf("Resume(\"\") on a closed host = %v, want ErrClosed", err)
+	}
 }

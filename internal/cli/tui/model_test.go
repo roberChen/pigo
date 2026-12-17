@@ -162,25 +162,6 @@ func TestModelExpandImagesUnknownID(t *testing.T) {
 	}
 }
 
-// keyPress builds a KeyPressMsg matching String()==s for the simple keys used
-// in these tests (ctrl+<letter>).
-func keyPress(s string) tea.KeyPressMsg {
-	switch s {
-	case "ctrl+c":
-		return tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl}
-	case "ctrl+d":
-		return tea.KeyPressMsg{Code: 'd', Mod: tea.ModCtrl}
-	case "ctrl+y":
-		return tea.KeyPressMsg{Code: 'y', Mod: tea.ModCtrl}
-	case "super+c":
-		return tea.KeyPressMsg{Code: 'c', Mod: tea.ModSuper}
-	case "super+v":
-		return tea.KeyPressMsg{Code: 'v', Mod: tea.ModSuper}
-	default:
-		return tea.KeyPressMsg{}
-	}
-}
-
 // TestModelPasteSingleLineInsertsVerbatim verifies a single-line bracketed paste
 // is inserted into the editor as-is (no placeholder collapsing).
 func TestModelPasteSingleLineInsertsVerbatim(t *testing.T) {
@@ -570,7 +551,7 @@ func TestModelSubagentBackgroundJobRetires(t *testing.T) {
 	if got := m.subagents.active(); got != 0 {
 		t.Fatalf("active after the background child settled = %d, want 0", got)
 	}
-	if view := stripANSI(m.View().Content); strings.Contains(view, "▸ bg work") {
+	if view := screenTextOf(m); strings.Contains(view, "▸ bg work") {
 		t.Errorf("view still paints the settled sub-agent row:\n%s", view)
 	}
 

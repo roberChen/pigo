@@ -293,3 +293,123 @@ func TestTaskSchemaRequiresMode(t *testing.T) {
 		t.Errorf("mode async must validate, got %+v", errs)
 	}
 }
+
+// TestTaskOnUpdateResetsPerTurn proves the task tool's update contract: within
+// a turn every onUpdate carries the complete turn text so far (not the newest
+// delta), and the accumulator resets at the turn boundary so the live view ends
+// on the same final answer ToolEnd reports instead of shrinking from all turns'
+// narration to the last one.
+func TestTaskOnUpdateResetsPerTurn(t *testing.T) {
+	// Turn 1: stream "alpha" and call the noop tool, so the loop runs a second
+	// turn. Turn 2: stream "beta" and finish.
+	textThenTool := func(text, id, name, args string) fauxTurn {
+		partial := agentcore.AssistantMessage{RoleField: agentcore.RoleAssistant}
+		withText := partial
+		withText.Content = agentcore.ContentList{agentcore.NewTextContent(text)}
+		withCall := withText
+		withCall.Content = append(append(agentcore.ContentList(nil), withText.Content...),
+			agentcore.NewToolCallContent(id, name, json.RawMessage(args)))
+		final := withCall
+		final.StopReason = agentcore.StopReasonToolUse
+		return fauxTurn{
+			provider.StreamStartEvent{Partial: partial},
+			provider.StreamTextEvent{Partial: withText},
+			provider.StreamToolCallEvent{Partial: withCall},
+			provider.StreamDoneEvent{Message: final},
+		}
+	}
+	child := &fauxProvider{
+		name:   "faux-child",
+		models: []provider.Model{{Provider: "faux-child", ID: "child"}},
+		turns: []fauxTurn{
+			textThenTool("alpha", "t", "noop", `{}`),
+			textTurn("beta"),
+		},
+	}
+
+	reg := agenttool.NewToolRegistry()
+	if err := reg.Register(execTool{name: "noop", run: func(context.Context, string, json.RawMessage, agentcore.ToolUpdateFunc) (agentcore.AgentToolResult, error) {
+		return agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent("ok")}}, nil
+	}}); err != nil {
+		t.Fatalf("register noop: %v", err)
+	}
+	factory := func() RunConfig {
+		return RunConfig{
+			LoopConfig: LoopConfig{Model: "child", Stream: provider.StreamFnFromProvider(child)},
+			Batch:      agenttool.BatchConfig{ToolExecutorConfig: agenttool.ToolExecutorConfig{Registry: reg}},
+		}
+	}
+	tool := NewTaskTool(factory, nil, nil)
+
+	var updates []string
+	onUpdate := func(r agentcore.AgentToolResult) {
+		updates = append(updates, agentcore.ContentToText(r.Content))
+	}
+	result, err := tool.Execute(context.Background(), "id", json.RawMessage(`{"description":"go","prompt":"go","mode":"sync"}`), onUpdate)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if len(updates) == 0 {
+		t.Fatal("task produced no onUpdate calls: the bridge would never show progress")
+	}
+	last := updates[len(updates)-1]
+	if last != "beta" {
+		t.Fatalf("last onUpdate = %q, want the final turn only (beta)", last)
+	}
+	if strings.Contains(last, "alpha") {
+		t.Fatalf("last onUpdate = %q still carries the earlier turn's narration", last)
+	}
+	if final := agentcore.ContentToText(result.Content); final != last {
+		t.Fatalf("final result = %q, want the last onUpdate %q so the card does not shrink on completion", final, last)
+	}
+}
+
+// TestTaskOnUpdateThrottle pins the O(N) bound: a long streamed answer must not
+// re-copy the whole buffer on every delta. Emission uses a doubling byte
+// threshold plus a turn-end flush, so the total delivered bytes stay linear in
+// the answer size.
+func TestTaskOnUpdateThrottle(t *testing.T) {
+	const chunks, chunkLen = 100, 100
+	chunk := strings.Repeat("x", chunkLen)
+	partial := agentcore.AssistantMessage{RoleField: agentcore.RoleAssistant}
+	events := fauxTurn{provider.StreamStartEvent{Partial: partial}}
+	var full string
+	for i := 0; i < chunks; i++ {
+		full += chunk
+		withText := partial
+		withText.Content = agentcore.ContentList{agentcore.NewTextContent(full)}
+		events = append(events, provider.StreamTextEvent{Partial: withText})
+	}
+	final := partial
+	final.Content = agentcore.ContentList{agentcore.NewTextContent(full)}
+	final.StopReason = agentcore.StopReasonEndTurn
+	events = append(events, provider.StreamDoneEvent{Message: final})
+
+	child := &fauxProvider{
+		name:   "faux-child",
+		models: []provider.Model{{Provider: "faux-child", ID: "child"}},
+		turns:  []fauxTurn{events},
+	}
+	tool := NewTaskTool(func() RunConfig {
+		return RunConfig{LoopConfig: LoopConfig{Model: "child", Stream: provider.StreamFnFromProvider(child)}}
+	}, nil, nil)
+
+	var total, calls int
+	var last string
+	if _, err := tool.Execute(context.Background(), "id", json.RawMessage(`{"description":"go","prompt":"go","mode":"sync"}`), func(r agentcore.AgentToolResult) {
+		calls++
+		last = agentcore.ContentToText(r.Content)
+		total += len(last)
+	}); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if last != full {
+		t.Fatalf("last onUpdate length = %d, want the full answer %d", len(last), len(full))
+	}
+	if calls == 0 || calls >= chunks {
+		t.Fatalf("onUpdate calls = %d for %d deltas, want a throttled subset", calls, chunks)
+	}
+	if limit := 3 * len(full); total > limit {
+		t.Fatalf("total onUpdate bytes = %d for a %d-byte answer (limit %d): not throttled", total, len(full), limit)
+	}
+}

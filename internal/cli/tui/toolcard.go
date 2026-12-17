@@ -157,16 +157,29 @@ type toolCard struct {
 	body string
 
 	// interactive is true while this front-end is attached to the call, and
-	// focused is true while that attachment is the one the keyboard belongs to
-	// (spec §4.9, P7 step 5) — two calls can be attached at once, but only one
-	// takes keys. viewText and viewKind are the newest ToolView the call published:
-	// the live half of an interactive panel. The card renders the text for every
-	// Kind it does not know — and this front-end knows none — because the contract
-	// forbids dropping a frame.
+	// focused is true while that attachment owns the keyboard (spec §4.9, P7
+	// step 5) — an input panel or a view that opts into keyboard capture. viewText
+	// and viewKind are the newest ToolView the call published: the live half of an
+	// interactive panel. The card renders the text for every Kind it does not know
+	// — and this front-end knows none — because the contract forbids dropping a
+	// frame.
 	interactive bool
 	focused     bool
-	viewKind    string
-	viewText    string
+	// viewFocus reports that the tool's newest view opted into keyboard capture
+	// (Kind input or View.Focus). A plain view (text/table/custom without Focus)
+	// must not steal keys from the composer, so ordinary tools never turn into
+	// keyboard traps. keyboard mirrors whether this card's border currently owns
+	// the accent; only cards whose view wants keys may claim it.
+	viewFocus bool
+	keyboard  bool
+	viewKind  string
+	viewText  string
+
+	// bodyChanged is set whenever a mutation changes the card body's rendered
+	// height (result, view, focus/banner, expansion). inlineFlow consumes it to
+	// decide whether the composer below the transcript must re-anchor; header-only
+	// mutations keep it clear.
+	bodyChanged bool
 }
 
 // newToolCard builds a card for a tool call from its untyped arguments. When the
@@ -174,7 +187,7 @@ type toolCard struct {
 // text is kept so the card can show it.
 func newToolCard(id, name string, args any) *toolCard {
 	input, raw := agenthost.DecodeToolArgs(args)
-	return &toolCard{id: id, name: name, input: input, rawArgs: raw, state: cardRunning}
+	return &toolCard{id: id, name: name, input: input, rawArgs: raw, state: cardRunning, bodyChanged: true}
 }
 
 // compactionCardName is the card name a context compaction is filed under. It is
@@ -194,7 +207,7 @@ const compactionCardName = "compaction"
 // "(context compacted)": the summary that replaced the conversation was visible
 // only in checkpoint.md on disk, so a reader could not tell what the model kept.
 func newCompactionCard(id, note, body string, warn bool) *toolCard {
-	card := &toolCard{id: id, name: compactionCardName, state: cardSuccess, context: true}
+	card := &toolCard{id: id, name: compactionCardName, state: cardSuccess, context: true, bodyChanged: true}
 	if note != "" {
 		card.input = map[string]any{"note": note}
 	}
@@ -228,6 +241,7 @@ func (c *toolCard) complete(state cardState, response []respNode, diff string) {
 	c.response = response
 	c.diff = diff
 	c.rev++
+	c.bodyChanged = true
 }
 
 // completeText is complete for a tool whose result is authored Markdown (a
@@ -244,6 +258,7 @@ func (c *toolCard) completeText(state cardState, result, diff string) {
 func (c *toolCard) toggleExpanded() {
 	c.expanded = !c.expanded
 	c.rev++
+	c.bodyChanged = true
 }
 
 // setInteractive marks the card as attached (or clears it when the attachment
@@ -255,6 +270,7 @@ func (c *toolCard) setInteractive(on bool) {
 	}
 	c.interactive = on
 	c.rev++
+	c.bodyChanged = true
 }
 
 // setFocused marks the card as the panel the keyboard currently belongs to. It
@@ -266,14 +282,35 @@ func (c *toolCard) setFocused(on bool) {
 	}
 	c.focused = on
 	c.rev++
+	c.bodyChanged = true
 }
+
+// setKeyboard marks whether this card's border currently owns the accent.
+// Callers only turn it on for cards whose view opted into keyboard capture, so
+// a plain running tool never steals focus; an explicit focus flag still wins
+// through focused.
+func (c *toolCard) setKeyboard(on bool) {
+	if c.keyboard == on {
+		return
+	}
+	c.keyboard = on
+	c.rev++
+}
+
+// wantsKeyboard reports whether this card's current view claims the keyboard.
+// Only those cards may become focusCall; a plain view without Focus stays
+// attached for rendering while the composer keeps typing. focused is not part
+// of the test: it is the result of this decision, not an input to it.
+func (c *toolCard) wantsKeyboard() bool { return c.viewFocus }
 
 // applyView adopts one ToolView frame from the call's stream. The Kind is kept
 // only so a future front-end can dispatch on it; this one renders the text.
 func (c *toolCard) applyView(v agentcore.ToolView) {
 	c.viewKind = v.Kind
 	c.viewText = v.Text
+	c.viewFocus = v.Focus || v.Kind == "input"
 	c.rev++
+	c.bodyChanged = true
 }
 
 // setSelected marks the card as the user's current pick (or clears it). It bumps
@@ -370,7 +407,7 @@ func (c toolCard) render(theme Theme, width int) string {
 	}
 
 	borderColor := colorGray
-	if c.selected {
+	if c.selected || c.keyboard {
 		borderColor = colorAccent
 	}
 	border := lipgloss.NewStyle().
@@ -747,7 +784,7 @@ func (c toolCard) viewLines() []cardLine {
 	case c.focused:
 		out = append(out, cardLine{text: "interactive · keys go to this tool · Esc leaves", kind: lineAccent})
 	case c.interactive:
-		out = append(out, cardLine{text: "attached · the keyboard is on another panel", kind: lineAccent})
+		out = append(out, cardLine{text: "attached · view only", kind: lineAccent})
 	}
 	text := strings.TrimRight(c.viewText, "\n")
 	if text == "" {

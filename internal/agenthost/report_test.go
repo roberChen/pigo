@@ -1,6 +1,7 @@
 package agenthost
 
 import (
+	"context"
 	"strings"
 	"sync"
 	"testing"
@@ -17,9 +18,9 @@ import (
 // reports cannot overlap.
 
 // TestG04_TelemetryFold covers the accumulator half of G04: telemetry folds into
-// one holder for the session, /status shows the accumulated numbers, and a fresh
-// assembly starts a fresh holder (a /new or /resume builds a new one rather than
-// resetting the old one — the reset path is the REPL's).
+// one holder for the session, /status shows the accumulated numbers, and /new and
+// /resume build a fresh holder rather than resetting the old one — while the
+// outgoing session's readout is reset from the Snapshot.Usage side as well.
 func TestG04_TelemetryFold(t *testing.T) {
 	h := newTestHost(t)
 	h.foldTelemetry(agentcore.TelemetryEvent{
@@ -51,11 +52,42 @@ func TestG04_TelemetryFold(t *testing.T) {
 		t.Fatalf("/status telemetry section names no tool:\n%s", report)
 	}
 
-	// A second assembly is a new session: its holder starts empty rather than
-	// inheriting the first session's counters.
-	h2 := newTestHost(t)
-	if got := h2.binding.telemetry.CumulativeTurns(); got != 0 {
-		t.Fatalf("a fresh host starts with %d turns, want 0", got)
+	// /new on the live host builds a fresh holder: the counters start empty
+	// rather than inheriting the session being left.
+	oldHolder := h.binding.telemetry
+	if _, err := h.NewSession(context.Background()); err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	if h.binding.telemetry == oldHolder {
+		t.Fatal("/new reused the outgoing session's telemetry holder")
+	}
+	if got := h.binding.telemetry.CumulativeTurns(); got != 0 {
+		t.Fatalf("a session created by /new starts with %d turns, want 0", got)
+	}
+	if got := h.Snapshot().Usage; got != (UsageInfo{}) {
+		t.Fatalf("Snapshot.Usage after /new = %+v, want the zero value", got)
+	}
+
+	// /resume does the same: a fresh holder, and the readout derives from the
+	// resumed conversation.
+	store := newFakeStore()
+	seeded := agentcore.MessageList{userMsg("older turn")}
+	if _, err := store.AppendBranch(storeHeader("g04-resume"), "", seeded); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+	h.store = store
+	beforeResume := h.binding.telemetry
+	if _, err := h.Resume(context.Background(), "g04-resume"); err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	if h.binding.telemetry == beforeResume {
+		t.Fatal("/resume reused the outgoing session's telemetry holder")
+	}
+	if got := h.binding.telemetry.CumulativeTurns(); got != 0 {
+		t.Fatalf("a session created by /resume starts with %d turns, want 0", got)
+	}
+	if got, want := h.Snapshot().Usage, usageForMessages(seeded); got != want {
+		t.Fatalf("Snapshot.Usage after /resume = %+v, want %+v", got, want)
 	}
 }
 

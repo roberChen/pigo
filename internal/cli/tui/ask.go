@@ -407,6 +407,11 @@ func (m Model) submitAnswers() (tea.Model, tea.Cmd) {
 	case reply <- resp:
 	default:
 	}
+	// The panel was the one slot; now that it has closed, re-arm the ask reader so
+	// a second batch queued on askCh is delivered (see questionAskedMsg).
+	if next := m.waitAsk(); next != nil {
+		return m, tea.Batch(cmd, next)
+	}
 	return m, cmd
 }
 
@@ -417,10 +422,16 @@ func (m Model) cancelAsk() (tea.Model, tea.Cmd) {
 	m.ask = nil
 	m.spinner.unpin()
 	m.input.Clear()
-	m.input.Blur()
+	// The composer is the answer field while the panel is up; cancelling the
+	// panel must leave it editable, not blurred for the rest of the session.
+	focus := m.input.Focus()
 	m.relayout()
 	m.cancelRun()
-	return m, nil
+	// The panel slot is free again; keep the ask reader armed for a later batch.
+	if next := m.waitAsk(); next != nil {
+		return m, tea.Batch(focus, next)
+	}
+	return m, focus
 }
 
 // handleAskKey routes a key press while a question batch is pending. Answering and
@@ -485,6 +496,9 @@ func (m Model) handleAskKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 	var cmd tea.Cmd
 	m.input, cmd = m.input.Update(msg)
+	// Typing a long answer grows the composer; re-reserve rows so the panel and
+	// the status bar are not pushed off the bottom of the terminal.
+	m.relayout()
 	return m, cmd
 }
 
@@ -497,9 +511,11 @@ func (m Model) handleAskReviewKey(key string) (tea.Model, tea.Cmd) {
 		return m.submitAnswers()
 	case "up":
 		m.ask.review = wrapIndex(m.ask.review-1, n)
+		m.relayout()
 		return m, nil
 	case "down":
 		m.ask.review = wrapIndex(m.ask.review+1, n)
+		m.relayout()
 		return m, nil
 	case "e":
 		return m.askEditHighlighted()

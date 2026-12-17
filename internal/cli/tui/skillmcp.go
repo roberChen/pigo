@@ -723,7 +723,7 @@ func (m Model) toggleMCPAtCursor() (tea.Model, tea.Cmd) {
 	m.spinner.pin("Switching MCP server")
 	m.running = true
 	m.relayout()
-	return m, tea.Batch(m.toggleMCPCmd(st.Name, !st.Active), m.tickSpinner())
+	return m, m.toggleMCPCmd(st.Name, !st.Active)
 }
 
 // toggleMCPFromDrawer switches one server from the status bar's mcp drawer. It
@@ -743,7 +743,7 @@ func (m Model) toggleMCPFromDrawer(name string, active bool) (tea.Model, tea.Cmd
 	m.spinner.pin("Switching MCP server")
 	m.running = true
 	m.relayout()
-	return m, tea.Batch(m.toggleMCPCmd(name, active), m.tickSpinner())
+	return m, m.toggleMCPCmd(name, active)
 }
 
 // toggleMCPCmd switches one server off the tea loop through the host and reports
@@ -755,7 +755,7 @@ func (m Model) toggleMCPCmd(name string, active bool) tea.Cmd {
 	return func() tea.Msg {
 		res, err := h.SetMCP(context.Background(), name, active)
 		if err != nil {
-			return mcpToggleDoneMsg{name: name, active: active, message: "mcp: " + err.Error()}
+			return mcpToggleDoneMsg{name: name, active: active, message: "mcp: " + err.Error(), err: err}
 		}
 		return mcpToggleDoneMsg{name: name, active: active, message: res.Text}
 	}
@@ -779,16 +779,22 @@ func (m Model) runMCPCommand(line string) (tea.Model, tea.Cmd) {
 	return m, tea.Batch(func() tea.Msg {
 		out, err := h.Invoke(context.Background(), line)
 		if err != nil {
-			return mcpToggleDoneMsg{message: "(mcp: " + err.Error() + ")"}
+			return mcpToggleDoneMsg{message: "(mcp: " + err.Error() + ")", err: err}
 		}
 		return mcpToggleDoneMsg{message: out.Text}
-	}, m.tickSpinner())
+	})
 }
 
 // runSlashFallback runs a command through the host's Invoke path, for the case
 // where the TUI has no interactive handler for it. It is the one execution path
 // left: the model never resolves a slash line itself, because the registry's
 // closures capture the live configuration the host owns.
+//
+// Invoke runs as a tea.Cmd rather than inline on the Update goroutine: /sh can
+// block for up to the shell timeout, /models fetch waits on the network, and a
+// plugin command may be arbitrarily slow. Keeping the call off the loop is what
+// lets the UI keep painting and admitting read-only commands while one of those
+// runs in the host. slashDoneMsg folds the outcome in when it returns.
 func (m Model) runSlashFallback(line string) (tea.Model, tea.Cmd) {
 	m.transcript.addUser(line)
 	m.input.Clear()
@@ -798,30 +804,65 @@ func (m Model) runSlashFallback(line string) (tea.Model, tea.Cmd) {
 		m.relayout()
 		return m, nil
 	}
-	out, err := m.h.Invoke(context.Background(), line)
-	if err != nil {
-		m.transcript.addSystem(m.slashErrorMessage(err))
+	h := m.h
+	sessionID := m.snapshot().Session.ID
+	m.relayout()
+	return m, func() tea.Msg {
+		out, err := h.Invoke(context.Background(), line)
+		return slashDoneMsg{line: line, sessionID: sessionID, out: out, err: err}
+	}
+}
+
+// slashDoneMsg carries the result of one fallback slash invocation that ran off
+// the tea loop. It is the asynchronous twin of the old synchronous Invoke call.
+type slashDoneMsg struct {
+	line      string
+	sessionID string
+	out       agenthost.Outcome
+	err       error
+}
+
+// applySlashDone folds a finished fallback invocation into the model. The
+// message may be for a /sh command that finished while the operator kept
+// typing, so it only touches the transcript and then follows the outcome's
+// prompt (if any) through the normal submit path.
+func (m Model) applySlashDone(msg slashDoneMsg) (tea.Model, tea.Cmd) {
+	// A slow fallback command (a /sh, a plugin HTTP call) may finish after the
+	// operator switched sessions. Its output belongs to the session it ran in, so
+	// drop it rather than writing it into (or submitting its Prompt into) a
+	// conversation that never saw the command.
+	current := m.snapshot().Session.ID
+	if msg.sessionID != "" && current != "" && msg.sessionID != current {
+		return m, nil
+	}
+	if msg.err != nil {
+		m.transcript.addSystem(m.slashErrorMessage(msg.err))
 		m.relayout()
 		return m, nil
 	}
-	if out.Text != "" {
-		m.transcript.addSystem(out.Text)
+	if msg.out.Text != "" {
+		m.transcript.addSystem(strings.TrimRight(msg.out.Text, "\n"))
 	}
 	m.syncFromSnapshot()
 	m.syncContextWindow()
-	if out.Action || out.Prompt == "" {
+	// An action outcome carries no prompt by design, but a hybrid command may set
+	// both; only an empty Prompt means there is no follow-up turn to submit.
+	if msg.out.Prompt == "" {
 		m.relayout()
 		return m, nil
 	}
-	return m.startPrompt(out.Prompt)
+	return m.startPrompt(msg.out.Prompt)
 }
 
 // mcpToggleDoneMsg reports a finished MCP switch: message is the status line to
 // show, name/active identify what changed (empty for the textual form, whose
-// status line already carries it). Both forms mark the model running for the
-// duration, so the handler always ends the busy state.
+// status line already carries it), and err is the host error when the switch
+// was refused. Both forms mark the model running for the duration, so the
+// handler always ends the busy state — unless err is ErrBusy, in which case the
+// operation that actually owns the session is still in flight.
 type mcpToggleDoneMsg struct {
 	name    string
 	active  bool
 	message string
+	err     error
 }

@@ -114,7 +114,11 @@ func (m *Model) endCompact() {
 // off a narrow terminal — the exact case where the operator needs them.
 func (m Model) compactingStatusLine(width int) string {
 	hint := m.theme.System.Render("(context left unchanged · Enter retries · Esc quits)")
-	note := fmt.Sprintf("compaction failed (attempt %d): %s", m.compacting.attempt, m.compacting.lastErr)
+	// A summarizer error can carry a multi-line HTTP body. This row has one row
+	// reserved for it, so embedded newlines would push the hint onto a second,
+	// unaligned line and overflow the frame.
+	errText := strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ").Replace(m.compacting.lastErr)
+	note := fmt.Sprintf("compaction failed (attempt %d): %s", m.compacting.attempt, errText)
 	// One column for the space between the note and the hint.
 	room := width - ui.Width(hint) - 1
 	if room <= 0 {
@@ -159,7 +163,11 @@ func compactingCommandAllows(line string, attemptInFlight bool) bool {
 }
 
 // handleCompactingKey owns the keyboard for a manual attempt or the waiting
-// state. Waiting accepts commands and ordinary prompts; prompts only enqueue.
+// state. Both accept commands and ordinary prompts; prompts only enqueue. The
+// composer stays unfrozen while an attempt is in flight (spec §9.10): what the
+// operator types reaches the buffer, and Enter hands it to the host's queue
+// behind the gate. CompactOwnsKeyboard still keeps the arrow keys routed here
+// rather than to history recall or the transcript paging.
 func (m Model) handleCompactingKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "ctrl+d":
@@ -177,11 +185,6 @@ func (m Model) handleCompactingKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.compactingInterrupt()
 	case "enter":
 		return m.compactingEnter()
-	}
-	if m.compactAttemptInFlight() {
-		// A manual attempt owns the context. Once it is interrupted the waiting
-		// state accepts ordinary text and queues it instead of rejecting it.
-		return m, nil
 	}
 	var cmd tea.Cmd
 	m.input, cmd = m.input.Update(msg)
@@ -270,5 +273,5 @@ func (m Model) retryCompaction() (tea.Model, tea.Cmd) {
 	m.spinner.begin(time.Now(), m.thinkingLabel())
 	m.spinner.pin(fmt.Sprintf("Compacting conversation (attempt %d)", m.compacting.attempt))
 	m.relayout()
-	return m, tea.Batch(m.compactCmd(), m.tickSpinner())
+	return m, m.compactCmd()
 }

@@ -203,6 +203,42 @@ jobs:
           fi
           echo "长稳跑满 ${elapsed}s，未发现问题"
 
+      - name: Run in-process soak (host + TUI)
+        id: inproc
+        env:
+          SOAK_SECONDS: ${{ steps.duration.outputs.seconds }}
+        run: |
+          set -o pipefail
+          # longstay 覆盖真实 pigo serve 的 wire/socket 路径；这一步在进程内用
+          # -race 驱动 agenthost 状态机与 TUI 事件循环（帧桥、ask 面板、工具视图、
+          # 斜杠命令），把 longstay 触达不到的改动路径也纳入同一轮长稳。
+          # 上限 2 分钟：进程内循环密度很高（host 每分钟数百轮、TUI 每分钟上万条
+          # 消息），真正的时长轴由 longstay 负责；封顶后 CI 的 soak job 仍只有约 15 分钟。
+          secs=$SOAK_SECONDS
+          if [ "$secs" -gt 120 ]; then secs=120; fi
+          dur="${secs}s"
+          echo "in-process soak duration: $dur（host + TUI 两个包并行）"
+          # -v 是必需的：两个 t.Logf 计数行（agenthost 的 rounds/counts、TUI 的
+          # cycles/msgs/askActions/compactions…）只在 -v 下打印，缺了它们，
+          # inproc-soak.log 与 step summary 里只剩一句 "ok <pkg> 21s"，看不出
+          # 这一轮到底跑了哪些场景（compactions=0 这种信号也就被埋掉了）。
+          GORACE=halt_on_error=1 \
+            PIGO_SOAK=1 \
+            PIGO_SOAK_DURATION="$dur" \
+            PIGO_SOAK_SEED="$SOAK_SEED" \
+            go test -race -timeout "$((secs + 300))s" -v -run '^TestSoak_' -count=1 \
+              ./internal/agenthost/ ./internal/cli/tui/ 2>&1 | tee inproc-soak.log
+
+          # 「跑过了」要自己证明：go test -run '^TestSoak_' 在没有测试匹配时照样退出
+          # 0（[no tests to run]），而两个长稳在 PIGO_SOAK 未设置时会 t.Skip。少了这
+          # 层校验，改个测试名就足以让这一步什么都不跑、还绿着通过。
+          for marker in 'agenthost soak: rounds=' 'tui soak: cycles='; do
+            if ! grep -Fq "$marker" inproc-soak.log; then
+              echo "::error::进程内长稳没有真的跑：日志里找不到 \"$marker\"（检查 -run '^TestSoak_' 是否还匹配到测试，以及 PIGO_SOAK 有没有传进来）"
+              exit 1
+            fi
+          done
+
       # ---- 结果整理与上报：无论成败都跑 ----
 
       - name: Summarize
@@ -212,6 +248,13 @@ jobs:
             echo "## 长稳结果（$SOAK_DURATION）"
             echo
             bash .github/scripts/soak-summary.sh e2e-results/soak/summary.json
+            if [ -f inproc-soak.log ]; then
+              echo
+              echo "### 进程内长稳（host + TUI）"
+              echo '```'
+              tail -n 30 inproc-soak.log
+              echo '```'
+            fi
           } >>"$GITHUB_STEP_SUMMARY"
 
       # artifact 只收脱敏后的尾巴。home/ 含 server.token 与 session 提示词，公开
@@ -226,6 +269,7 @@ jobs:
           [ -f e2e-results/soak/server.log ] &&
             tail -n 800 e2e-results/soak/server.log >evidence/server.log.tail || true
           [ -f longstay.log ] && tail -n 500 longstay.log >evidence/longstay.log.tail || true
+          [ -f inproc-soak.log ] && tail -n 500 inproc-soak.log >evidence/inproc-soak.log.tail || true
           [ -f e2e-results/soak/events.jsonl ] &&
             tail -n 200 e2e-results/soak/events.jsonl >evidence/events.jsonl.tail || true
           # 协议违例整轮保留：events.jsonl 太密，尾部 200 行只够十几秒，而失败时
@@ -268,6 +312,7 @@ jobs:
           OUTCOME_BINARY: ${{ steps.binary.outcome }}
           OUTCOME_HARNESS: ${{ steps.harness.outcome }}
           OUTCOME_LONGSTAY: ${{ steps.longstay.outcome }}
+          OUTCOME_INPROC: ${{ steps.inproc.outcome }}
         run: |
           failed=""
           for pair in \
@@ -277,7 +322,8 @@ jobs:
             "OUTCOME_TEST:测试" \
             "OUTCOME_BINARY:构建 pigo" \
             "OUTCOME_HARNESS:构建 longstay" \
-            "OUTCOME_LONGSTAY:长稳"; do
+            "OUTCOME_LONGSTAY:长稳" \
+            "OUTCOME_INPROC:进程内长稳"; do
             var=${pair%%:*}
             name=${pair#*:}
             outcome=${!var:-skipped}
@@ -290,9 +336,34 @@ jobs:
           if [ "$SOAK_RACE" = "true" ]; then
             repro="go build -race -o pigo-soak ./cmd/pigo && go tool longstay -duration $SOAK_DURATION -pigo ./pigo-soak"
           fi
+          # longstay 没传 -seed 时按时间取种子（config.go 的默认值），而这一轮真正
+          # 用的是哪个只有 summary.json 记得。把它带上，issue 里的复现命令才真的
+          # 能复现同一轮的随机序列；summary 缺失时退回不带 -seed 的命令。
+          soak_seed=""
+          if [ -f e2e-results/soak/summary.json ] && command -v jq >/dev/null 2>&1; then
+            soak_seed=$(jq -r '.seed // empty' e2e-results/soak/summary.json 2>/dev/null || true)
+          fi
+          if [ -n "$soak_seed" ]; then
+            repro="$repro -seed $soak_seed"
+          fi
 
+          # 只有真的失败（failure）才换复现命令。skipped 不是失败：longstay 失败时
+          # GitHub 会跳过后面的进程内长稳，若把 skipped 当失败，nightly 最有价值的
+          # 那个信号（2 小时 longstay 失败）就会失去自己的复现命令，改印一条
+          # inproc 的。判断写成「longstay 真的失败就保留它的复现命令」。
+          if [ "${OUTCOME_LONGSTAY:-skipped}" != "failure" ] && [ "$OUTCOME_INPROC" = "failure" ]; then
+            repro="PIGO_SOAK=1 PIGO_SOAK_DURATION=30s PIGO_SOAK_SEED=${SOAK_SEED:-1} go test -race -run '^TestSoak_' -count=1 ./internal/agenthost/ ./internal/cli/tui/"
+          fi
+
+          # 同理：只有 inproc 真的失败（且 longstay 没失败）时才挂它的日志。
           log_arg=()
-          [ -f longstay.log ] && log_arg=(--log longstay.log)
+          if [ "${OUTCOME_LONGSTAY:-skipped}" != "failure" ] && [ "$OUTCOME_INPROC" = "failure" ] && [ -f inproc-soak.log ]; then
+            log_arg=(--log inproc-soak.log)
+          elif [ -f longstay.log ]; then
+            log_arg=(--log longstay.log)
+          elif [ -f inproc-soak.log ]; then
+            log_arg=(--log inproc-soak.log)
+          fi
 
           bash .github/scripts/soak-report.sh \
             --summary e2e-results/soak/summary.json \

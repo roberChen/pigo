@@ -752,9 +752,38 @@ func TestSubAgentJobsShutdownAndWait(t *testing.T) {
 		if err := none.ShutdownAndWait(context.Background()); err != nil {
 			t.Fatalf("nil registry returned %v", err)
 		}
+		// Both a nil receiver and a nil ctx are tolerated, independently and
+		// together: ShutdownAndWait is the call site with no budget.
+		if err := none.ShutdownAndWait(nil); err != nil {
+			t.Fatalf("nil registry with nil ctx returned %v", err)
+		}
 		jobs := NewSubAgentJobs()
 		if err := jobs.ShutdownAndWait(context.Background()); err != nil {
 			t.Fatalf("empty registry returned %v", err)
+		}
+		if err := jobs.ShutdownAndWait(nil); err != nil {
+			t.Fatalf("empty registry with nil ctx returned %v", err)
+		}
+	})
+
+	t.Run("nil ctx waits for a child that honours cancellation", func(t *testing.T) {
+		child := newGatedProvider("late reply")
+		tool, jobs, ctx := backgroundTool(t, child)
+		if _, err := tool.Execute(ctx, "call-1", json.RawMessage(`{"description":"wait","prompt":"wait","mode":"async"}`), nil); err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		<-child.started
+
+		// A nil ctx must reach the wait path as context.Background, not panic in
+		// waitJobs's select.
+		if err := jobs.ShutdownAndWait(nil); err != nil {
+			t.Fatalf("ShutdownAndWait(nil): %v", err)
+		}
+		job := mustJob(t, jobs, "job-1")
+		select {
+		case <-job.done:
+		default:
+			t.Fatal("ShutdownAndWait(nil) returned while the job was still running")
 		}
 	})
 

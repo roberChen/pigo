@@ -215,7 +215,7 @@ func TestThinkingSettlesWithItsStreamedText(t *testing.T) {
 	if blk.text != "weighing the options, second pass" {
 		t.Errorf("settled text = %q, want the streamed reasoning", blk.text)
 	}
-	if out := stripANSI(m.View().Content); !strings.Contains(out, "second pass") {
+	if out := screenTextOf(m); !strings.Contains(out, "second pass") {
 		t.Errorf("settled reasoning not rendered:\n%s", out)
 	}
 }

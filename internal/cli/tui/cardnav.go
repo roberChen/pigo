@@ -34,6 +34,9 @@ func (m *Model) cardIDAtScreenY(y int) string {
 // The layout-derived fallback below only runs before the first frame is drawn,
 // when there is no paint map to consult.
 func (m *Model) targetAtScreenY(y int) rowTarget {
+	// The frame may have top-trimmed under over-tall chrome; shift the screen row
+	// back into transcript viewport coordinates before consulting the paint map.
+	y += m.frameClipDrop()
 	if y < 0 || y >= m.transcript.viewportHeight() {
 		return rowTarget{}
 	}

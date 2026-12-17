@@ -70,15 +70,12 @@ func (m *Model) attachTool(callID string) tea.Cmd {
 	m.attachOrder = append([]string{callID}, m.attachOrder...)
 	if card, ok := m.toolCards[callID]; ok {
 		card.setInteractive(true)
+		card.setKeyboard(false)
 	}
-	if m.focusCall == "" {
-		// The first attachment takes the keyboard; a later one never steals it,
-		// because the operator may be typing into the first.
-		m.focusCall = callID
-		if card, ok := m.toolCards[callID]; ok {
-			card.setFocused(true)
-		}
-	}
+	// Attaching alone never takes the keyboard: ordinary tools publish plain
+	// progress views. Only a view that opts in (Focus or the "input" Kind) can
+	// become focusCall, in renderToolView once that frame arrives.
+	m.ensureToolFocus()
 	return waitToolView(callID, att.Views)
 }
 
@@ -98,17 +95,41 @@ func (m *Model) dropAttachment(callID string) {
 	if card, ok := m.toolCards[callID]; ok {
 		card.setInteractive(false)
 		card.setFocused(false)
+		card.setKeyboard(false)
 	}
-	// Focus falls back to the most recently attached surviving call, and to the
-	// composer when there is none left.
-	if m.focusCall == callID {
-		if len(m.attachOrder) > 0 {
-			m.focusCall = m.attachOrder[0]
-		} else {
-			m.focusCall = ""
+	// Focus falls back to the most recently attached surviving call whose view
+	// still wants the keyboard, and to the composer when there is none left.
+	m.ensureToolFocus()
+}
+
+// ensureToolFocus re-evaluates which attached card owns the keyboard. A call
+// is eligible only when its view opted in (wantsKeyboard): plain progress views
+// stay attached without trapping typing. An existing eligible focus is kept
+// (a second panel never steals the keyboard); when it goes away the newest
+// eligible attachment inherits focus, and with none the composer gets it back.
+func (m *Model) ensureToolFocus() {
+	if m.focusCall != "" {
+		if _, ok := m.attachments[m.focusCall]; ok {
+			if card := m.toolCards[m.focusCall]; card != nil && card.wantsKeyboard() {
+				card.setFocused(true)
+				card.setKeyboard(true)
+				return
+			}
 		}
-		if card, ok := m.toolCards[m.focusCall]; ok {
+	}
+	for _, id := range m.attachOrder {
+		if card := m.toolCards[id]; card != nil {
+			card.setFocused(false)
+			card.setKeyboard(false)
+		}
+	}
+	m.focusCall = ""
+	for _, id := range m.attachOrder {
+		if card := m.toolCards[id]; card != nil && card.wantsKeyboard() {
+			m.focusCall = id
 			card.setFocused(true)
+			card.setKeyboard(true)
+			return
 		}
 	}
 }
@@ -181,5 +202,13 @@ func (m *Model) renderToolView(callID string, frame agenthost.ToolViewFrame) {
 		return
 	}
 	card.applyView(frame.View)
+	m.ensureToolFocus()
 	m.transcript.reflow()
+	// A view can grow or shrink the card below the transcript. Recompute the
+	// transcript's viewport so the composer and input panel are never pushed past
+	// the terminal height; plain reflow keeps the old viewport and clips at the
+	// bottom.
+	if card.bodyChanged {
+		m.relayout()
+	}
 }

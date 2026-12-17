@@ -98,6 +98,9 @@ func newRunner(cfg Config) (*runner, error) {
 	if err := writeWorkspaceFixtures(r.workDir, cfg.WorkspacePool, cfg.MaxClients); err != nil {
 		return nil, err
 	}
+	if err := prepareTrustHome(r.homeDir, r.workDir); err != nil {
+		return nil, err
+	}
 	log, err := openEventLog(filepath.Join(output, "events.jsonl"))
 	if err != nil {
 		return nil, err
@@ -363,6 +366,14 @@ func (r *runner) printSummaries(ctx context.Context) {
 // provider fault from a real defect in the host.
 func (r *runner) injectedFailure(token string) bool { return r.mock.injectedFailure(token) }
 
+// lateReportStage returns the stage index at which the mock saw a finished
+// background sub-agent report from an earlier turn's job folded into this
+// turn's requests, or 0 when none was seen. Such a report adds one answer stage
+// to the turn and is the only thing that may legitimately extend a plan.
+func (r *runner) lateReportStage(token string) int {
+	return r.mock.lateReportStage(token)
+}
+
 // turnModel reports which model id the mock saw answer a turn.
 func (r *runner) turnModel(token string) string { return r.mock.turnModel(token) }
 
@@ -512,6 +523,7 @@ func (r *runner) summary(ok bool) map[string]any {
 		"subAgentDone":          m.subAgentDone.Load(),
 		"taskSessionsVerified":  m.taskSessionsVerified.Load(),
 		"taskFollowUpsVerified": m.taskFollowUpsVerified.Load(),
+		"taskLateReports":       m.taskLateReports.Load(),
 		"taskOutputList":        m.taskOutputList.Load(),
 		"taskOutputSingle":      m.taskOutputSingle.Load(),
 		"taskOutputBatch":       m.taskOutputBatch.Load(),
@@ -520,6 +532,8 @@ func (r *runner) summary(ok bool) map[string]any {
 		"turnsUnverified":       m.turnsUnverified.Load(),
 		"turnsDegraded":         m.turnsDegraded.Load(),
 		"turnsCompacted":        m.turnsCompacted.Load(),
+		"turnsLateReport":       m.turnsLateReport.Load(),
+		"lateReportStages":      m.lateReportStages.Load(),
 		"transcriptsVerified":   m.transcriptsVerified.Load(),
 		"modelSwitchesVerified": m.modelSwitchVerified.Load(),
 		"modelSwitchTurnsWrong": m.modelSwitchTurnsWrong.Load(),

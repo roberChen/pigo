@@ -55,9 +55,11 @@ type ToolResult struct {
 }
 
 // ToolExecuteFunc executes a custom tool. onUpdate may be nil; when non-nil the
-// tool may publish partial results while it runs. Calls to onUpdate are safe
-// from any goroutine and are serialized by the adapter; updates published
-// after Execute returns are discarded.
+// tool may publish partial results while it runs. Each partial must be the
+// tool's complete, renderable state so far (not a delta): consumers replace the
+// displayed content, so forwarding only an increment makes the card flash one
+// fragment. Calls to onUpdate are safe from any goroutine and are serialized
+// by the adapter; updates published after Execute returns are discarded.
 type ToolExecuteFunc func(ctx context.Context, call ToolCall, onUpdate func(ToolResult)) (ToolResult, error)
 
 // Tool defines a custom tool explicitly registered by an SDK consumer. Schema

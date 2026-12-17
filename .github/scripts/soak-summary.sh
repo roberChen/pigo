@@ -31,8 +31,9 @@ jq -r '
 	    "hostErrors", "duplicates", "missingEvents", "queueOverflows",
 	    "replayTruncated", "verifications", "verificationSkips",
 	    "turnsVerified", "turnsUnverified", "turnsDegraded", "turnsCompacted",
+	    "turnsLateReport", "lateReportStages",
 	    "modelSwitchesVerified", "modelSwitchTurnsWrong",
-	    "toolVerifications", "transcriptsVerified", "taskChildren",
+	    "toolVerifications", "transcriptsVerified", "taskLateReports", "taskChildren",
 	    "taskFailedChildren", "mockRequests", "endGoroutines", "endHeapBytes"][]
 	   | select($o[.] != null)
 	   | "| `\(.)` | \($o[.]) |")

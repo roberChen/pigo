@@ -163,6 +163,67 @@ func TestExecutorAfterToolCallOverride(t *testing.T) {
 	}
 }
 
+// TestExecutorTypedNilAttachment checks the exported OnToolCall seam: a
+// concrete pointer implementation that returns a nil pointer must be treated
+// like a literal nil attachment, not as a non-nil interface that later panics.
+func TestExecutorTypedNilAttachment(t *testing.T) {
+	executed := 0
+	tool := execTool{name: "echo", run: func(context.Context, string, json.RawMessage, agentcore.ToolUpdateFunc) (agentcore.AgentToolResult, error) {
+		executed++
+		return agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent("done")}}, nil
+	}}
+	cfg := newExecCfg(t, tool)
+	cfg.OnToolCall = func(agentcore.AgentToolCall) agentcore.ToolCallAttachment {
+		var nilAtt *countingAttachment
+		return nilAtt
+	}
+	msg, _ := executeToolCall(context.Background(), cfg, agentcore.AgentToolCall{ID: "1", Name: "echo"}, nil)
+	if executed != 1 || msg.IsError || textOf(msg) != "done" {
+		t.Fatalf("typed-nil attachment changed execution: executed=%d msg=%+v", executed, msg)
+	}
+}
+
+// TestExecutorStartFailureRunsAfterToolCallWithoutEnd pins the hook balance:
+// PreToolUse ran before the Start frame failed to publish, so AfterToolCall
+// must still run and shape the aborted result. No End event is emitted because
+// no Start reached the stream.
+func TestExecutorStartFailureRunsAfterToolCallWithoutEnd(t *testing.T) {
+	tool := execTool{name: "echo", run: func(context.Context, string, json.RawMessage, agentcore.ToolUpdateFunc) (agentcore.AgentToolResult, error) {
+		t.Fatal("tool executed after Start publish failed")
+		return agentcore.AgentToolResult{}, nil
+	}}
+	cfg := newExecCfg(t, tool)
+	afterCalls := 0
+	cfg.AfterToolCall = func(ctx context.Context, call agentcore.AgentToolCall, result agentcore.AgentToolResult, isError bool) *agentcore.AfterToolCallResult {
+		afterCalls++
+		if !isError {
+			t.Errorf("AfterToolCall isError = false, want true for aborted call")
+		}
+		override := agentcore.ContentList{agentcore.NewTextContent("post-hook")}
+		return &agentcore.AfterToolCallResult{Content: &override}
+	}
+	var ends int
+	emit := func(ctx context.Context, ev agentcore.AgentEvent) error {
+		if ev.EventType() == agentcore.EventToolExecutionEnd {
+			ends++
+		}
+		if ev.EventType() == agentcore.EventToolExecutionStart {
+			return errors.New("stream closed")
+		}
+		return nil
+	}
+	msg, _ := executeToolCall(context.Background(), cfg, agentcore.AgentToolCall{ID: "1", Name: "echo"}, emit)
+	if afterCalls != 1 {
+		t.Fatalf("AfterToolCall calls = %d, want 1", afterCalls)
+	}
+	if ends != 0 {
+		t.Fatalf("End events = %d, want 0 when Start never reached the stream", ends)
+	}
+	if textOf(msg) != "post-hook" || !msg.IsError {
+		t.Fatalf("aborted result = %+v, want hook override text still error", msg)
+	}
+}
+
 func TestExecutorUpdateCallback(t *testing.T) {
 	tool := execTool{name: "stream", run: func(ctx context.Context, id string, args json.RawMessage, onUpdate agentcore.ToolUpdateFunc) (agentcore.AgentToolResult, error) {
 		onUpdate(agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent("partial")}})
@@ -507,5 +568,357 @@ func TestExecuteToolCallMalformedJSON(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("error result missing %q:\n%s", want, got)
 		}
+	}
+}
+
+// recordingAttachment is a ToolCallAttachment that records the executor's
+// calls, so a test can assert the register → start → execute → end ordering
+// and that a call which never executes never registers.
+type recordingAttachment struct {
+	order     *[]string
+	updates   []string
+	wrapCalls int
+	endCalls  int
+}
+
+func (a *recordingAttachment) Wrap(ctx context.Context) context.Context {
+	a.wrapCalls++
+	*a.order = append(*a.order, "wrap")
+	return ctx
+}
+
+func (a *recordingAttachment) OnUpdate(partial agentcore.AgentToolResult) {
+	a.updates = append(a.updates, agentcore.ContentToText(partial.Content))
+	*a.order = append(*a.order, "update")
+}
+
+func (a *recordingAttachment) End() {
+	a.endCalls++
+	*a.order = append(*a.order, "end")
+}
+
+// TestExecutorAttachmentOrdering pins the interaction-surface wiring (spec §4.9):
+// the attachment is obtained before the start event, wrapped onto the context,
+// bridged on updates, and ended before the end event; a call that never executes
+// (unknown tool, validation failure, beforeToolCall block) reaches OnToolCall
+// zero times.
+func TestExecutorAttachmentOrdering(t *testing.T) {
+	t.Run("register → wrap → execute → end → tool end", func(t *testing.T) {
+		var order []string
+		tool := execTool{name: "echo", run: func(ctx context.Context, id string, args json.RawMessage, onUpdate agentcore.ToolUpdateFunc) (agentcore.AgentToolResult, error) {
+			order = append(order, "execute")
+			onUpdate(agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent("partial")}})
+			return agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent("done")}}, nil
+		}}
+		cfg := newExecCfg(t, tool)
+		att := &recordingAttachment{order: &order}
+		registered := 0
+		cfg.OnToolCall = func(call agentcore.AgentToolCall) agentcore.ToolCallAttachment {
+			registered++
+			order = append(order, "register")
+			return att
+		}
+		emit := func(ctx context.Context, ev agentcore.AgentEvent) error {
+			order = append(order, ev.EventType())
+			return nil
+		}
+		msg, _ := executeToolCall(context.Background(), cfg, agentcore.AgentToolCall{ID: "1", Name: "echo"}, emit)
+		if msg.IsError {
+			t.Fatalf("result is an error: %+v", msg)
+		}
+		if registered != 1 {
+			t.Fatalf("OnToolCall calls = %d, want 1", registered)
+		}
+		if att.wrapCalls != 1 || att.endCalls != 1 {
+			t.Fatalf("wrap/end calls = %d/%d, want 1/1", att.wrapCalls, att.endCalls)
+		}
+		if len(att.updates) != 1 || att.updates[0] != "partial" {
+			t.Fatalf("bridged updates = %v, want [partial]", att.updates)
+		}
+		want := []string{
+			"register", "wrap", agentcore.EventToolExecutionStart, "execute",
+			"update", agentcore.EventToolExecutionUpdate, "end", agentcore.EventToolExecutionEnd,
+		}
+		if strings.Join(order, ",") != strings.Join(want, ",") {
+			t.Fatalf("call order = %v\nwant %v", order, want)
+		}
+	})
+
+	t.Run("a call that never executes registers nothing", func(t *testing.T) {
+		schema := `{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"],"additionalProperties":false}`
+		blocked := execTool{name: "need", schema: schema, run: func(context.Context, string, json.RawMessage, agentcore.ToolUpdateFunc) (agentcore.AgentToolResult, error) {
+			t.Errorf("execute must not run")
+			return agentcore.AgentToolResult{}, nil
+		}}
+		emit := func(context.Context, agentcore.AgentEvent) error { return nil }
+		// Valid arguments include the shared `description` field the registry
+		// requires; without it the block case would short-circuit at validation
+		// and never reach beforeToolCall.
+		validArgs := json.RawMessage(`{"n":1,"description":"run the guarded tool"}`)
+		cases := []struct {
+			name  string
+			call  agentcore.AgentToolCall
+			block bool
+		}{
+			{name: "unknown tool", call: agentcore.AgentToolCall{ID: "1", Name: "ghost"}},
+			{name: "validation failure", call: agentcore.AgentToolCall{ID: "1", Name: "need", Arguments: json.RawMessage(`{}`)}},
+			{name: "beforeToolCall block", call: agentcore.AgentToolCall{ID: "1", Name: "need", Arguments: validArgs}, block: true},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := newExecCfg(t, blocked)
+				counts := &attachmentCounts{}
+				att := &countingAttachment{counts: counts}
+				cfg.OnToolCall = att.register
+				if tc.block {
+					cfg.BeforeToolCall = func(context.Context, agentcore.AgentToolCall) *agentcore.BeforeToolCallDecision {
+						return &agentcore.BeforeToolCallDecision{Block: true}
+					}
+				}
+				msg, _ := executeToolCall(context.Background(), cfg, tc.call, emit)
+				if !msg.IsError {
+					t.Fatalf("expected an error result, got %+v", msg)
+				}
+				if counts.registered != 0 || counts.ends != 0 {
+					t.Fatalf("registered/ended = %d/%d, want 0/0 for a call that never executes", counts.registered, counts.ends)
+				}
+			})
+		}
+	})
+}
+
+// attachmentCounts tracks how often the executor asked for an attachment and
+// how often it ended one, so a table can assert both sides of the lifecycle.
+type attachmentCounts struct {
+	registered int
+	wraps      int
+	ends       int
+}
+
+// countingAttachment is a ToolCallAttachment backed by shared counts (and an
+// optional call log). Its register method is wired as OnToolCall, which is where
+// a registration is counted.
+type countingAttachment struct {
+	counts   *attachmentCounts
+	order    *[]string
+	partials []string
+}
+
+func (a *countingAttachment) register(agentcore.AgentToolCall) agentcore.ToolCallAttachment {
+	a.counts.registered++
+	if a.order != nil {
+		*a.order = append(*a.order, "register")
+	}
+	return a
+}
+
+func (a *countingAttachment) Wrap(ctx context.Context) context.Context {
+	a.counts.wraps++
+	return ctx
+}
+
+func (a *countingAttachment) OnUpdate(partial agentcore.AgentToolResult) {
+	a.partials = append(a.partials, agentcore.ContentToText(partial.Content))
+	if a.order != nil {
+		*a.order = append(*a.order, "update")
+	}
+}
+
+func (a *countingAttachment) End() {
+	a.counts.ends++
+	if a.order != nil {
+		*a.order = append(*a.order, "end")
+	}
+}
+
+// TestExecutorAttachmentBridgeForwardsCumulativeState pins the bridge side of
+// D-1: the executor's onUpdate bridge publishes each partial verbatim as the
+// front-end's plain-text fallback. A producer that follows ToolUpdateFunc's
+// contract sends its complete state so far ("a", then "ab"), so the bridged
+// views must show "a" then "ab" — never only the newest delta "b".
+func TestExecutorAttachmentBridgeForwardsCumulativeState(t *testing.T) {
+	states := []string{"a", "ab"}
+	var order []string
+	tool := execTool{name: "stream", run: func(ctx context.Context, id string, args json.RawMessage, onUpdate agentcore.ToolUpdateFunc) (agentcore.AgentToolResult, error) {
+		for _, state := range states {
+			onUpdate(agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent(state)}})
+		}
+		return agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent("done")}}, nil
+	}}
+	cfg := newExecCfg(t, tool)
+	att := &recordingAttachment{order: &order}
+	cfg.OnToolCall = func(agentcore.AgentToolCall) agentcore.ToolCallAttachment { return att }
+
+	var emitted []string
+	emit := func(ctx context.Context, ev agentcore.AgentEvent) error {
+		if u, ok := ev.(agentcore.ToolExecutionUpdateEvent); ok {
+			emitted = append(emitted, agentcore.ContentToText(u.PartialResult.Content))
+		}
+		return nil
+	}
+	msg, _ := executeToolCall(context.Background(), cfg, agentcore.AgentToolCall{ID: "1", Name: "stream"}, emit)
+	if msg.IsError {
+		t.Fatalf("result is an error: %+v", msg)
+	}
+	want := strings.Join(states, ",")
+	if got := strings.Join(att.updates, ","); got != want {
+		t.Fatalf("bridged view text = %q, want %q (each producer state, complete)", got, want)
+	}
+	if got := strings.Join(emitted, ","); got != want {
+		t.Fatalf("emitted update partials = %q, want %q", got, want)
+	}
+}
+
+// TestExecutorAttachmentCallOrder pins the spec §4.9 call order for an
+// executing call: register the attachment, start (ToolExecutionStart), execute
+// the tool, end the attachment, then publish ToolExecutionEnd.
+func TestExecutorAttachmentCallOrder(t *testing.T) {
+	var order []string
+	tool := execTool{name: "echo", run: func(ctx context.Context, id string, args json.RawMessage, onUpdate agentcore.ToolUpdateFunc) (agentcore.AgentToolResult, error) {
+		order = append(order, "execute")
+		return agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent("done")}}, nil
+	}}
+	cfg := newExecCfg(t, tool)
+	counts := &attachmentCounts{}
+	att := &countingAttachment{counts: counts, order: &order}
+	cfg.OnToolCall = att.register
+	emit := func(ctx context.Context, ev agentcore.AgentEvent) error {
+		order = append(order, ev.EventType())
+		return nil
+	}
+	msg, _ := executeToolCall(context.Background(), cfg, agentcore.AgentToolCall{ID: "1", Name: "echo"}, emit)
+	if msg.IsError {
+		t.Fatalf("result is an error: %+v", msg)
+	}
+	if counts.registered != 1 || counts.wraps != 1 || counts.ends != 1 {
+		t.Fatalf("registered/wrapped/ended = %d/%d/%d, want 1/1/1", counts.registered, counts.wraps, counts.ends)
+	}
+	want := []string{
+		"register", agentcore.EventToolExecutionStart, "execute",
+		"end", agentcore.EventToolExecutionEnd,
+	}
+	if strings.Join(order, ",") != strings.Join(want, ",") {
+		t.Fatalf("call order = %v\nwant %v (register, start, execute, end, toolend)", order, want)
+	}
+}
+
+// TestExecutorAttachmentCounts is the attachment table: it asserts how many
+// registrations and ends each path produces — prepare short-circuits and a nil
+// emitter register nothing, a nil OnToolCall executes with no attachment, and a
+// start-frame publish failure withdraws the registration it already made.
+func TestExecutorAttachmentCounts(t *testing.T) {
+	schema := `{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"],"additionalProperties":false}`
+	validArgs := json.RawMessage(`{"n":1,"description":"check attachment counts"}`)
+	validCall := agentcore.AgentToolCall{ID: "1", Name: "need", Arguments: validArgs}
+	cases := []struct {
+		name          string
+		call          agentcore.AgentToolCall
+		emitMode      string // "normal", "nil", "fail-start"
+		block         bool
+		nilOnToolCall bool
+		wantErr       bool
+		wantExecuted  bool
+		wantCounts    attachmentCounts
+	}{
+		{
+			name:       "prepare short-circuit: unknown tool",
+			call:       agentcore.AgentToolCall{ID: "1", Name: "ghost"},
+			emitMode:   "normal",
+			wantErr:    true,
+			wantCounts: attachmentCounts{},
+		},
+		{
+			name:       "prepare short-circuit: validation failure",
+			call:       agentcore.AgentToolCall{ID: "1", Name: "need", Arguments: json.RawMessage(`{}`)},
+			emitMode:   "normal",
+			wantErr:    true,
+			wantCounts: attachmentCounts{},
+		},
+		{
+			name:       "prepare short-circuit: beforeToolCall block",
+			call:       validCall,
+			emitMode:   "normal",
+			block:      true,
+			wantErr:    true,
+			wantCounts: attachmentCounts{},
+		},
+		{
+			name:         "nil emitter registers nothing but executes",
+			call:         validCall,
+			emitMode:     "nil",
+			wantExecuted: true,
+			wantCounts:   attachmentCounts{},
+		},
+		{
+			name:          "nil OnToolCall executes without an attachment",
+			call:          validCall,
+			emitMode:      "normal",
+			nilOnToolCall: true,
+			wantExecuted:  true,
+			wantCounts:    attachmentCounts{},
+		},
+		{
+			name:       "start-frame publish failure withdraws the registration",
+			call:       validCall,
+			emitMode:   "fail-start",
+			wantErr:    true,
+			wantCounts: attachmentCounts{registered: 1, wraps: 1, ends: 1},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			executed := 0
+			tool := execTool{name: "need", schema: schema, run: func(context.Context, string, json.RawMessage, agentcore.ToolUpdateFunc) (agentcore.AgentToolResult, error) {
+				executed++
+				return agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent("done")}}, nil
+			}}
+			cfg := newExecCfg(t, tool)
+			counts := &attachmentCounts{}
+			att := &countingAttachment{counts: counts}
+			if !tc.nilOnToolCall {
+				cfg.OnToolCall = att.register
+			}
+			if tc.block {
+				cfg.BeforeToolCall = func(context.Context, agentcore.AgentToolCall) *agentcore.BeforeToolCallDecision {
+					return &agentcore.BeforeToolCallDecision{Block: true}
+				}
+			}
+
+			attempts := 0
+			var emit agentcore.EmitFunc
+			switch tc.emitMode {
+			case "normal":
+				emit = func(context.Context, agentcore.AgentEvent) error {
+					attempts++
+					return nil
+				}
+			case "nil":
+				emit = nil
+			case "fail-start":
+				emit = func(context.Context, agentcore.AgentEvent) error {
+					attempts++
+					return errors.New("stream closed")
+				}
+			default:
+				t.Fatalf("unknown emit mode %q", tc.emitMode)
+			}
+
+			msg, _ := executeToolCall(context.Background(), cfg, tc.call, emit)
+			if msg.IsError != tc.wantErr {
+				t.Fatalf("result IsError = %t, want %t (%+v)", msg.IsError, tc.wantErr, msg)
+			}
+			if (executed > 0) != tc.wantExecuted {
+				t.Fatalf("executed = %d times, want executed=%t", executed, tc.wantExecuted)
+			}
+			if *counts != tc.wantCounts {
+				t.Fatalf("registered/wrapped/ended = %d/%d/%d, want %d/%d/%d",
+					counts.registered, counts.wraps, counts.ends,
+					tc.wantCounts.registered, tc.wantCounts.wraps, tc.wantCounts.ends)
+			}
+			if tc.emitMode == "fail-start" && attempts != 1 {
+				t.Fatalf("publish attempts = %d, want 1 (the start frame that failed)", attempts)
+			}
+		})
 	}
 }

@@ -200,6 +200,33 @@ func (h *agentHost) finalize() {
 		h.spec.JobShutdownBarrier("after")
 	}
 
+	// Step 6b: release the session resources the host currently owns. A reload
+	// replaces these pointers wholesale and closes the old generation, so after
+	// any number of reloads the live ones are the host's to close — the driver's
+	// initial defers only know the first assembly. Close them after jobs (which
+	// may still use tools) and before the snapshot freezes. Under stateMu the
+	// pointers are detached first, so an overlap with a completed reload cannot
+	// double-close the newest generation.
+	h.stateMu.Lock()
+	plugins, mcpMgr, memstore := h.plugins, h.mcp, h.memstore
+	h.plugins, h.mcp, h.memstore = nil, nil, nil
+	h.stateMu.Unlock()
+	if plugins != nil {
+		if err := plugins.Close(); err != nil {
+			closeErr = errors.Join(closeErr, fmt.Errorf("closing plugins: %w", err))
+		}
+	}
+	if mcpMgr != nil {
+		if err := mcpMgr.Close(); err != nil {
+			closeErr = errors.Join(closeErr, fmt.Errorf("closing MCP: %w", err))
+		}
+	}
+	if memstore != nil {
+		if err := memstore.Close(); err != nil {
+			closeErr = errors.Join(closeErr, fmt.Errorf("closing memory: %w", err))
+		}
+	}
+
 	// Step 7: freeze the snapshot and release the waiters. After frozen is set,
 	// publishSnapshotLocked is a no-op, so a late /sh finish (step 3 timed out)
 	// can neither publish nor restart the queue.

@@ -574,6 +574,7 @@ REPL 中的内置斜杠命令包括 `/model`、`/models`、`/skill`、`/mcp`、`
 - **`/skill` 弹层多选器 + 参数表单**：TUI 里输入不带参数的 `/skill` 会弹出可筛选的技能多选列表（最多 10 行、窗口内滚动，筛选行右侧显示 `(2/20)`；每行在描述后附带该技能正文声明的参数槽，如 `($1 $2)`）。按键：`↑`/`↓`（或 `Ctrl+P`/`Ctrl+N`）移动、`PgUp`/`PgDn` 整屏跳转、`Home`/`End` 首末行、`Space` 勾选/取消当前行（草稿，不立即生效）、任意可打印字符筛选（按 name/description，不区分大小写）、`Backspace` 删除筛选字符、`Enter` 进入**参数表单**、`Esc` 丢弃草稿（已提交的芯片不变）。表单按每个选中技能正文里的模板占位符生成字段：`$1`/`$2`… 按位置、`$@`/`$ARGUMENTS` 为整串参数、`${1:-default}` 预填默认值；没有占位符的技能得到一个可选的自由文本字段（内容追加到正文末尾）。表单按键：`Tab`/`↑`/`↓` 换字段、`←`/`→`/`Home`/`End` 在字段内移动光标、`Backspace`/`Delete` 编辑、`Enter` 把值落到输入框上方的 `⚡ skills: review(fix main)` 芯片条、`Esc` 退回多选列表（勾选和已输入的值都保留）。再次打开会以当前芯片（含参数）作为草稿。提交消息时，所有选中技能的正文以 `<skill name="…" args="…">` 块拼在提问前面，参数经与 REPL 相同的 `ExpandTemplate` 展开，随后芯片清空——**选择是一次性的**，不会影响下一轮。TUI 里 `/skill <name> [args]` 不再立即执行，而是选中该技能并打开已预填的表单；REPL/无头没有芯片状态，仍直接 `/skill <name> [args]` 单次调用。`/skill` 空参打印技能清单（含参数槽），`/skill clear`（TUI）清空芯片。
 - **`/mcp` 弹层切换器**：TUI 里输入不带参数的 `/mcp` 会弹出服务器多选列表，每行显示 `on · N tools` / `off`（连接失败时附带错误摘要），排版与按键同 `/skill`。`Space` **立即**连接/断开该服务器：连接会拉起 stdio 子进程或完成 HTTP 握手，成功后其工具马上注册进执行器、下一轮即可调用；断开则注销并关闭连接，下一次工具列表只包含仍激活的服务器。切换在 tea loop 之外执行（连接可能阻塞），行上显示 `switching…`；`Enter`/`Esc` 关闭弹层。文本形式 `/mcp <server> [on|off]` 在 REPL 与 TUI 中都可用，`/mcp` 空参在 REPL 打印清单。
 - **`/model` 弹层选择器**：TUI 里直接输入 `/model`（或 `/models`）会弹出可筛选的模型选择器，而不是打印一长串文本列表——光标默认停在当前模型上（标 `(current)`），可见列表最多 10 行，更长的目录在窗口内滚动，筛选行右侧的 `(12/95)` 显示当前位置。按键：`↑`/`↓`（或 `Ctrl+P`/`Ctrl+N`）逐行移动并在两端循环，`PgUp`/`PgDn` 整屏跳转（到边界即停），`Home`/`End` 跳到首行/末行，鼠标滚轮同样移动高亮；任意可打印字符追加为筛选词（按模型 id、provider、显示名匹配，不区分大小写），`Backspace` 删除筛选字符，`Enter` 切换到高亮模型，`Esc` / `Ctrl+C` 取消。选择走的是 `/model <id>` 完全相同的切换路径（`prompts.ApplyModelSwitch`），状态栏立即更新；`/model <id>`、`/models <provider>`、`/models fetch` 仍保持原有的文本行为。
+- **两条有界队列（不会无限堆积）**：TUI 与 host 之间只有两条队列有界，容量都写死在代码里并各有理由。前端持有一条进程级的提问通道 `askCh`，容量 **4** 批（`askChanCap`，`internal/cli/tui/run.go`）——一次批量的 `question` 调用再加上另一个子 Agent 的一批问题都能塞进去，工具 goroutine 不会因为 UI 正忙而阻塞；这条通道不关闭，因为它归前端所有、与进程同寿。host 发往前端的会话帧队列 `txq` 上限 **256** 帧（`txQueueSoftLimit`，`internal/agenthost/host.go`）：超出之后每追加一帧就把相邻的 `QueueUpdate` 折叠成最新的一份（`compactQueueUpdates`），前端只需要最新的队列快照，旧快照是死重。这个 256 是**软上限**：`ReloadNotice` / `Notice` 这类帧既不合并也不丢弃，所以通知风暴仍会让队列变长（实际不会发生）；发布者因此从不阻塞在这条队列上。
 - **命令面与 REPL 的区别**：TUI 的 `/help` 与命令补全只列出它真正能执行的命令——`/fork`、`/clone`、`/tree`、`/rewind`、`/export`、`/import`、`/copy`、`/dream`、`/goal`、`/btw` 这些只有行式 REPL 能跑的内置命令不再出现在列表里，在 TUI 中输入它们会得到 `unsupported in the TUI`（插件命令、用户模板等动态命令不受影响，照常列出与执行）；反过来 `/rebuild` 与 `/memory` 是 TUI 独有、共享注册表里没有的命令，由 TUI 自己补进这份列表。没有新增功能，只是「列出的命令都能用」。
 
 ### 全屏编辑（`Ctrl+E`，vim 模态）
@@ -1555,8 +1556,10 @@ git push origin v0.2.0
 
 | 工作流 | 触发 | 内容 | 耗时 |
 |---|---|---|---|
-| `.github/workflows/ci.yml` | 每次 commit（所有分支）、所有 PR | 辅助脚本自测 → `gofmt` 检查 → `go build` → `go vet` → `go test -race` → **10 分钟长稳**（`-race` 版 pigo） → ubuntu/windows 各一轮短时 longstay 冒烟 | 约 13 分钟 |
+| `.github/workflows/ci.yml` | 每次 commit（所有分支）、所有 PR | 辅助脚本自测 → `gofmt` 检查 → `go build` → `go vet` → `go test -race` → **10 分钟长稳**（`-race` 版 pigo）→ 进程内 host/TUI 长稳 → ubuntu/windows 各一轮短时 longstay 冒烟 | 约 15 分钟 |
 | `.github/workflows/soak.yml` | 每天北京时间 09:30（UTC 01:30），也可手动触发或由 `ci.yml` 调用 | 同样是先构建、vet、全量测试，再跑长稳；**定时那一轮跑满 2 小时**，手动可指定 10m～5h | 2 小时（定时） |
+
+长稳分两层：`longstay` 在真实 `pigo serve` 守护进程、socket/命名管道和多客户端抖动上跑满请求时长；进程内长稳（`PIGO_SOAK=1 go test -race -run '^TestSoak_' ./internal/agenthost/ ./internal/cli/tui/`）在同一个 `-race` 进程里反复驱动 `agenthost` 状态机与 Bubble Tea 事件循环，覆盖 longstay 触达不到的帧桥、ask 面板、工具视图键盘交接、斜杠命令、维护操作和 Close 路径，上限 2 分钟，避免把 CI 的 soak job 明显拉长。进程内长稳固定种子（`PIGO_SOAK_SEED`，默认 1），同一颗种子跑出同一串动作，失败后原样重跑即可复现；longstay 只有在显式传 `-seed` 时才确定（CI 的 `seed` 输入会传下去），不传就按时间取种子——那一轮真正用的种子记在 `summary.json` 的 `seed` 字段里，失败 issue 的复现命令会带上 `-seed <该值>`，所以 nightly 的失败一样能原样重跑。
 
 ### 为什么每次提交都要跑长稳
 
@@ -1569,8 +1572,9 @@ git push origin v0.2.0
 1. **时长前置校验**：`-duration` 必须在 10m..5h 之间（单个 job 跑不完更长的），越界直接失败并上报；定时触发时下限提高到 **2h**，把 2 小时变成硬性要求而不是默认值。下限写死在脚本里，手动触发时改成 30s 一样会被拦下来。
 2. **冒烟**：`go build ./...`、`go vet ./...`、`go test -race ./...`。这一层不过就不进长稳，不为一次编译错误白占十分钟 runner。
 3. **构建受测二进制**：默认 `go build -race -o pigo-soak ./cmd/pigo`，让数据竞争从「偶发线上问题」变成当场失败；长稳进程另设 `GORACE=halt_on_error=1`，一旦检测到竞争立即退出并留下完整竞争栈。
-4. **跑长稳**：`./longstay -duration … -pigo ./pigo-soak`。外层 `timeout --signal=INT` 只是安全网：harness 自己按 `-duration` 停止并做优雅关闭，只有卡死时才在 120s 后强杀。
+4. **跑 longstay**：`./longstay -duration … -pigo ./pigo-soak`。外层 `timeout --signal=INT` 只是安全网：harness 自己按 `-duration` 停止并做优雅关闭，只有卡死时才在 120s 后强杀。
 5. **提前退出判定**：longstay 把 SIGINT 视为正常停止（交互使用时这是对的），因此工作流按**墙钟时长**兜底——跑不满请求时长就判失败，即使 `summary.json` 写着 `pass: true`。
+6. **跑进程内长稳**：`PIGO_SOAK=1 PIGO_SOAK_DURATION=… go test -race -v -run '^TestSoak_' ./internal/agenthost/ ./internal/cli/tui/`，两个包并行，最长 2 分钟；`-v` 让每个包末尾那行计数（`agenthost soak: rounds=…` / `tui soak: cycles=…`）进日志，日志里两行都在才算这一步真跑过（`-run` 匹配不到测试时 `go test` 也会退出 0）；真正的时长轴由 longstay 负责。`TestSoak_HostLifecycle` 循环覆盖提交/排队/取消、compact/rebuild/reload、会话切换、配置代际与报告窗口、`/sh`、MCP/技能、交互工具附着与 detach、question 工具、自动压缩、保存失败警告、子 Agent 关停与多种 Close 路径；`TestSoak_TUIEventLoop` 用真实 host + 环回网关 + tea 命令泵随机发送 prompt、斜杠命令、ask 回答/取消、工具视图按键、中断与 resize，并覆盖模型/技能/MCP/resume 选择器、工具视图键盘交接、reload 与芯片裁剪、粘性压缩重试、保存失败警告、状态栏抽屉点击与全量斜杠投影，同时持续校验 Snapshot 不变量与帧高度——帧高度不只看 `View()` 的总行数（`clipFrameToHeight` 会把超高的装配从顶部裁掉，只看它等于什么都没校验），而是把各部件各自渲染的行数重新加起来，只要 `relayout` 给正文区留了行，装配就必须自己就放得下，不许靠裁剪。
 
 `race` 输入在可复用工作流里是字符串（`"true"`／`"false"`）而不是 boolean：GitHub 表达式在类型不同时按数字比较，`inputs.race == false` 在 `inputs` 整个为 null（定时触发）时也为真，会让定时任务悄悄关掉 `-race`。
 
@@ -1580,10 +1584,10 @@ git push origin v0.2.0
 
 issue 正文包含：
 
-- 失败步骤（构建 / vet / 测试 / 长稳，带 outcome）
+- 失败步骤（构建 / vet / 测试 / 长稳 / 进程内长稳，带 outcome）
 - `summary.json` 的指标表（`protocolErrors`、`transportErrors`、`hostErrors`、`missingEvents` 等）
-- 长稳日志尾部
-- 本地复现命令（含 `-race` 构建步骤）
+- 长稳（或失败所在步骤）日志尾部
+- 本地复现命令（含 `-race` 构建步骤；longstay 一层还会带上 `summary.json` 记下的 `-seed`）
 - 指向本次 run 的 artifact（保留 14 天）
 
 上报逻辑在 `.github/scripts/soak-failure-issue.sh`，渲染在 `soak-report.sh`，两者都由 `.github/scripts/selftest.sh` 覆盖，并由 CI 的 `Helper scripts` job 在每次提交上跑一遍——上报路径本身也在 CI 里被测试。
@@ -1600,9 +1604,13 @@ bash .github/scripts/selftest.sh
 go tool longstay -duration 20s -seed 42 -initial-clients 2 -max-clients 4 \
   -avg-tool-calls 6 -calls-per-stage 2 -output e2e-results/ci-smoke
 
-# 与 CI 的 10 分钟长稳等价
+# 与 CI 的 10 分钟长稳等价（复现 nightly 失败时把 -seed 换成 summary.json 里的 seed）
 go build -race -o pigo-soak ./cmd/pigo
 GORACE=halt_on_error=1 go tool longstay -duration 10m -pigo ./pigo-soak -output e2e-results/soak
+
+# 进程内 host/TUI 长稳（本地冒烟 30s；CI 取请求时长与 2 分钟的较小值）
+PIGO_SOAK=1 PIGO_SOAK_DURATION=30s PIGO_SOAK_SEED=1 \
+  go test -race -run '^TestSoak_' -count=1 ./internal/agenthost/ ./internal/cli/tui/
 ```
 
 ---

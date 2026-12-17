@@ -56,7 +56,7 @@ func TestSkillFormDerivesFieldsFromPlaceholders(t *testing.T) {
 
 	next, _ := m.openSkillPicker("/skill")
 	m = next.(Model)
-	if content := stripANSI(m.View().Content); !strings.Contains(content, "($1 $2)") {
+	if content := screenTextOf(m); !strings.Contains(content, "($1 $2)") {
 		t.Errorf("picker row should announce the declared slots:\n%s", content)
 	}
 
@@ -74,7 +74,7 @@ func TestSkillFormDerivesFieldsFromPlaceholders(t *testing.T) {
 	if got := m.skillArgForm.fields[1]; got.Value != "main" || got.Param.Syntax() != "$2" {
 		t.Errorf("second field = %#v, want $2 prefilled with main", got)
 	}
-	if content := stripANSI(m.View().Content); !strings.Contains(content, "skill arguments") {
+	if content := screenTextOf(m); !strings.Contains(content, "skill arguments") {
 		t.Errorf("form overlay not rendered:\n%s", content)
 	}
 }
@@ -110,7 +110,7 @@ func TestSkillFormTypingAndApply(t *testing.T) {
 	if got := m.selectedSkills[0].Args; len(got) != 2 || got[0] != "fix" || got[1] != "dev" {
 		t.Fatalf("Args = %v, want [fix dev]", got)
 	}
-	if content := stripANSI(m.View().Content); !strings.Contains(content, "review(fix dev)") {
+	if content := screenTextOf(m); !strings.Contains(content, "review(fix dev)") {
 		t.Errorf("chips should show the arguments:\n%s", content)
 	}
 

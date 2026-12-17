@@ -1,6 +1,7 @@
 package agenthost
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -11,7 +12,9 @@ import (
 // TestG14_ReplayStart covers the host half of G14 (spec-tui-host-split §9): a
 // resumed session replays the WHOLE conversation, while the agent context starts
 // where the last compaction checkpoint left off, and the persistence cursor stays
-// on the original active tip so the next write appends rather than rewrites.
+// on the original active tip so the next write appends rather than rewrites. A
+// turn produced after the resume is appended to the replay, so SessionView never
+// returns the startup snapshot frozen.
 func TestG14_ReplayStart(t *testing.T) {
 	t.Setenv("PIGO_HOME", t.TempDir())
 	store, err := session.NewStore(t.TempDir())
@@ -42,6 +45,7 @@ func TestG14_ReplayStart(t *testing.T) {
 	h, err := New(Spec{
 		Model:        "test-model",
 		ProviderName: "test-provider",
+		Provider:     &textReplyProvider{text: "fourth"},
 		ResumeID:     header.ID,
 		SessionStore: store,
 	}, nil)
@@ -49,6 +53,8 @@ func TestG14_ReplayStart(t *testing.T) {
 		t.Fatalf("New(resume): %v", err)
 	}
 	hh := h.(*agentHost)
+	log := newEventLog(hh)
+	t.Cleanup(func() { _ = h.Close(context.Background()) })
 
 	view, err := h.SessionView()
 	if err != nil {
@@ -85,5 +91,35 @@ func TestG14_ReplayStart(t *testing.T) {
 		if got := agentcore.ContentToText(again.History[0].(agentcore.UserMessage).Content); got != "first" {
 			t.Fatalf("SessionView.History aliases the host's history: first message is now %q", got)
 		}
+	}
+
+	// A turn produced after the resume is appended to the replayed history: the
+	// front-end sees the pre-checkpoint prefix, the checkpoint-onward context and
+	// the new turn, not the 4-message startup snapshot.
+	if res, err := h.Submit(context.Background(), SubmitRequest{Raw: "fourth"}); err != nil || res.State != SubmitStarted {
+		t.Fatalf("Submit = (%+v, %v), want SubmitStarted", res, err)
+	}
+	waitFor(t, "the resumed run to finish", func() bool {
+		return log.count(func(ev Event) bool { _, ok := ev.(Done); return ok }) == 1
+	})
+	grown, err := h.SessionView()
+	if err != nil {
+		t.Fatalf("SessionView after the run: %v", err)
+	}
+	if len(grown.History) != len(msgs)+2 {
+		t.Fatalf("SessionView.History has %d messages after the post-resume turn, want %d", len(grown.History), len(msgs)+2)
+	}
+	if got := agentcore.ContentToText(grown.History[0].(agentcore.UserMessage).Content); got != "first" {
+		t.Fatalf("history prefix changed after the run: first message is %q, want first", got)
+	}
+	if got := agentcore.ContentToText(grown.History[len(msgs)].(agentcore.UserMessage).Content); got != "fourth" {
+		t.Fatalf("history user turn = %q, want the post-resume prompt", got)
+	}
+	reply, ok := grown.History[len(msgs)+1].(agentcore.AssistantMessage)
+	if !ok {
+		t.Fatalf("history last message is %T, want the new assistant reply", grown.History[len(msgs)+1])
+	}
+	if got := agentcore.ContentToText(reply.Content); got != "fourth" {
+		t.Fatalf("history last text = %q, want the reply produced after the resume", got)
 	}
 }

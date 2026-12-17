@@ -2,6 +2,7 @@ package tui
 
 import (
 	"github.com/roberChen/pigo/internal/agentcore"
+	"github.com/roberChen/pigo/internal/agenthost"
 	"github.com/roberChen/pigo/internal/cli"
 	"github.com/roberChen/pigo/internal/compaction"
 )
@@ -108,8 +109,7 @@ func (m *contextMeter) seed(msgs []agentcore.Message, window int) {
 
 // seedTokens seeds the meter from a host-computed token count (the settled usage
 // the host publishes at run end) rather than from a message list the UI would
-// have to walk. A conversation whose history already carries checkpoints reports
-// the compactions the host counted.
+// have to walk.
 func (m *contextMeter) seedTokens(tokens, window int) {
 	if window > 0 {
 		m.window = window
@@ -118,6 +118,31 @@ func (m *contextMeter) seedTokens(tokens, window int) {
 	m.trailing = 0
 	m.streamBytes = 0
 	m.measured = true
+}
+
+// seedUsage seeds the meter from the host's settled usage projection, including
+// the compaction history the host counted across the conversation's checkpoints.
+// It is what a re-seed (run end, /new, /resume, /rebuild) uses so a conversation
+// that was compacted — in this process or before it — keeps showing the drawer's
+// compaction row (count and last before → after sizes) instead of regressing to
+// "none yet" the moment the meter is reset.
+func (m *contextMeter) seedUsage(u agenthost.UsageInfo, window int) {
+	if window > 0 {
+		m.window = window
+	}
+	m.compactions = u.Compactions
+	m.last, m.hasLast = compactionStat{}, false
+	if u.LastCompaction != nil {
+		m.last = compactionStat{
+			reason: u.LastCompaction.Reason,
+			before: u.LastCompaction.Before,
+			after:  u.LastCompaction.After,
+		}
+		m.hasLast = true
+	}
+	if u.Known && u.Used > 0 {
+		m.seedTokens(u.Used, window)
+	}
 }
 
 // addUserPrompt accounts for a submitted prompt before the run starts, so the
@@ -254,9 +279,7 @@ func (m *Model) seedContextMeter() {
 		window = w
 	}
 	m.ctxMeter.reset(window)
-	if snap.Usage.Known && snap.Usage.Used > 0 {
-		m.ctxMeter.seedTokens(snap.Usage.Used, window)
-	}
+	m.ctxMeter.seedUsage(snap.Usage, window)
 	m.statusBar.SetContext(m.contextView())
 }
 

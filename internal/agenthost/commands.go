@@ -3,7 +3,9 @@ package agenthost
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"github.com/roberChen/pigo/internal/cli"
@@ -50,9 +52,11 @@ func (h *agentHost) buildCommandRegistry(live *cli.LiveConfig, b *binding, share
 		skills = b.skills
 	}
 	reg, err := buildSlashRegistry(live, h.creds, skills, shared.plugins, promptTemplateSources{
-		Settings: h.spec.ConfigPrompts,
-		CLI:      h.spec.CliPrompts,
-		Disable:  h.spec.NoPromptTemplates,
+		Settings:       h.spec.ConfigPrompts,
+		CLI:            h.spec.CliPrompts,
+		Disable:        h.spec.NoPromptTemplates,
+		ProjectDir:     filepath.Join(h.cwd, ".pigo", "prompts"),
+		ProjectTrusted: h.trust != nil && h.trust.IsTrusted(h.cwd),
 	})
 	if err != nil {
 		// A bad template is logged and skipped: the returned registry still has
@@ -188,9 +192,12 @@ func (h *agentHost) refreshTrustInfo() {
 // live config back into the desired generation, and publishes. It is a no-op
 // when the command changed nothing the host tracks.
 func (h *agentHost) commitCommandDeltaFrom(live, baseline *cli.LiveConfig) {
+	if h.spec.CommandCommitBarrier != nil {
+		h.spec.CommandCommitBarrier()
+	}
 	h.stateMu.Lock()
 	defer h.stateMu.Unlock()
-	next, changed := turnConfigFromLive(live, baseline, h.desired.Load())
+	next, changed := h.turnConfigFromLive(live, baseline, h.desired.Load())
 	if !changed {
 		return
 	}
@@ -300,11 +307,11 @@ func (h *agentHost) dispatchCommand(ctx context.Context, name, rest string) (Out
 	switch e.policy {
 	case restEmptyOnly:
 		if rest != "" {
-			return Outcome{Text: fmt.Sprintf("usage: /%s (takes no arguments)", name)}, true, nil
+			return Outcome{Action: true, Text: fmt.Sprintf("usage: /%s (takes no arguments)", name)}, true, nil
 		}
 	case restKeyword:
 		if rest != "" && rest != e.keyword {
-			return Outcome{Text: fmt.Sprintf("usage: /%s [%s]", name, e.keyword)}, true, nil
+			return Outcome{Action: true, Text: fmt.Sprintf("usage: /%s [%s]", name, e.keyword)}, true, nil
 		}
 	case restExact:
 		if rest != e.keyword {
@@ -399,7 +406,8 @@ func (h *agentHost) runShell(ctx context.Context, command string) (ShellResult, 
 
 	var out bytes.Buffer
 	code := sh.Run(opCtx, command, sessionshell.RunOptions{Stdout: &out, Stderr: &out})
-	timedOut := opCtx.Err() != nil
+	timedOut := errors.Is(opCtx.Err(), context.DeadlineExceeded)
+	canceled := errors.Is(opCtx.Err(), context.Canceled)
 	text := strings.TrimRight(out.String(), "\n")
 	res := ShellResult{TimedOut: timedOut}
 	switch {
@@ -408,6 +416,14 @@ func (h *agentHost) runShell(ctx context.Context, command string) (ShellResult, 
 			text += "\n"
 		}
 		res.Text = text + fmt.Sprintf("[timed out after %s; the command was stopped, and whatever it already did to the shell stands]", shellCommandTimeout)
+	case canceled:
+		// Close cancels the command's context; that is not a two-minute timeout,
+		// and reporting one would send the operator looking for a command that is
+		// still running when the host is simply shutting down.
+		if text != "" {
+			text += "\n"
+		}
+		res.Text = text + "[cancelled; the command was stopped, and whatever it already did to the shell stands]"
 	case code == 0 && text == "":
 		res.Text = "(no output)"
 	case code == 0:

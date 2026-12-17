@@ -160,10 +160,10 @@ func TestP1_ToolSessionTypes(t *testing.T) {
 
 	t.Run("frame types", func(t *testing.T) {
 		view := reflect.TypeOf(ToolView{})
-		if view.NumField() != 3 {
-			t.Fatalf("ToolView has %d fields, want 3 (Kind, Text, Data)", view.NumField())
+		if view.NumField() != 4 {
+			t.Fatalf("ToolView has %d fields, want 4 (Kind, Text, Data, Focus)", view.NumField())
 		}
-		for _, name := range []string{"Kind", "Text", "Data"} {
+		for _, name := range []string{"Kind", "Text", "Data", "Focus"} {
 			if _, ok := view.FieldByName(name); !ok {
 				t.Fatalf("ToolView has no %s field", name)
 			}
@@ -176,6 +176,9 @@ func TestP1_ToolSessionTypes(t *testing.T) {
 		}
 		if f, _ := view.FieldByName("Data"); f.Type.Kind() != reflect.Interface {
 			t.Fatalf("ToolView.Data is %s, want any", f.Type)
+		}
+		if f, _ := view.FieldByName("Focus"); f.Type.Kind() != reflect.Bool {
+			t.Fatalf("ToolView.Focus is %s, want bool", f.Type)
 		}
 
 		input := reflect.TypeOf(ToolInput{})
@@ -216,16 +219,24 @@ func TestP1_ToolSessionTypes(t *testing.T) {
 		if !ok {
 			t.Fatal("ToolSessionFromContext found no session in an injected context")
 		}
-		if got != ToolSession(inner) {
-			t.Fatalf("ToolSessionFromContext returned %#v, want the inner session", got)
+		if got.Attached() != inner.attached {
+			t.Fatal("ToolSessionFromContext did not delegate to the inner session")
 		}
+		if holder.Claimed() {
+			t.Fatal("ToolSessionFromContext must not claim the session: probing is not sending")
+		}
+		// Sending is what claims the session.
+		got.Send(ToolView{Kind: "k", Text: "first"})
 		if !holder.Claimed() {
-			t.Fatal("ToolSessionFromContext must mark the session claimed")
+			t.Fatal("Send through the tool-side session must mark the session claimed")
 		}
-		// A second claim keeps reporting the same session and stays claimed.
+		if len(inner.sent) != 1 || inner.sent[0].Text != "first" {
+			t.Fatalf("inner session received %+v, want the sent view", inner.sent)
+		}
+		// A second lookup keeps reporting the same session and stays claimed.
 		again, ok := ToolSessionFromContext(ctx)
-		if !ok || again != ToolSession(inner) || !holder.Claimed() {
-			t.Fatal("a second claim must be idempotent")
+		if !ok || again.Attached() != inner.attached || !holder.Claimed() {
+			t.Fatal("a second lookup must be idempotent")
 		}
 	})
 

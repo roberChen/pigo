@@ -39,6 +39,11 @@ type ToolView struct {
 	// []byte is encoded as base64) so a view can be logged or sent across a
 	// process boundary later; it is deliberately untyped here.
 	Data any
+	// Focus asks the front-end to give this view the keyboard (a terminal or a
+	// prompt rendered inside the tool). The "input" Kind implies Focus; a plain
+	// progress view leaves it false so the front-end never steals typing from the
+	// composer just because a tool happened to publish a frame.
+	Focus bool
 }
 
 // ToolInput is the front-end half of one frame: one opaque input event. Kind is
@@ -96,9 +101,10 @@ type ToolCallAttachment interface {
 	// Wrap returns a context carrying the ToolSession for the tool to claim.
 	Wrap(ctx context.Context) context.Context
 	// OnUpdate bridges a partial tool result, judging internally whether the
-	// tool already claimed the session (a claimed session means the tool emits
-	// its own views, so the bridge is a no-op and output is never written
-	// twice).
+	// tool already claimed the session (a claimed session means the tool has
+	// sent its own frames, so the bridge is a no-op and output is never written
+	// twice). partial follows ToolUpdateFunc's contract: it is the tool's
+	// complete, renderable state so far, not a delta.
 	OnUpdate(partial AgentToolResult)
 	// End unregisters the call and shuts the attachment down. It is idempotent.
 	End()
@@ -115,6 +121,12 @@ var ErrDetached = errors.New("tool session detached")
 // a tool claimed it. "Claimed" belongs on the holder rather than on ToolSession
 // because it is an observation the host makes about the tool, cross-package,
 // without the tool having to report anything.
+//
+// A tool claims the session by *sending through it*, not by asking for it. The
+// interaction contract tells a tool to look the session up first and then
+// decide whether anyone attached (WaitAttached); a lookup that claimed would
+// silence the host's generic partial bridge for a tool that probed and then
+// degraded, leaving a late-attaching front-end with an empty card.
 type ToolSessionHolder struct {
 	inner   ToolSession
 	claimed atomic.Bool
@@ -126,8 +138,8 @@ func NewToolSessionHolder(s ToolSession) *ToolSessionHolder {
 	return &ToolSessionHolder{inner: s}
 }
 
-// Claimed reports whether a tool has already claimed the session. A nil holder
-// claims nothing.
+// Claimed reports whether a tool has already claimed the session by sending
+// through it. A nil holder claims nothing.
 func (h *ToolSessionHolder) Claimed() bool {
 	return h != nil && h.claimed.Load()
 }
@@ -144,15 +156,29 @@ func WithToolSession(ctx context.Context, h *ToolSessionHolder) context.Context 
 	return context.WithValue(ctx, toolSessionKey{}, h)
 }
 
-// ToolSessionFromContext returns the ToolSession carried by ctx and marks it
-// claimed. A false result means no session was registered (emit == nil,
+// toolSessionClaim is the tool-facing view of a session: it delegates every
+// method to the host session and marks the holder claimed on the first Send.
+// The host's own bridge writes to the attachment directly, so only the tool's
+// own views count as a claim.
+type toolSessionClaim struct {
+	ToolSession
+	holder *ToolSessionHolder
+}
+
+func (s *toolSessionClaim) Send(v ToolView) {
+	s.holder.claimed.Store(true)
+	s.ToolSession.Send(v)
+}
+
+// ToolSessionFromContext returns the ToolSession carried by ctx without
+// claiming it. A false result means no session was registered (emit == nil,
 // OnToolCall == nil, or a closing host): the tool must take its non-interactive
-// path rather than calling methods on a nil session.
+// path rather than calling methods on a nil session. The session becomes
+// claimed when the tool first calls Send on it.
 func ToolSessionFromContext(ctx context.Context) (ToolSession, bool) {
 	h, ok := ctx.Value(toolSessionKey{}).(*ToolSessionHolder)
 	if !ok || h == nil || h.inner == nil {
 		return nil, false
 	}
-	h.claimed.Store(true)
-	return h.inner, true
+	return &toolSessionClaim{ToolSession: h.inner, holder: h}, true
 }

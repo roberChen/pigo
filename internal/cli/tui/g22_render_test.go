@@ -66,10 +66,11 @@ func TestG22_Render(t *testing.T) {
 	}
 
 	// The fake consumer publishes one frame with a Kind the front-end has never
-	// heard of. The reader turns it into a message and Update folds it in.
+	// heard of and an explicit focus request. The reader turns it into a message
+	// and Update folds it in.
 	host.views <- agenthost.ToolViewFrame{
 		Seq:  1,
-		View: agentcore.ToolView{Kind: "nope", Text: "hi"},
+		View: agentcore.ToolView{Kind: "nope", Text: "hi", Focus: true},
 	}
 	msg := waitToolView("call-1", att.Views)()
 	view, ok := msg.(toolViewMsg)
@@ -87,7 +88,7 @@ func TestG22_Render(t *testing.T) {
 		t.Fatalf("a Kind the front-end does not know must render View.Text:\n%s", out)
 	}
 	// And the operator actually sees it: the card is a transcript block.
-	if frame := stripANSI(m.View().Content); !strings.Contains(frame, "hi") {
+	if frame := screenTextOf(m); !strings.Contains(frame, "hi") {
 		t.Fatalf("the rendered frame does not carry the view text:\n%s", frame)
 	}
 
@@ -139,5 +140,59 @@ func TestG22_RenderLateFrameIsDropped(t *testing.T) {
 	}
 	if got := next.(Model); got.toolCards["call-1"].viewText != "" {
 		t.Fatalf("the late frame was rendered: %q", got.toolCards["call-1"].viewText)
+	}
+}
+
+// TestG22_PlainViewKeepsComposerFocus pins the keyboard rule: attaching to a
+// call or receiving an ordinary progress view must not take typing away from
+// the composer. Only a view that opts in (Focus, or the "input" Kind) becomes
+// the focused panel; otherwise an ordinary running bash/edit call would swallow
+// every keystroke.
+func TestG22_PlainViewKeepsComposerFocus(t *testing.T) {
+	host := &toolPanelHost{fakeHost: &fakeHost{}}
+	m := NewModel(Options{}, host, nil, nil)
+	m = apply(t, m, tea.WindowSizeMsg{Width: 80, Height: 24})
+	m = apply(t, m, toolStartMsg{id: "call-1", name: "probe", input: map[string]any{}})
+
+	// Attaching alone does not focus; neither does a plain view.
+	m = apply(t, m, toolViewMsg{callID: "call-1", frame: agenthost.ToolViewFrame{
+		Seq:  1,
+		View: agentcore.ToolView{Kind: "terminal", Text: "working"},
+	}})
+	if m.focusCall != "" {
+		t.Fatalf("focusCall = %q after a plain view, want the composer", m.focusCall)
+	}
+	card := m.toolCards["call-1"]
+	if card == nil || card.viewText != "working" {
+		t.Fatalf("plain view not rendered: card = %+v", card)
+	}
+	if card.focused || card.keyboard {
+		t.Fatalf("plain view took focus: focused=%v keyboard=%v", card.focused, card.keyboard)
+	}
+	m = apply(t, m, tea.KeyPressMsg{Code: 'x', Text: "x"})
+	if len(host.sent) != 0 {
+		t.Fatalf("plain view received keys %v, want none", host.sent)
+	}
+
+	// A later frame that opts in takes the keyboard; "input" implies Focus.
+	m = apply(t, m, toolViewMsg{callID: "call-1", frame: agenthost.ToolViewFrame{
+		Seq:  2,
+		View: agentcore.ToolView{Kind: "input", Text: "ready"},
+	}})
+	if m.focusCall != "call-1" || !card.focused || !card.keyboard {
+		t.Fatalf("focus after opt-in = %q focused=%v keyboard=%v, want call-1", m.focusCall, card.focused, card.keyboard)
+	}
+	m = apply(t, m, tea.KeyPressMsg{Code: 'y', Text: "y"})
+	if len(host.sent) != 1 {
+		t.Fatalf("keys sent after opt-in = %d, want 1", len(host.sent))
+	}
+
+	// A following plain frame drops the focus request and gives the keyboard back.
+	m = apply(t, m, toolViewMsg{callID: "call-1", frame: agenthost.ToolViewFrame{
+		Seq:  3,
+		View: agentcore.ToolView{Kind: "terminal", Text: "running"},
+	}})
+	if m.focusCall != "" || card.focused || card.keyboard {
+		t.Fatalf("focus survived a plain frame: focusCall=%q focused=%v keyboard=%v", m.focusCall, card.focused, card.keyboard)
 	}
 }

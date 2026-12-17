@@ -101,7 +101,7 @@ func TestG18_Picker(t *testing.T) {
 	next, _ := m.runSlash("/model")
 	m = next.(Model)
 	if !m.modelPicker.active {
-		t.Fatalf("bare /model did not open the picker; transcript:\n%s", stripANSI(m.View().Content))
+		t.Fatalf("bare /model did not open the picker; transcript:\n%s", screenTextOf(m))
 	}
 	if got := len(m.modelPicker.all); got != 3 {
 		t.Fatalf("picker holds %d rows, want the host's 3 choices", got)
@@ -113,7 +113,7 @@ func TestG18_Picker(t *testing.T) {
 			t.Errorf("row %q lost its provider/label: %+v", c.ID, c)
 		}
 	}
-	content := stripANSI(m.View().Content)
+	content := screenTextOf(m)
 	if !strings.Contains(content, fetchedID+"  (fetched)") {
 		t.Errorf("the fetched row's label is not rendered:\n%s", content)
 	}
@@ -141,7 +141,7 @@ func TestG18_Picker(t *testing.T) {
 	}
 
 	// The SetResult.Text the host answered with is what the operator reads.
-	content = stripANSI(m.View().Content)
+	content = screenTextOf(m)
 	if !strings.Contains(content, fake.setResult.Text) {
 		t.Errorf("the host's SetResult.Text is not rendered:\n%s", content)
 	}

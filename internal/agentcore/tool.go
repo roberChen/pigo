@@ -25,6 +25,12 @@ const (
 
 // ToolUpdateFunc receives a partial result during tool execution; the loop
 // turns each call into a tool_execution_update event.
+//
+// Contract: partial must be the tool's complete, renderable state so far, not a
+// delta. A consumer replaces what it shows with the content of the newest
+// partial (the host's conflating slot and the interaction bridge both assume
+// this), so a producer that forwards only an increment would make a card flash
+// one fragment.
 type ToolUpdateFunc func(partial AgentToolResult)
 
 // AgentTool is a tool the model can invoke. Schema is the JSON Schema used to

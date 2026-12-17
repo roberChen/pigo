@@ -158,47 +158,23 @@ func TestDirectFrameBranchesDeliverTheNextFrame(t *testing.T) {
 			}
 			// Queue the next frame, then run the returned command: a re-armed
 			// reader hands it straight back, while any other command stops or
-			// returns something else.
+			// returns something else. A branch may batch the reader beside a
+			// spinner tick or a probe, so follow one level of batching.
 			probe := agenthost.TextDelta{RunID: "run-1", Delta: "the next frame"}
 			ch <- probe
-			msg, ok := cmd().(hostEventMsg)
+			msg := nextHostFrame(cmd)
+			if msg == nil {
+				t.Fatalf("%s returned a command that did not deliver the next host frame", name)
+			}
+			ev, ok := msg.(hostEventMsg)
 			if !ok {
 				t.Fatalf("%s returned a command that did not deliver the next host frame", name)
 			}
-			if got, ok := msg.ev.(agenthost.TextDelta); !ok || got.Delta != probe.Delta {
-				t.Fatalf("%s: the re-armed reader delivered %#v, want the frame queued after it", name, msg.ev)
+			if got, ok := ev.ev.(agenthost.TextDelta); !ok || got.Delta != probe.Delta {
+				t.Fatalf("%s: the re-armed reader delivered %#v, want the frame queued after it", name, ev.ev)
 			}
 		})
 	}
-}
-
-// nextHostFrame pulls the next host frame out of cmd. A host-frame branch may
-// return a tea.Batch (a git probe beside the re-armed reader), so one level of
-// batching is followed; the other commands in such a batch are unrelated work
-// and their messages are not part of the chain.
-func nextHostFrame(cmd tea.Cmd) tea.Msg {
-	if cmd == nil {
-		return nil
-	}
-	msg := cmd()
-	if _, ok := msg.(hostEventMsg); ok {
-		return msg
-	}
-	batch, ok := msg.(tea.BatchMsg)
-	if !ok {
-		return nil
-	}
-	for _, sub := range batch {
-		if sub == nil {
-			continue
-		}
-		if m := sub(); m != nil {
-			if _, ok := m.(hostEventMsg); ok {
-				return m
-			}
-		}
-	}
-	return nil
 }
 
 // TestNoticeKeepsTheFrameChainAlive drives a Notice followed by the rest of a
@@ -246,7 +222,7 @@ func TestNoticeKeepsTheFrameChainAlive(t *testing.T) {
 	// The delta after the Notice is still a live streaming block (no turn end
 	// arrived for run-2), so it is on the screen rather than in the finalized
 	// transcript text.
-	if out := stripANSI(m.View().Content); !strings.Contains(out, "answer") {
+	if out := screenTextOf(m); !strings.Contains(out, "answer") {
 		t.Errorf("the frame after the Notice never reached the screen:\n%s", out)
 	}
 }

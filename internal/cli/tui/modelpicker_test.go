@@ -32,7 +32,7 @@ func TestModelPickerOpensOnBareModel(t *testing.T) {
 	next, _ := m.runSlash("/model")
 	m = next.(Model)
 	if !m.modelPicker.active {
-		t.Fatalf("bare /model should open the picker; transcript:\n%s", stripANSI(m.View().Content))
+		t.Fatalf("bare /model should open the picker; transcript:\n%s", screenTextOf(m))
 	}
 	if got := m.input.Value(); got != "" {
 		t.Errorf("composer should be cleared, got %q", got)
@@ -40,7 +40,7 @@ func TestModelPickerOpensOnBareModel(t *testing.T) {
 	if len(m.modelPicker.all) == 0 {
 		t.Fatal("picker should hold the preset catalog")
 	}
-	content := stripANSI(m.View().Content)
+	content := screenTextOf(m)
 	if !strings.Contains(content, "select a model") {
 		t.Errorf("picker overlay not rendered:\n%s", content)
 	}
@@ -62,12 +62,11 @@ func TestModelPickerAlsoListsModels(t *testing.T) {
 
 	m.modelPicker.close()
 	m.relayout()
-	next, _ = m.runSlash("/models nvidia")
-	m = next.(Model)
+	m = runSlashNow(t, m, "/models nvidia")
 	if m.modelPicker.active {
 		t.Error("/models nvidia should keep the filtered text listing")
 	}
-	if content := stripANSI(m.View().Content); !strings.Contains(content, "nvidia") {
+	if content := screenTextOf(m); !strings.Contains(content, "nvidia") {
 		t.Errorf("filtered listing missing nvidia:\n%s", content)
 	}
 }
@@ -105,7 +104,7 @@ func TestModelPickerFiltersAndSwitches(t *testing.T) {
 	if m.statusBar.model != m.displayModel().ID {
 		t.Errorf("status bar model = %q, want %q", m.statusBar.model, m.displayModel().ID)
 	}
-	if content := stripANSI(m.View().Content); !strings.Contains(content, "model switched to "+want.ID) {
+	if content := screenTextOf(m); !strings.Contains(content, "model switched to "+want.ID) {
 		t.Errorf("switch outcome not reported:\n%s", content)
 	}
 }
@@ -121,7 +120,7 @@ func TestModelPickerFilterBackspace(t *testing.T) {
 	if len(m.modelPicker.filtered) != 0 {
 		t.Fatalf("filter 'zzz' should match nothing, got %d rows", len(m.modelPicker.filtered))
 	}
-	if content := stripANSI(m.View().Content); !strings.Contains(content, "no matching model") {
+	if content := screenTextOf(m); !strings.Contains(content, "no matching model") {
 		t.Errorf("empty-state row missing:\n%s", content)
 	}
 	// Enter with no match is a no-op that just closes the picker.
@@ -350,7 +349,7 @@ func TestModelPickerKeepsSelectionVisible(t *testing.T) {
 	if end-start > maxModelPickerRows {
 		t.Errorf("window shows %d rows, want at most %d", end-start, maxModelPickerRows)
 	}
-	content := stripANSI(m.View().Content)
+	content := screenTextOf(m)
 	label := want.Label
 	if label == "" {
 		label = want.ID

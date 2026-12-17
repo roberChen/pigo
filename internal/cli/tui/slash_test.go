@@ -9,39 +9,6 @@ import (
 	"github.com/roberChen/pigo/internal/agenthost"
 )
 
-// typeInto feeds each rune of s to the model as a key press, returning the
-// evolved model. It mirrors how a terminal delivers typed characters (Code +
-// Text), including the leading "/" of a slash-command.
-func typeInto(t *testing.T, m tea.Model, s string) tea.Model {
-	t.Helper()
-	for _, r := range s {
-		m, _ = m.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
-	}
-	return m
-}
-
-// menuNames returns the "/name" of every candidate currently in the popup.
-func menuNames(m Model) []string {
-	out := make([]string, len(m.menu.filtered))
-	for i, c := range m.menu.filtered {
-		out[i] = "/" + c.Name
-	}
-	return out
-}
-
-func containsAll(hay []string, needles ...string) bool {
-	set := make(map[string]bool, len(hay))
-	for _, h := range hay {
-		set[h] = true
-	}
-	for _, n := range needles {
-		if !set[n] {
-			return false
-		}
-	}
-	return true
-}
-
 // TestSlashMenuOpensOnSlash verifies that typing a bare "/" opens the popup with
 // the built-in commands present (/model, /help among them).
 func TestSlashMenuOpensOnSlash(t *testing.T) {
@@ -147,8 +114,8 @@ func TestSlashHelpExecutesIntoTranscript(t *testing.T) {
 func TestSlashUnknownCommandReported(t *testing.T) {
 	m := typeInto(t, newModel(t, testOptions{}), "/definitelynotacommand").(Model)
 	// The popup filters to nothing, so it is inactive; Enter routes through submit.
-	got, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
-	gm := got.(Model)
+	got, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	gm := pumpSlash(t, got.(Model), cmd)
 	if gm.running {
 		t.Errorf("an unknown command must not start a run")
 	}
@@ -181,8 +148,7 @@ func TestSlashPromptCommandStartsRun(t *testing.T) {
 		submitRes: agenthost.SubmitResult{State: agenthost.SubmitStarted},
 	}
 	m.h = host
-	got, _ := m.runSlash("/greet world")
-	gm := got.(Model)
+	gm := runSlashNow(t, m, "/greet world")
 	if len(host.invoked) != 1 || host.invoked[0] != "/greet world" {
 		t.Fatalf("the command did not reach the host: %+v", host.invoked)
 	}
@@ -219,8 +185,7 @@ func TestSlashFallbackShowsReportText(t *testing.T) {
 	m := newModel(t, testOptions{})
 	host := &fakeHost{invokeOut: agenthost.Outcome{Text: "usage: /jobs", Action: true}}
 	m.h = host
-	got, _ := m.runSlash("/jobs")
-	gm := got.(Model)
+	gm := runSlashNow(t, m, "/jobs")
 	if len(host.submitted) != 0 {
 		t.Errorf("an action command must not submit a prompt: %+v", host.submitted)
 	}
@@ -229,5 +194,31 @@ func TestSlashFallbackShowsReportText(t *testing.T) {
 	}
 	if !strings.Contains(transcriptText(gm.transcript), "usage: /jobs") {
 		t.Errorf("command output missing from the transcript:\n%s", transcriptText(gm.transcript))
+	}
+}
+
+// TestSlashSubmissionCleanup pins the shared submission cleanup for slash
+// commands: like a prompt, a slash line dismisses an open status drawer,
+// records the typed line, and consumes paste/image placeholders after
+// expansion. Routing the command before that cleanup left the drawer painted
+// and the next ordinary prompt with stale paste state.
+func TestSlashSubmissionCleanup(t *testing.T) {
+	m := statusPanelTestModel(t, "openai/gpt-4o")
+	m = clickBar(t, m, sectionModel)
+	if !m.statusPanel.open() {
+		t.Fatal("test setup: drawer did not open")
+	}
+	m.pastes = map[int]string{0: "pasted body"}
+	m.images = map[int]string{0: "/tmp/x.png"}
+	m.input.SetValue("/help")
+	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	if m.statusPanel.open() {
+		t.Error("a slash command left the status drawer open")
+	}
+	if len(m.pastes) != 0 || len(m.images) != 0 {
+		t.Errorf("slash submission kept paste/image state: pastes=%v images=%v", m.pastes, m.images)
+	}
+	if len(m.history) == 0 || m.history[len(m.history)-1] != "/help" {
+		t.Errorf("slash line was not recorded in input history: %v", m.history)
 	}
 }

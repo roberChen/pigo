@@ -91,6 +91,31 @@ else
 	no "定时下限是 2h，改小会当场失败" "soak.yml 里没有 schedule 的 2h 下限"
 fi
 
+# 进程内长稳这一步的三条契约：-v 让覆盖计数进日志；没有计数就判失败（-run
+# 匹配不到测试时 go test 也会退出 0、PIGO_SOAK 不传则整步 t.Skip）；失败 issue 的
+# 复现命令只跟真正失败的层走（longstay 失败时这一层会被 skipped，不能把它当成失败，
+# 否则 nightly 最有价值的信号会失去自己的复现命令）。
+if grep -Fq -- "-v -run '^TestSoak_'" "$soak_yml"; then
+	ok "进程内长稳带 -v（覆盖计数会进日志）"
+else
+	no "进程内长稳带 -v（覆盖计数会进日志）" "soak.yml 的 go test 没有 -v"
+fi
+if grep -Fq "for marker in 'agenthost soak: rounds=' 'tui soak: cycles='" "$soak_yml"; then
+	ok "进程内长稳没跑就算失败（两个包的计数行都要在日志里）"
+else
+	no "进程内长稳没跑就算失败（两个包的计数行都要在日志里）" "soak.yml 里没有覆盖计数守卫"
+fi
+if grep -Fq 'if [ "${OUTCOME_LONGSTAY:-skipped}" != "failure" ] && [ "$OUTCOME_INPROC" = "failure" ]; then' "$soak_yml"; then
+	ok "只有真正失败的层才换复现命令（longstay 的失败保住自己的复现命令）"
+else
+	no "只有真正失败的层才换复现命令（longstay 的失败保住自己的复现命令）" "soak.yml 里仍把 skipped 当失败"
+fi
+if grep -Fq 'jq -r '"'"'.seed // empty'"'"' e2e-results/soak/summary.json' "$soak_yml"; then
+	ok "复现命令带上 summary.json 里的 seed（longstay 默认按时间取种子）"
+else
+	no "复现命令带上 summary.json 里的 seed（longstay 默认按时间取种子）" "soak.yml 里没有注入 -seed"
+fi
+
 echo "== soak-summary.sh =="
 cat >"$tmp/summary.json" <<'JSON'
 {

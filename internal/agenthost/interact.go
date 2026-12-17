@@ -222,13 +222,17 @@ func (a *attachment) shutdown() {
 // agentcore.ToolCallAttachment describes. It carries the session holder because
 // "has the tool claimed its session?" is only observable here — the host keeps
 // the same holder pointer, and the bridge reads Claimed() from it rather than
-// looking the session up again (a lookup always claims).
+// looking the session up again. The holder is marked by the tool-side session's
+// first Send, not by ToolSessionFromContext: a tool that only probes for a
+// session and then degrades must still have its partials bridged.
 type toolCallAttachment struct {
 	att    *attachment
 	holder *agentcore.ToolSessionHolder
 }
 
-// Wrap installs the session into the run context the tool will claim.
+// Wrap installs the session into the run context the tool can send through. A
+// lookup through ToolSessionFromContext does not claim the holder; only the
+// tool-side session's first Send does.
 func (t *toolCallAttachment) Wrap(ctx context.Context) context.Context {
 	return agentcore.WithToolSession(ctx, t.holder)
 }
@@ -291,21 +295,19 @@ func (h *agentHost) newToolCallAttachment(call agentcore.AgentToolCall) agentcor
 	if h.attachments == nil {
 		h.attachments = make(map[string]*attachment)
 	}
-	// Call ids are unique per run, so an existing entry means a caller repeated
-	// an id: retire the old attachment rather than leave a table entry nobody
-	// will ever close.
-	var stale *attachment
-	if prev := h.attachments[call.ID]; prev != nil {
-		prev.ended = true
-		stale = prev
+	// Call ids are unique per run. If a caller repeats one while the old call is
+	// still live, keep the live attachment and decline the duplicate: retiring it
+	// would tear down a panel and a tool session that are still running. An entry
+	// that is already ended (should not linger, but be defensive) is replaced.
+	if prev := h.attachments[call.ID]; prev != nil && !prev.ended {
+		h.attachmentMu.Unlock()
+		h.stateMu.Unlock()
+		return nil
 	}
 	h.attachments[call.ID] = a
 	h.attachmentMu.Unlock()
 	h.stateMu.Unlock()
 
-	if stale != nil {
-		stale.shutdown()
-	}
 	return &toolCallAttachment{att: a, holder: holder}
 }
 

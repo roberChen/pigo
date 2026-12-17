@@ -9,7 +9,7 @@
 - 多客户端并发 prompt、mock LLM 延迟、抖动和可配置 5xx；
 - `turnId` / `seq` 连续性检查、跨会话串流检查、最终回复一致性检查；
 - 工具往返：默认覆盖 `read` / `grep` / `find`、真实 shell 与后台任务、`write` / `edit`、图片、回环 `webfetch`、`todo`、`memory_search`、无交互 `question` 错误路径和 `schedule_*` 生命周期；客户端校验工具的**真实执行结果**，写改工具还校验磁盘后置条件；
-- `task` 子 Agent：同步/异步派发、真实嵌套工具调用、job 列表/单job等待/批量等待/`wait_all`、自动 follow-up、失败传播、progress/done 事件及独立持久化 transcript；
+- `task` 子 Agent：同步/异步派发、真实嵌套工具调用、job 列表/单job等待/批量等待/`wait_all`、自动 follow-up、失败传播、progress/done 事件及独立持久化 transcript；**迟到报告**：上一轮因注入 500 提前结束时未交付的异步报告，在当前轮运行期间由 pigo 作为 follow-up 注入，多触发一轮回答——mock 记录该阶段，客户端按计划外的轮次接受并计入 `turnsLateReport`；允许的额外轮数取自 mock 记录到的最高阶段（`lateReportStage - planRounds`），所以一次注入两份报告时多出的两轮同样合法，额外轮数合计记入 `lateReportStages`；
 - 会话内切模型：turn 之间把 session 切到轮转中的下一个模型，校验新会话头、provider 不变、**压缩计划按新模型重算**（窗口 / 输入预算 / 触发点），并由 mock 证明下一 turn 的请求真的用了新模型 id；
 - host 健康检查、最终重连验证和优雅关闭。
 
@@ -18,8 +18,8 @@
 mock LLM 的回复是 prompt 中标记 token 的纯函数：`[[longstay:<token>]]` 决定这条回复的 thinking、正文、以及可配置数量的工具调用阶段。客户端从**同一个 token** 独立推导出一份计划（`plan.go`），再拿实际收到的 `turn_end` 消息和工具结果逐阶段比对，因此双方不需要共享任何可变状态：
 
 - 正文/thinking 必须逐字节等于计划，错位或缺字都会记录 `stage_*_mismatch`；
-- 工具调用的名称、参数必须等于计划，工具结果必须包含该文件独有的标记；
-- 后台 `bash_id` 和调度 `sched-*` 从**当前 turn** 的真实工具结果解析，不复用旧 turn 中已经失效的 ID；后台任务与 schedule 创建/列出/删除依赖组保持原子、串行，普通工具可按配置并行批量调用；
+- 工具调用的名称、参数必须等于计划，工具结果必须包含该文件独有的标记；计划中的每次调用都会按框架的 `description` 契约补齐必填字段（`task` 等自带 `description` 参数的工具保持不变），避免被 host 的 schema 校验整体拒绝；
+- 后台 `bash_id` 和调度 `sched-*` 从**当前 turn** 的真实工具结果解析，不复用旧 turn 中已经失效的 ID；后台任务与 schedule 创建/列出/删除依赖组保持原子、串行，普通工具可按配置并行批量调用；pigo serve 启动前会把工作区根目录预置为受信任，避免客户端生命周期到期退出后孤儿 turn 的副作用工具被 trust 拒绝（无 owner 可批准），使计划里的 `{{LAST_BASH_ID}}` 等动态结果始终存在；
 - user 角色的 `system-reminder` 不会重置 prompt 或阶段计数；压缩摘要请求则由独立的 summarization system prompt 识别，不会与正常工具循环混淆；
 - 最终重连时用**持久化 transcript** 再校验一遍：每条 assistant 消息都必须是它所回答的那条 prompt 的计划阶段。
 
@@ -156,7 +156,7 @@ GORACE=halt_on_error=1 go tool longstay -duration 10m -pigo ./pigo-soak -output 
 | `home/` | host 的临时状态目录、父/子 session 持久化文件；子 Agent 文件带 `parentSession` 和 `subAgent=task` |
 | `work/client-*` | 各客户端工作目录；预置文本标记与 1×1 PNG，`created-*` / `editable-*` 用于校验真实写入和编辑 |
 
-摘要包含客户端启动/重连/接管次数、并发峰值、prompt 完成/取消数、mock 请求/5xx、协议/传输/host 错误、重复事件、未修复事件缺口、队列溢出、回放截断以及 goroutine/heap 的起止采样。计划校验另有独立计数：`toolVerifications`（通过标记校验的工具结果）、`turnsVerified` / `turnsUnverified`（按计划完整跑完 / 无法解释的提前结束）、`turnsDegraded` 与 `degradedResults`（由注入 500 引起的预期降级）、`turnsCompacted`（压缩后以摘要或压缩前尾部正常收尾）、`transcriptsVerified`（最终 transcript 校验次数），以及切模型证据：`modelSwitchesVerified`（通过会话头与预算校验的切换次数）、`modelSwitchTurnsWrong`（切后 turn 的线上模型 id 不符次数）、`modelSwitchEvery`。`verifications` 是实际执行的最终重连次数，`verificationSkips` 则记录没有持久化历史、无需重连的客户端及原因。连接失败会先进行有界重试，健康检查只有连续失败才计为 host 故障；健康 RPC 和关闭 RPC 都有超时，测试框架自身不会因 host 卡住而无限等待。非 prompt 的客户端 RPC（`create` / `resume` / `cancel`）由 `-call-timeout` 约束，默认 30s，与 hostclient 自己的预算一致：`resume` 要做真实的工作（读 JSONL、重放事件），2 核 CI 上开着 `-race` 跑十几个客户端时几秒钟很正常，把它算成协议违例只会制造假警报；真正卡死的 host 仍会被健康检查与墙钟兜底抓住。
+摘要包含客户端启动/重连/接管次数、并发峰值、prompt 完成/取消数、mock 请求/5xx、协议/传输/host 错误、重复事件、未修复事件缺口、队列溢出、回放截断以及 goroutine/heap 的起止采样。计划校验另有独立计数：`toolVerifications`（通过标记校验的工具结果）、`turnsVerified` / `turnsUnverified`（按计划完整跑完 / 无法解释的提前结束）、`turnsDegraded` 与 `degradedResults`（由注入 500 引起的预期降级）、`turnsCompacted`（压缩后以摘要或压缩前尾部正常收尾）、`turnsLateReport`（上一轮未交付的异步子 Agent 报告注入当前轮、多出回答的 turn 数；允许的额外轮数按 mock 记录到的最高阶段算，不是写死一轮）、`lateReportStages`（这些 turn 多出的回答轮数合计）、`taskLateReports`（最终 transcript 校验中识别出的跨轮迟到报告数）、`transcriptsVerified`（最终 transcript 校验次数），以及切模型证据：`modelSwitchesVerified`（通过会话头与预算校验的切换次数）、`modelSwitchTurnsWrong`（切后 turn 的线上模型 id 不符次数）、`modelSwitchEvery`。`verifications` 是实际执行的最终重连次数，`verificationSkips` 则记录没有持久化历史、无需重连的客户端及原因。连接失败会先进行有界重试，健康检查只有连续失败才计为 host 故障；健康 RPC 和关闭 RPC 都有超时，测试框架自身不会因 host 卡住而无限等待。非 prompt 的客户端 RPC（`create` / `resume` / `cancel`）由 `-call-timeout` 约束，默认 30s，与 hostclient 自己的预算一致：`resume` 要做真实的工作（读 JSONL、重放事件），2 核 CI 上开着 `-race` 跑十几个客户端时几秒钟很正常，把它算成协议违例只会制造假警报；真正卡死的 host 仍会被健康检查与墙钟兜底抓住。
 
 **安全提示：** 产物目录中的 `home/server.token` 可用于连接本次 host，session 文件还可能包含用户提示词。长稳结束后只应把脱敏后的 `summary.json` 和必要的错误片段用于 CI/问题报告，不要直接公开整个产物目录。
 

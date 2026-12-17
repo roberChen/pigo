@@ -81,7 +81,7 @@ func TestStatusBarClickOpensAndTogglesDrawer(t *testing.T) {
 	if !m.statusPanel.open() || m.statusPanel.section != sectionModel {
 		t.Fatalf("click should open the model drawer, got %v", m.statusPanel.section)
 	}
-	content := stripANSI(m.View().Content)
+	content := screenTextOf(m)
 	if !strings.Contains(content, "model · click a row to switch") {
 		t.Errorf("drawer header not rendered:\n%s", content)
 	}
@@ -121,7 +121,7 @@ func TestStatusBarDrawerReservesRows(t *testing.T) {
 		t.Errorf("transcript rows = %d, want %d (was %d, drawer %d)", got, before-height, before, height)
 	}
 
-	rows := strings.Split(stripANSI(m.View().Content), "\n")
+	rows := screenRows(m)
 	if len(rows) != m.height {
 		t.Errorf("shell painted %d rows, want %d", len(rows), m.height)
 	}
@@ -173,7 +173,8 @@ func TestStatusBarDrawerSwitchesModel(t *testing.T) {
 	}
 	y := drawerTopRow(m) + 1 + (target - start)
 
-	next := apply(t, m, tea.MouseClickMsg{X: 2, Y: y, Button: tea.MouseLeft})
+	raw, clickCmd := updateModel(t, m, tea.MouseClickMsg{X: 2, Y: y, Button: tea.MouseLeft})
+	next := pumpSlash(t, raw, clickCmd)
 	if next.statusPanel.open() {
 		t.Error("switching a model should close the drawer")
 	}
@@ -183,7 +184,7 @@ func TestStatusBarDrawerSwitchesModel(t *testing.T) {
 	if next.statusBar.model != rows[target].value {
 		t.Errorf("the bar should show the new model immediately, got %q", next.statusBar.model)
 	}
-	if content := stripANSI(next.View().Content); !strings.Contains(content, "model switched to "+rows[target].value) {
+	if content := screenTextOf(next); !strings.Contains(content, "model switched to "+rows[target].value) {
 		t.Errorf("switch outcome not reported:\n%s", content)
 	}
 }
@@ -207,7 +208,8 @@ func TestStatusBarDrawerSwitchesThinking(t *testing.T) {
 	}
 	y := drawerTopRow(m) + 1 + target
 
-	next := apply(t, m, tea.MouseClickMsg{X: 2, Y: y, Button: tea.MouseLeft})
+	raw, clickCmd := updateModel(t, m, tea.MouseClickMsg{X: 2, Y: y, Button: tea.MouseLeft})
+	next := pumpSlash(t, raw, clickCmd)
 	if got := next.displayModel().Thinking; got != agentcore.ThinkingLow {
 		t.Errorf("displayed thinking = %q, want low", got)
 	}
@@ -260,7 +262,7 @@ func TestStatusBarDrawerEmptyListShowsNote(t *testing.T) {
 	if m.statusPanelHeight() != 2 {
 		t.Errorf("empty drawer height = %d, want header + note", m.statusPanelHeight())
 	}
-	if content := stripANSI(m.View().Content); !strings.Contains(content, "nothing to show") {
+	if content := screenTextOf(m); !strings.Contains(content, "nothing to show") {
 		t.Errorf("empty drawer should say so:\n%s", content)
 	}
 }
@@ -291,7 +293,7 @@ func TestStatusBarDrawerMarksBuiltinSkills(t *testing.T) {
 
 	m = apply(t, m, tea.WindowSizeMsg{Width: 120, Height: 30})
 	m.relayout()
-	content := stripANSI(m.View().Content)
+	content := screenTextOf(m)
 	if !strings.Contains(content, "1 built-in, 1 from disk") {
 		t.Errorf("skills drawer title should count both kinds:\n%s", content)
 	}
@@ -406,8 +408,8 @@ func TestStatusBarDrawerTogglesMCP(t *testing.T) {
 	m.refreshStatusCounts()
 	m = clickBar(t, m, sectionMCP)
 
-	if want := fmt.Sprintf("%s 0/1", glyphMCP); !strings.Contains(stripANSI(m.View().Content), want) {
-		t.Fatalf("bar should show %q while the server is off:\n%s", want, stripANSI(m.View().Content))
+	if want := fmt.Sprintf("%s 0/1", glyphMCP); !strings.Contains(screenTextOf(m), want) {
+		t.Fatalf("bar should show %q while the server is off:\n%s", want, screenTextOf(m))
 	}
 	rows := m.statusPanelRows()
 	if len(rows) != 1 || rows[0].action != rowToggleMCP || rows[0].current {
@@ -420,7 +422,7 @@ func TestStatusBarDrawerTogglesMCP(t *testing.T) {
 	if !next.statusPanel.open() {
 		t.Error("an mcp row click should keep the drawer open")
 	}
-	if content := stripANSI(next.View().Content); !strings.Contains(content, "Switching MCP server") {
+	if content := screenTextOf(next); !strings.Contains(content, "Switching MCP server") {
 		t.Errorf("the switch should show the spinner label:\n%s", content)
 	}
 }
@@ -460,7 +462,7 @@ func TestStatusBarDrawerCoexistsWithFullscreen(t *testing.T) {
 	}
 	m = clickBar(t, m, sectionThinking)
 
-	rows := strings.Split(stripANSI(m.View().Content), "\n")
+	rows := screenRows(m)
 	if len(rows) != m.height {
 		t.Fatalf("shell painted %d rows, want %d", len(rows), m.height)
 	}
@@ -541,7 +543,7 @@ func TestStatusBarDrawerScrollWindow(t *testing.T) {
 	}
 
 	// The header says which slice is on screen.
-	if content := stripANSI(m.View().Content); !strings.Contains(content, fmt.Sprintf("(%d-%d/%d)", caps+1, 2*caps, len(rows))) {
+	if content := screenTextOf(m); !strings.Contains(content, fmt.Sprintf("(%d-%d/%d)", caps+1, 2*caps, len(rows))) {
 		t.Errorf("header should report the visible slice:\n%s", content)
 	}
 }
@@ -631,7 +633,7 @@ func TestStatusBarDrawerRowsFillWidthExactly(t *testing.T) {
 		m.statusPanel.section = sectionModel
 		m.relayout()
 
-		lines := strings.Split(stripANSI(m.View().Content), "\n")
+		lines := screenRows(m)
 		top := drawerTopRow(m)
 		for i := 0; i < m.statusPanelHeight(); i++ {
 			row := []rune(lines[top+i])
@@ -662,7 +664,7 @@ func TestStatusBarDrawerLabelColumnAligns(t *testing.T) {
 	m.statusPanel.section = sectionThinking
 	m.relayout()
 
-	lines := strings.Split(stripANSI(m.View().Content), "\n")
+	lines := screenRows(m)
 	top := drawerTopRow(m)
 	col := -1
 	for i, r := range m.statusPanelRows() {
@@ -697,7 +699,7 @@ func TestStatusBarDrawerHeaderUsesSectionAccent(t *testing.T) {
 	}
 	m.statusPanel.section = sectionThinking
 	m.relayout()
-	header := strings.Split(stripANSI(m.View().Content), "\n")[drawerTopRow(m)]
+	header := screenRows(m)[drawerTopRow(m)]
 	if !strings.Contains(header, "thinking level") {
 		t.Errorf("header = %q", header)
 	}
@@ -714,7 +716,7 @@ func TestStatusBarDrawerRowsAtNarrowWidth(t *testing.T) {
 		m.statusPanel.section = sec
 		m.relayout()
 
-		for _, line := range strings.Split(stripANSI(m.View().Content), "\n") {
+		for _, line := range screenRows(m) {
 			if got := ui.Width(line); got != 24 {
 				t.Fatalf("section %v: row is %d columns, want 24: %q", sec, got, line)
 			}
@@ -733,7 +735,7 @@ func TestContextBlockOpensDrawer(t *testing.T) {
 	if m.statusPanel.section != sectionContext {
 		t.Fatalf("clicking the context block should open its drawer, got %v", m.statusPanel.section)
 	}
-	content := stripANSI(m.View().Content)
+	content := screenTextOf(m)
 	if !strings.Contains(content, "context · ") {
 		t.Errorf("context drawer header missing:\n%s", content)
 	}
@@ -816,7 +818,7 @@ func TestContextDrawerWarnsOverThreshold(t *testing.T) {
 	if got, want := remaining.detail, "over the threshold by 17,600 tokens"; got != want {
 		t.Errorf("remaining = %q, want %q", got, want)
 	}
-	if !strings.Contains(stripANSI(m.View().Content), "over the threshold") {
+	if !strings.Contains(screenTextOf(m), "over the threshold") {
 		t.Error("the warning is not painted in the drawer")
 	}
 }

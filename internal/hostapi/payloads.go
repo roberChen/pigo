@@ -246,8 +246,10 @@ type SessionEvent struct {
 	ToolCallID string          `json:"toolCallId,omitempty"`
 	ToolName   string          `json:"toolName,omitempty"`
 	Arguments  json.RawMessage `json:"arguments,omitempty"`
-	Result     string          `json:"result,omitempty"`
-	IsError    bool            `json:"isError,omitempty"`
+	// Result is the final tool output for tool_end, and for tool_update the
+	// complete renderable state as of that update (replace, do not append).
+	Result  string `json:"result,omitempty"`
+	IsError bool   `json:"isError,omitempty"`
 
 	// Turn end.
 	Message *agentcore.AssistantMessage `json:"message,omitempty"`

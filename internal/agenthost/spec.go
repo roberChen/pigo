@@ -25,6 +25,8 @@ import (
 // Spec is the harness-side construction input for New. The zero value is not a
 // usable host (there is no model, no provider and no tools), but every field is
 // a plain value a caller fills from flags and config.
+// The last seven fields exist only so tests can stop the host at an exact point;
+// production leaves them nil and the host ignores them.
 type Spec struct {
 	// Model is the model id the first run uses.
 	Model string
@@ -102,6 +104,11 @@ type Spec struct {
 	// JobShutdownBarrier is a test-only stop around the sub-agent job shutdown,
 	// called with phase "before" then "after". Production leaves it nil.
 	JobShutdownBarrier func(phase string)
+	// CommandCommitBarrier is a test-only stop after a configuration command (or
+	// picker setter) read the live configuration and before it commits the delta
+	// back to the desired generation. It is called outside stateMu. Production
+	// leaves it nil.
+	CommandCommitBarrier func()
 }
 
 // Graces bounds the waits that have a bound at all. The zero value means the

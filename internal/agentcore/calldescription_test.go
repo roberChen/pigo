@@ -253,3 +253,41 @@ func TestWithoutCallDescription(t *testing.T) {
 		t.Errorf("payload lost values: %s", got)
 	}
 }
+
+// TestSelfDescribingTool pins the exported predicate and, with it, the shape of
+// the exemption list: it is an allow-list, so an unknown, empty or
+// differently-cased-unrelated name is not self-describing. Both the schema
+// contract (WithCallDescription) and the longstay harness ask this one function,
+// which is what keeps their two answers from drifting apart.
+func TestSelfDescribingTool(t *testing.T) {
+	for _, name := range []string{"bash_output", "todo", "question", "schedule_list", "task_output", "memory_search"} {
+		if !SelfDescribingTool(name) {
+			t.Errorf("SelfDescribingTool(%q) = false, want true", name)
+		}
+	}
+	// Matching is trimmed and case-insensitive, like every other tool-name check.
+	for _, name := range []string{"  Todo ", "QUESTION", "Bash_Output"} {
+		if !SelfDescribingTool(name) {
+			t.Errorf("SelfDescribingTool(%q) = false, want true", name)
+		}
+	}
+	for _, name := range []string{"read", "bash", "task", "mcp__srv__query", "a_tool_added_next_year", ""} {
+		if SelfDescribingTool(name) {
+			t.Errorf("SelfDescribingTool(%q) = true, want false", name)
+		}
+	}
+}
+
+// TestWithCallDescriptionAgreesWithSelfDescribingTool ties the predicate to the
+// schema behaviour it names: an exempt tool gets the field as optional, every
+// other tool requires it. A future edit that changes one without the other fails
+// here rather than as a rejected plan in a soak run.
+func TestWithCallDescriptionAgreesWithSelfDescribingTool(t *testing.T) {
+	raw := json.RawMessage(`{"type":"object","properties":{"x":{"type":"string"}}}`)
+	for _, name := range []string{"bash_output", "todo", "read", "bash", "task", "mcp__srv__query"} {
+		doc := schemaDoc(t, WithCallDescription(name, raw))
+		if required := requiredSet(t, doc)[CallDescriptionKey]; required == SelfDescribingTool(name) {
+			t.Errorf("%q: required=%v but SelfDescribingTool=%v", name, required, SelfDescribingTool(name))
+		}
+	}
+}

@@ -2,7 +2,6 @@ package tui
 
 import (
 	"fmt"
-	"regexp"
 	"strings"
 	"testing"
 
@@ -11,24 +10,6 @@ import (
 	"github.com/roberChen/pigo/internal/agentcore"
 	"github.com/roberChen/pigo/internal/cli/ui"
 )
-
-// ansiRE strips SGR escape sequences so tests can inspect the raw text the
-// transcript stored, independent of the theme's coloring.
-var ansiRE = regexp.MustCompile("\x1b\\[[0-9;]*m")
-
-func stripANSI(s string) string { return ansiRE.ReplaceAllString(s, "") }
-
-// apply runs one Update tick and returns the concrete Model, failing on an
-// unexpected model type. It keeps the streaming tests terse.
-func apply(t *testing.T, m tea.Model, msg tea.Msg) Model {
-	t.Helper()
-	next, _ := m.Update(msg)
-	got, ok := next.(Model)
-	if !ok {
-		t.Fatalf("Update returned %T, want tui.Model", next)
-	}
-	return got
-}
 
 // TestTranscriptStreamingConcat feeds a run of text deltas then a turn end and
 // asserts the assistant block accumulates the deltas in order and the joined
@@ -48,7 +29,7 @@ func TestTranscriptStreamingConcat(t *testing.T) {
 	if got := m.transcript.blocks[0]; got.role != roleAssistant || got.text != "Hello world" {
 		t.Errorf("assistant block = %+v, want role assistant text %q", got, "Hello world")
 	}
-	if content := stripANSI(m.View().Content); !strings.Contains(content, "Hello world") {
+	if content := screenTextOf(m); !strings.Contains(content, "Hello world") {
 		t.Errorf("rendered View missing streamed text; got:\n%s", content)
 	}
 	// The turn was finalized, so a fresh delta starts a NEW assistant block.
@@ -80,7 +61,7 @@ func TestTranscriptSurfacesTurnError(t *testing.T) {
 	if !strings.Contains(sys, "error:") || !strings.Contains(sys, "upstream 401: 无效的令牌") {
 		t.Errorf("turn error not surfaced; system block = %q", sys)
 	}
-	if content := stripANSI(m.View().Content); !strings.Contains(content, "upstream 401") {
+	if content := screenTextOf(m); !strings.Contains(content, "upstream 401") {
 		t.Errorf("rendered View missing the surfaced error; got:\n%s", content)
 	}
 }
@@ -413,7 +394,7 @@ func TestToolCardCacheInvalidatedOnCompletion(t *testing.T) {
 	m = apply(t, m, toolStartMsg{id: "c1", name: "bash", input: map[string]any{"command": "ls"}})
 	m = apply(t, m, toolEndMsg{id: "c1", ok: true, result: "file-one.txt"})
 
-	if content := stripANSI(m.View().Content); !strings.Contains(content, "file-one.txt") {
+	if content := screenTextOf(m); !strings.Contains(content, "file-one.txt") {
 		t.Fatalf("completed card result missing from the view; got:\n%s", content)
 	}
 }
@@ -430,17 +411,17 @@ func TestToolCardExpandInvalidatesRender(t *testing.T) {
 	}
 	m = apply(t, m, toolEndMsg{id: "c1", ok: true, result: strings.Join(lines, "\n")})
 
-	if content := stripANSI(m.View().Content); !strings.Contains(content, "Ctrl+O") {
+	if content := screenTextOf(m); !strings.Contains(content, "Ctrl+O") {
 		t.Fatalf("collapsed card should advertise the expand hint; got:\n%s", content)
 	}
 	// Collapsed command output keeps its head and its tail, so a row from the middle
 	// of the log is what disappears.
-	if content := stripANSI(m.View().Content); strings.Contains(content, "row-04") {
+	if content := screenTextOf(m); strings.Contains(content, "row-04") {
 		t.Fatal("collapsed card should cap the middle of a long response")
 	}
 
 	m = apply(t, m, tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl})
-	if content := stripANSI(m.View().Content); !strings.Contains(content, "row-10") {
+	if content := screenTextOf(m); !strings.Contains(content, "row-10") {
 		t.Fatalf("expanded card should show every response line; got:\n%s", content)
 	}
 }

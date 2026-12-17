@@ -510,20 +510,23 @@ func TestG21_Interact(t *testing.T) {
 		t.Run("a tool that claimed the session is not bridged", func(t *testing.T) {
 			h := newBrokerHost()
 			tca := registerAttachment(t, h, "call-1")
-			session := claimSession(t, tca) // the tool claimed it up front
+			session := claimSession(t, tca) // looking the session up does not claim it
 			front, err := h.AttachTool("call-1")
 			if err != nil {
 				t.Fatalf("AttachTool: %v", err)
 			}
 			defer front.Detach()
 
-			if !tca.holder.Claimed() {
-				t.Fatal("the holder does not report the claim")
+			if tca.holder.Claimed() {
+				t.Fatal("merely looking up the session must not report it claimed")
 			}
 			// Three of the tool's own frames and three bridged partials: the
 			// front-end must see the tool's three and nothing doubled.
 			for i := 1; i <= 3; i++ {
 				session.Send(agentcore.ToolView{Text: fmt.Sprintf("own-%d", i)})
+				if !tca.holder.Claimed() {
+					t.Fatal("Send through the tool-side session must report the claim")
+				}
 				tca.OnUpdate(textResult(fmt.Sprintf("bridged-%d", i)))
 				f := readFrame(t, front.Views)
 				if f.View.Text != fmt.Sprintf("own-%d", i) {
@@ -532,6 +535,29 @@ func TestG21_Interact(t *testing.T) {
 				if f.Seq != uint64(i) {
 					t.Fatalf("frame %d Seq = %d, want %d: bridged partials must not produce frames", i, f.Seq, i)
 				}
+			}
+		})
+
+		t.Run("probing then degrading still bridges later partials", func(t *testing.T) {
+			h := newBrokerHost()
+			tca := registerAttachment(t, h, "call-1")
+			session := claimSession(t, tca)
+			if session.WaitAttached(context.Background(), 5*time.Millisecond) {
+				t.Fatal("WaitAttached reported an attachment before anyone attached")
+			}
+			// The tool probed and degraded: it never sent a view of its own, so
+			// the host's generic bridge must still deliver its partials to a
+			// front-end that attaches late.
+			front, err := h.AttachTool("call-1")
+			if err != nil {
+				t.Fatalf("AttachTool: %v", err)
+			}
+			defer front.Detach()
+
+			tca.OnUpdate(textResult("degraded-progress"))
+			f := readFrame(t, front.Views)
+			if f.View.Text != "degraded-progress" || f.View.Kind != "" {
+				t.Fatalf("frame = %+v, want the bridged partial after a failed wait", f.View)
 			}
 		})
 
@@ -640,4 +666,24 @@ func TestG21_Interact(t *testing.T) {
 // textResult is the partial a tool would report through onUpdate.
 func textResult(text string) agentcore.AgentToolResult {
 	return agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent(text)}}
+}
+
+// TestG21_DuplicateCallIDKeepsLiveAttachment pins the duplicate-id guard:
+// repeating a live tool-call id must not silently retire the attachment that is
+// still serving the first call. Once the first call ends, the id can be reused.
+func TestG21_DuplicateCallIDKeepsLiveAttachment(t *testing.T) {
+	h := newBrokerHost()
+	first := registerAttachment(t, h, "dup")
+	if second := h.newToolCallAttachment(agentcore.AgentToolCall{ID: "dup"}); second != nil {
+		t.Fatalf("duplicate live id returned %T, want nil so the live attachment survives", second)
+	}
+	if got := h.attachments["dup"]; got != first.att {
+		t.Fatalf("attachments[dup] = %p, want the original live attachment %p", got, first.att)
+	}
+	first.End()
+	if _, ok := h.attachments["dup"]; ok {
+		t.Fatal("ending the original call left a stale duplicate entry")
+	}
+	third := registerAttachment(t, h, "dup")
+	third.End()
 }

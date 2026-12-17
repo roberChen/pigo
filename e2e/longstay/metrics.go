@@ -33,6 +33,7 @@ type metrics struct {
 	subAgentDone          atomic.Int64
 	taskSessionsVerified  atomic.Int64
 	taskFollowUpsVerified atomic.Int64
+	taskLateReports       atomic.Int64
 	taskOutputList        atomic.Int64
 	taskOutputSingle      atomic.Int64
 	taskOutputBatch       atomic.Int64
@@ -41,6 +42,8 @@ type metrics struct {
 	turnsUnverified       atomic.Int64
 	turnsDegraded         atomic.Int64
 	turnsCompacted        atomic.Int64
+	turnsLateReport       atomic.Int64
+	lateReportStages      atomic.Int64
 	transcriptsVerified   atomic.Int64
 	modelSwitchVerified   atomic.Int64
 	modelSwitchTurnsWrong atomic.Int64

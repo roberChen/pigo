@@ -64,7 +64,7 @@ func TestG14_SwapSession(t *testing.T) {
 	// first screen already shows the conversation and ↑ already recalls its
 	// prompts.
 	m := resumeTestModel(t, store, aID)
-	content := stripANSI(m.View().Content)
+	content := screenTextOf(m)
 	for _, want := range []string{"inspect main.go", "Reading it.", "read(main.go)", "package main"} {
 		if !strings.Contains(content, want) {
 			t.Fatalf("resumed first screen is missing %q:\n%s", want, content)
@@ -85,7 +85,7 @@ func TestG14_SwapSession(t *testing.T) {
 	if newID == "" || newID == aID {
 		t.Fatalf("session after /new = %q, want a fresh id", newID)
 	}
-	content = stripANSI(m.View().Content)
+	content = screenTextOf(m)
 	if strings.Contains(content, "inspect main.go") || strings.Contains(content, "package main") {
 		t.Fatalf("/new left the previous conversation on screen:\n%s", content)
 	}
@@ -106,7 +106,7 @@ func TestG14_SwapSession(t *testing.T) {
 	if got := m.snapshot().Session.ID; got != aID {
 		t.Fatalf("session after /resume = %q, want %q", got, aID)
 	}
-	content = stripANSI(m.View().Content)
+	content = screenTextOf(m)
 	for _, want := range []string{"inspect main.go", "read(main.go)", "package main"} {
 		if !strings.Contains(content, want) {
 			t.Fatalf("after /resume the replay is missing %q:\n%s", want, content)
@@ -141,7 +141,7 @@ func TestG14_SaveFailureStillSwitches(t *testing.T) {
 
 	next, _ := m.runSlash("/new")
 	m = next.(Model)
-	content := stripANSI(m.View().Content)
+	content := screenTextOf(m)
 	if !strings.Contains(content, "Session save failed:") || !strings.Contains(content, "disk full") {
 		t.Fatalf("the failed save of the outgoing session was not reported:\n%s", content)
 	}

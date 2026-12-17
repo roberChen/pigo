@@ -6,6 +6,8 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+
+	"github.com/roberChen/pigo/internal/agentcore"
 )
 
 // toolSpec describes one planned call. Arguments are deterministic except for
@@ -331,7 +333,7 @@ func sequence(token string) []plannedCall {
 		}
 		for _, spec := range group.specs {
 			out = append(out, plannedCall{
-				Name: spec.Name, Arguments: spec.Arguments(token),
+				Name: spec.Name, Arguments: withCallDescription(spec.Name, spec.Arguments(token)),
 				ExpectAny: spec.ExpectAny, AllowError: spec.AllowError,
 				Effect: effectForToken(spec, token), StageBreak: spec.StageBreak,
 				FollowUp: spec.FollowUp, CheckResult: spec.CheckResult,
@@ -385,4 +387,43 @@ func backgroundCommandFor(goos string, lookPath func(string) (string, error)) st
 		return "echo JOB-MARKER && ping -n 6 127.0.0.1 >NUL"
 	}
 	return "echo JOB-MARKER && sleep 5"
+}
+
+// withCallDescription adds the shared call-description argument
+// (agentcore.WithCallDescription) to a planned call's JSON object arguments when
+// the tool requires one. The contract landed after the catalog's hand-written
+// arguments were authored, so without this every planned call is rejected by
+// schema validation with "missing property 'description'".
+//
+// Which tools require one is asked of agentcore itself
+// (agentcore.SelfDescribingTool) rather than kept as a second copy of the
+// exemption list here: a harness list that drifts from the production one makes
+// the host reject the whole plan for a property its own schema never required,
+// which is exactly the false failure this injection exists to remove.
+//
+// A wrapped object already carrying `description` is left alone (the task tool
+// has its own description parameter with the same name). Arguments that are not
+// a JSON object are returned unchanged so a malformed plan still fails loudly on
+// the host instead of being silently rewritten here.
+func withCallDescription(name, args string) string {
+	if agentcore.SelfDescribingTool(name) {
+		return args
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(args), &obj); err != nil || obj == nil {
+		return args
+	}
+	if _, ok := obj["description"]; ok {
+		return args
+	}
+	desc, err := json.Marshal("longstay planned call: " + name)
+	if err != nil {
+		return args
+	}
+	obj["description"] = desc
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return args
+	}
+	return string(out)
 }

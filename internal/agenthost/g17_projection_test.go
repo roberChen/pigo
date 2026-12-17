@@ -16,6 +16,8 @@ package agenthost
 import (
 	"context"
 	"encoding/json"
+	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -44,17 +46,17 @@ func g17Digest(items []SubAgentSnapshot) uint64 {
 		write(it.ID)
 		write(it.Desc)
 		write(it.Activity)
-		write(string(rune(it.Tokens)))
+		write(strconv.FormatInt(int64(it.Tokens), 10))
 		write(it.StartedAt.Format(time.RFC3339Nano))
 		for _, b := range it.Blocks {
-			write(string(rune(b.Seq)))
+			write(strconv.FormatInt(int64(b.Seq), 10))
 			write(b.Kind)
 			write(b.ToolCallID)
 			write(b.ToolName)
 			write(b.Detail)
 			write(b.Result)
 			write(boolText(b.Failed))
-			write(string(rune(b.Tokens)))
+			write(strconv.FormatInt(int64(b.Tokens), 10))
 			write(boolText(b.Done))
 		}
 		write("\x00")
@@ -145,6 +147,18 @@ func TestG17_Projection(t *testing.T) {
 		if subAgentDigest(two) == subAgentDigest(swapped) {
 			t.Error("reordering two rows left the digest unchanged: the digest is order-insensitive")
 		}
+
+		// Numeric fields must be encoded as numbers, not as Unicode code points:
+		// surrogate code points both encode to U+FFFD, so converting an int to a
+		// rune would make distinct counts describe the same projection.
+		a := []SubAgentSnapshot{{ID: "x", Tokens: 0xD800}}
+		b := []SubAgentSnapshot{{ID: "x", Tokens: 0xD801}}
+		if g17Digest(a) == g17Digest(b) {
+			t.Error("the test digest collides on adjacent token counts; it would mask a missing input")
+		}
+		if got, want := subAgentDigest(a), subAgentDigest(b); got == want {
+			t.Error("subAgentDigest collides on adjacent token counts")
+		}
 	})
 
 	t.Run("every snapshot's digest describes its own rows", func(t *testing.T) {
@@ -170,6 +184,17 @@ func TestG17_Projection(t *testing.T) {
 		stop := make(chan struct{})
 		seen := make(map[uint64]int)
 		var firstMismatch *g17Mismatch
+		// The churn is phase-gated on what the reader actually sampled: a fixed
+		// sleep (or just spawning the goroutine) let a loaded machine finish all
+		// three transitions before the reader ran once, turning the "at least 3
+		// distinct projections" assertion into a flaky failure. The reader publishes
+		// its latest row count and a wake-up signal; the test waits for each phase
+		// before moving to the next, so the sequence empty → 1 → 2 → empty is
+		// observed deterministically.
+		var mu sync.Mutex
+		var obsSeq int
+		var obsRows int
+		obsSignal := make(chan struct{}, 1)
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
@@ -184,6 +209,14 @@ func TestG17_Projection(t *testing.T) {
 				// The test's own digest must agree with the host's about *identity*:
 				// equal row sets give equal values, changed ones give different ones.
 				seen[v]++
+				mu.Lock()
+				obsRows = len(items)
+				obsSeq++
+				mu.Unlock()
+				select {
+				case obsSignal <- struct{}{}:
+				default:
+				}
 				select {
 				case <-stop:
 					return
@@ -191,20 +224,42 @@ func TestG17_Projection(t *testing.T) {
 				}
 			}
 		}()
+		waitObservedRows := func(want int, what string) {
+			t.Helper()
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				mu.Lock()
+				seq, rows := obsSeq, obsRows
+				mu.Unlock()
+				if seq > 0 && rows == want {
+					return
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("reader never observed %s (%d rows); last=%d after %d samples", what, want, rows, seq)
+				}
+				select {
+				case <-obsSignal:
+				case <-time.After(5 * time.Millisecond):
+				}
+			}
+		}
+		waitObservedRows(0, "the initial empty projection")
 
 		// Churn: two children appear one after the other, then settle one by one, so
 		// the projection goes empty → 1 row → 2 rows → 1 row → empty while the
-		// reader keeps sampling.
+		// reader keeps sampling. Each phase waits for the reader before changing.
 		startChild("first")
 		waitFor(t, "the first live sub-agent row", func() bool {
 			items, _ := hh.SubAgentsSnapshot()
 			return len(items) >= 1
 		})
+		waitObservedRows(1, "one live row")
 		startChild("second")
 		waitFor(t, "the second live sub-agent row", func() bool {
 			items, _ := hh.SubAgentsSnapshot()
 			return len(items) >= 2
 		})
+		waitObservedRows(2, "two live rows")
 		// Every row must be a real projection: non-empty id and a description the
 		// fixture set, so the digest above was computed over actual content.
 		items, v := hh.SubAgentsSnapshot()
@@ -224,6 +279,7 @@ func TestG17_Projection(t *testing.T) {
 			got, _ := hh.SubAgentsSnapshot()
 			return len(got) == 0
 		})
+		waitObservedRows(0, "the retired empty projection")
 
 		close(stop)
 		<-done

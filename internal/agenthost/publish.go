@@ -2,9 +2,11 @@ package agenthost
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/roberChen/pigo/internal/agentcore"
 	"github.com/roberChen/pigo/internal/cli"
+	"github.com/roberChen/pigo/internal/cli/run"
 	"github.com/roberChen/pigo/internal/compaction"
 	"github.com/roberChen/pigo/internal/provider"
 )
@@ -236,15 +238,29 @@ func (h *agentHost) takeReportInputsLocked(strict bool) reportInputs {
 		if strict && b.agentCtx != nil {
 			// The one O(n) copy allowed inside the lock: SessionView returns the
 			// history to a front-end that keeps it. A resumed session replays the
-			// whole conversation, not just the post-compaction context.
-			msgs := b.agentCtx.Messages
-			if len(h.replayHistory) > 0 {
-				msgs = h.replayHistory
-			}
-			in.history = cloneMessageList(msgs)
+			// pre-checkpoint prefix followed by the live context, so turns produced
+			// after the resume are part of the replay too.
+			in.history = replayHistoryLocked(b, h.replayPrefix)
 		}
 	}
 	return in
+}
+
+// replayHistoryLocked builds the replayed history for a binding: the resumed
+// session's pre-checkpoint prefix (if any) followed by the live agent context.
+// It deep-copies the result because a front-end keeps it while runs append to the
+// context. The caller must hold stateMu.
+func replayHistoryLocked(b *binding, prefix agentcore.MessageList) agentcore.MessageList {
+	if b == nil || b.agentCtx == nil {
+		return nil
+	}
+	if len(prefix) == 0 {
+		return cloneMessageList(b.agentCtx.Messages)
+	}
+	out := make(agentcore.MessageList, 0, len(prefix)+len(b.agentCtx.Messages))
+	out = append(out, cloneMessageList(prefix)...)
+	out = append(out, cloneMessageList(b.agentCtx.Messages)...)
+	return out
 }
 
 // liveFromTurn synthesizes the read-only *cli.LiveConfig the shared renderers
@@ -290,10 +306,11 @@ func (h *agentHost) commandLive() (live, baseline *cli.LiveConfig) {
 }
 
 // turnConfigFromLive converts a slash command's mutated live config back into a
-// configuration generation. It reports whether anything the host tracks
+// configuration generation. It merges only the fields the command changed onto
+// prev. It reports whether anything the host tracks
 // changed; a change with no net effect (nothing the plan or the model depends
 // on moved) returns changed=false so no spurious publish happens.
-func turnConfigFromLive(live, baseline *cli.LiveConfig, prev *turnConfig) (*turnConfig, bool) {
+func (h *agentHost) turnConfigFromLive(live, baseline *cli.LiveConfig, prev *turnConfig) (*turnConfig, bool) {
 	if live == nil || prev == nil {
 		return nil, false
 	}
@@ -315,22 +332,48 @@ func turnConfigFromLive(live, baseline *cli.LiveConfig, prev *turnConfig) (*turn
 	if !changed {
 		return nil, false
 	}
+	// Merge only the fields this command actually changed onto the freshly loaded
+	// prev generation. A concurrent reload may have installed a newer `prev`
+	// between commandLive and here; copying every field from the stale live
+	// would silently revert the reload's model, endpoint, protocol, thinking
+	// level, fetched catalog and compaction plan.
 	next := *prev
-	next.Model = live.Model
-	next.ProviderName = live.ProviderName
-	next.Provider = live.Provider
-	next.BaseURL = live.BaseURL
-	next.Protocol = live.Protocol
-	next.Thinking = live.ThinkingLevel
-	next.Shell = live.Shell
-	next.Fetched = liveChoices(live)
-	next.FetchedAt = live.FetchedAt
+	modelChanged := live.Model != baseline.Model || live.ProviderName != baseline.ProviderName
+	if live.Model != baseline.Model {
+		next.Model = live.Model
+	}
+	if live.ProviderName != baseline.ProviderName {
+		next.ProviderName = live.ProviderName
+	}
+	if live.Provider != baseline.Provider {
+		next.Provider = live.Provider
+	}
+	if live.BaseURL != baseline.BaseURL {
+		next.BaseURL = live.BaseURL
+	}
+	if live.Protocol != baseline.Protocol {
+		next.Protocol = live.Protocol
+	}
+	if live.ThinkingLevel != baseline.ThinkingLevel {
+		next.Thinking = live.ThinkingLevel
+	}
+	if live.Shell != baseline.Shell {
+		next.Shell = live.Shell
+	}
+	if !slices.Equal(live.FetchedModels, baseline.FetchedModels) {
+		next.Fetched = liveChoices(live)
+		next.FetchedAt = live.FetchedAt
+	}
 	// A model switch re-resolves the plan: the window, ladder and input ceiling
-	// belong to the model. live.RefreshCompaction (called by the command) already
-	// filled live.Compaction; a command that only touched the fetched catalog
-	// leaves the previous plan untact.
-	if live.Model != baseline.Model || live.ProviderName != baseline.ProviderName {
-		next.Plan = live.Compaction
+	// belong to the model. The plan is resolved from the merged generation on the
+	// host's session shell (the same resolver a reload uses), not adopted from
+	// the possibly-stale live copy.
+	if modelChanged {
+		planOpts := []run.Option{run.WithShell(next.Shell)}
+		if h.spec.ContextWindow > 0 {
+			planOpts = append(planOpts, run.WithContextWindow(h.spec.ContextWindow))
+		}
+		next.Plan = run.PlanCompaction(next.ProviderName, next.Model, planOpts...)
 	}
 	return &next, true
 }

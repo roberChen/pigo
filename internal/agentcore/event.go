@@ -80,6 +80,8 @@ type ToolExecutionStartEvent struct {
 }
 
 // ToolExecutionUpdateEvent carries a partial result during tool execution.
+// PartialResult is the tool's complete, renderable state so far, not a delta:
+// consumers replace what they display with its content instead of appending.
 type ToolExecutionUpdateEvent struct {
 	ToolCallID    string
 	ToolName      string

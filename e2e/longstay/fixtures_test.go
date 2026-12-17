@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/roberChen/pigo/internal/trust"
 )
 
 func TestWorkspaceAndMemoryFixtures(t *testing.T) {
@@ -43,5 +45,30 @@ func TestWorkspaceAndMemoryFixtures(t *testing.T) {
 		if _, err := os.Stat(path); err != nil {
 			t.Errorf("memory fixture %s: %v", path, err)
 		}
+	}
+}
+
+func TestPrepareTrustHomeTrustsWorkspaceRoot(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	work := filepath.Join(root, "work")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatalf("create home: %v", err)
+	}
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		t.Fatalf("create work: %v", err)
+	}
+	if err := prepareTrustHome(home, work); err != nil {
+		t.Fatalf("prepareTrustHome: %v", err)
+	}
+	mgr, err := trust.NewManager(filepath.Join(home, "trust.json"))
+	if err != nil {
+		t.Fatalf("trust.NewManager: %v", err)
+	}
+	if !mgr.IsTrusted(filepath.Join(work, "client-001")) {
+		t.Fatal("workspace client directory is not trusted after prepareTrustHome")
+	}
+	if mgr.IsTrusted(filepath.Join(root, "elsewhere")) {
+		t.Fatal("prepareTrustHome trusted a directory outside the workspace")
 	}
 }

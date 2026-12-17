@@ -22,11 +22,6 @@ func TestToolNamePrefix(t *testing.T) {
 	}
 }
 
-// ctrlKey builds a Ctrl+<letter> key press matching String()=="ctrl+<letter>".
-func ctrlKey(r rune) tea.KeyPressMsg {
-	return tea.KeyPressMsg{Code: r, Mod: tea.ModCtrl}
-}
-
 // TestParseToolResult verifies depth inference from leading spaces and trailing
 // blank-line trimming.
 func TestParseToolResult(t *testing.T) {

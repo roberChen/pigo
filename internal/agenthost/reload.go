@@ -33,6 +33,9 @@ import (
 // Reload runs one explicit reload and applies it. It fails without a reloader
 // wired, leaving the session untouched.
 func (h *agentHost) Reload(ctx context.Context) (res ReloadResult, err error) {
+	if err := h.closedErr(); err != nil {
+		return ReloadResult{}, err
+	}
 	if h.reloader == nil {
 		return ReloadResult{}, errors.New("config reload is not available in this run")
 	}
@@ -56,6 +59,9 @@ func (h *agentHost) reload() (ReloadResult, error) {
 	if err != nil {
 		h.stateMu.Lock()
 		h.reloadState.LastErr = err.Error()
+		// A failed reload must not leave the previous success's summary beside the
+		// new error: a UI keying on Summary would show a stale success line.
+		h.reloadState.Summary = nil
 		h.reloadState.At = time.Now()
 		h.publishLocked(ReloadNotice{Text: fmt.Sprintf("reload failed: %v", err)})
 		h.publishSnapshotLocked()
@@ -66,6 +72,7 @@ func (h *agentHost) reload() (ReloadResult, error) {
 	if err != nil {
 		h.stateMu.Lock()
 		h.reloadState.LastErr = err.Error()
+		h.reloadState.Summary = nil
 		h.reloadState.At = time.Now()
 		h.publishLocked(ReloadNotice{Text: fmt.Sprintf("reload failed: %v", err)})
 		h.publishSnapshotLocked()
@@ -140,7 +147,7 @@ func (h *agentHost) applyReload(out ReloadOutcome) (ReloadResult, error) {
 	if b.agentCtx != nil {
 		b.agentCtx.Tools = tools
 	}
-	if env.SysPrompt != "" {
+	if env.SysPrompt != "" && b.agentCtx != nil {
 		b.agentCtx.SystemPrompt = env.SysPrompt
 	}
 
@@ -259,12 +266,9 @@ func (h *agentHost) applyReload(out ReloadOutcome) (ReloadResult, error) {
 	b.slashReg = slashReg
 	h.publishSnapshotLocked()
 	// The view is taken in the same critical section: SessionView() would be
-	// refused while this reload's maintenance slot is held.
-	msgs := b.agentCtx.Messages
-	if len(h.replayHistory) > 0 {
-		msgs = h.replayHistory
-	}
-	view = SessionView{Snapshot: h.Snapshot(), History: cloneMessageList(msgs)}
+	// refused while this reload's maintenance slot is held. The history is the
+	// replay prefix followed by the live context, exactly as SessionView builds it.
+	view = SessionView{Snapshot: h.Snapshot(), History: replayHistoryLocked(b, h.replayPrefix)}
 	h.stateMu.Unlock()
 
 	res := ReloadResult{

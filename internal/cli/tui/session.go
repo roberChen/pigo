@@ -112,7 +112,7 @@ func seedTranscript(t *transcript, history []agentcore.Message) *toolCard {
 		case agentcore.ToolResultMessage:
 			card, ok := cards[msg.ToolCallID]
 			if !ok {
-				card = appendCard(&toolCard{id: msg.ToolCallID, name: msg.ToolName, state: cardRunning})
+				card = appendCard(&toolCard{id: msg.ToolCallID, name: msg.ToolName, state: cardRunning, bodyChanged: true})
 			}
 			state := cardSuccess
 			if msg.IsError {

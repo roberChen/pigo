@@ -43,7 +43,7 @@ func TestModelQueuesInputWhileAgentRuns(t *testing.T) {
 	if len(items) != 1 || items[0].Display != "follow up" {
 		t.Fatalf("queue = %+v", items)
 	}
-	view := stripANSI(m.View().Content)
+	view := screenTextOf(m)
 	if !strings.Contains(view, "Queued messages (1)") || !strings.Contains(view, "1. follow up") {
 		t.Fatalf("queue preview missing:\n%s", view)
 	}

@@ -85,12 +85,12 @@ func TestResumePickerListsAndLoads(t *testing.T) {
 	m = apply(t, m, msg)
 
 	if !m.picker.active {
-		t.Fatalf("picker should be open after the list loads; transcript:\n%s", stripANSI(m.View().Content))
+		t.Fatalf("picker should be open after the list loads; transcript:\n%s", screenTextOf(m))
 	}
 	if got := m.picker.rows(); got != 2 {
 		t.Errorf("picker rows = %d, want 2", got)
 	}
-	content := stripANSI(m.View().Content)
+	content := screenTextOf(m)
 	if !strings.Contains(content, "newest question") || !strings.Contains(content, "older question") {
 		t.Fatalf("picker overlay should describe both sessions:\n%s", content)
 	}
@@ -108,7 +108,7 @@ func TestResumePickerListsAndLoads(t *testing.T) {
 	if got := m.snapshot().Session.ID; got != olderID {
 		t.Fatalf("live session = %s, want %s", got, olderID)
 	}
-	content = stripANSI(m.View().Content)
+	content = screenTextOf(m)
 	if !strings.Contains(content, "older question") {
 		t.Fatalf("resumed conversation is not in the transcript:\n%s", content)
 	}
@@ -140,7 +140,7 @@ func TestResumeByID(t *testing.T) {
 	if got := m.snapshot().Session.ID; got != targetID {
 		t.Fatalf("live session = %s, want %s", got, targetID)
 	}
-	if content := stripANSI(m.View().Content); !strings.Contains(content, "target question") {
+	if content := screenTextOf(m); !strings.Contains(content, "target question") {
 		t.Fatalf("resumed conversation is not in the transcript:\n%s", content)
 	}
 
@@ -150,7 +150,7 @@ func TestResumeByID(t *testing.T) {
 	if got := m.snapshot().Session.ID; got != targetID {
 		t.Errorf("an unknown id must not change the session, got %s", got)
 	}
-	if content := stripANSI(m.View().Content); !strings.Contains(content, "no session") {
+	if content := screenTextOf(m); !strings.Contains(content, "no session") {
 		t.Errorf("unknown selection not reported:\n%s", content)
 	}
 }
@@ -189,7 +189,7 @@ func TestResumeWithoutSession(t *testing.T) {
 	if cmd != nil {
 		t.Error("a session-less model should not schedule a load")
 	}
-	if content := stripANSI(m.View().Content); !strings.Contains(content, "resume unavailable") {
+	if content := screenTextOf(m); !strings.Contains(content, "resume unavailable") {
 		t.Errorf("missing the unavailable notice:\n%s", content)
 	}
 }
@@ -240,7 +240,7 @@ func TestResumeNotesRecordedProject(t *testing.T) {
 	next, _ := m.runSlash("/resume " + elsewhereID)
 	m = next.(Model)
 
-	content := stripANSI(m.View().Content)
+	content := screenTextOf(m)
 	if !strings.Contains(content, "recorded in /elsewhere/other-project") {
 		t.Fatalf("missing the cross-project note:\n%s", content)
 	}
@@ -271,7 +271,7 @@ func TestResumeRendersToolCards(t *testing.T) {
 	})
 
 	m := resumeTestModel(t, store, id)
-	content := stripANSI(m.View().Content)
+	content := screenTextOf(m)
 	for _, want := range []string{"read(main.go)", "inspect main.go", "package main", "✓"} {
 		if !strings.Contains(content, want) {
 			t.Fatalf("restored view is missing %q:\n%s", want, content)

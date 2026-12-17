@@ -96,6 +96,38 @@ interactive REPL/TUI.
   benchmark diffs.
 
 ### Fixed
+- **Tool progress, shutdown, and the host/TUI seam now follow their contracts
+  under load.** `task` streams its child's full current-turn text but resets at
+  each child turn and throttles by a doubling byte threshold, so a long answer
+  costs O(N) instead of O(N²) and the live card ends on the same answer as the
+  final report; the `tool_update` wire/SDK docs now state the replace-not-append
+  contract. The host finalizer closes the current-generation plugins, MCP
+  connections and memory store (not just the initial assembly a reload
+  replaced), the tool executor treats a typed-nil `OnToolCall` attachment as
+  absent and still runs `AfterToolCall` when the Start frame fails to publish,
+  and a tool session is claimed only by its first `Send`, so a lookup followed
+  by graceful degradation no longer silences the host's generic progress bridge.
+  The G17 projection digest test also encodes numeric fields without the rune
+  collision that could mask a missing input.
+- **The TUI no longer loses typing or mis-attributes clicks during a run.** Tool
+  attachments only take the keyboard when a view explicitly opts in (`Focus` or
+  the `input` kind), so ordinary tools leave the composer usable; a click is
+  resolved against the painted frame's own clip offset, so top-trimming an
+  over-tall shell cannot point at the wrong card; cancelling an ask or an
+  awaiting-reload prompt returns focus to the composer; a queued run resumed
+  before `compactDoneMsg` lands keeps its spinner; a delayed slash fallback
+  carries its session id and is dropped after `/new`/`/resume`; and slash
+  submissions now dismiss the status drawer and consume paste/image placeholders
+  like ordinary prompts. The frame clock is armed once per message, and the TUI
+  soak now also covers a real `Compaction` frame and checkpoint card instead of
+  reporting zero compactions forever.
+- **Host command edge cases are consistent.** `Reload` and `Resume` on a closed
+  host answer `ErrClosed` before their cheap precondition errors, `/sh`
+  cancelled by shutdown reports cancellation instead of the two-minute timeout,
+  host usage rejections still set `Outcome.Action`, and the TUI host loads
+  trusted `.pigo/prompts` project templates like the REPL. Regression tests pin
+  each of these paths, including the painted-frame click map and project prompt
+  discovery.
 - **A model switch now carries its compaction budget with it.** Switching models
   changed `Model`, `ProviderName` and the provider, but left `Compaction` and
   `ContextWindow` at the previous model's values: the loop kept compacting
@@ -1247,13 +1279,56 @@ interactive REPL/TUI.
   interaction channel instead: a tool can hand an attached front-end panels
   through `agentcore.ToolSession`, with `Kind`/`Data` agreed between the tool and
   the front-end and never interpreted by the host, and a front-end that does not
-  know a `Kind` falls back to the view's plain `Text`. **Breaking for third-party
-  front-ends** that consumed the removed `ToolUpdate` event; for users there is
-  no perceptible change — the TUI discarded that frame, so no live tool output is
+  know a `Kind` falls back to the view's plain `Text`. This is internal-only —
+  `internal/agenthost` is a new internal package and the external protocol
+  (`internal/hostapi`) still emits `tool_update`; for users there is no
+  perceptible change — the TUI discarded that frame, so no live tool output is
   lost. The TUI's runtime state, run assembly and command catalog also moved into
   a new `internal/agenthost` package, and `internal/cli/tui`'s production imports
   are pinned (10 allowed, 14 forbidden, enforced by `TestLayers`); the REPL is
   unchanged and still uses `internal/cli/run`.
+- **Maintenance-time and compaction-time input is answered instead of silently
+  dropped.** While the host sat in maintenance (reload, MCP toggle, compact,
+  rebuild) the TUI returned from `Update` on every key press — `/exit` and
+  `/help` included. A pure prompt is now offered to the host: queued when
+  `Snapshot.InputQueueable` says the host can take it, otherwise dropped locally
+  **with the draft left in the composer** and an `<op> in progress` notice.
+  Slash commands are forwarded to `Host.Invoke` in every state and the host
+  answers `ErrBusy`, rendered as `command unavailable: <op> in progress`;
+  `/exit` and `/quit` still quit locally. While a compaction attempt is in
+  flight the composer is unfrozen for the same reason: what is typed queues
+  instead of vanishing at the key layer (the arrow keys still belong to the
+  compaction gate while it owns the keyboard). Two bounds sit behind this and
+  are now written down in `README.md` and `AGENTS.md`: the front-end's ask
+  channel holds 4 batches (`askChanCap`), and the host's session-frame queue
+  folds adjacent `QueueUpdate`s past 256 frames (`txQueueSoftLimit`).
+- **`/sh` runs on the host's background shell slot.** Typing `/sh` used to run
+  the command on the front-end's goroutine, freezing the whole UI for up to two
+  minutes. It now takes the host's shell slot: reads (`/help`, `/models`,
+  `/status`, …) keep answering while it runs, and only write commands return
+  `ErrBusy`.
+- **`/models fetch` is refused while a run is in progress.** It reaches the
+  network through the host's maintenance slot, so during a prompt it answers
+  `ErrBusy` instead of racing the run.
+- **Slash-command arguments are parsed host-side and no longer ignored.**
+  `/perf`, `/status`, `/session` and `/memory` reject extra arguments with a
+  `usage: /<cmd> (takes no arguments)` line; `/mcp <name> [on|off|toggle]` is
+  parsed by the host with the same three answers the REPL gives (enabled,
+  disabled, unknown server plus the list), so one command cannot end up with two
+  texts. `Rebuild` also takes the operation's context now, so a rebuild is
+  cancellable like the other maintenance operations.
+- **Quitting the TUI waits, but only for a bounded time.** Ctrl+D used to return
+  immediately. The host's close now waits for the `/sh` drain (`ShellGrace`) and
+  for background job shutdown (`JobGrace`), 2s each — ~4s worst case — while the
+  other waits (the run, maintenance, the send group) stay unbounded. The
+  production entry point bounds the whole close with a 13s context: past that it
+  returns `ErrCloseTimeout`, prints a warning and still exits 0.
+
+### Fixed
+- **`/reload` re-applies image capability to the tools it rebuilds.**
+  `run.AttachImageCapability` was called during assembly only, so after a reload
+  a text-only model was assumed to accept images and a pasted image was sent to
+  it. The reload path now calls it the way the initial assembly does.
 
 ## [0.4.3] - 2026-07-31
 

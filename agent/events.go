@@ -56,6 +56,10 @@ type ToolExecutionStartEvent struct {
 // ToolExecutionUpdateEvent carries a partial tool result published while a
 // tool runs. The executor offers this channel to built-in tools as well as
 // custom ones, so the event may fire for any tool that streams partials.
+//
+// Result is the tool's complete, renderable state so far, not a delta. A
+// consumer replaces what it displays with the newest event's content; a tool
+// that emits only increments would make its card flash one fragment at a time.
 type ToolExecutionUpdateEvent struct {
 	ToolCallID string     `json:"toolCallId"`
 	ToolName   string     `json:"toolName"`

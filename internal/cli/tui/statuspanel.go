@@ -549,12 +549,18 @@ func (m Model) contextWindowKnown() bool {
 }
 
 // statusPanelCapacity is how many data rows the drawer may draw: at most
-// maxStatusPanelRows, and never more than fits above the bar (the header, the bar
-// and one more row always stay).
+// maxStatusPanelRows, and never more than fits above the bar alongside the
+// drawer's header and the composer below/above it. The full-screen composer is
+// sized from whatever the drawer leaves, so it takes no rows out of this budget.
 func (m Model) statusPanelCapacity() int {
 	capacity := maxStatusPanelRows
 	if m.height > 0 {
-		if room := m.height - 3; capacity > room {
+		inputRows := m.input.Height()
+		if m.input.Fullscreen() {
+			inputRows = 0
+		}
+		// The bar (1 row), the drawer header (1 row) and the composer always stay.
+		if room := m.height - 1 - inputRows - 1; capacity > room {
 			capacity = room
 		}
 	}

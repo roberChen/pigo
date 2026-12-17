@@ -1,7 +1,7 @@
 package agenthost
 
 // Tests for the construction input (spec.go): Spec carries the eighteen
-// required harness fields, the three optional ones, and exactly six test-only
+// required harness fields, the three optional ones, and exactly seven test-only
 // function fields; Graces has the two duration limits; and QueueBarrierPhase has
 // its two phases.
 
@@ -44,7 +44,7 @@ var specOptionalFields = []string{
 	"ContextWindow",
 }
 
-// specTestOnlyFields are the six test hooks. Graces is deliberately not among
+// specTestOnlyFields are the seven test hooks. Graces is deliberately not among
 // them: it is a production field whose zero value means the default.
 var specTestOnlyFields = []string{
 	"QueueBarrier",
@@ -53,6 +53,7 @@ var specTestOnlyFields = []string{
 	"ReportBarrier",
 	"ReloadBarrier",
 	"JobShutdownBarrier",
+	"CommandCommitBarrier",
 }
 
 // TestP1_SpecFields counts Spec's fields rather than trusting the compiler: a
@@ -62,12 +63,12 @@ func TestP1_SpecFields(t *testing.T) {
 	typ := reflect.TypeOf(Spec{})
 
 	t.Run("field count", func(t *testing.T) {
-		if got := typ.NumField(); got != 27 {
-			t.Fatalf("Spec has %d fields, want 27 (18 required + 3 optional + 6 test-only)", got)
+		if got := typ.NumField(); got != 28 {
+			t.Fatalf("Spec has %d fields, want 28 (18 required + 3 optional + 7 test-only)", got)
 		}
 		total := len(specRequiredFields) + len(specOptionalFields) + len(specTestOnlyFields)
-		if total != 27 {
-			t.Fatalf("the expected lists add up to %d, want 27", total)
+		if total != 28 {
+			t.Fatalf("the expected lists add up to %d, want 28", total)
 		}
 	})
 
@@ -125,7 +126,7 @@ func TestP1_SpecFields(t *testing.T) {
 				t.Fatalf("Spec has no %s", name)
 			}
 			if f.Type.Kind() == reflect.Func {
-				t.Fatalf("required field %s is a function: the six test hooks are the only func fields", name)
+				t.Fatalf("required field %s is a function: the seven test hooks are the only func fields", name)
 			}
 		}
 	})
@@ -184,7 +185,7 @@ func TestP1_SpecFields(t *testing.T) {
 		if want := reflect.TypeOf(func(QueueBarrierPhase) {}); queue.Type != want {
 			t.Fatalf("Spec.QueueBarrier is %s, want func(QueueBarrierPhase)", queue.Type)
 		}
-		for _, name := range []string{"EmitBarrier", "ShellFinishBarrier"} {
+		for _, name := range []string{"EmitBarrier", "ShellFinishBarrier", "CommandCommitBarrier"} {
 			f, _ := typ.FieldByName(name)
 			if want := reflect.TypeOf(func() {}); f.Type != want {
 				t.Fatalf("Spec.%s is %s, want func()", name, f.Type)

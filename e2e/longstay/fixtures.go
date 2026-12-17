@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 
 	"github.com/roberChen/pigo/internal/memory"
+	"github.com/roberChen/pigo/internal/trust"
 )
 
 // Fixture markers. catalog.go names them; keep the two in step.
@@ -56,6 +57,23 @@ func writeWorkspaceFixtures(workDir string, pool, maxClients int) error {
 		if err := os.WriteFile(filepath.Join(dir, "pixel.png"), fixturePNG, 0o644); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// prepareTrustHome marks the workspace root trusted in the host's trust store
+// before pigo serve starts. The harness answers permission requests while a
+// client is attached, but a turn whose owner exited keeps running on the host
+// (the host, not the UI, owns a turn); with no owner to answer, every
+// side-effect tool would be denied and the plan's dynamic ids would never exist.
+// Pre-granting trust to the root keeps the orphaned turn's tools executable.
+func prepareTrustHome(home, workDir string) error {
+	mgr, err := trust.NewManager(filepath.Join(home, "trust.json"))
+	if err != nil {
+		return fmt.Errorf("trust manager: %w", err)
+	}
+	if err := mgr.SetDecision(workDir, trust.Trusted); err != nil {
+		return fmt.Errorf("trust %s: %w", workDir, err)
 	}
 	return nil
 }

@@ -63,6 +63,8 @@ func (m *EventMapper) Handle(ev agentcore.AgentEvent) []SessionEvent {
 			Arguments:  bytes.Clone(args),
 		}}
 	case agentcore.ToolExecutionUpdateEvent:
+		// Result is the tool's complete renderable state as of this update, not
+		// an increment: consumers replace the card text rather than appending.
 		return []SessionEvent{{
 			SessionID:  m.SessionID,
 			Type:       SessionEventToolUpdate,

@@ -40,6 +40,19 @@ import (
 // ComposePrompt. Step 7 (3d) added the queue and its gate (gate.go), the
 // seven-step close finalizer (close.go) and the automatic-compaction phase.
 
+// closedErr reports ErrClosed when the host has started closing, without
+// taking any other admission decision. Entry points with cheap precondition
+// errors (a missing reloader, an empty resume id) check it first so a closed
+// host consistently answers ErrClosed rather than a precondition message.
+func (h *agentHost) closedErr() error {
+	h.stateMu.Lock()
+	defer h.stateMu.Unlock()
+	if h.closing {
+		return ErrClosed
+	}
+	return nil
+}
+
 // Host is the front-end's whole view of a session.
 type Host interface {
 	// Projections: atomically published, readable at any moment.
@@ -239,11 +252,12 @@ type agentHost struct {
 	reloadState  ReloadState
 	resumeHint   string
 	resumeFrozen string
-	// replayHistory is the full conversation a resumed session replays, which is
-	// wider than the agent context after a compaction checkpoint (the context
-	// starts at the summary, the replay shows everything). nil for a fresh
-	// session, where the context itself is the history.
-	replayHistory agentcore.MessageList
+	// replayPrefix holds the part of a resumed conversation that sits before the
+	// agent context (it is non-empty only when the context starts at a compaction
+	// checkpoint). The live context is appended to it when a front-end asks for
+	// the replayed history, so turns produced after the resume are never lost.
+	// nil for a fresh session, where the context itself is the history.
+	replayPrefix agentcore.MessageList
 	// lastBtw / lastBtwBase exist for the cli.Host surface only; the TUI does
 	// not run /btw, so they stay zero.
 	lastBtw     *agentcore.AgentContext

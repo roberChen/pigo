@@ -58,12 +58,12 @@ func TestSkillPickerOpensAndSelects(t *testing.T) {
 	next, _ := m.submit()
 	m = next.(Model)
 	if !m.skillPicker.active {
-		t.Fatalf("bare /skill should open the picker; transcript:\n%s", stripANSI(m.View().Content))
+		t.Fatalf("bare /skill should open the picker; transcript:\n%s", screenTextOf(m))
 	}
 	if got := m.input.Value(); got != "" {
 		t.Errorf("composer should be cleared, got %q", got)
 	}
-	content := stripANSI(m.View().Content)
+	content := screenTextOf(m)
 	if !strings.Contains(content, "select skills") {
 		t.Errorf("picker overlay not rendered:\n%s", content)
 	}
@@ -82,7 +82,7 @@ func TestSkillPickerOpensAndSelects(t *testing.T) {
 		t.Errorf("Enter should close the picker")
 	}
 	if !m.skillArgForm.active {
-		t.Fatalf("Enter should open the argument form; transcript:\n%s", stripANSI(m.View().Content))
+		t.Fatalf("Enter should open the argument form; transcript:\n%s", screenTextOf(m))
 	}
 	if len(m.selectedSkills) != 0 {
 		t.Fatalf("chips should not commit before the form is applied, got %v", m.selectedSkills)
@@ -97,7 +97,7 @@ func TestSkillPickerOpensAndSelects(t *testing.T) {
 	if len(m.selectedSkills) != 1 || m.selectedSkills[0].Name != "commit" {
 		t.Fatalf("selectedSkills = %v, want [commit]", m.selectedSkills)
 	}
-	if chips := stripANSI(m.View().Content); !strings.Contains(chips, "⚡ skills: commit") {
+	if chips := screenTextOf(m); !strings.Contains(chips, "⚡ skills: commit") {
 		t.Errorf("chips strip missing from the shell:\n%s", chips)
 	}
 }
@@ -200,7 +200,7 @@ func TestMCPPickerRendersServerState(t *testing.T) {
 		{Name: "search", Active: false, Error: "boom"},
 	})
 	m.relayout()
-	content := stripANSI(m.View().Content)
+	content := screenTextOf(m)
 	for _, want := range []string{"mcp servers", "github", "on · 3 tools", "search", "boom"} {
 		if !strings.Contains(content, want) {
 			t.Errorf("overlay missing %q:\n%s", want, content)
@@ -231,7 +231,7 @@ func TestMCPToggleDoneAppliesResult(t *testing.T) {
 	if m.running {
 		t.Error("the switch should end the busy state")
 	}
-	if content := stripANSI(m.View().Content); !strings.Contains(content, "MCP server github: on (2 tools)") {
+	if content := screenTextOf(m); !strings.Contains(content, "MCP server github: on (2 tools)") {
 		t.Errorf("status line missing from the transcript:\n%s", content)
 	}
 }
@@ -243,7 +243,7 @@ func TestMCPCommandWithoutManagerReportsUnavailable(t *testing.T) {
 	m = apply(t, m, tea.WindowSizeMsg{Width: 100, Height: 30})
 	next, _ := m.runSlash("/mcp")
 	m = next.(Model)
-	content := stripANSI(m.View().Content)
+	content := screenTextOf(m)
 	if !strings.Contains(content, "no MCP servers configured") && !strings.Contains(content, "MCP servers unavailable") {
 		t.Errorf("expected an explanatory note:\n%s", content)
 	}
@@ -279,7 +279,7 @@ func TestMCPPickerToggleBlocksSubmit(t *testing.T) {
 	if got := next.(Model).input.Value(); got != "hello" {
 		t.Errorf("Enter during a switch must not submit, input = %q", got)
 	}
-	if got := m.View().Content; !strings.Contains(stripANSI(got), "Switching MCP server") {
-		t.Errorf("spinner label missing:\n%s", stripANSI(got))
+	if got := screenTextOf(m); !strings.Contains(got, "Switching MCP server") {
+		t.Errorf("spinner label missing:\n%s", got)
 	}
 }

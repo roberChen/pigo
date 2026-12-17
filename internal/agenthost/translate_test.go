@@ -8,6 +8,7 @@ import (
 
 	"github.com/roberChen/pigo/internal/agentcore"
 	"github.com/roberChen/pigo/internal/agenttool"
+	"github.com/roberChen/pigo/internal/cli"
 	"github.com/roberChen/pigo/internal/provider"
 )
 
@@ -241,6 +242,39 @@ func TestG01_TranslateTable(t *testing.T) {
 		}
 		if _, ok := (*got)[2].(Telemetry); !ok {
 			t.Fatalf("frame 2 = %#v, want Telemetry", (*got)[2])
+		}
+	})
+
+	t.Run("telemetry frame deep-copies the tool durations map", func(t *testing.T) {
+		tr, got := collect("run-10b")
+		holder := cli.NewTelemetryHolder()
+		tr.onTelemetry = holder.Fold
+		src := map[string]agentcore.ToolTiming{"bash": {Count: 1, TotalMs: 10}}
+		tr.OnEvent(agentcore.TelemetryEvent{Turns: 1, ToolDurationsMs: src})
+		if len(*got) != 1 {
+			t.Fatalf("got %d frames, want 1", len(*got))
+		}
+		tel, ok := (*got)[0].(Telemetry)
+		if !ok {
+			t.Fatalf("frame = %#v, want Telemetry", (*got)[0])
+		}
+		// Mutating the frame's map must not reach the host's folded telemetry:
+		// the frame is the front-end's own copy, folded before it was emitted.
+		tel.Ev.ToolDurationsMs["bash"] = agentcore.ToolTiming{Count: 99, TotalMs: 999}
+		if last := holder.Last(); last == nil || last.ToolDurationsMs["bash"].Count != 1 || last.ToolDurationsMs["bash"].TotalMs != 10 {
+			t.Fatalf("Telemetry.Ev.ToolDurationsMs aliases the host's folded event: holder last = %+v", last)
+		}
+		if got := holder.CumulativeToolDurations()["bash"]; got.Count != 1 || got.TotalMs != 10 {
+			t.Fatalf("host cumulative tool timings changed by a frame mutation: %+v", got)
+		}
+		if got := src["bash"]; got.Count != 1 || got.TotalMs != 10 {
+			t.Fatalf("frame map mutation reached the source event: %+v", got)
+		}
+		// The reverse direction too: mutating the source map must not reach the
+		// frame the front-end keeps.
+		src["bash"] = agentcore.ToolTiming{Count: 7, TotalMs: 70}
+		if got := tel.Ev.ToolDurationsMs["bash"]; got.Count != 99 || got.TotalMs != 999 {
+			t.Fatalf("Telemetry.Ev.ToolDurationsMs aliases the source map: got %+v, want the frame's own value", got)
 		}
 	})
 

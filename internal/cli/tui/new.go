@@ -38,7 +38,7 @@ func (m Model) newSession(line string) (tea.Model, tea.Cmd) {
 	}
 	res, err := m.h.NewSession(context.Background())
 	if err != nil {
-		m.transcript.addSystem("new session failed: " + err.Error())
+		m.transcript.addSystem(m.sessionErrorMessage("new session", err))
 		m.relayout()
 		return m, nil
 	}

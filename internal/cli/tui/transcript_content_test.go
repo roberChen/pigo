@@ -152,7 +152,7 @@ func TestThinkingStreamsThenAnswer(t *testing.T) {
 	if n := countBlocks(m.transcript, roleAssistant); n != 1 {
 		t.Fatalf("assistant blocks = %d, want 1", n)
 	}
-	out := stripANSI(m.View().Content)
+	out := screenTextOf(m)
 	if !strings.Contains(out, "second thought") {
 		t.Errorf("latest reasoning not shown:\n%s", out)
 	}
@@ -199,7 +199,7 @@ func TestHostThinkingDeltaAccumulates(t *testing.T) {
 	}
 	// The reasoning text reaches the screen streamed: a live block is drawn from
 	// its streaming cursor and only settles into blk.text at turn end.
-	if out := stripANSI(m.View().Content); !strings.Contains(out, "thinking hard") {
+	if out := screenTextOf(m); !strings.Contains(out, "thinking hard") {
 		t.Errorf("thinking text missing from the rendered view:\n%s", out)
 	}
 }

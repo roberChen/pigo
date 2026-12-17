@@ -321,8 +321,7 @@ func TestUnsupported(t *testing.T) {
 				return agenthost.SubmitResult{State: agenthost.SubmitStarted}, nil
 			}}
 			m := NewModel(Options{}, spy, nil, nil)
-			next, _ := m.runSlash("/" + name)
-			got := next.(Model)
+			got := runSlashNow(t, m, "/"+name)
 			text := transcriptText(got.transcript)
 			if !strings.Contains(text, "unsupported in the TUI") {
 				t.Errorf("/%s: the transcript does not say unsupported in the TUI:\n%s", name, text)
@@ -354,8 +353,7 @@ func TestUnsupported(t *testing.T) {
 			return agenthost.SubmitResult{State: agenthost.SubmitStarted}, nil
 		}}
 		m := NewModel(Options{}, spy, nil, nil)
-		next, _ := m.runSlash("/greet world")
-		got := next.(Model)
+		got := runSlashNow(t, m, "/greet world")
 		if !strings.Contains(seen.Raw, "Say hello to world!") {
 			t.Errorf("the expanded template did not reach Submit: %q", seen.Raw)
 		}

@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+
+	"github.com/roberChen/pigo/internal/runtime"
 )
 
 const (
@@ -197,7 +199,7 @@ func taskPlanFor(token string, stage int) replyPlan {
 			Text:     "child working " + token,
 			Calls: []plannedCall{{
 				Name:      "read",
-				Arguments: `{"path":"notes.txt"}`,
+				Arguments: withCallDescription("read", `{"path":"notes.txt"}`),
 				ExpectAny: []string{notesMarker},
 			}},
 		}
@@ -250,7 +252,7 @@ func autoTaskFollowUpSeen(req chatRequest) bool {
 			continue
 		}
 		text := contentText(message.Content)
-		if strings.Contains(text, "A background sub-agent you started has finished.") &&
+		if strings.Contains(text, runtime.SubAgentReportHeader) &&
 			strings.Contains(text, "task: longstay auto") && strings.Contains(text, taskReportMarker) {
 			return true
 		}

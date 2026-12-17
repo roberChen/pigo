@@ -81,6 +81,17 @@ results are appended and the inner loop repeats until no tool calls, then
 - **Tool names are lowercase, multi-word with underscores** (`bash_output`,
   `kill_bash`, `memory_search`, `schedule_create`); user-facing matching is
   case-insensitive so Claude Code spellings (`Read`) work.
+- **Two bounded queues sit between the TUI and the host; their sizes are
+  deliberate.** The front-end's ask channel is capped at 4 batches
+  (`askChanCap` in `internal/cli/tui/run.go`): a batch of `question` calls plus a
+  second child's batch fit without blocking the tool goroutine, and it is never
+  closed because the front-end owns it for the process's lifetime. The host's
+  session-scoped transmit queue is capped at 256 frames
+  (`txQueueSoftLimit` in `internal/agenthost/host.go`): past that,
+  `publishLocked` folds adjacent `QueueUpdate`s into the newest one
+  (`compactQueueUpdates`), since a front-end only needs the current queue. The
+  256 bound is soft — `ReloadNotice` and `Notice` frames are never merged or
+  dropped — which is why the publisher still never blocks on the queue.
 - **Never write diagnostics to `os.Stderr` directly — use `diag.Diagf`**
   (`internal/diag`). Non-fatal messages (bad config layer, plugin/MCP failure,
   disabled hooks, checkpoint write error) are silent by default and only emitted
@@ -102,12 +113,25 @@ results are appended and the inner loop repeats until no tool calls, then
   `~/.pigo` / `~/.agents/skills` / trust is expected to set
   `t.Setenv("PIGO_HOME", t.TempDir())` (see `cmd/pigo/main_test.go`,
   `internal/trust/manager_test.go`).
+- Long-stability is two layers: `go tool longstay` (real `pigo serve` over
+  socket/pipe) and env-gated in-process soaks
+  (`PIGO_SOAK=1 go test -race -run '^TestSoak_' ./internal/agenthost/ ./internal/cli/tui/`).
+  When a change touches host/TUI state-machine or event flows, add it to the
+  scenario lists in `internal/agenthost/soak_test.go` / `internal/cli/tui/soak_test.go`;
+  both run from `.github/workflows/soak.yml`.
 - External-tool tests (`internal/pihost/host_e2e_test.go`, requires `node` and
   the pi SDK) skip cleanly instead of failing; keep that pattern for anything
   needing network, credentials or an optional binary. The only `//go:build`
   tags are the `process_unix.go` / `process_windows.go` pair in
   `internal/shellrun` (process-group kill), and there are no network-dependent
   tests in the suite.
+- **TUI tests use the unified harness** in `internal/cli/tui/testharness_test.go`:
+  `newTestHarness`/`newTestHarnessWithFakeHost` for model construction (hermetic
+  `PIGO_HOME`, banner stripped), `screenRows`/`screenTextOf`/`screenRowOf` for
+  painted-frame reads, `typeCommand`/`runSlashNow`/`pumpSlash` for slash commands
+  and tea.Cmd outcomes, and the `require*` helpers for frame-fit and transcript
+  assertions. Prefer adding helpers there over per-file copies; the harness is
+  covered by `testharness_selftest_test.go`.
 - Hook tests execute real shell commands in temp dirs; keep hook tests hermetic
   the same way.
 

@@ -34,16 +34,6 @@ func longOutput(n int) string {
 	return b.String()
 }
 
-// screenRowOf returns the shell row holding needle, or -1.
-func screenRowOf(m Model, needle string) int {
-	for i, line := range strings.Split(stripANSI(m.View().Content), "\n") {
-		if strings.Contains(line, needle) {
-			return i
-		}
-	}
-	return -1
-}
-
 // TestClickTogglesHistoricalCard verifies a click on an older card toggles that card
 // (not the newest one) and selects it.
 func TestClickTogglesHistoricalCard(t *testing.T) {
@@ -56,7 +46,7 @@ func TestClickTogglesHistoricalCard(t *testing.T) {
 
 	y := screenRowOf(m, "bash(seq 1 10)")
 	if y < 0 {
-		t.Fatalf("first card header not on screen:\n%s", stripANSI(m.View().Content))
+		t.Fatalf("first card header not on screen:\n%s", screenTextOf(m))
 	}
 	m = apply(t, m, tea.MouseClickMsg{X: 4, Y: y, Button: tea.MouseLeft})
 	// A press alone must not toggle: a drag from here is a text selection.
@@ -191,7 +181,7 @@ func TestReplayCardsAreSelectable(t *testing.T) {
 // viewport), since then its frame cannot be walked to both corners.
 func cardRowsOnScreen(t *testing.T, m Model, header string) (rows []int, ok bool) {
 	t.Helper()
-	lines := strings.Split(stripANSI(m.View().Content), "\n")
+	lines := screenRows(m)
 	head := -1
 	for i, ln := range lines {
 		if strings.Contains(ln, header) {
@@ -307,7 +297,7 @@ func TestClickUsesThePaintedFrame(t *testing.T) {
 
 	y := screenRowOf(m, "echo two") // paints the frame the user is over
 	if y < 0 {
-		t.Fatalf("second card not on screen:\n%s", stripANSI(m.View().Content))
+		t.Fatalf("second card not on screen:\n%s", screenTextOf(m))
 	}
 	if got := m.cardIDAtScreenY(y); got != "c2" {
 		t.Fatalf("painted row %d maps to %q, want c2", y, got)
@@ -364,10 +354,10 @@ func thinkingModel(t *testing.T, height, lines int) Model {
 func TestClickTogglesThinkingBlock(t *testing.T) {
 	m := thinkingModel(t, 40, thinkingPreviewLines+6)
 	blk := &m.transcript.blocks[0]
-	rows := strings.Split(stripANSI(m.View().Content), "\n")
+	rows := screenRows(m)
 	header := screenRowOf(m, "thinking")
 	if header < 0 {
-		t.Fatalf("thinking header not on screen:\n%s", stripANSI(m.View().Content))
+		t.Fatalf("thinking header not on screen:\n%s", screenTextOf(m))
 	}
 	if strings.Contains(strings.Join(rows, "\n"), "reason-00") {
 		t.Fatal("a long thinking block should start collapsed to its newest rows")
@@ -384,7 +374,7 @@ func TestClickTogglesThinkingBlock(t *testing.T) {
 	if !m.transcript.blocks[0].expanded {
 		t.Fatal("clicking the thinking block should expand it")
 	}
-	if out := stripANSI(m.View().Content); !strings.Contains(out, "reason-00") || !strings.Contains(out, "reason-11") {
+	if out := screenTextOf(m); !strings.Contains(out, "reason-00") || !strings.Contains(out, "reason-11") {
 		t.Errorf("the expanded block should show the whole chain of thought:\n%s", out)
 	}
 	if m.toolCards["c1"].expanded {
@@ -398,7 +388,7 @@ func TestClickTogglesThinkingBlock(t *testing.T) {
 	if m.transcript.blocks[0].expanded {
 		t.Fatal("a second click should collapse the thinking block")
 	}
-	if out := stripANSI(m.View().Content); strings.Contains(out, "reason-00") {
+	if out := screenTextOf(m); strings.Contains(out, "reason-00") {
 		t.Errorf("a collapsed block should hide its oldest rows again:\n%s", out)
 	}
 }
@@ -409,7 +399,7 @@ func TestClickTogglesThinkingBlock(t *testing.T) {
 // independent computations.
 func thinkingRowsOnScreen(t *testing.T, m Model) (rows []int, ok bool) {
 	t.Helper()
-	lines := strings.Split(stripANSI(m.View().Content), "\n")
+	lines := screenRows(m)
 	head := -1
 	for i, ln := range lines {
 		if strings.Contains(ln, "thinking") {
@@ -472,7 +462,7 @@ func TestExpandingThinkingKeepsTheHeaderInPlace(t *testing.T) {
 	m := thinkingModel(t, 20, 30)
 	header := screenRowOf(m, "▸ thinking")
 	if header < 0 {
-		t.Fatalf("thinking header not on screen:\n%s", stripANSI(m.View().Content))
+		t.Fatalf("thinking header not on screen:\n%s", screenTextOf(m))
 	}
 	m = apply(t, m, tea.MouseClickMsg{X: 4, Y: header, Button: tea.MouseLeft})
 	m = apply(t, m, tea.MouseReleaseMsg{X: 4, Y: header, Button: tea.MouseLeft})
@@ -480,7 +470,7 @@ func TestExpandingThinkingKeepsTheHeaderInPlace(t *testing.T) {
 		t.Fatal("the click should have expanded the block")
 	}
 
-	screen := stripANSI(m.View().Content)
+	screen := screenTextOf(m)
 	if got := screenRowOf(m, "▾ thinking"); got != header {
 		t.Errorf("the header moved from row %d to %d on expansion:\n%s", header, got, screen)
 	}
@@ -505,7 +495,7 @@ func TestShortThinkingBlockIsNotAClickTarget(t *testing.T) {
 
 	y := screenRowOf(m, "thinking")
 	if y < 0 {
-		t.Fatalf("thinking header not on screen:\n%s", stripANSI(m.View().Content))
+		t.Fatalf("thinking header not on screen:\n%s", screenTextOf(m))
 	}
 	if got := m.targetAtScreenY(y); got.id != "" {
 		t.Fatalf("a fully visible thinking block should not be a click target, got %+v", got)
@@ -537,11 +527,11 @@ func TestThinkingBlocksAreClickableWhenReplayed(t *testing.T) {
 
 	header := screenRowOf(m, "▸ thinking")
 	if header < 0 {
-		t.Fatalf("replayed thinking header not on screen:\n%s", stripANSI(m.View().Content))
+		t.Fatalf("replayed thinking header not on screen:\n%s", screenTextOf(m))
 	}
 	m = apply(t, m, tea.MouseClickMsg{X: 4, Y: header, Button: tea.MouseLeft})
 	m = apply(t, m, tea.MouseReleaseMsg{X: 4, Y: header, Button: tea.MouseLeft})
-	if out := stripANSI(m.View().Content); !strings.Contains(out, "reason-00") {
+	if out := screenTextOf(m); !strings.Contains(out, "reason-00") {
 		t.Errorf("clicking a replayed thinking block should reveal its first rows:\n%s", out)
 	}
 }
@@ -595,7 +585,7 @@ func TestEveryCardRowMapsToItsCardWhenScrolled(t *testing.T) {
 // prompt of a scrolled session could expand an arbitrary card.
 func TestClickBelowTranscriptDoesNotToggleCard(t *testing.T) {
 	m := scrolledCardModel(t)
-	lines := strings.Split(stripANSI(m.View().Content), "\n")
+	lines := screenRows(m)
 	h := m.transcript.viewportHeight()
 	if h <= 0 || h >= len(lines) {
 		t.Fatalf("unexpected layout: viewport %d of %d rows", h, len(lines))

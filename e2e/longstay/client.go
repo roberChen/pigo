@@ -476,6 +476,43 @@ func (s *clientState) startPrompt() {
 	}()
 }
 
+// lateReportAllowance returns how many extra stages the turn for token may run
+// beyond its plan. pigo delivers every finished background job to whichever run
+// is active, and each undelivered report becomes a follow-up user turn, so a
+// turn answers one more planned-shape stage per late report. The mock records
+// the highest stage index whose request carried one, which makes that count
+// lateReportStage - planRounds; zero when nothing arrived mid-turn (the
+// strictest case, where an extra stage stays an unexplained incomplete turn).
+func (r *runner) lateReportAllowance(token string) int {
+	if !r.toolsEnabled() {
+		return 0
+	}
+	stage := r.lateReportStage(token)
+	rounds := planRounds(token)
+	if stage <= rounds {
+		return 0
+	}
+	return stage - rounds
+}
+
+// acceptableFinalText reports whether text is a prompt result the turn for token
+// can legitimately end with, and returns the value to compare against for
+// diagnostics. Without a late report this is exactly the planned final text; with
+// n late reports any stage between the plan and planRounds+n is a valid ending,
+// because the turn stops once the last injected follow-up has been answered.
+func acceptableFinalText(r *runner, token, text string) (string, bool) {
+	want := expectedFinalText(token, r.toolsEnabled())
+	if text == want {
+		return want, true
+	}
+	for k := 1; k <= r.lateReportAllowance(token); k++ {
+		if candidate := finalText(token, planRounds(token)+k); text == candidate {
+			return candidate, true
+		}
+	}
+	return want, false
+}
+
 // handleOutcome distinguishes expected provider faults and disconnects from
 // actual protocol failures or crossed replies.
 func (s *clientState) handleOutcome(outcome turnOutcome) {
@@ -532,8 +569,12 @@ func (s *clientState) handleOutcome(outcome turnOutcome) {
 		// Compaction may replace the user-visible tail with a mock summary. The
 		// persisted plan stages are still checked by verifyTranscript.
 		if !strings.HasPrefix(outcome.result.Text, "SUMMARY-MARKER") {
-			if want := expectedFinalText(outcome.token, s.runner.toolsEnabled()); outcome.result.Text != want {
-				s.runner.recordProtocol("reply_mismatch", fmt.Errorf("got %q, want %q", outcome.result.Text, want))
+			if want, ok := acceptableFinalText(s.runner, outcome.token, outcome.result.Text); !ok {
+				if extra := s.runner.lateReportAllowance(outcome.token); extra > 0 {
+					s.runner.recordProtocol("reply_mismatch", fmt.Errorf("got %q, want %q or the %d late-report stage(s) past it", outcome.result.Text, want, extra))
+				} else {
+					s.runner.recordProtocol("reply_mismatch", fmt.Errorf("got %q, want %q", outcome.result.Text, want))
+				}
 			}
 		}
 	}
@@ -892,6 +933,21 @@ func (s *clientState) finishTrace(t *turnTrace) {
 		s.runner.metrics.turnsVerified.Add(1)
 		return
 	}
+	if extra := t.stage - stages; extra > 0 && extra <= s.runner.lateReportAllowance(t.token) {
+		// Extra stages are legitimate when pigo injected finished background
+		// sub-agent reports from earlier turns' jobs as follow-up user turns
+		// mid-run: the loop answers each as one more planned-shape stage. Batching
+		// usually keeps it to one, but a second report landing while the extra
+		// stage's request is in flight makes it two, and that is the same
+		// mechanism, not a defect.
+		s.runner.metrics.turnsVerified.Add(1)
+		s.runner.metrics.turnsLateReport.Add(1)
+		s.runner.metrics.lateReportStages.Add(int64(extra))
+		s.runner.log.write("turn_late_report", map[string]any{
+			"client": s.id, "token": t.token, "stages": t.stage, "planStages": stages, "extraStages": extra,
+		})
+		return
+	}
 	if s.runner.injectedFailure(t.token) {
 		// A turn cut short by the harness's own 500 is an expected outcome; it is
 		// counted, not treated as an unexplained incomplete turn.
@@ -981,7 +1037,15 @@ func (s *clientState) verifyTranscript(msgs agentcore.MessageList) {
 				dynamicIDs = make(map[string]string)
 				taskCalls = make(map[string]agentcore.ToolCallContent)
 			} else if msg.Origin == agentcore.UserMessageOriginSubAgentReport && token != "" {
-				if taskAutoFollowUp(token) {
+				// A report carrying this token's own child marker belongs to this
+				// turn and must be the automatic follow-up the plan promised. A
+				// report tagged with an earlier turn's child token is a late report:
+				// pigo delivers a finished job to whichever run is active, so it is
+				// legitimate and only counted, never judged against this token's plan.
+				if !strings.Contains(text, token+"/") {
+					s.runner.metrics.taskLateReports.Add(1)
+					s.runner.log.write("late_task_report", map[string]any{"client": s.id, "token": token})
+				} else if taskAutoFollowUp(token) {
 					if !strings.Contains(text, "task: longstay auto") || !strings.Contains(text, taskReportMarker) {
 						s.runner.recordProtocol("task_followup_mismatch", fmt.Errorf("token %s: invalid automatic child report", token))
 					} else {

@@ -10,23 +10,6 @@ import (
 	"github.com/roberChen/pigo/internal/agenthost"
 )
 
-// typeCommand feeds "/name" into the model and presses Enter, mirroring how a
-// user runs a slash command from the composer (the popup is open at Enter, so it
-// routes through submitSlashSelected, exactly like the REPL path).
-func typeCommand(t *testing.T, m Model, cmd string) Model {
-	t.Helper()
-	m = typeInto(t, m, cmd).(Model)
-	got, c := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
-	if c != nil {
-		if msg := c(); msg != nil {
-			if _, isQuit := msg.(tea.QuitMsg); isQuit {
-				t.Fatalf("%s should not quit", cmd)
-			}
-		}
-	}
-	return got.(Model)
-}
-
 // TestStatusRendersHostReport drives /status and asserts the host's report lands
 // in the transcript verbatim, the composer clears, and no run starts. The report
 // text itself is the host's (and shared with the REPL), so the UI test only owns
@@ -139,5 +122,45 @@ func TestStatusNotInterceptedForStatusFoo(t *testing.T) {
 	joined := strings.Join(blockTexts(m.transcript), "\n")
 	if !strings.Contains(joined, "unknown command") {
 		t.Errorf("unknown command should be reported:\n%s", joined)
+	}
+}
+
+// TestReportInterceptsRejectExtraArgs pins the UI half of the §9.10 tightening:
+// /status, /memory and /perf used to accept and silently ignore any argument
+// because the TUI intercepted them before the host's usage policy. The
+// intercepts must reject a stray argument with the same usage wording the host
+// produces, and must not ask the host for a report.
+func TestReportInterceptsRejectExtraArgs(t *testing.T) {
+	cases := []struct {
+		line string
+		want string
+	}{
+		{"/status foo", "usage: /status (takes no arguments)"},
+		{"/memory foo", "usage: /memory (takes no arguments)"},
+		{"/perf foo", "usage: /perf [reset]"},
+	}
+	for _, c := range cases {
+		m := newModel(t, testOptions{})
+		host := &fakeHost{reportText: "should not run"}
+		m.h = host
+		m = typeCommand(t, m, c.line)
+		if len(host.reports) != 0 {
+			t.Errorf("%s: requested a report despite the rejected argument: %v", c.line, host.reports)
+		}
+		if got := strings.Join(blockTexts(m.transcript), "\n"); !strings.Contains(got, c.want) {
+			t.Errorf("%s: transcript missing %q:\n%s", c.line, c.want, got)
+		}
+	}
+
+	// /perf reset is the one allowed argument and still reaches the host.
+	m := newModel(t, testOptions{})
+	host := &fakeHost{reportText: "perf: ok"}
+	m.h = host
+	m = typeCommand(t, m, "/perf reset")
+	if len(host.reports) != 1 {
+		t.Errorf("/perf reset: PerfReport calls = %v, want 1", host.reports)
+	}
+	if got := strings.Join(blockTexts(m.transcript), "\n"); !strings.Contains(got, "perf: ok") {
+		t.Errorf("/perf reset did not render the report:\n%s", got)
 	}
 }

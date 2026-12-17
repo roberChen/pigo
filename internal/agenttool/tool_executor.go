@@ -14,6 +14,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 
 	"github.com/roberChen/pigo/internal/agentcore"
@@ -79,7 +80,9 @@ func executeToolCall(ctx context.Context, cfg ToolExecutorConfig, call agentcore
 	// withdrawn when the call never runs.
 	var att agentcore.ToolCallAttachment
 	if cfg.OnToolCall != nil && emit != nil {
-		att = cfg.OnToolCall(call)
+		if got := cfg.OnToolCall(call); !isNilInterface(got) {
+			att = got
+		}
 	}
 	if att != nil {
 		ctx = att.Wrap(ctx)
@@ -96,7 +99,9 @@ func executeToolCall(ctx context.Context, cfg ToolExecutorConfig, call agentcore
 			// The start frame never reached the stream (the run was cancelled, or
 			// the stream is already closed): the tool never runs, and the deferred
 			// End() withdraws the registration so no attachment outlives the call.
-			return errorToolResult(call, "aborted before execution: "+err.Error()), false
+			// PreToolUse already ran, so still run AfterToolCall to keep the hook
+			// pair balanced; there is no End event to emit because no Start was.
+			return finalizeToolCallWithoutEnd(ctx, cfg, call, errorResult("aborted before execution: "+err.Error()), true)
 		}
 	}
 	result, isError := runToolWithRetry(ctx, cfg, tool, call, args, emit, att)
@@ -253,10 +258,9 @@ func runTool(ctx context.Context, tool agentcore.AgentTool, call agentcore.Agent
 	return res, nil, false
 }
 
-// finalizeToolCall applies the afterToolCall hook (field-level override, no deep
-// merge), emits the tool_execution_end event, and builds the ToolResultMessage.
-// It returns the message and whether this result requests termination.
-func finalizeToolCall(ctx context.Context, cfg ToolExecutorConfig, call agentcore.AgentToolCall, result agentcore.AgentToolResult, isError bool, emit agentcore.EmitFunc) (agentcore.ToolResultMessage, bool) {
+// applyAfterToolCall runs the optional afterToolCall hook and applies its
+// field-level overrides (no deep merge) to the result.
+func applyAfterToolCall(ctx context.Context, cfg ToolExecutorConfig, call agentcore.AgentToolCall, result agentcore.AgentToolResult, isError bool) (agentcore.AgentToolResult, bool) {
 	if cfg.AfterToolCall != nil {
 		if ov := cfg.AfterToolCall(ctx, call, result, isError); ov != nil {
 			if ov.Content != nil {
@@ -273,16 +277,14 @@ func finalizeToolCall(ctx context.Context, cfg ToolExecutorConfig, call agentcor
 			}
 		}
 	}
-
 	// Result-shaping seam: every tool's output funnels through here before it
 	// becomes a ToolResultMessage, so this is the single point where the
 	// executor-layer byte budget is enforced uniformly for ALL tools.
 	result.Content = clipToolResultContent(result.Content, cfg.MaxResultBytes)
+	return result, isError
+}
 
-	if emit != nil {
-		_ = emit(ctx, agentcore.ToolExecutionEndEvent{ToolCallID: call.ID, ToolName: call.Name, Result: result, IsError: isError})
-	}
-
+func buildToolResultMessage(call agentcore.AgentToolCall, result agentcore.AgentToolResult, isError bool) (agentcore.ToolResultMessage, bool) {
 	terminate := result.Terminate != nil && *result.Terminate
 	return agentcore.ToolResultMessage{
 		RoleField:  agentcore.RoleToolResult,
@@ -292,6 +294,41 @@ func finalizeToolCall(ctx context.Context, cfg ToolExecutorConfig, call agentcor
 		Details:    result.Details,
 		IsError:    isError,
 	}, terminate
+}
+
+// finalizeToolCall applies the afterToolCall hook (field-level override, no deep
+// merge), emits the tool_execution_end event, and builds the ToolResultMessage.
+// It returns the message and whether this result requests termination.
+func finalizeToolCall(ctx context.Context, cfg ToolExecutorConfig, call agentcore.AgentToolCall, result agentcore.AgentToolResult, isError bool, emit agentcore.EmitFunc) (agentcore.ToolResultMessage, bool) {
+	result, isError = applyAfterToolCall(ctx, cfg, call, result, isError)
+	if emit != nil {
+		_ = emit(ctx, agentcore.ToolExecutionEndEvent{ToolCallID: call.ID, ToolName: call.Name, Result: result, IsError: isError})
+	}
+	return buildToolResultMessage(call, result, isError)
+}
+
+// finalizeToolCallWithoutEnd is finalizeToolCall for a call whose Start frame
+// never reached the stream: the hooks and budget still apply, but emitting an
+// End frame would orphan it in a front-end that never saw the call start.
+func finalizeToolCallWithoutEnd(ctx context.Context, cfg ToolExecutorConfig, call agentcore.AgentToolCall, result agentcore.AgentToolResult, isError bool) (agentcore.ToolResultMessage, bool) {
+	result, isError = applyAfterToolCall(ctx, cfg, call, result, isError)
+	return buildToolResultMessage(call, result, isError)
+}
+
+// isNilInterface treats a typed-nil implementation as no attachment. Callers
+// may implement the exported OnToolCall callback with a concrete pointer type;
+// returning a nil pointer must degrade to the same path as a literal nil rather
+// than pass the interface comparison and panic on Wrap.
+func isNilInterface(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	}
+	return false
 }
 
 // errorResult builds an error AgentToolResult carrying a single text block.

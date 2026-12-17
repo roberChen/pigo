@@ -88,7 +88,7 @@ func (h *agentHost) assemble() error {
 		h.reminders = run.TodoReminders(h.spec.Tools)
 	}
 
-	b, history, err := h.buildBinding(h.spec.ResumeID, h.spec.Tools, h.spec.SysPrompt)
+	b, replayPrefix, err := h.buildBinding(h.spec.ResumeID, h.spec.Tools, h.spec.SysPrompt, h.spec.Skills)
 	if err != nil {
 		return err
 	}
@@ -136,10 +136,15 @@ func (h *agentHost) assemble() error {
 	// work.
 	mcpStatus := sampleMCPStatus(h.mcp)
 	trustInfo := sampleTrustInfo(h.trust, h.cwd)
+	// The resume hint checks the store (os.Stat), so it is computed before the
+	// lock: a publish never waits on disk I/O.
+	resumeHint := computeResumeHint(h.store, b.header)
+	usage := usageForMessages(b.agentCtx.Messages)
 
 	h.stateMu.Lock()
 	h.binding = b
-	h.replayHistory = history
+	h.replayPrefix = replayPrefix
+	h.usageInfo = usage
 	h.applied.Store(tc)
 	h.commandCatalog = catalog
 	h.skillRefs = projectSkills(b.skills)
@@ -147,7 +152,7 @@ func (h *agentHost) assemble() error {
 	h.mcpStatus = mcpStatus
 	h.trustInfo = trustInfo
 	b.slashReg = slashReg
-	h.resumeHint = computeResumeHint(h.store, b.header)
+	h.resumeHint = resumeHint
 	h.publishSnapshotLocked()
 	h.stateMu.Unlock()
 	return nil
@@ -217,17 +222,18 @@ func (h *agentHost) planCompaction(providerName, model string, _ agentcore.Think
 // resumed one when resumeID is set. It also returns the resumed history (nil for
 // a fresh session), which the caller uses for the replay view.
 //
-// tools and sysPrompt are parameters rather than Spec fields because a session
-// switch (/new, /resume) carries over the tool set and prompt of the session
-// being left — which may have been reloaded since launch — instead of
-// resurrecting the launch-time copy.
-func (h *agentHost) buildBinding(resumeID string, tools []agentcore.AgentTool, sysPrompt string) (*binding, []agentcore.Message, error) {
+// tools, sysPrompt and skills are parameters rather than Spec fields because a
+// session switch (/new, /resume) carries over the tool set, prompt and skill set
+// of the session being left — which may have been reloaded since launch —
+// instead of resurrecting the launch-time copy.
+func (h *agentHost) buildBinding(resumeID string, tools []agentcore.AgentTool, sysPrompt string, skills []*runtime.Skill) (*binding, []agentcore.Message, error) {
 	now := time.Now().UTC()
 	var (
-		agentCtx *agentcore.AgentContext
-		header   session.SessionHeader
-		history  []agentcore.Message
-		curLeaf  string
+		agentCtx     *agentcore.AgentContext
+		header       session.SessionHeader
+		history      []agentcore.Message
+		replayPrefix []agentcore.Message
+		curLeaf      string
 	)
 	if resumeID != "" {
 		// Resume the active branch (not every abandoned branch in the file) and
@@ -247,9 +253,16 @@ func (h *agentHost) buildBinding(resumeID string, tools []agentcore.AgentTool, s
 		if resumedPrompt == "" {
 			resumedPrompt = sysPrompt
 		}
+		ctxMsgs := session.MessagesSinceLastCompaction(history)
+		// The context starts at the last checkpoint; the messages before it stay
+		// as a replay prefix so the front-end can still show the whole
+		// conversation after new turns are appended to the live context.
+		if n := len(history) - len(ctxMsgs); n > 0 {
+			replayPrefix = history[:n]
+		}
 		agentCtx = &agentcore.AgentContext{
 			SystemPrompt: resumedPrompt,
-			Messages:     session.MessagesSinceLastCompaction(history),
+			Messages:     ctxMsgs,
 			Tools:        tools,
 		}
 	} else {
@@ -278,14 +291,14 @@ func (h *agentHost) buildBinding(resumeID string, tools []agentcore.AgentTool, s
 		agentCtx:   agentCtx,
 		reg:        reg,
 		tools:      tools,
-		skills:     h.spec.Skills,
+		skills:     skills,
 		memoryRoot: run.MemoryRootFromTools(tools),
 		curLeaf:    curLeaf,
 		// The persisted cursor indexes the agent's context, which after a resumed
-		// compaction starts at the checkpoint (history is the full replay).
+		// compaction starts at the checkpoint (the replay prefix holds the rest).
 		persisted: len(agentCtx.Messages),
 	}
-	return b, history, nil
+	return b, replayPrefix, nil
 }
 
 // wireHooks resolves the trust-gated hook set, builds the dispatcher, dispatches

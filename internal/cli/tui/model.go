@@ -193,6 +193,9 @@ type Model struct {
 	// spinner is the animated "working" indicator (verb + elapsed/token/effort
 	// stats) shown on the row above the input while a run is in flight.
 	spinner spinner
+	// spinnerArmed records that a spinner tick command is already in flight, so
+	// repeated frames call ensureSpinner without spawning duplicate tick chains.
+	spinnerArmed bool
 
 	// subagents is the ordered set of live sub-agents dispatched by the `task`
 	// tool (SPEC 4.4, US-006). Rows are refreshed from the session's live-child
@@ -426,6 +429,104 @@ func (m *Model) adoptHostOperation() {
 	}
 }
 
+// recoverBusyDisplay rebuilds the transient "something is working" indicators
+// from the host snapshot after a maintenance command was refused with ErrBusy.
+// The refused command already cleared the spinner on its way in (the completion
+// message stops it and drops running to false), but the operation that really
+// holds the session — a run, a compaction attempt, another maintenance command —
+// is still in flight. Leaving the screen idle over a live run desynchronises
+// the front-end from the host: later local guards read the stale flags, and a
+// second Esc or /compact can then take the wrong branch. Re-deriving the state
+// here keeps the display honest until the owning operation's own completion
+// message arrives.
+func (m *Model) recoverBusyDisplay() {
+	if m.h == nil {
+		return
+	}
+	snap := m.h.Snapshot()
+	beginSpinner := func() {
+		if !m.spinner.running {
+			m.spinner.begin(time.Now(), m.thinkingLabel())
+		}
+	}
+	switch snap.Operation {
+	case agenthost.OpPrompt, agenthost.OpAutoCompact:
+		if !m.running {
+			m.running = true
+			beginSpinner()
+		}
+		if snap.Operation == agenthost.OpAutoCompact {
+			m.beginAutomaticCompact(snap.Gate.Attempt)
+			m.compacting.lastErr = snap.Gate.LastErr
+			m.spinner.pin(compactingSpinnerLabel(snap.Gate.Attempt))
+		} else {
+			m.spinner.unpin()
+		}
+	case agenthost.OpCompactAttempt:
+		m.running = true
+		if !m.compacting.active {
+			m.beginCompact()
+		}
+		m.compacting.automatic = false
+		if snap.Gate.Attempt > 0 {
+			m.compacting.attempt = snap.Gate.Attempt
+		}
+		m.compacting.lastErr = snap.Gate.LastErr
+		beginSpinner()
+		m.spinner.pin(compactingSpinnerLabel(m.compacting.attempt))
+	case agenthost.OpAttemptsBetween:
+		// The sticky gate between attempts: nothing is in flight, so the spinner
+		// stops, but the session is still gated and the composer must stay in the
+		// waiting-for-retry state.
+		m.running = false
+		m.spinner.unpin()
+		m.spinner.stop()
+		m.compacting.active = true
+		m.compacting.automatic = false
+		m.compacting.attempt = snap.Gate.Attempt
+		if m.compacting.attempt < 1 {
+			m.compacting.attempt = 1
+		}
+		m.compacting.lastErr = snap.Gate.LastErr
+	case agenthost.OpReload, agenthost.OpAutoReload:
+		m.running = true
+		beginSpinner()
+		m.spinner.pin("Reloading configuration")
+	case agenthost.OpRebuild:
+		m.running = true
+		beginSpinner()
+		m.spinner.pin("Preparing conversation context")
+	case agenthost.OpMCP:
+		m.running = true
+		beginSpinner()
+		m.spinner.pin("Switching MCP server")
+	case agenthost.OpFetch, agenthost.OpNewResume:
+		m.running = true
+		beginSpinner()
+	default:
+		// The host is idle: the refusal came from a report window or a /sh holding
+		// the shell, neither of which turns the spinner. Drop the busy indicators
+		// the refused command raised, unless a gate is still active.
+		if snap.Gate.Active {
+			m.running = false
+			m.spinner.unpin()
+			m.spinner.stop()
+			m.compacting.active = true
+			m.compacting.automatic = false
+			m.compacting.attempt = snap.Gate.Attempt
+			if m.compacting.attempt < 1 {
+				m.compacting.attempt = 1
+			}
+			m.compacting.lastErr = snap.Gate.LastErr
+			break
+		}
+		m.running = false
+		m.spinner.unpin()
+		m.spinner.stop()
+		m.compacting = compactState{}
+	}
+}
+
 // refreshStatusCounts re-reads the inventory the status bar summarizes — how many
 // skills the session loaded and how many MCP servers are active of how many
 // configured — and pushes it into the bar. Both can change after assembly (a
@@ -464,7 +565,28 @@ func (m Model) Init() tea.Cmd {
 // input line, starts runs on submit, and pumps bridged run events into the
 // transcript and status bar. It quits on the standard exit keys (Ctrl+C /
 // Ctrl+D).
-func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+//
+// The frame clock is armed here, after every message, from the resulting state.
+// That makes it impossible for a spinner that started on any path — a host
+// RunStarted frame, an ask, a slash command, a compaction retry — to paint once
+// and then freeze because that particular handler forgot to return a tick. One
+// in-flight tick at a time (spinnerArmed) also stops self-sustaining handlers
+// and begin paths from spawning duplicate chains.
+func (m Model) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
+	defer func() {
+		mm, ok := next.(Model)
+		if !ok {
+			return
+		}
+		if tick := mm.ensureFrameClock(); tick != nil {
+			if cmd == nil {
+				cmd = tick
+			} else {
+				cmd = tea.Batch(cmd, tick)
+			}
+		}
+		next = mm
+	}()
 	// One measurement per tea message: with a delta arriving every few
 	// milliseconds, the time Update spends (dominated by the transcript reflow it
 	// triggers) is what determines whether the interface keeps up with the stream.
@@ -563,7 +685,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			if m.onScrollbar(msg.X, msg.Y) {
 				m.draggingScrollbar = true
-				m.transcript.scrollToRow(msg.Y)
+				m.transcript.scrollToRow(msg.Y + m.frameClipDrop())
 				return m, nil
 			}
 			// Remember the block under the press: a click (press+release within a cell)
@@ -581,7 +703,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// letting a finished selection follow the pointer painted stray highlights
 		// (and turned a bare click into a selection on the next mouse move).
 		if m.draggingScrollbar {
-			m.transcript.scrollToRow(msg.Y)
+			m.transcript.scrollToRow(msg.Y + m.frameClipDrop())
 			return m, nil
 		}
 		if m.sel.dragging {
@@ -694,19 +816,29 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// The question tool is blocked on the run goroutine until the operator
 		// answers: show the batch, make the composer the free-text field, and keep
 		// draining the run so the spinner and cancel path stay live.
+		if m.ask != nil {
+			// There is one panel slot. The reader is not re-armed while a panel
+			// is open, so a second batch stays buffered on askCh; if one arrives
+			// anyway, keep the open panel rather than overwriting its reply
+			// channel and orphaning the blocked tool.
+			return m, nil
+		}
 		m.ask = newAskPrompt(msg.questions, msg.reply)
 		m.input.Clear()
 		m.menu.close()
 		m.spinner.pin("Waiting for your answer")
 		m.relayout()
-		// Re-arm the ask reader: the channel is long-lived, so a later batch (this
-		// run's second question, or a child's) must still be delivered.
-		return m, tea.Batch(m.input.Focus(), m.waitAsk())
+		// The ask reader is re-armed when this panel closes (submitAnswers,
+		// cancelAsk, or a run end): a second batch waits in askCh until the
+		// operator has finished the one on screen, which is the single-panel
+		// contract the host's Prompter relies on.
+		return m, m.input.Focus()
 
 	case spinnerTickMsg:
 		// Children outlive one foreground stream (background ones outlive every run).
 		// Poll the registry's immutable digests on this existing frame clock; a
 		// settled row is retired and relaid out here, including while idle.
+		m.spinnerArmed = false
 		m.refreshLiveChildren()
 		if !m.running && m.subagents.active() == 0 {
 			return m, nil
@@ -717,7 +849,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Queue drains happen on the run goroutine; refresh the visible pending
 		// preview on the UI clock without sharing mutable queue storage.
 		m.relayout()
-		return m, m.tickSpinner()
+		return m, nil
 
 	case thinkingDeltaMsg:
 		// Reasoning streams as a dim, capped block above the answer. It is not
@@ -773,7 +905,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case toolStartMsg:
 		// Create a rich tool-call card, index it by id for the later end event, and
 		// append it as an ordered transcript block so it renders inline (#389).
-		card := &toolCard{id: msg.id, name: msg.name, input: msg.input, rawArgs: msg.rawArgs, state: cardRunning}
+		card := &toolCard{id: msg.id, name: msg.name, input: msg.input, rawArgs: msg.rawArgs, state: cardRunning, bodyChanged: true}
 		m.toolCards[msg.id] = card
 		m.lastToolCard = card
 		m.transcript.addToolCard(card)
@@ -787,8 +919,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// start so elapsed can be shown live (SPEC 4.4).
 		if msg.name == "task" {
 			m.subagents.add(msg.id, taskDescription(msg.input), time.Now())
-			m.relayout() // the new panel row shrinks the transcript to fit
 		}
+		m.relayout() // the new panel/card changes the transcript's available rows
 		return m, tea.Batch(m.waitHostEvent(), attach)
 
 	case subagentProgressMsg:
@@ -905,6 +1037,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.addCompactionCard(msg.ev)
 		return m, m.waitHostEvent()
 
+	case slashDoneMsg:
+		return m.applySlashDone(msg)
+
 	case diagMsg:
 		return m.handleDiag(msg)
 
@@ -912,6 +1047,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// A config reload finished (explicit /reload or the automatic pickup before a
 		// turn): clear the spinner, apply the new assembly on the UI goroutine, report
 		// what changed, and start the turn that was waiting for it.
+		if msg.err != nil && errors.Is(msg.err, agenthost.ErrBusy) {
+			// Another operation still owns the session, so the host refused the
+			// reload without touching the configuration. The command cleared the
+			// busy indicators on its way in; restore them from the host snapshot
+			// instead of reporting a run that is still in flight as ended.
+			m.recoverBusyDisplay()
+			m.transcript.addSystem(m.slashErrorMessage(msg.err))
+			m.relayout()
+			if msg.startPrompt != "" {
+				return m.startPrompt(msg.startPrompt)
+			}
+			return m, nil
+		}
 		m.spinner.unpin()
 		m.spinner.stop()
 		m.running = false
@@ -957,7 +1105,23 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// exactly the active servers' tools), then refresh the picker's rows and
 		// report the status. Both the picker's Space toggle and the textual
 		// "/mcp <server> on|off" form mark the model running for the duration, so
-		// ending the busy state here is always correct.
+		// ending the busy state here is always correct — unless the host refused
+		// the switch as busy, in which case the run (or other operation) that owns
+		// the session is still in flight and its indicators must stay up.
+		if msg.err != nil && errors.Is(msg.err, agenthost.ErrBusy) {
+			m.recoverBusyDisplay()
+			if msg.name != "" {
+				delete(m.mcpPicker.pending, msg.name)
+			}
+			m.transcript.addSystem(m.slashErrorMessage(msg.err))
+			m.refreshStatusCounts()
+			if m.mcpPicker.active {
+				m.mcpPicker.setStatuses(m.mcpStatuses())
+			}
+			focus := m.input.Focus()
+			m.relayout()
+			return m, focus
+		}
 		m.spinner.unpin()
 		m.spinner.stop()
 		m.running = false
@@ -988,6 +1152,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.spinner.stop()
 		m.running = false
 		if msg.err != nil {
+			if errors.Is(msg.err, agenthost.ErrBusy) {
+				// The host refused the attempt because another operation owns the
+				// session (a run, a report window, a shell command). Nothing is
+				// compacting, so the sticky gate must not stay up: a gate with no
+				// attempt behind it would lock the composer and offer retries that
+				// can only be refused again. End it and restore whatever the host
+				// snapshot says is really in flight.
+				m.endCompact()
+				m.recoverBusyDisplay()
+				m.transcript.addSystem(m.slashErrorMessage(msg.err))
+				m.relayout()
+				return m, nil
+			}
 			m.compacting.active = true
 			// An attempt always has a number: a report that arrives without a
 			// preceding beginCompact (a replayed or directly injected message) is
@@ -1004,7 +1181,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Success ends the state (as does "nothing to fold": either way the reason
 		// it existed is settled).
 		m.endCompact()
-		m.transcript.addSystem(msg.summary)
+		m.transcript.addSystem(strings.TrimRight(msg.summary, "\n"))
 		if msg.applied {
 			// Same folding as a live CompactionEvent: the readout collapses to the
 			// loop's post-compaction count, and the checkpoint becomes a card so the
@@ -1017,6 +1194,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if msg.saveWarning != nil {
 				m.transcript.addSystem("Session save failed: " + msg.saveWarning.Error())
 			}
+		}
+		// Compact settles the slot and then may resume a queued prompt before it
+		// returns, so RunStarted can already have arrived by the time this reply
+		// lands. Re-derive the busy display from the host snapshot instead of
+		// assuming idle: clearing a live run's spinner here would make Esc quit
+		// instead of interrupt.
+		if m.h != nil {
+			m.recoverBusyDisplay()
+		} else {
+			m.spinner.stop()
+			m.running = false
 		}
 		m.relayout()
 		// No frame reader is armed here. A queued prompt resumed by the host does
@@ -1039,6 +1227,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.spinner.stop()
 		m.running = false
 		if msg.err != nil {
+			if errors.Is(msg.err, agenthost.ErrBusy) {
+				m.recoverBusyDisplay()
+				m.transcript.addSystem(m.slashErrorMessage(msg.err))
+				m.relayout()
+				return m, nil
+			}
 			m.transcript.addSystem("rebuild failed: " + msg.err.Error() + " (context left unchanged)")
 		} else {
 			// The rebuild replaced the message list in place while no run was
@@ -1056,8 +1250,20 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case runEndMsg:
+		ask := m.ask
+		hadAsk := ask != nil
+		if ask != nil && ask.reply != nil {
+			// Release a blocked asker instead of dropping its panel silently: the
+			// run is over, so the empty answer is the honest close. The buffered
+			// send never blocks the UI goroutine.
+			select {
+			case ask.reply <- agentcore.AskResponse{Answers: ask.answers}:
+			default:
+			}
+		}
 		m.running = false
 		m.ask = nil
+		m.spinner.unpin()
 		m.spinner.stop()
 		// Rows are keyed by the id the child's registry entry uses. Anything the
 		// live registry no longer reports is settled and must be dropped; a
@@ -1077,7 +1283,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.endCompact()
 		}
-		m.relayout()
 		if msg.err != nil {
 			m.transcript.addSystem("Run ended: " + msg.err.Error())
 		}
@@ -1091,10 +1296,22 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// done, so the snapshot's figure is the final one (it also covers runs whose
 		// provider never reported usage).
 		m.seedContextMeter()
+		m.relayout()
 		// Re-probe git since a run may have changed the working tree. The next
 		// queued prompt, if any, starts from the host (its RunStarted is a frame), so
-		// there is nothing to schedule here.
-		return m, tea.Batch(fetchGitCmd(m.cwd), m.waitHostEvent())
+		// there is nothing to schedule here. If this run ended with an ask panel
+		// open, its reader was paused, so re-arm it for the next question and give
+		// the composer the keyboard back.
+		cmds := []tea.Cmd{fetchGitCmd(m.cwd), m.waitHostEvent()}
+		if hadAsk {
+			if c := m.waitAsk(); c != nil {
+				cmds = append(cmds, c)
+			}
+			if f := m.input.Focus(); f != nil {
+				cmds = append(cmds, f)
+			}
+		}
+		return m, tea.Batch(cmds...)
 
 	}
 	return m, nil
@@ -1106,6 +1323,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 // newline) to the input editor while idle. Keys are matched via KeyPressMsg
 // .String() so the mapping is terminal-independent.
 func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	// A pending question batch is a blocking request from a tool inside the run:
+	// nothing else can proceed until it is answered or cancelled, so its panel
+	// owns the keyboard ahead of every other mode, including the compacting gate.
+	// Checking it first keeps Esc cancelling the question instead of falling
+	// through to a gate whose "Esc quits" branch would exit the program.
+	if m.ask != nil {
+		return m.handleAskKey(msg)
+	}
 	// The sticky compacting state owns the keyboard (compactstate.go): the context
 	// is over budget until an attempt succeeds, so the only meaningful inputs are
 	// a retry, an allowlisted read-only command, and the exits. It is checked
@@ -1302,16 +1527,6 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		return m, nil
-	}
-
-	// A pending question batch from the question tool owns the keyboard. In the
-	// answering stage a digit picks the option at that position, Space toggles the
-	// highlighted one, Enter/Tab commit this answer and move on (the last one moves
-	// to the review screen), PgUp/PgDn scroll a long question, and Esc / Ctrl+C
-	// cancels the run. Everything else edits the composer, which is the free-text
-	// "other" answer. The review stage only navigates and submits.
-	if m.ask != nil {
-		return m.handleAskKey(msg)
 	}
 
 	// A live tool panel owns the keyboard while one is focused: its keys become
@@ -1603,13 +1818,30 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 	if prompt == "" {
 		return m, nil
 	}
-	// The host publishes whether input belongs to it right now. During its
-	// maintenance operations (an MCP switch, a reload, a rebuild, a model fetch,
-	// /new /resume) a bare prompt is dropped locally and the draft stays in the
-	// composer: Submit would refuse it, and the echo of a turn that never ran is
-	// worse than doing nothing. Slash commands are unaffected — they still reach
-	// Invoke, which is what refuses them with its own message.
+	// A "/name ..." line is a slash-command invocation, not a prompt: hand it to
+	// the host rather than sending it to the agent verbatim. Slash commands are
+	// routed before the input-admission guard below: the host (or the UI's own
+	// compacting gate) owns their per-state admission and answers a refusal with
+	// its own message, while /exit and /quit still quit locally in any state.
+	if strings.HasPrefix(prompt, "/") {
+		// A slash command consumes the submission like a prompt: dismiss the
+		// drawer it would otherwise leave painted, record the typed line, and drop
+		// paste/image placeholders now that expansion has consumed them.
+		m.statusPanel.close()
+		m.recordHistory(raw)
+		m.pastes = make(map[int]string)
+		m.images = make(map[int]string)
+		return m.runSlash(prompt)
+	}
+	// The host publishes whether a bare prompt belongs to it right now. During
+	// its maintenance operations (an MCP switch, a reload, a rebuild, a model
+	// fetch, /new /resume) or with a /sh command in flight, Submit would refuse
+	// it with ErrBusy, so the prompt is dropped locally instead: the draft stays
+	// in the composer and the operator is told which operation is in the way.
+	// The echo of a turn that never ran would be worse than keeping the draft.
 	if snap := m.snapshot(); !snap.InputQueueable || snap.ShellBusy {
+		m.transcript.addSystem("(" + m.commandUnavailable() + ")")
+		m.relayout()
 		return m, nil
 	}
 	// Submitting anything dismisses an open status-bar drawer: what the user wants
@@ -1621,11 +1853,6 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 	// bodies and image paths are consumed; drop them (the id counters keep climbing).
 	m.pastes = make(map[int]string)
 	m.images = make(map[int]string)
-	// A "/name ..." line is a slash-command invocation, not a prompt: hand it to
-	// the host rather than sending it to the agent verbatim.
-	if strings.HasPrefix(prompt, "/") {
-		return m.runSlash(prompt)
-	}
 	// Selected skills are injected into the message the model receives (the
 	// transcript keeps what the user actually typed). The selection is one-shot:
 	// it is cleared as the message is sent, so a later turn does not inherit it.
@@ -1688,6 +1915,37 @@ func isSkillCommand(line string) bool {
 	return line == "/skill" || strings.HasPrefix(line, "/skill ")
 }
 
+// opensOverlayCommand reports whether line would open one of the TUI's modal
+// overlays (the model chooser, the skill picker or its argument form, the MCP
+// switch, the session picker). Those overlays only handle keys while !running,
+// so opening one mid-run leaves a dead layer on screen whose Esc then reaches
+// interruptOrQuit and cancels the run. The host's own idle-only matrix already
+// refuses /mcp and /resume mid-run; the UI applies the same refusal to every
+// overlay so the two never disagree about whether a layer can even appear.
+func opensOverlayCommand(line string) bool {
+	switch line {
+	case "/model", "/models", "/mcp", "/resume", "/skill":
+		return true
+	case "/skill clear", "/skill none", "/skill off":
+		// Clears the chips; it opens no overlay.
+		return false
+	}
+	return strings.HasPrefix(line, "/skill ")
+}
+
+// closeModalOverlays drops every overlay that is only live while idle. The
+// pickers' key handlers are gated on !running, so leaving one painted under a
+// run that started elsewhere (a queued prompt popped after Done, a compaction
+// continuation, a delayed session-list result) would show an unresponsive layer
+// and let the next Esc fall through to interruptOrQuit.
+func (m *Model) closeModalOverlays() {
+	m.modelPicker.close()
+	m.skillPicker.close()
+	m.skillArgForm.close()
+	m.mcpPicker.close()
+	m.picker.close()
+}
+
 // runSlash resolves a slash-command line against the shared registry and folds
 // its outcome into the transcript, mirroring the REPL's dispatch: the invocation
 // is echoed as a user block; an action command's status (e.g. /help, /model)
@@ -1715,10 +1973,27 @@ func (m Model) runSlash(line string) (tea.Model, tea.Cmd) {
 		m.relayout()
 		return m, nil
 	}
-	// No idle-context guard lives here: which commands a run in flight admits is
-	// the host's decision (its invokeGate and its per-method matrix), and the
-	// host answers ErrBusy, which showReport and slashErrorMessage render. The
-	// front-end keeps no copy of that rule, so the two cannot drift.
+	// No idle-context guard for the host's own commands lives here: which
+	// commands a run in flight admits is the host's decision (its invokeGate and
+	// its per-method matrix), and the host answers ErrBusy, which showReport and
+	// slashErrorMessage render. The front-end keeps no copy of that rule, so the
+	// two cannot drift.
+	//
+	// The interactive overlays below are a different case: they are front-end
+	// state whose key handling is gated on !running, so opening one while a run
+	// owns the keyboard paints a dead layer — arrows do nothing and the next Esc
+	// falls through to interruptOrQuit and cancels the run. Refuse them with the
+	// host's own busy sentence instead; /mcp and /resume are idle-only in the
+	// host matrix anyway, and /model /skill follow for the same dead-overlay
+	// reason.
+	if m.running && opensOverlayCommand(line) {
+		m.transcript.addUser(line)
+		m.input.Clear()
+		m.menu.close()
+		m.transcript.addSystem("(" + m.commandUnavailable() + ")")
+		m.relayout()
+		return m, nil
+	}
 	// A bare /model or /models opens the interactive chooser instead of printing
 	// the status / preset listing: this is the TUI counterpart of the REPL's text
 	// output, and it is intercepted here because an overlay (keyboard mode, rows
@@ -1778,6 +2053,14 @@ func (m Model) runSlash(line string) (tea.Model, tea.Cmd) {
 		m.transcript.addUser(line)
 		m.input.Clear()
 		m.menu.close()
+		// Mirror the host's restEmptyOnly policy: a stray argument is rejected
+		// rather than silently ignored, so the UI intercept and the Invoke path
+		// word the refusal the same way.
+		if arg := trimSlashArg(line, "/memory"); arg != "" {
+			m.transcript.addSystem("usage: /memory (takes no arguments)")
+			m.relayout()
+			return m, nil
+		}
 		m.showReport(line, func() (string, error) {
 			if m.h == nil {
 				return "", errNoHost
@@ -1794,6 +2077,11 @@ func (m Model) runSlash(line string) (tea.Model, tea.Cmd) {
 		m.transcript.addUser(line)
 		m.input.Clear()
 		m.menu.close()
+		if arg := trimSlashArg(line, "/status"); arg != "" {
+			m.transcript.addSystem("usage: /status (takes no arguments)")
+			m.relayout()
+			return m, nil
+		}
 		m.showReport(line, func() (string, error) {
 			if m.h == nil {
 				return "", errNoHost
@@ -1809,6 +2097,11 @@ func (m Model) runSlash(line string) (tea.Model, tea.Cmd) {
 		m.transcript.addUser(line)
 		m.input.Clear()
 		m.menu.close()
+		if arg := trimSlashArg(line, "/perf"); arg != "" && arg != "reset" {
+			m.transcript.addSystem("usage: /perf [reset]")
+			m.relayout()
+			return m, nil
+		}
 		reset := agenthost.ResetArg(line)
 		m.showReport(line, func() (string, error) {
 			if m.h == nil {
@@ -1869,7 +2162,7 @@ func (m Model) runSlash(line string) (tea.Model, tea.Cmd) {
 		m.spinner.pin("Compacting conversation (attempt 1)")
 		m.running = true
 		m.relayout()
-		return m, tea.Batch(m.compactCmd(), m.tickSpinner())
+		return m, m.compactCmd()
 	}
 	// /rebuild asks the host to reconstruct the shared context from the persisted
 	// checkpoint (falling back to lossy compaction). It shares the spinner with
@@ -1887,7 +2180,7 @@ func (m Model) runSlash(line string) (tea.Model, tea.Cmd) {
 		m.spinner.pin("Preparing conversation context")
 		m.running = true
 		m.relayout()
-		return m, tea.Batch(m.rebuildCmd(), m.tickSpinner())
+		return m, m.rebuildCmd()
 	}
 	// /reload asks the host to re-read the config layers and swap the session onto
 	// the newly assembled tools, prompt, hooks, skills and MCP connections. It runs
@@ -1905,7 +2198,7 @@ func (m Model) runSlash(line string) (tea.Model, tea.Cmd) {
 		m.spinner.pin("Reloading configuration")
 		m.running = true
 		m.relayout()
-		return m, tea.Batch(m.reloadCmd(""), m.tickSpinner())
+		return m, m.reloadCmd("")
 	}
 	// Everything else goes through the host: it holds the command catalog and the
 	// registry the closures bind to, so resolving a slash line anywhere else would
@@ -1955,6 +2248,18 @@ func (m Model) slashErrorMessage(err error) string {
 	default:
 		return err.Error()
 	}
+}
+
+// sessionErrorMessage renders a session-switch failure. The host's busy and
+// closed sentinels use the shared wording every other command prints, so a
+// /new or /resume typed while a run or maintenance op owns the session reads as
+// the same condition rather than as a raw "new session failed: ... is busy".
+// Any real failure keeps the operation prefix that names what failed.
+func (m Model) sessionErrorMessage(what string, err error) string {
+	if errors.Is(err, agenthost.ErrBusy) || errors.Is(err, agenthost.ErrClosed) {
+		return m.slashErrorMessage(err)
+	}
+	return what + " failed: " + err.Error()
 }
 
 // showReport renders one host report into the transcript. A failure (typically
@@ -2106,17 +2411,16 @@ func (m Model) startPromptWith(prompt string, skills []agenthost.SkillSelection,
 		m.running = true
 		m.spinner.begin(time.Now(), m.thinkingLabel())
 		m.relayout()
-		return m, m.tickSpinner()
+		return m, nil
 	case agenthost.SubmitAwaitingReload:
 		// A config file changed, so the host is applying it before this turn. The
 		// spinner names that work; the run starts (and RunStarted arrives) when the
 		// reload finishes, whichever way it went.
-		m.input.Blur()
 		m.running = true
 		m.spinner.begin(time.Now(), m.thinkingLabel())
 		m.spinner.pin("Reloading configuration")
 		m.relayout()
-		return m, m.tickSpinner()
+		return m, nil
 	case agenthost.SubmitQueued:
 		// The host queued it; the QueueUpdate frame redraws the preview.
 		m.relayout()
@@ -2154,26 +2458,55 @@ func (m Model) tickSpinner() tea.Cmd {
 	})
 }
 
+// ensureFrameClock arms one frame-clock tick when there is something to animate
+// or poll and no tick is already in flight. It returns nil otherwise, so every
+// Update path shares a single chain instead of each begin site remembering to
+// start (or duplicate) one.
+func (m *Model) ensureFrameClock() tea.Cmd {
+	if m.spinnerArmed {
+		return nil
+	}
+	if !m.spinner.running && m.subagents.active() == 0 {
+		return nil
+	}
+	m.spinnerArmed = true
+	return m.tickSpinner()
+}
+
 // interruptOrQuit is the shared Esc / bare-Ctrl+C action: a two-stage interrupt
 // (FR-14) that stops an in-flight run on the first press and stays in the
 // program, or quits when idle.
+//
+// The host owns the cancellation decision (spec §4.3 Cancel column): a run, a
+// compact-attempt and a rebuild are cancellable, while reload/auto-reload/mcp/
+// fetch/new-resume are not. Only a refused Cancel() is reported as a refusal;
+// claiming to interrupt a reload would be a lie the operator cannot see through
+// until it finishes anyway.
 func (m Model) interruptOrQuit() (tea.Model, tea.Cmd) {
 	if m.running {
-		m.cancelRun()
-		m.transcript.addSystem("(interrupting the current run…)")
+		if m.cancelRun() || m.h == nil {
+			m.transcript.addSystem("(interrupting the current run…)")
+			return m, nil
+		}
+		if op := m.snapshot().Operation; op != "" && op != agenthost.OpIdle {
+			m.transcript.addSystem(fmt.Sprintf("(cannot interrupt: %s in progress)", op))
+		} else {
+			m.transcript.addSystem("(nothing to interrupt)")
+		}
 		return m, nil
 	}
 	m.quitting = true
 	return m, tea.Quit
 }
 
-// cancelRun asks the host to stop the cancellable work in flight (the run, or a
-// manual compaction attempt). The host owns the context, so the UI never cancels
-// anything itself — it just reports that it asked.
-func (m Model) cancelRun() {
-	if m.h != nil {
-		m.h.Cancel()
+// cancelRun asks the host to stop the cancellable work in flight (the run, a
+// manual compaction attempt or a rebuild). The host owns the context, so the UI
+// never cancels anything itself — it reports whether the host accepted.
+func (m Model) cancelRun() bool {
+	if m.h == nil {
+		return false
 	}
+	return m.h.Cancel()
 }
 
 // commandsOfHost reads the host's slash-command catalog. It is refreshed after
@@ -2340,9 +2673,9 @@ func (m Model) renderContent() string {
 	// the whole terminal and the hint bar is always visible.
 	if m.input.Fullscreen() {
 		if drawer != "" {
-			return m.input.View() + "\n" + drawer + "\n" + status
+			return m.clipFrame(m.input.View()+"\n"+drawer+"\n"+status, m.height)
 		}
-		return m.input.View() + "\n" + status
+		return m.clipFrame(m.input.View()+"\n"+status, m.height)
 	}
 
 	// The input editor renders its own prompt column and cursor across as many
@@ -2357,8 +2690,12 @@ func (m Model) renderContent() string {
 	var b strings.Builder
 	if sized {
 		// The viewport pads its content to exactly the rows relayout reserved.
-		b.WriteString(m.transcript.view())
-		b.WriteByte('\n')
+		// A zero-height transcript (tiny terminal, or fixed chrome filling the
+		// screen) renders nothing and must not emit a separator row either.
+		if m.transcript.viewportHeight() > 0 {
+			b.WriteString(m.transcript.view())
+			b.WriteByte('\n')
+		}
 	} else {
 		for i := 0; i < rows; i++ {
 			b.WriteByte('\n')
@@ -2438,7 +2775,66 @@ func (m Model) renderContent() string {
 	// The status bar is the final line, pinned to the very bottom of the shell
 	// below the input editor.
 	b.WriteString(status)
+	if sized {
+		return m.clipFrame(b.String(), height)
+	}
 	return b.String()
+}
+
+// clipFrame trims content to height and records how many leading rows were
+// dropped on the paint map, so a later click can translate screen rows using
+// the frame that was actually shown. It does not call transcript.view(): the
+// map belongs to the painted frame, not to whatever layout is live when the
+// pointer event arrives.
+func (m Model) clipFrame(content string, height int) string {
+	drop := 0
+	if height > 0 {
+		if rows := strings.Count(content, "\n") + 1; rows > height {
+			drop = rows - height
+		}
+	}
+	if m.transcript.paint != nil {
+		m.transcript.paint.drop = drop
+	}
+	return clipFrameToHeight(content, height)
+}
+
+// clipFrameToHeight trims leading rows when the assembled shell is taller than
+// the terminal. Normal layouts reserve every row through relayout and already
+// fit; this is the safety net for a very short terminal where the fixed chrome
+// (composer, queue preview, an overlay, a drawer) adds up to more rows than the
+// screen has. Trimming from the top keeps every bottom-anchored element — the
+// status bar, the drawer hinged to it, the composer, and the click maps that
+// address them — on the screen rows the layout says they occupy.
+// frameClipDrop reports how many leading rows clipFrameToHeight removes from
+// the assembled shell. Mouse coordinates are screen coordinates; the transcript
+// click map is viewport coordinates, so consumers add this offset before
+// consulting it. It is computed from the same assembly View paints, which keeps
+// the shift honest even when an unusual chrome combination overflows.
+func (m Model) frameClipDrop() int {
+	if m.transcript.paint == nil {
+		return 0
+	}
+	return m.transcript.paint.drop
+}
+
+func clipFrameToHeight(content string, height int) string {
+	if height <= 0 {
+		return content
+	}
+	rows := strings.Count(content, "\n") + 1
+	if rows <= height {
+		return content
+	}
+	drop := rows - height
+	for i := 0; i < drop; i++ {
+		idx := strings.IndexByte(content, '\n')
+		if idx < 0 {
+			return content
+		}
+		content = content[idx+1:]
+	}
+	return content
 }
 
 // applySelection overlays the mouse selection highlight onto the rendered
@@ -2529,12 +2925,13 @@ func (m *Model) relayout() {
 	if m.width <= 0 || m.height <= 0 {
 		return
 	}
-	// The full-screen composer is sized from the rows left above the bar, so it has
-	// to shrink when the status-bar drawer opens and grow back when it closes. Width
-	// goes first: the hint bar's row count (and therefore the text area's) depends
-	// on it.
+	// Width goes first for every layout: the composer wraps its draft as soon as
+	// the terminal narrows, so its Height() must describe the new width before the
+	// transcript is sized from it. The full-screen composer is additionally sized
+	// from the rows left above the bar, so it shrinks when a drawer opens and
+	// grows back when it closes.
+	m.input.SetWidth(m.width)
 	if m.input.Fullscreen() {
-		m.input.SetWidth(m.width)
 		m.input.SetFullHeight(m.fullscreenRows())
 	}
 	rows := m.height - 1 - m.input.Height() - m.menu.rows() - m.picker.rows() - m.modelPicker.rows() - m.skillPicker.rows() - m.skillArgForm.rows() - m.mcpPicker.rows() - m.skillChipsRows() - m.statusPanelHeight() - m.ask.rows(m.theme, m.width, m.height) - promptQueueRows(m.queuedPrompts())
@@ -2550,7 +2947,6 @@ func (m *Model) relayout() {
 		rows = 0
 	}
 	m.transcript.setSize(m.width, rows)
-	m.input.SetWidth(m.width)
 }
 
 // contentWidth is the width the shell is painted at: the terminal width, or the
@@ -2595,6 +2991,7 @@ func (m Model) onScrollbar(x, y int) bool {
 		return false
 	}
 	h := m.transcript.viewportHeight()
+	y += m.frameClipDrop()
 	return x == m.width-1 && y >= 0 && y < h
 }
 
@@ -2620,11 +3017,26 @@ func (m Model) handleHostEvent(ev agenthost.Event) (tea.Model, tea.Cmd) {
 	case agenthost.RunStarted:
 		// A run is live. The spinner may already be turning (a prompt submitted
 		// while a config reload was pending set it up), so only the label is
-		// cleared here.
+		// cleared here. When the run begins from the host instead of a
+		// front-end Submit — a queued prompt popped after Done, a compaction
+		// continuation — the tick chain may already have lapsed, so arm it when
+		// this frame is what moved running from false to true.
+		wasRunning := m.running
 		m.running = true
+		// A run owns the Cancel key and the write guards (spec §4.3), while the
+		// pickers only handle keys under !running. An overlay left painted under
+		// a host-started run (a queued prompt popped after Done, a compaction
+		// continuation) would be a dead layer whose Esc falls through to
+		// interruptOrQuit and cancels the run, so dismiss them with the guard.
+		m.closeModalOverlays()
 		m.spinner.unpin()
-		m.spinner.begin(time.Now(), m.thinkingLabel())
+		if !wasRunning {
+			m.spinner.begin(time.Now(), m.thinkingLabel())
+		}
 		m.relayout()
+		if wasRunning {
+			return m, m.waitHostEvent()
+		}
 		return m, m.waitHostEvent()
 	case agenthost.TextDelta:
 		return m.Update(textDeltaMsg{delta: e.Delta})

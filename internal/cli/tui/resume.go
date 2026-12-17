@@ -195,7 +195,15 @@ func (m Model) runResume(line string) (tea.Model, tea.Cmd) {
 // the picker or reports why nothing can be resumed.
 func (m Model) applySessionList(msg sessionListMsg) (tea.Model, tea.Cmd) {
 	if msg.err != nil {
-		m.transcript.addSystem("resume failed: " + msg.err.Error())
+		m.transcript.addSystem(m.sessionErrorMessage("resume", msg.err))
+		m.relayout()
+		return m, nil
+	}
+	if m.running {
+		// The list finished loading after a run took the keyboard: the picker
+		// only handles keys while idle, so opening it now would paint a dead
+		// layer whose Esc cancels the run instead of closing the overlay.
+		m.transcript.addSystem("(" + m.commandUnavailable() + ")")
 		m.relayout()
 		return m, nil
 	}
@@ -216,7 +224,7 @@ func (m Model) applySessionList(msg sessionListMsg) (tea.Model, tea.Cmd) {
 func (m Model) resumeByArg(arg string) (tea.Model, tea.Cmd) {
 	sums, err := m.h.ListSessions(context.Background(), resumeListLimit)
 	if err != nil {
-		m.transcript.addSystem("resume failed: " + err.Error())
+		m.transcript.addSystem(m.sessionErrorMessage("resume", err))
 		m.relayout()
 		return m, nil
 	}
@@ -250,7 +258,7 @@ func (m Model) resumeSession(id string) (tea.Model, tea.Cmd) {
 	// alongside the switch, so switching never drops a turn silently.
 	res, err := m.h.Resume(context.Background(), id)
 	if err != nil {
-		m.transcript.addSystem("resume failed: " + err.Error())
+		m.transcript.addSystem(m.sessionErrorMessage("resume", err))
 		m.relayout()
 		return m, nil
 	}
@@ -280,6 +288,7 @@ func (m Model) swapToSession(res agenthost.SessionResult) Model {
 	m.lastToolCard = nil
 	m.selectedCardID = ""
 	m.pressedTarget = rowTarget{}
+	m.draggingScrollbar = false
 	m.subagents = subagentPanel{}
 	m.sel = selection{}
 	m.picker.close()

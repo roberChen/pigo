@@ -78,13 +78,7 @@ func newModel(tb testing.TB, o testOptions) Model {
 	// Drop the startup splash: it is a fixed 13-row block that would otherwise eat
 	// most of a small test screen and shift every row a click test counts on.
 	// banner_test.go covers the splash on its own.
-	kept := m.transcript.blocks[:0]
-	for _, b := range m.transcript.blocks {
-		if b.role != roleBanner {
-			kept = append(kept, b)
-		}
-	}
-	m.transcript.blocks = kept
+	stripBanner(&m)
 	return m
 }
 

@@ -14,6 +14,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/roberChen/pigo/internal/runtime"
 )
 
 // mockLLM is a real OpenAI-compatible SSE server. It never calls a provider and
@@ -66,12 +68,56 @@ type mockLLM struct {
 	// for that session names the new id, and the client cannot see the request —
 	// only the mock can. Bounded like failedTokens: only recently settled turns
 	// are ever asked about.
-	modelMu              sync.Mutex
-	modelByToken         map[string]string
-	modelOrder           []string
+	modelMu      sync.Mutex
+	modelByToken map[string]string
+	modelOrder   []string
+	// lateReportByToken records the stage index of a request that carried a
+	// finished background sub-agent report injected after the turn's own prompt
+	// started. Such a report (from an earlier turn's job that finished mid-turn)
+	// adds one answer stage to the plan; the client uses this to accept the
+	// legitimate extra stage instead of calling the turn incomplete.
+	lateReportMu         sync.Mutex
+	lateReportByTok      map[string]int
+	lateReportOrder      []string
 	taskChildMu          sync.Mutex
 	taskChildByKey       map[string]int64
 	taskChildFailedByKey map[string]int64
+}
+
+// maxLateReports bounds the per-token late-report record, mirroring
+// maxTurnModels: only recently settled turns are ever asked about.
+const maxLateReports = 4096
+
+// recordLateReportStage remembers that a request at stage carried a late
+// background sub-agent report for token. Later requests of the same turn may
+// carry a higher stage, so the maximum is kept.
+func (m *mockLLM) recordLateReportStage(token string, stage int) {
+	if token == "" {
+		return
+	}
+	m.lateReportMu.Lock()
+	defer m.lateReportMu.Unlock()
+	if m.lateReportByTok == nil {
+		m.lateReportByTok = make(map[string]int)
+	}
+	if _, seen := m.lateReportByTok[token]; !seen {
+		m.lateReportOrder = append(m.lateReportOrder, token)
+		if len(m.lateReportOrder) > maxLateReports {
+			delete(m.lateReportByTok, m.lateReportOrder[0])
+			m.lateReportOrder = m.lateReportOrder[1:]
+		}
+	}
+	if stage > m.lateReportByTok[token] {
+		m.lateReportByTok[token] = stage
+	}
+}
+
+// lateReportStage returns the stage index at which token's requests first
+// carried a late background report beyond the plan, or 0 when none was seen.
+func (m *mockLLM) lateReportStage(token string) int {
+	m.lateReportMu.Lock()
+	defer m.lateReportMu.Unlock()
+	return m.lateReportByTok[token]
 }
 
 // chatRequest is the subset of the OpenAI request the harness needs.
@@ -240,6 +286,13 @@ func (m *mockLLM) handleCompletion(w http.ResponseWriter, r *http.Request) {
 	if token != "" && !summaryRequest && !childRequest {
 		m.recordTurnModel(token, req.Model)
 		m.log.write("llm_turn", map[string]any{"token": token, "stage": stage, "model": req.Model})
+		if m.opts.Tools && stage > planRounds(token) && currentTurnHasSubAgentReport(req) {
+			// A finished background sub-agent report from an earlier turn's job
+			// arrived mid-turn; pigo injects it as a follow-up user turn, so the
+			// turn legitimately answers one more stage past its plan.
+			m.recordLateReportStage(token, stage)
+			m.log.write("late_report_stage", map[string]any{"token": token, "stage": stage})
+		}
 	}
 
 	delay := m.latency
@@ -586,6 +639,27 @@ func unevenChunks(s string, hash uint64) []string {
 
 // utf8Start reports whether b can start a UTF-8 sequence (not a continuation byte).
 func utf8Start(b byte) bool { return b&0xC0 != 0x80 }
+
+// currentTurnHasSubAgentReport reports whether the turn's message slice (after
+// the latest marker prompt) carries a finished background sub-agent report.
+func currentTurnHasSubAgentReport(req chatRequest) bool {
+	start := 0
+	for i := len(req.Messages) - 1; i >= 0; i-- {
+		if req.Messages[i].Role == "user" && promptToken(contentText(req.Messages[i].Content)) != "" {
+			start = i + 1
+			break
+		}
+	}
+	for _, message := range req.Messages[start:] {
+		if message.Role != "user" {
+			continue
+		}
+		if strings.Contains(contentText(message.Content), runtime.SubAgentReportHeader) {
+			return true
+		}
+	}
+	return false
+}
 
 // planTokenAndStage finds the latest real prompt marker, skipping user-role
 // system reminders appended by the runtime. The stage counts every assistant

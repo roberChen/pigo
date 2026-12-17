@@ -52,22 +52,9 @@ var spinnerRowRE = regexp.MustCompile(`^· [A-Za-z][A-Za-z'-]*… \(0s\)$`)
 func g02Frame(t *testing.T, snap agenthost.Snapshot) (Model, *fakeHost) {
 	t.Helper()
 	host := &fakeHost{snapshot: snap}
-	m := NewModel(Options{}, host, nil, nil)
-	// Drop the startup splash: it is identical in every frame and would only add
-	// rows the diff below has to step over.
-	kept := m.transcript.blocks[:0]
-	for _, b := range m.transcript.blocks {
-		if b.role != roleBanner {
-			kept = append(kept, b)
-		}
-	}
-	m.transcript.blocks = kept
-	m = apply(t, m, tea.WindowSizeMsg{Width: g02Width, Height: g02Height})
-	return m, host
+	h := newTestHarnessWithFakeHost(t, host, g02Width, g02Height)
+	return h.model(), host
 }
-
-// g02Rows is one frame's painted rows, SGR-stripped.
-func g02Rows(m Model) []string { return strings.Split(stripANSI(m.View().Content), "\n") }
 
 // operationSlot returns the row the operation indicator occupies. It is the row
 // directly above the composer's top rule — where §4.3 puts both the spinner and
@@ -125,7 +112,7 @@ func TestG02_OperationFramesFromSnapshot(t *testing.T) {
 	for i, f := range frames {
 		m, _ := g02Frame(t, f.snap)
 		models[i] = m
-		rows[i] = g02Rows(m)
+		rows[i] = screenRows(m)
 		if len(rows[i]) != g02Height {
 			t.Fatalf("%s: frame has %d rows, want %d", f.name, len(rows[i]), g02Height)
 		}
@@ -188,7 +175,7 @@ func TestG02_OperationFramesFromSnapshot(t *testing.T) {
 		if got := typed.input.Value(); got != "hi" {
 			t.Errorf("%s frame: composer after typing = %q, want %q", f.name, got, "hi")
 		}
-		if content := stripANSI(typed.View().Content); !strings.Contains(content, "hi") {
+		if content := screenTextOf(typed); !strings.Contains(content, "hi") {
 			t.Errorf("%s frame: typed text is not in the frame", f.name)
 		}
 	}
@@ -218,7 +205,7 @@ func TestG02_OperationRowsReturnToIdle(t *testing.T) {
 	if m.running || m.compacting.active {
 		t.Fatalf("idle host attached with running=%v compacting=%+v, want neither", m.running, m.compacting)
 	}
-	rows := g02Rows(m)
+	rows := screenRows(m)
 	slot := operationSlot(t, rows)
 	if got := strings.TrimSpace(rows[slot]); got != "" {
 		t.Errorf("idle frame: operation row = %q, want it empty", got)
@@ -280,7 +267,7 @@ func TestG02_TranscriptContentInFrame(t *testing.T) {
 	m = apply(t, m, subagentProgressMsg{id: "task-1", desc: "inspect parser", activity: "Editing", tokens: 120})
 	m = apply(t, m, tea.WindowSizeMsg{Width: width, Height: height})
 
-	content := stripANSI(m.View().Content)
+	content := screenTextOf(m)
 	for _, want := range []string{
 		// thinking + answer
 		"weighing the two options", "here is the plan",
@@ -324,7 +311,7 @@ func TestG02_ReloadSummaryLines(t *testing.T) {
 	if m.running || m.spinner.running {
 		t.Error("a finished reload should leave the spinner parked")
 	}
-	rows := g02Rows(m)
+	rows := screenRows(m)
 	found := 0
 	for _, want := range lines {
 		for _, row := range rows {
@@ -360,7 +347,7 @@ func TestG02_HelpListsSourceLabels(t *testing.T) {
 
 	next, _ := m.runSlash("/help")
 	m = next.(Model)
-	content := stripANSI(m.View().Content)
+	content := screenTextOf(m)
 	for _, want := range []string{
 		"available commands:",
 		"/help - list available slash commands (source: builtin)",
@@ -379,7 +366,7 @@ func TestG02_HelpListsSourceLabels(t *testing.T) {
 	real := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 120, Height: 30})
 	next, _ = real.runSlash("/help")
 	real = next.(Model)
-	realContent := stripANSI(real.View().Content)
+	realContent := screenTextOf(real)
 	if !strings.Contains(realContent, "(source: builtin)") {
 		t.Fatalf("real /help frame has no source labels:\n%s", realContent)
 	}
@@ -409,7 +396,7 @@ func TestG02_ResumeListRow(t *testing.T) {
 	}
 	m = apply(t, m, cmd())
 
-	content := stripANSI(m.View().Content)
+	content := screenTextOf(m)
 	rows := strings.Split(content, "\n")
 	row := ""
 	for _, r := range rows {
@@ -442,7 +429,7 @@ func TestG02_SaveWarningIsNotARunFailure(t *testing.T) {
 	m.spinner.begin(time.Now(), "")
 
 	m = apply(t, m, runEndMsg{saveWarning: errSave("disk full")})
-	content := stripANSI(m.View().Content)
+	content := screenTextOf(m)
 	if !strings.Contains(content, "Session save failed: disk full") {
 		t.Fatalf("the failed save was not reported:\n%s", content)
 	}
@@ -454,14 +441,58 @@ func TestG02_SaveWarningIsNotARunFailure(t *testing.T) {
 	}
 }
 
-// updateModel runs one Update tick and returns the concrete model plus its
-// command, for the cases that need both.
-func updateModel(t *testing.T, m tea.Model, msg tea.Msg) (Model, tea.Cmd) {
-	t.Helper()
-	next, cmd := m.Update(msg)
-	got, ok := next.(Model)
-	if !ok {
-		t.Fatalf("Update returned %T, want tui.Model", next)
+// TestG02_MaintenanceKeepsComposerDraft pins the first half of §9.10's composer
+// rule: while a maintenance operation excludes input (InputQueueable false),
+// typing stays in the buffer, the draft survives a refused Enter, and Submit is
+// never called.
+func TestG02_MaintenanceKeepsComposerDraft(t *testing.T) {
+	m, host := g02Frame(t, agenthost.Snapshot{Operation: agenthost.OpRebuild, Busy: true})
+	m = typeText(t, m, "hello")
+	if got := m.input.Value(); got != "hello" {
+		t.Fatalf("composer after typing = %q, want editable draft", got)
 	}
-	return got, cmd
+	next, cmd := updateModel(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	if cmd != nil {
+		t.Error("a prompt refused during maintenance must not schedule work")
+	}
+	if len(host.submitted) != 0 {
+		t.Fatalf("Submit was called %d times during maintenance: %+v", len(host.submitted), host.submitted)
+	}
+	if got := next.input.Value(); got != "hello" {
+		t.Errorf("composer after the refusal = %q, want the draft kept", got)
+	}
+	if text := transcriptText(next.transcript); !strings.Contains(text, "command unavailable: rebuild in progress") {
+		t.Errorf("the refusal should name the operation in progress:\n%s", text)
+	}
+}
+
+// TestG02_CompactAttemptComposerIsLive pins the second half of §9.10: during a
+// manual compact attempt the composer is unfrozen, characters reach the buffer,
+// Enter hands the prompt to the host's queue, and the compacting gate stays on.
+func TestG02_CompactAttemptComposerIsLive(t *testing.T) {
+	m, host := g02Frame(t, agenthost.Snapshot{
+		Operation:           agenthost.OpCompactAttempt,
+		Busy:                true,
+		InputQueueable:      true,
+		CompactOwnsKeyboard: true,
+		Gate:                agenthost.GateSnapshot{Active: true, Attempt: 1},
+	})
+	if !m.compacting.active || !m.running {
+		t.Fatalf("compact-attempt fixture not in flight: compacting=%+v running=%v", m.compacting, m.running)
+	}
+	m = typeText(t, m, "keep going")
+	if got := m.input.Value(); got != "keep going" {
+		t.Fatalf("composer during compact attempt = %q, want the typed draft", got)
+	}
+	host.submitRes = agenthost.SubmitResult{State: agenthost.SubmitQueued, QueueID: 1}
+	next, _ := updateModel(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	if len(host.submitted) != 1 || host.submitted[0].Raw != "keep going" {
+		t.Fatalf("submit during compact attempt = %+v, want the prompt handed to the host", host.submitted)
+	}
+	if got := next.input.Value(); got != "" {
+		t.Errorf("composer after queueing = %q, want cleared", got)
+	}
+	if !next.compacting.active {
+		t.Error("a queued prompt must not release the compacting gate")
+	}
 }

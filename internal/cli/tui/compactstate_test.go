@@ -95,12 +95,6 @@ func fakeCompactionResult() agenthost.CompactResult {
 	}
 }
 
-// typeKey builds a printable key press carrying its text, which is how the
-// terminal delivers ordinary typing.
-func typeKey(r rune) tea.KeyPressMsg {
-	return tea.KeyPressMsg{Code: r, Text: string(r)}
-}
-
 func TestCompactingStateAcceptsPromptDraftAndRetriesWhenEmpty(t *testing.T) {
 	m, _ := compactingModel(t)
 	m = apply(t, m, typeKey('h'))
@@ -182,7 +176,7 @@ func TestCompactingStateQueuesPromptSubmission(t *testing.T) {
 	if len(items) != 1 || items[0].Display != "please keep going" {
 		t.Fatalf("queued prompts = %+v", items)
 	}
-	if !strings.Contains(stripANSI(m.View().Content), "held until compaction succeeds") {
+	if !strings.Contains(screenTextOf(m), "held until compaction succeeds") {
 		t.Fatal("queue should explain that compaction holds delivery")
 	}
 }
@@ -408,7 +402,7 @@ func TestCompactingWaitingRowIsVisible(t *testing.T) {
 	m, _ := compactingModel(t)
 	// The row wraps at the narrow test width, so compare on whitespace-collapsed
 	// text rather than on the rendered line breaks.
-	view := strings.Join(strings.Fields(stripANSI(m.View().Content)), " ")
+	view := strings.Join(strings.Fields(screenTextOf(m)), " ")
 	for _, want := range []string{
 		"compaction failed (attempt 1)",
 		"summarizer down",

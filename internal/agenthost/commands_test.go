@@ -3,10 +3,13 @@ package agenthost
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/roberChen/pigo/internal/cli/perfcmd"
+	"github.com/roberChen/pigo/internal/trust"
 )
 
 // Tests for the command surface (commands.go): the frozen catalog, the four
@@ -139,12 +142,18 @@ func TestP3_InvokeOutcomes(t *testing.T) {
 		if !strings.Contains(out.Text, "usage: /compact") {
 			t.Fatalf("Invoke(/compact now) = %q, want the usage line", out.Text)
 		}
+		if !out.Action {
+			t.Error("a host command's usage rejection still ran as an action; Outcome.Action = false")
+		}
 		out, err = h.Invoke(ctx, "/perf bogus")
 		if err != nil {
 			t.Fatalf("Invoke(/perf bogus): %v", err)
 		}
 		if !strings.Contains(out.Text, "usage: /perf") {
 			t.Fatalf("Invoke(/perf bogus) = %q, want the usage line", out.Text)
+		}
+		if !out.Action {
+			t.Error("a usage rejection still ran as an action; Outcome.Action = false")
 		}
 	})
 
@@ -180,5 +189,46 @@ func TestP3_ResetArgParity(t *testing.T) {
 		if got, want := ResetArg(line), perfcmd.ResetArg(line); got != want {
 			t.Errorf("ResetArg(%q) = %v, perfcmd.ResetArg = %v", line, got, want)
 		}
+	}
+}
+
+// TestHostLoadsProjectPromptTemplates pins the project prompt tier on the host
+// path: a trusted working directory's .pigo/prompts templates are part of the
+// command catalog and Invoke surface, matching the REPL's discovery.
+func TestHostLoadsProjectPromptTemplates(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("PIGO_HOME", home)
+	dir := t.TempDir()
+	t.Chdir(dir)
+
+	prompts := filepath.Join(dir, ".pigo", "prompts")
+	if err := os.MkdirAll(prompts, 0o755); err != nil {
+		t.Fatalf("mkdir prompts: %v", err)
+	}
+	body := "---\ndescription: project template\n---\nproject body: $ARGUMENTS\n"
+	if err := os.WriteFile(filepath.Join(prompts, "proj.md"), []byte(body), 0o644); err != nil {
+		t.Fatalf("write project template: %v", err)
+	}
+	mgr, err := trust.NewManager(trust.DefaultPath())
+	if err != nil {
+		t.Fatalf("trust.NewManager: %v", err)
+	}
+	if err := mgr.SetDecision(dir, trust.Trusted); err != nil {
+		t.Fatalf("trust.SetDecision: %v", err)
+	}
+
+	h, err := New(Spec{Model: "test-model", ProviderName: "test-provider"}, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, ok := lookupCatalog(h.(*agentHost), "proj"); !ok {
+		t.Fatal("project prompt template /proj missing from the host command catalog")
+	}
+	out, err := h.Invoke(context.Background(), "/proj hello")
+	if err != nil {
+		t.Fatalf("Invoke(/proj hello): %v", err)
+	}
+	if strings.TrimSpace(out.Prompt) == "" || !strings.Contains(out.Prompt, "project body: hello") {
+		t.Fatalf("Invoke(/proj hello).Prompt = %q, want the expanded project template", out.Prompt)
 	}
 }

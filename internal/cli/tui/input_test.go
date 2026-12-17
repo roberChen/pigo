@@ -9,14 +9,6 @@ import (
 	tea "charm.land/bubbletea/v2"
 )
 
-// runeKey builds a printable-character key press carrying r, mirroring what a
-// terminal sends for a typed rune: Code is the rune and Text is its UTF-8
-// encoding (textarea inserts from Text). This is how CJK / emoji reach the
-// component.
-func runeKey(r rune) tea.KeyPressMsg {
-	return tea.KeyPressMsg{Code: r, Text: string(r)}
-}
-
 // TestInputCJKByRune drives the input with the runes of "你好" and asserts the
 // buffer holds the full multi-byte string with the cursor left on a rune
 // boundary. This guards against the old REPL bug that keyed on byte length
@@ -194,15 +186,6 @@ func TestModelTwoStageInterrupt(t *testing.T) {
 			t.Errorf("%s while idle: model should be marked quitting", key.String())
 		}
 	}
-}
-
-// blockTexts extracts the raw text of every transcript block for assertions.
-func blockTexts(t transcript) []string {
-	out := make([]string, len(t.blocks))
-	for i, b := range t.blocks {
-		out[i] = b.text
-	}
-	return out
 }
 
 // TestInputGrowsPastMaxRowsKeepsNewlines guards the composer-growth regression:

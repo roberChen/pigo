@@ -92,12 +92,3 @@ func TestNewSessionRejectsArguments(t *testing.T) {
 		t.Error("the transcript should explain the usage")
 	}
 }
-
-// transcriptText joins the transcript's block texts for assertions.
-func transcriptText(tr transcript) string {
-	parts := make([]string, 0, len(tr.blocks))
-	for _, block := range tr.blocks {
-		parts = append(parts, block.text)
-	}
-	return strings.Join(parts, "\n")
-}

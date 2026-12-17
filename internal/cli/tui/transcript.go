@@ -179,7 +179,14 @@ type transcript struct {
 // paintRows is the row → clickable-block map of one painted frame: targets[y] is
 // the block drawn at visible transcript row y, or the zero value for a row that
 // toggles nothing.
-type paintRows struct{ targets []rowTarget }
+type paintRows struct {
+	targets []rowTarget
+	// drop is the number of leading rows clipFrameToHeight removed from the
+	// assembled shell when this map was painted. Mouse coordinates are screen
+	// rows; translating them into transcript coordinates must use the frame the
+	// user saw, not a fresh render of a layout that has since scrolled.
+	drop int
+}
 
 // rowTarget names the block a painted row belongs to. role separates a tool card
 // from a thinking block (nothing else is clickable) and id names the block within

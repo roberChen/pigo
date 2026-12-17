@@ -64,6 +64,21 @@ var selfDescribingTools = map[string]bool{
 	"memory_search":   true,
 }
 
+// SelfDescribingTool reports whether name is on the exemption list above: the
+// tool's own arguments already state the caller's intent, so
+// WithCallDescription declares the shared field optional there.
+//
+// It is exported because the contract is consumed outside the type layer too.
+// The longstay harness injects the field into its planned calls and needs the
+// same answer this package gives — a private copy of the list in the harness
+// silently drifts the day a tool is added or exempted here, and the host then
+// rejects the whole plan for a property its own schema never required. Tool
+// names are matched the way every other tool-name check in the codebase matches
+// them: trimmed and case-insensitive.
+func SelfDescribingTool(name string) bool {
+	return selfDescribingTools[normalizeToolName(name)]
+}
+
 // WithCallDescription declares the shared call-description argument on a tool's
 // schema. For a tool that is not self-describing it is required; for one whose
 // arguments already carry the intent (see selfDescribingTools) it is declared
@@ -110,7 +125,7 @@ func WithCallDescription(name string, raw json.RawMessage) json.RawMessage {
 	}
 	doc["properties"] = props
 	doc["type"] = "object"
-	if !selfDescribingTools[normalizeToolName(name)] {
+	if !SelfDescribingTool(name) {
 		doc["required"] = appendRequired(doc["required"], CallDescriptionKey)
 	}
 

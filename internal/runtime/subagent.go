@@ -614,10 +614,39 @@ func (t *SubAgentTool) runChild(ctx context.Context, spec SubAgentSpec, emitID, 
 	// Drain events (DrainStream never returns early, so the producer goroutine is
 	// never blocked on back-pressure); forward streamed child text as
 	// tool-execution updates when a sink is set.
+	//
+	// The update contract is cumulative within the child turn: onUpdate carries the
+	// complete text of the turn in flight, not the newest delta. The accumulator
+	// resets at each turn boundary so the live view the operator watches ends on
+	// the same final answer ToolEnd reports (the child's final turn, plus its
+	// session footer) instead of shrinking from every turn's narration to the last
+	// one. Emission is throttled by a doubling byte threshold — first delta, then
+	// whenever the buffer has at least doubled since the last send — plus one
+	// force-flush at turn end; a long answer therefore sends O(N) bytes in total
+	// rather than re-copying the whole buffer on every delta.
 	var h StreamHandler
 	if onUpdate != nil {
+		var childText strings.Builder
+		lastEmit := 0
+		emit := func(force bool) {
+			n := childText.Len()
+			if n == 0 || n == lastEmit {
+				return
+			}
+			if !force && lastEmit > 0 && n-lastEmit < lastEmit {
+				return
+			}
+			lastEmit = n
+			onUpdate(agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent(childText.String())}})
+		}
 		h.OnText = func(delta string) {
-			onUpdate(agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent(delta)}})
+			childText.WriteString(delta)
+			emit(false)
+		}
+		h.OnTurnEnd = func(agentcore.AssistantMessage, []agentcore.ToolResultMessage) {
+			emit(true)
+			childText.Reset()
+			lastEmit = 0
 		}
 	}
 	// Every child event updates the digest. Only activity boundaries are

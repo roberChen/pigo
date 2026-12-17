@@ -27,16 +27,6 @@ func cardBody(out string) []string {
 	return body
 }
 
-// hasRow reports whether the rows hold want verbatim.
-func hasRow(rows []string, want string) bool {
-	for _, row := range rows {
-		if row == want {
-			return true
-		}
-	}
-	return false
-}
-
 // TestToolCardBashKeepsHeadAndTail verifies command output shows its beginning and
 // its end: a long log's failure is at the bottom, its setup at the top, and the
 // middle is what gets elided.

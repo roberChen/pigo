@@ -109,11 +109,15 @@ func (r *SubAgentJobs) Shutdown() {
 // The set of jobs is snapshotted before waiting, so a child launched after the
 // call is not part of this barrier — the same rule task_output's batch wait
 // follows. An expired ctx returns an error wrapping ctx.Err(); the jobs keep
-// running and a later call waits for them again. A nil registry is a no-op, so
-// a session with no sub-agent tools can call it unconditionally.
+// running and a later call waits for them again. A nil registry is a no-op and
+// a nil ctx behaves like context.Background, so a session with no sub-agent
+// tools can call it unconditionally at a shutdown site with no budget.
 func (r *SubAgentJobs) ShutdownAndWait(ctx context.Context) error {
 	if r == nil {
 		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	r.Shutdown()
 	r.mu.Lock()
@@ -453,11 +457,24 @@ func (r *SubAgentJobs) deliverCompleted() []agentcore.AgentMessage {
 	return msgs
 }
 
+// SubAgentReportHeader is the first line of the follow-up user message a
+// finished background sub-agent job is delivered as.
+//
+// It is exported because the sentence is the only thing on the wire that says
+// "this user message is a background job report, not something the human typed"
+// — UserMessage.Origin is not serialized. Anything that has to recognise one
+// from the messages alone (the longstay mock deciding whether a turn carried a
+// late report, a component classifying an incoming conversation) must compare
+// against this constant rather than a copy, or a rewording here silently
+// disables it.
+const SubAgentReportHeader = "A background sub-agent you started has finished."
+
 // describeMessageLocked renders the follow-up user message for a finished job.
 // Callers hold job.mu.
 func (j *subAgentJob) describeMessageLocked() agentcore.AgentMessage {
 	var b strings.Builder
-	b.WriteString("A background sub-agent you started has finished.\n")
+	b.WriteString(SubAgentReportHeader)
+	b.WriteByte('\n')
 	fmt.Fprintf(&b, "job: %s (agent: %s, ran %s)\n", j.id, j.agent, time.Since(j.startedAt).Round(time.Second))
 	if task := clipLine(j.Description(), 160); task != "" {
 		fmt.Fprintf(&b, "task: %s\n", task)

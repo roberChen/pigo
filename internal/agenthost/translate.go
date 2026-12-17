@@ -194,8 +194,21 @@ func (t *translator) OnEvent(ev agentcore.AgentEvent) {
 		if t.onTelemetry != nil {
 			t.onTelemetry(e)
 		}
-		t.emit(Telemetry{RunID: t.runID, Ev: e})
+		t.emit(Telemetry{RunID: t.runID, Ev: cloneTelemetryEvent(e)})
 	}
+}
+
+// cloneTelemetryEvent copies the event's map so a frame's ToolDurationsMs is the
+// front-end's own and cannot alias the host's accumulator or the Fold holder.
+func cloneTelemetryEvent(e agentcore.TelemetryEvent) agentcore.TelemetryEvent {
+	if len(e.ToolDurationsMs) > 0 {
+		m := make(map[string]agentcore.ToolTiming, len(e.ToolDurationsMs))
+		for k, v := range e.ToolDurationsMs {
+			m[k] = v
+		}
+		e.ToolDurationsMs = m
+	}
+	return e
 }
 
 // cloneSubAgentBlocks copies the block slice so a frame's Blocks are the
