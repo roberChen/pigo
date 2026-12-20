@@ -1,9 +1,9 @@
 package agenthost
 
 // Tests for the construction input (spec.go): Spec carries the eighteen
-// required harness fields, the three optional ones, and exactly seven test-only
-// function fields; Graces has the two duration limits; and QueueBarrierPhase has
-// its two phases.
+// required harness fields, the optional ones (including the pre-allocated
+// SessionID), and exactly eight test-only function fields; Graces has the two
+// duration limits; and QueueBarrierPhase has its two phases.
 
 import (
 	"reflect"
@@ -38,7 +38,8 @@ var specRequiredFields = []string{
 }
 
 // specOptionalFields are the fields with a default (and the policy/trust
-// construction inputs added by spec-host-standard-interface).
+// construction inputs added by spec-host-standard-interface, plus the
+// pre-allocated SessionID of a manager-owned fresh session).
 var specOptionalFields = []string{
 	"SessionStore",
 	"Graces",
@@ -50,6 +51,7 @@ var specOptionalFields = []string{
 	"AskTimeout",
 	"DenySideEffects",
 	"OnSnapshotChanged",
+	"SessionID",
 }
 
 // specTestOnlyFields are the eight test hooks. Graces is deliberately not among
@@ -78,12 +80,12 @@ func TestP1_SpecFields(t *testing.T) {
 	typ := reflect.TypeOf(Spec{})
 
 	t.Run("field count", func(t *testing.T) {
-		if got := typ.NumField(); got != 36 {
-			t.Fatalf("Spec has %d fields, want 36 (18 required + 10 optional + 8 test-only)", got)
+		if got := typ.NumField(); got != 37 {
+			t.Fatalf("Spec has %d fields, want 37 (18 required + 11 optional + 8 test-only)", got)
 		}
 		total := len(specRequiredFields) + len(specOptionalFields) + len(specTestOnlyFields)
-		if total != 36 {
-			t.Fatalf("the expected lists add up to %d, want 36", total)
+		if total != 37 {
+			t.Fatalf("the expected lists add up to %d, want 37", total)
 		}
 	})
 
@@ -228,6 +230,10 @@ func TestP1_SpecFields(t *testing.T) {
 			case "Graces":
 				if f.Type != reflect.TypeOf(Graces{}) {
 					t.Fatalf("Spec.Graces is %s, want Graces", f.Type)
+				}
+			case "SessionID":
+				if f.Type.Kind() != reflect.String {
+					t.Fatalf("Spec.SessionID is %s, want string", f.Type)
 				}
 			}
 		}

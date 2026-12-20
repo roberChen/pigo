@@ -1,0 +1,113 @@
+// This file implements the production SpecFactory (spec-host-standard-interface
+// §3.4, §8 P3): it assembles a real agenthost session from the environment the
+// CLI already resolves for its own run modes.
+//
+// The factory owns the Spec. A client request only contributes Cwd, Model,
+// Title and SessionID; the provider credentials, the tool registry, the trust
+// store, the approver and the policy come from the server's own configuration,
+// which is why they never cross the wire.
+//
+// P5 replaces the old hostserver.DefaultFactory with this one; until then both
+// stay frozen side by side (the old path is what `pigo serve` runs today).
+package hostmanager
+
+import (
+	"context"
+	"os"
+
+	"github.com/roberChen/pigo/internal/agentcore"
+	"github.com/roberChen/pigo/internal/agenthost"
+	"github.com/roberChen/pigo/internal/cli/run"
+	"github.com/roberChen/pigo/internal/diag"
+)
+
+// ProdConfig mirrors the CLI settings a host session inherits. Every field maps
+// to a flag the CLI already resolves; the host fixes them for its lifetime.
+type ProdConfig struct {
+	Model    string
+	BaseURL  string
+	Protocol string
+	Provider string
+	APIKey   string
+	// Thinking is the reasoning-effort level every session starts at. Empty
+	// resolves from the layered config chain.
+	Thinking agentcore.ThinkingLevel
+	NoTools  bool
+	NoSkills bool
+	Memory   bool
+	Policy   run.ToolPolicy
+	// SystemPrompt / AppendSystemPrompt mirror --system-prompt and
+	// --append-system-prompt.
+	SystemPrompt       string
+	AppendSystemPrompt []string
+	// Prompts wiring, passed through to the Spec.
+	ConfigPrompts     []string
+	CliPrompts        []string
+	NoPromptTemplates bool
+}
+
+// prodFactory is the production SpecFactory.
+type prodFactory struct {
+	cfg ProdConfig
+}
+
+// NewProdFactory builds the production factory.
+func NewProdFactory(cfg ProdConfig) SpecFactory { return &prodFactory{cfg: cfg} }
+
+// NewSession assembles one session's environment and its agenthost.Host.
+func (f *prodFactory) NewSession(ctx context.Context, cfg SessionConfig) (agenthost.Host, error) {
+	model := f.cfg.Model
+	if cfg.Model != "" {
+		model = cfg.Model
+	}
+	cwd := cfg.Cwd
+	if cwd == "" {
+		cwd, _ = os.Getwd()
+	}
+	env, err := run.SetupEnvIn(cwd, model, f.cfg.BaseURL, f.cfg.Protocol, f.cfg.Provider, f.cfg.APIKey,
+		f.cfg.NoTools, f.cfg.NoSkills, f.cfg.SystemPrompt, f.cfg.AppendSystemPrompt, f.cfg.Memory, f.cfg.Policy)
+	if err != nil {
+		return nil, err
+	}
+
+	spec := agenthost.Spec{
+		Model:             model,
+		ProviderName:      env.ProviderName,
+		Provider:          env.Provider,
+		BaseURL:           f.cfg.BaseURL,
+		APIKey:            f.cfg.APIKey,
+		Protocol:          f.cfg.Protocol,
+		ThinkingLevel:     f.cfg.Thinking,
+		Tools:             env.Tools,
+		SysPrompt:         env.SysPrompt,
+		Cwd:               cwd,
+		Approve:           cfg.Approve,
+		Trust:             cfg.Trust,
+		Approver:          cfg.Approver,
+		PermissionTimeout: cfg.PermissionTimeout,
+		AskTimeout:        cfg.AskTimeout,
+		DenySideEffects:   cfg.DenySideEffects,
+		OnSnapshotChanged: cfg.OnSnapshotChanged,
+		Skills:            env.Skills,
+		Plugins:           env.Plugins,
+		MCP:               env.MCP,
+		ConfigPrompts:     f.cfg.ConfigPrompts,
+		CliPrompts:        f.cfg.CliPrompts,
+		NoPromptTemplates: f.cfg.NoPromptTemplates,
+	}
+	if cfg.Resume {
+		spec.ResumeID = cfg.SessionID
+	} else {
+		// A fresh session runs under the id the manager already handed the
+		// client: the create result, the snapshot, the transcript file and a
+		// later resume must all name the same session (§4.3, §6.1).
+		spec.SessionID = cfg.SessionID
+	}
+
+	host, err := agenthost.New(spec, cfg.Prompter)
+	if err != nil {
+		diag.Diagf("hostmanager: session assembly failed: %v", err)
+		return nil, err
+	}
+	return host, nil
+}

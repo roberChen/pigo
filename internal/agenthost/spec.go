@@ -52,6 +52,14 @@ type Spec struct {
 	// ResumeID, when non-empty, resumes that session instead of starting a fresh
 	// one.
 	ResumeID string
+	// SessionID is the pre-allocated id of the first fresh session: a host
+	// manager that hands an id to its client before the host exists passes it
+	// here so the id the client sees is the id the runtime runs under (the
+	// session header, the transcript file, a later resume). Empty keeps the
+	// host's own session.NewID. It seeds only that first binding: a /new starts
+	// a session with a fresh id, and a resume (ResumeID non-empty) uses the id
+	// from the stored header.
+	SessionID string
 	// Approve grants session trust for the working directory before the first
 	// run, skipping the first-launch trust prompt. It is only the construction-
 	// time seed for the host's session-scoped sessionTrusted flag: after that the

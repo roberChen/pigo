@@ -449,7 +449,9 @@ func (h *agentHost) switchSession(resumeID string) (res SessionResult, err error
 	}
 	skills := prev.skills
 
-	b, replayPrefix, err := h.buildBinding(resumeID, tools, sysPrompt, skills)
+	// A /new switch always mints a fresh session id: Spec.SessionID seeded the
+	// first binding only, and a /resume takes the id from the stored header.
+	b, replayPrefix, err := h.buildBinding(resumeID, "", tools, sysPrompt, skills)
 	if err != nil {
 		return SessionResult{}, err
 	}

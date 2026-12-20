@@ -108,7 +108,7 @@ func (h *agentHost) assemble() error {
 		h.reminders = run.TodoReminders(h.spec.Tools)
 	}
 
-	b, replayPrefix, err := h.buildBinding(h.spec.ResumeID, h.spec.Tools, h.spec.SysPrompt, h.spec.Skills)
+	b, replayPrefix, err := h.buildBinding(h.spec.ResumeID, h.spec.SessionID, h.spec.Tools, h.spec.SysPrompt, h.spec.Skills)
 	if err != nil {
 		return err
 	}
@@ -259,7 +259,13 @@ func (h *agentHost) planCompaction(providerName, model string, _ agentcore.Think
 // session switch (/new, /resume) carries over the tool set, prompt and skill set
 // of the session being left — which may have been reloaded since launch —
 // instead of resurrecting the launch-time copy.
-func (h *agentHost) buildBinding(resumeID string, tools []agentcore.AgentTool, sysPrompt string, skills []*runtime.Skill) (*binding, []agentcore.Message, error) {
+//
+// freshID is the pre-allocated id for a *new* session (Spec.SessionID on the
+// first bind, "" for a /new switch, which always mints one). It is ignored when
+// resumeID is set: a resumed session keeps the id from its stored header. Using
+// the caller's id here is what makes the id a client was handed at create time
+// the id the runtime actually runs under (§4.3, §6.1).
+func (h *agentHost) buildBinding(resumeID, freshID string, tools []agentcore.AgentTool, sysPrompt string, skills []*runtime.Skill) (*binding, []agentcore.Message, error) {
 	now := time.Now().UTC()
 	var (
 		agentCtx     *agentcore.AgentContext
@@ -300,10 +306,16 @@ func (h *agentHost) buildBinding(resumeID string, tools []agentcore.AgentTool, s
 		}
 	} else {
 		agentCtx = &agentcore.AgentContext{SystemPrompt: sysPrompt, Tools: tools}
+		// A fresh session adopts the caller's pre-allocated id when it gave one,
+		// and otherwise mints its own.
+		id := freshID
+		if id == "" {
+			id = session.NewID(now)
+		}
 		// Stamp the launch directory onto a fresh session so it is attributed to a
 		// project (an unresolvable cwd yields "" rather than aborting).
 		header = session.SessionHeader{
-			ID:           session.NewID(now),
+			ID:           id,
 			CreatedAt:    now,
 			UpdatedAt:    now,
 			Model:        h.spec.Model,
