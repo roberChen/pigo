@@ -27,12 +27,15 @@ import (
 
 // publishSnapshotLocked rebuilds and publishes the snapshot. It is a no-op once
 // finalize has frozen the snapshot: the frozen copy is what a closing front-end
-// reads, and mutating the live one would race it.
+// reads, and mutating the live one would race it. Every live publish bumps the
+// same session-scoped revision counter the sequencer uses, so Snapshot.Rev and
+// state.changed.rev share one source (spec-host-standard-interface §3.3 item 4).
 func (h *agentHost) publishSnapshotLocked() {
 	if h.frozen.Load() != nil {
 		return
 	}
-	s := Snapshot{}
+	h.rev++
+	s := Snapshot{Rev: h.rev}
 	if b := h.binding; b != nil {
 		s.Session = SessionInfo{
 			ID:         b.header.ID,
@@ -56,6 +59,11 @@ func (h *agentHost) publishSnapshotLocked() {
 	s.Tools = toolInfosOf(h.toolsSnapshot)
 	s.MCP = append([]ServerStatus(nil), h.mcpStatus...)
 	s.Trust = h.trustInfo
+	// The session grants live on the host under stateMu, not in the sampled
+	// persistent decision: publish them alongside the sampled fields so a UI can
+	// show the effective state without reading host internals.
+	s.Trust.SessionTrusted = h.sessionTrusted
+	s.Trust.AlwaysApproved = h.alwaysApproved
 	s.Operation = h.operationLocked()
 	s.Gate = h.gate
 	s.Reload = h.reloadState
@@ -82,6 +90,12 @@ func (h *agentHost) publishSnapshotLocked() {
 		s.InputQueueable = true
 	}
 	h.snapshot.Store(&s)
+	// The signal is, by contract, non-blocking (a manager debounces it into
+	// state.changed); calling it while stateMu is held is therefore safe and
+	// keeps the notification ordered with the publish.
+	if h.spec.OnSnapshotChanged != nil {
+		h.spec.OnSnapshotChanged()
+	}
 }
 
 // operationLocked is the display projection of what the host is doing. It is

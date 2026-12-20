@@ -13,7 +13,8 @@
 //	call := turn.beginTool(id, name)         // opens a tool block
 //	turn.toolArgs(`{"city":`)                // extends the open tool block
 //	turn.stop("tool_calls")                  // protocol-specific raw reason
-//	msg := turn.message()                    // the terminal AssistantMessage
+//	partial := turn.message()                // a mid-stream snapshot (not terminal)
+//	msg := turn.doneMessage()                // the terminal AssistantMessage
 //
 // Blocks are kept in the order the model produced them (thinking, text and
 // tool calls alike) rather than grouped by kind. That matters for Anthropic
@@ -238,17 +239,23 @@ func (t *assistantTurn) setStopReason(reason string) {
 	}
 }
 
-// message materializes the accumulated turn in production order. Empty thinking
-// and text blocks are dropped so a protocol that opens a block and streams
-// nothing into it does not add stray content. StopReason defaults to end_turn
-// and is upgraded to tool_use whenever a tool call was seen, so a wire that
-// forgets to report the finish reason still drives the loop correctly.
+// message materializes the accumulated turn in production order for a streamed
+// snapshot. Empty thinking and text blocks are dropped so a protocol that opens
+// a block and streams nothing into it does not add stray content.
+//
+// A snapshot is not a terminal turn: StopReason is always empty here, even when
+// the wire has already reported a finish reason for the upcoming done event. It
+// must never synthesize end_turn/tool_use or carry a stop reason prematurely.
+// The runtime back-fills partials into the transcript while streaming; if a
+// partial already looked terminal and the consumer cancelled or its emit failed,
+// the cancel path would mistake the interrupted partial for a finished turn and
+// persist it as a normal stage. doneMessage applies the wire's stop reason and
+// the terminal defaults once the stream really ended.
 func (t *assistantTurn) message() agentcore.AssistantMessage {
 	msg := agentcore.AssistantMessage{
 		RoleField:     agentcore.RoleAssistant,
 		API:           t.api,
 		Provider:      t.provider,
-		StopReason:    t.stopReason,
 		ResponseID:    t.responseID,
 		ResponseModel: t.responseModel,
 	}
@@ -284,14 +291,6 @@ func (t *assistantTurn) message() agentcore.AssistantMessage {
 		}
 	}
 
-	if msg.StopReason == "" {
-		msg.StopReason = agentcore.StopReasonEndTurn
-	}
-	if t.sawToolCall && msg.StopReason == agentcore.StopReasonEndTurn {
-		// A wire that ended without a finish reason but did call a tool must still
-		// drive the next turn, otherwise the loop stops and the call is dropped.
-		msg.StopReason = agentcore.StopReasonToolUse
-	}
 	return msg
 }
 
@@ -340,12 +339,25 @@ func toolIDRandomSuffix() string {
 	return hex.EncodeToString(b[:])
 }
 
-// doneMessage finalizes tool-call ids and materializes the terminal message.
-// Every decoder emits its StreamDoneEvent through this, so a turn cannot leave a
-// decoder without its ids having been made replayable.
+// doneMessage finalizes tool-call ids, applies the terminal stop reason and
+// materializes the terminal message. Every decoder emits its StreamDoneEvent
+// through this, so a turn cannot leave a decoder without its ids having been
+// made replayable, and a wire that forgets to report a finish reason still
+// drives the loop correctly (end_turn by default, upgraded to tool_use whenever
+// a tool call was seen).
 func (t *assistantTurn) doneMessage() agentcore.AssistantMessage {
 	t.finalize()
-	return t.message()
+	msg := t.message()
+	msg.StopReason = t.stopReason
+	if msg.StopReason == "" {
+		msg.StopReason = agentcore.StopReasonEndTurn
+	}
+	if t.sawToolCall && msg.StopReason == agentcore.StopReasonEndTurn {
+		// A wire that ended without a finish reason but did call a tool must still
+		// drive the next turn, otherwise the loop stops and the call is dropped.
+		msg.StopReason = agentcore.StopReasonToolUse
+	}
+	return msg
 }
 
 // toolArguments normalizes accumulated argument fragments into a RawMessage.

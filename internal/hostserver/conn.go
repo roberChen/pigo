@@ -21,7 +21,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/roberChen/pigo/internal/hostapi"
+	"github.com/roberChen/pigo/internal/hostapi/legacy"
 )
 
 // conn is one authenticated client connection.
@@ -32,12 +32,17 @@ type conn struct {
 	// writeMu serializes whole JSON lines onto the socket.
 	writeMu sync.Mutex
 
-	// mu guards authed, client and owned. It is deliberately separate from
-	// writeMu so taking it never blocks behind a slow socket write.
+	// mu guards authed, client, owned, detached, watched. It is deliberately
+	// separate from writeMu so taking it never blocks behind a slow socket write.
 	mu     sync.Mutex
 	authed bool
 	client string
 	owned  map[string]*sessionState
+	// detached is set by an explicit client.detach request. Once set, the
+	// connection refuses new session work and never claims another session, so
+	// the release the detach reply acknowledged cannot be undone by a request
+	// that was already in flight on another goroutine.
+	detached bool
 
 	// watched are read-only sessions observed after a reconnect. They never
 	// authorize prompt, cancel, decide or close. ready is flipped only after the
@@ -123,6 +128,10 @@ func (c *conn) handle(env envelope) {
 		c.replyError(env.ID, codeUnauthorized, "send hello with the server token first")
 		return
 	}
+	if env.Method != methodClientDetach && c.isDetached() {
+		c.replyError(env.ID, codeUnavailable, "connection has been detached")
+		return
+	}
 
 	switch env.Method {
 	case methodHello:
@@ -147,6 +156,8 @@ func (c *conn) handle(env envelope) {
 		c.handleCancel(env)
 	case methodPermissionDecide:
 		c.handlePermissionDecide(env)
+	case methodClientDetach:
+		c.handleClientDetach(env)
 	default:
 		c.replyError(env.ID, codeMethodNotFound, "unknown method "+env.Method)
 	}
@@ -157,6 +168,15 @@ func (c *conn) isAuthed() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.authed
+}
+
+// isDetached reports whether an explicit client.detach has released this
+// connection's sessions. A detached connection accepts no further work; it only
+// answers a repeated detach idempotently until the peer closes the socket.
+func (c *conn) isDetached() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.detached
 }
 
 // close tears the connection down. It is idempotent because both the read loop
@@ -171,26 +191,72 @@ func (c *conn) close() {
 		close(c.closed)
 		_ = c.nc.Close()
 		shutdown := c.srv.isShuttingDown()
-		for _, s := range c.snapshotOwned() {
-			// A pending permission question can only be answered by this
-			// connection. With it gone, fail the requests so the gate denies
-			// instead of blocking forever on a channel nobody will write to; the
-			// turn would stay "running" and the session could never be resumed.
-			s.perms.abortAll()
-			if shutdown {
+		if shutdown {
+			for _, s := range c.snapshotOwned() {
+				s.perms.abortAll()
 				c.srv.closeSession(s, "server shutdown")
-			} else {
-				c.srv.detachSession(s)
 			}
+			for _, s := range c.snapshotWatched() {
+				c.detachWatch(s)
+			}
+			return
 		}
-		for _, s := range c.snapshotWatched() {
-			s.mu.Lock()
-			delete(s.observers, c)
-			s.mu.Unlock()
-			// If this was the last observer, an idle orphan can now be reaped.
-			c.srv.closeSessionIfUnattached(s, "client disconnected")
-		}
+		c.releaseSessions("client disconnected")
 	})
+}
+
+// releaseSessions detaches everything this connection owns or watches. Both
+// the explicit client.detach handshake and the socket-close path go through
+// here, so a client that asked for a synchronous release and then closed its
+// socket does not detach its sessions twice (and never touches a session a new
+// connection has since adopted).
+func (c *conn) releaseSessions(reason string) (detached, watching int) {
+	owned, watched := c.takeAttachments()
+	for _, s := range owned {
+		// A pending permission question can only be answered by this
+		// connection. With it gone, fail the requests so the gate denies
+		// instead of blocking forever on a channel nobody will write to; the
+		// turn would stay "running" and the session could never be resumed.
+		s.perms.abortAll()
+		c.srv.detachSession(s, c, reason)
+	}
+	for _, s := range watched {
+		c.detachWatch(s)
+	}
+	return len(owned), len(watched)
+}
+
+// takeAttachments atomically drains the owned and watched sets and marks the
+// connection detached. Draining under one lock is what makes release
+// idempotent and prevents a claim or watch that was already in flight from
+// landing after the release (watch and claim both refuse a detached conn).
+func (c *conn) takeAttachments() (owned, watched []*sessionState) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.detached = true
+	owned = make([]*sessionState, 0, len(c.owned))
+	for id, s := range c.owned {
+		owned = append(owned, s)
+		delete(c.owned, id)
+	}
+	watched = make([]*sessionState, 0, len(c.watched))
+	for id, s := range c.watched {
+		watched = append(watched, s)
+		delete(c.watched, id)
+		delete(c.watchReady, id)
+		delete(c.watchQueue, id)
+	}
+	return owned, watched
+}
+
+// detachWatch removes c from a session's observer set. It tolerates a stale
+// entry (the session may already have dropped this observer).
+func (c *conn) detachWatch(s *sessionState) {
+	s.mu.Lock()
+	delete(s.observers, c)
+	s.mu.Unlock()
+	// If this was the last observer, an idle orphan can now be reaped.
+	c.srv.closeSessionIfUnattached(s, "client disconnected")
 }
 
 // snapshotOwned returns a copy of the owned session list so callers can iterate
@@ -205,19 +271,29 @@ func (c *conn) snapshotOwned() []*sessionState {
 	return out
 }
 
-// watch records a read-only session subscription.
-func (c *conn) watch(s *sessionState) {
+// watch records a read-only session subscription. It reports false when the
+// connection has already detached, so an in-flight resume cannot re-register
+// an observer the detach just released.
+func (c *conn) watch(s *sessionState) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.detached {
+		return false
+	}
 	c.watched[s.id] = s
 	c.watchReady[s.id] = false
 	c.watchQueue[s.id] = nil
+	return true
 }
 
 // watchReadyAfterResume releases events that arrived while the resume response
 // was being written, preserving replay-then-live ordering.
 func (c *conn) watchReadyAfterResume(id string) {
 	c.mu.Lock()
+	if c.detached {
+		c.mu.Unlock()
+		return
+	}
 	c.watchReady[id] = true
 	pending := append([]hostapi.SessionEvent(nil), c.watchQueue[id]...)
 	c.watchQueue[id] = nil
@@ -282,11 +358,17 @@ func (c *conn) owns(id string) (*sessionState, bool) {
 	return s, ok
 }
 
-// claim records ownership of a session.
-func (c *conn) claim(s *sessionState) {
+// claim records ownership of a session. It refuses after the connection has
+// detached, so a create/resume that was already assembling when client.detach
+// ran cannot re-claim a session the detach reply promised to release.
+func (c *conn) claim(s *sessionState) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.detached {
+		return false
+	}
 	c.owned[s.id] = s
+	return true
 }
 
 // release forgets a session (after close).

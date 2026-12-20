@@ -30,6 +30,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/roberChen/pigo/internal/agentcore"
@@ -184,6 +185,11 @@ type SubAgentSpec struct {
 	// spec is fixed: a fixed sub-agent (one tool per configured agent) ignores the
 	// override fields entirely.
 	Resolve func(SubAgentOverrides) (SubAgentSpec, error)
+	// HooksTrust, when non-nil, is the late-bound hook-trust cell a host fills
+	// after tool assembly: a child whose definition inherits hooks consults it on
+	// every spawn so session-level trust changes reach inherited project hooks
+	// without rebuilding the tool set (nil falls back to the static value).
+	HooksTrust *HooksTrustCell
 }
 
 // subAgentArgs is the JSON argument shape for a sub-agent tool call: a
@@ -327,6 +333,68 @@ var subAgentSchema = json.RawMessage(`{
   "additionalProperties": false
 }`)
 
+// HooksTrustCell is a late-bound hook-trust provider shared by a sub-agent tool
+// and the run factory its spec builds. The host that owns the session decides
+// hook trust (sessionTrusted || persisted Trusted) and installs it after the
+// tool set was assembled, so a child whose definition inherits hooks resolves
+// project hooks with the same trust the parent session uses. A nil or unset
+// cell falls back to the static construction-time value.
+type HooksTrustCell struct {
+	mu sync.RWMutex
+	fn func() bool
+}
+
+// NewHooksTrustCell returns an unset cell.
+func NewHooksTrustCell() *HooksTrustCell { return &HooksTrustCell{} }
+
+// Fn returns the installed provider, or nil when unset.
+func (c *HooksTrustCell) Fn() func() bool {
+	if c == nil {
+		return nil
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.fn
+}
+
+// Set installs fn as the hook-trust provider. A nil provider clears it.
+func (c *HooksTrustCell) Set(fn func() bool) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.fn = fn
+	c.mu.Unlock()
+}
+
+// authorizeCell is a late-bound permission gate shared by a sub-agent tool and
+// any copy made by WithResolve. The host that owns the session creates the gate
+// only after the tool set has been assembled, so the tool holds a cell the
+// driver can fill in later (spec-host-standard-interface §3.3 item 3) instead of
+// a value captured at construction.
+type authorizeCell struct {
+	mu sync.RWMutex
+	fn agentcore.AuthorizeToolCallFunc
+}
+
+func (c *authorizeCell) get() agentcore.AuthorizeToolCallFunc {
+	if c == nil {
+		return nil
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.fn
+}
+
+func (c *authorizeCell) set(fn agentcore.AuthorizeToolCallFunc) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.fn = fn
+	c.mu.Unlock()
+}
+
 // SubAgentTool adapts a SubAgentSpec into an AgentTool. Executing it spawns a
 // child agent run (in a goroutine or a subprocess, per Isolation) and returns
 // the child's final text.
@@ -337,13 +405,57 @@ type SubAgentTool struct {
 	// logic (params shaping, crash-as-error, result forwarding) without building
 	// a real binary; production leaves it nil so Execute uses defaultProcessCall.
 	processCall func(ctx context.Context, cfg SubAgentProcessConfig, params SubAgentRunParams) (string, error)
+	// authorize is the late-bound parent permission gate; see authorizeCell.
+	authorize *authorizeCell
+}
+
+// SetAuthorize installs fn as this sub-agent tool's permission gate. Every
+// goroutine-mode child run built afterwards applies it to the child RunConfig
+// (over its factory's own value), so the child's side-effect tool calls pass
+// through the same session grant and Approver as the parent. It is the
+// late-binding counterpart to the agentBuildContext.authorize field: a host that
+// creates its gate after tool assembly calls this to inherit it.
+//
+// The cell is allocated at construction, so installing a gate swaps only the
+// function inside it and never mutates the tool's pointer field; a child goroutine
+// reading the cell concurrently is safe, and a WithResolve copy shares the cell.
+func (t *SubAgentTool) SetAuthorize(fn agentcore.AuthorizeToolCallFunc) {
+	t.authorize.set(fn)
+}
+
+// SetHooksTrusted installs fn as this sub-agent tool's late-bound hook-trust
+// provider. The factory the spec builds asks the cell for the current trust on
+// every spawn, so a host that changes session trust (/trust once, /trust off,
+// ClearSessionGrants) is observed by the next child hook resolution without
+// rebuilding the tool set.
+func (t *SubAgentTool) SetHooksTrusted(fn func() bool) {
+	if t.spec.HooksTrust != nil {
+		t.spec.HooksTrust.Set(fn)
+	}
+}
+
+// HooksTrustCell returns the tool's late-bound hook-trust cell so a resolver
+// that builds per-call specs can share it with the closure it creates.
+func (t *SubAgentTool) HooksTrustCell() *HooksTrustCell { return t.spec.HooksTrust }
+
+// SetHooksTrustCell replaces the tool's hook-trust cell with cell. It is for the
+// assembly that owns the cell (and shares it with its spawn factories) so every
+// sub-agent tool, the generic task tool included, consults the same live
+// provider.
+func (t *SubAgentTool) SetHooksTrustCell(cell *HooksTrustCell) {
+	if cell != nil {
+		t.spec.HooksTrust = cell
+	}
 }
 
 // NewSubAgentTool builds a sub-agent tool from a spec. In goroutine mode
 // NewRunConfig is required (it supplies the provider stream that drives the
 // child); in process mode Process.Model is required instead.
 func NewSubAgentTool(spec SubAgentSpec) *SubAgentTool {
-	return &SubAgentTool{spec: spec}
+	if spec.HooksTrust == nil {
+		spec.HooksTrust = NewHooksTrustCell()
+	}
+	return &SubAgentTool{spec: spec, authorize: &authorizeCell{}}
 }
 
 // WithResolve returns a copy of the tool whose per-call overrides are resolved by
@@ -471,6 +583,12 @@ func (t *SubAgentTool) specFor(a subAgentArgs) (SubAgentSpec, error) {
 	if spec.Jobs == nil {
 		spec.Jobs = t.spec.Jobs
 	}
+	// The hook-trust cell belongs to the tool: a resolved spec inherits the
+	// tool's cell (and thus a host-installed live trust provider) unless the
+	// resolver supplied its own.
+	if spec.HooksTrust == nil {
+		spec.HooksTrust = t.spec.HooksTrust
+	}
 	// A resolver configures the child; the generic instructions are the tool's.
 	// Leaving them to the tool means a resolver that starts from an inline
 	// configuration does not have to know the generic sub-agent prompt.
@@ -560,6 +678,13 @@ func (t *SubAgentTool) runChild(ctx context.Context, spec SubAgentSpec, emitID, 
 		}
 	}
 	runCfg := spec.NewRunConfig()
+	// Inherit the parent session's permission gate (spec-host-standard-interface
+	// §3.3 item 3). A cell set by the host after tool assembly wins over whatever
+	// the factory captured, so a goroutine child's side-effect tool calls go
+	// through the same session grant and Approver as the parent.
+	if auth := t.authorize.get(); auth != nil {
+		runCfg.Batch.ToolExecutorConfig.AuthorizeToolCall = auth
+	}
 	if spec.ThinkingLevel != "" {
 		runCfg.ThinkingLevel = spec.ThinkingLevel
 	}

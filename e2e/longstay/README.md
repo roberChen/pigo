@@ -107,7 +107,7 @@ go tool longstay -duration 30m -pigo ./pigo.exe
 
 20 秒的冒烟只能证明链路没断，问题常常要跑上几分钟才现形，所以每次提交都要真跑一轮十分钟的；每天那一轮则跑满 2 小时，抓「今天什么都没改却挂了」的偶发问题，也抓十分钟走不到的长尾——长会话压缩、反复重连接管、慢泄漏。定时下限是硬性的：把时长改小，工作流会在第一步失败，不会把 2 小时悄悄降级成冒烟。
 
-长稳先跑构建、vet 与全量测试，全部通过才进入长稳。定时与手动触发的 run 任何一步失败都会自动开一条 issue（当天重复失败改为追加评论）；CI 调用不报 issue，失败已经挂在对应的 commit／PR 上。因为 longstay 把 SIGINT 视为正常停止，工作流另外按墙钟时长兜底：跑不满请求时长即判失败，即使 `summary.json` 写着 `pass: true`。上传到 artifact 的只有脱敏文件（`summary.json`、`config.json` 与各日志尾部），`home/` 不会外传。
+长稳先跑构建、vet 与全量测试，全部通过才进入长稳。定时与手动触发的 run 任何一步失败都会自动开一条 issue（当天重复失败改为追加评论）；CI 调用不报 issue，失败已经挂在对应的 commit／PR 上。issue 正文带齐运行元数据（触发事件、重跑次数、runner、Go 版本、race、seed、artifact 链接）、判据速览、每步 outcome 与耗时、`config.json` 运行配置、去重后的失败要点（测试断言、panic、DATA RACE、编译/vet 错误）、协议违例统计，以及每个失败步骤各自的日志尾部；正文超过 issue 大小上限时在行边界截断，完整正文同时放进 artifact 的 `soak-report.md`。因为 longstay 把 SIGINT 视为正常停止，工作流另外按墙钟时长兜底：跑不满请求时长即判失败，即使 `summary.json` 写着 `pass: true`。上传到 artifact 的只有脱敏文件（`summary.json`、`config.json`、步骤日志、`steps.tsv`、`soak-report.md` 与各日志尾部），`home/` 不会外传。
 
 本地复现 CI 的十分钟长稳（`GORACE=halt_on_error=1` 会让 host 在检测到数据竞争时立即退出，而不是打完警告继续跑）：
 

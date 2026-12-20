@@ -27,6 +27,7 @@ import (
 	"github.com/roberChen/pigo/internal/provider"
 	"github.com/roberChen/pigo/internal/runtime"
 	"github.com/roberChen/pigo/internal/sessionshell"
+	"github.com/roberChen/pigo/internal/toolsafety"
 )
 
 // RunSubAgentRPC is the `pigo --subagent-rpc` entry point. It reads
@@ -99,10 +100,6 @@ func handleSubAgentRequest(ctx context.Context, enc *json.Encoder, req *jsonrpc.
 		return
 	}
 	cwd, _ := os.Getwd()
-	// Start from the same guarded child set goroutine-mode sub-agents get: the
-	// builtins minus the delegation and question tools. A sub-agent must not fan
-	// out further, and it must not prompt the user (the parent asks and then
-	// continues the child session instead).
 	// One shell per child run: this process serves many requests, and a child
 	// must not see what another one exported.
 	sh, shErr := sessionshell.New(sessionshell.Options{Dir: cwd})
@@ -111,18 +108,7 @@ func handleSubAgentRequest(ctx context.Context, enc *json.Encoder, req *jsonrpc.
 		return
 	}
 	defer sh.Close()
-	tools := filterBuiltinTools(run.ChildToolSetIn(cwd, run.ToolPolicy{}, sh), params.Tools)
-	reg := run.ToolRegistry(tools)
-	creds := provider.NewCredentialStore(nil) // env-resolved
-	runCfg := runtime.RunConfig{
-		LoopConfig: runtime.LoopConfig{
-			Model:     model,
-			Provider:  providerName,
-			Stream:    provider.StreamFnFromProvider(prov),
-			GetAPIKey: creds.GetAPIKey,
-		},
-		Batch: agenttool.BatchConfig{ToolExecutorConfig: agenttool.ToolExecutorConfig{Registry: reg}},
-	}
+	tools, runCfg := subAgentChildConfig(cwd, sh, model, providerName, prov, params.Tools)
 	// Wire hooks uniformly with every other driver (#425): the child sub-agent runs
 	// its own PreToolUse/PostToolUse (and Stop) hooks from the trust-gated hook set
 	// rooted at its working directory. It has no backing session, so SessionID is
@@ -153,6 +139,35 @@ func writeSubAgentError(enc *json.Encoder, id *jsonrpc.ID, code int, msg string)
 		ID:      id,
 		Error:   &jsonrpc.Error{Code: code, Message: msg},
 	})
+}
+
+// subAgentChildConfig builds the guarded child tool set and loop config shared by
+// every process-isolated sub-agent request (spec-host-standard-interface §3.3
+// item 3): the builtins minus the delegation and question tools, narrowed to the
+// requested tool names, on the request's own shell.
+//
+// It also installs the fail-closed permission gate: process-isolated children
+// have no permission-forwarding RPC yet, so only read_only built-in tools may run
+// and session/side_effect calls are denied with an explanatory result instead of
+// bypassing the parent's gate. Forwarding to the parent's owner pending table
+// replaces this once the permission RPC exists.
+func subAgentChildConfig(cwd string, sh *sessionshell.Shell, model, providerName string, prov provider.Provider, toolNames []string) ([]agentcore.AgentTool, runtime.RunConfig) {
+	tools := filterBuiltinTools(run.ChildToolSetIn(cwd, run.ToolPolicy{}, sh), toolNames)
+	reg := run.ToolRegistry(tools)
+	creds := provider.NewCredentialStore(nil) // env-resolved
+	runCfg := runtime.RunConfig{
+		LoopConfig: runtime.LoopConfig{
+			Model:     model,
+			Provider:  providerName,
+			Stream:    provider.StreamFnFromProvider(prov),
+			GetAPIKey: creds.GetAPIKey,
+		},
+		Batch: agenttool.BatchConfig{ToolExecutorConfig: agenttool.ToolExecutorConfig{
+			Registry:          reg,
+			AuthorizeToolCall: toolsafety.FailClosedAuthorizer(),
+		}},
+	}
+	return tools, runCfg
 }
 
 // filterBuiltinTools returns the subset of tools whose Name is in names. An

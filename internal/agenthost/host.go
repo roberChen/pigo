@@ -100,6 +100,23 @@ type Host interface {
 	ComposePrompt(prompt string, skills []SkillSelection) (ComposedPrompt, error)
 	Invoke(ctx context.Context, line string) (Outcome, error)
 
+	// Local policy seams (spec-host-standard-interface §3.3, §5.4): never
+	// mapped to wire. ClearSessionGrants unconditionally clears the session
+	// grants and rebuilds hooks and the command catalog; SetDenySideEffects
+	// toggles the runtime readonly policy as the owner's transport changes.
+	ClearSessionGrants()
+	SetDenySideEffects(deny bool)
+
+	// History and shutdown seams (spec-host-standard-interface §3.3 item 6,
+	// §D14): HistorySnapshot is the initial-value seam for an idle session and
+	// is local-only; CloseResult reports the finalizer's outcome (including a
+	// save warning the Done frame may have missed during close); CancelDetailed
+	// reports and cancels the active operation without relying on the display
+	// projection Snapshot.Operation.
+	HistorySnapshot() HistorySnapshot
+	CloseResult() CloseResult
+	CancelDetailed() CancelResult
+
 	// Tool interaction. It is tool-agnostic: the host never interprets Kind or
 	// Data. It takes no context because a front-end calls it locally with no
 	// cancellation or timeout semantics; its only errors are ErrNoSuchCall,
@@ -127,6 +144,11 @@ const eventChanCap = 64
 // are redundant.
 const txQueueSoftLimit = 256
 
+// jobScopeToken is this host's owner identity for background sub-agent jobs
+// (runtime.WithSubAgentOwnerScope). It is non-zero-sized so two host instances
+// never compare equal by accident.
+type jobScopeToken struct{ _ byte }
+
 // agentHost is the only Host implementation.
 type agentHost struct {
 	spec     Spec
@@ -139,6 +161,20 @@ type agentHost struct {
 	// read-modify-write of them pair up with a publish. It is never held across a
 	// provider request, an MCP call, a disk read, or an event send.
 	stateMu sync.Mutex
+
+	// policyMu serialises policy transitions (SetDenySideEffects, ClearSessionGrants,
+	// /trust on|off|once, switchSession grant clearing). Lock order is
+	// policyMu → stateMu. The permission gate never takes policyMu (it reads the
+	// policy fields under a short stateMu), so a rebuild running under policyMu
+	// cannot block a tool call.
+	policyMu sync.Mutex
+	// denySideEffects, sessionTrusted and alwaysApproved are the permission
+	// policy state (spec-host-standard-interface §3.3 item 3). They are read and
+	// written only under stateMu; sessionTrusted is seeded from Spec.Approve at
+	// construction and cleared by ClearSessionGrants.
+	denySideEffects bool
+	sessionTrusted  bool
+	alwaysApproved  bool
 
 	// rev is the monotonically increasing revision of session-scoped frames.
 	rev uint64
@@ -262,6 +298,33 @@ type agentHost struct {
 	// not run /btw, so they stay zero.
 	lastBtw     *agentcore.AgentContext
 	lastBtwBase int
+
+	// --- live history projection (view.go) ---------------------------------
+	// viewRev is a separate revision counter for HistorySnapshot/ViewChanged. It
+	// only advances when the committed history content actually changes, so a
+	// reload that keeps the message list untouched leaves it (and any
+	// historySnapshotId derived from it) stable.
+	viewRev uint64
+	// viewHistory is the last history published through ViewChanged (deep copy).
+	viewHistory agentcore.MessageList
+	// pendingViews holds snapshots staged by the loop's OnHistoryCommit callback,
+	// in production order; the pump pops them when translating the matching event.
+	pendingViews []pendingView
+
+	// --- close/cancel results ----------------------------------------------
+	// runSaveWarning is the last run's end-of-run persistence failure, kept so
+	// CloseResult can report it even if the Done frame was dropped during close.
+	runSaveWarning error
+	// closeResult is the finalizer's recorded outcome; valid once closeDone is
+	// closed.
+	closeResult CloseResult
+
+	// jobScope tags every run context this host starts, so background sub-agent
+	// jobs remember which host launched them. One scope per host (not per
+	// session): a /new or /resume on the same host still receives its surviving
+	// background jobs' reports, while a second host sharing the same registry
+	// never sees them.
+	jobScope *jobScopeToken
 }
 
 // New builds a host from spec and prompter: it assembles the session (store,
@@ -285,6 +348,11 @@ func New(spec Spec, p Prompter) (Host, error) {
 		closeDone:   make(chan struct{}),
 		reportIdle:  make(chan struct{}),
 		attachments: make(map[string]*attachment),
+		jobScope:    &jobScopeToken{},
+		// Spec.Approve is only the construction-time seed for sessionTrusted; it
+		// is never read again (a later ClearSessionGrants must not resurrect it).
+		sessionTrusted:  spec.Approve,
+		denySideEffects: spec.DenySideEffects,
 	}
 	close(h.reportIdle) // idle until the first report takes the window
 	if err := h.assemble(); err != nil {
@@ -423,7 +491,13 @@ type activeRun struct {
 	prompt QueuedPrompt
 	cancel context.CancelFunc
 	phase  runPhase
-	done   chan struct{}
+	// finished is set under stateMu before the pump emits its Done frame. It
+	// separates "the run is over" (Cancel answers false from the moment Done is
+	// visible) from "the run slot is cleared" (the deferred finish still needs
+	// the slot to hold any prompt submitted between Done and the post-Done pop,
+	// so that prompt queues instead of racing into an idle start).
+	finished bool
+	done     chan struct{}
 	// ctx is the run's own context, the one cancel cancels. The pump hands it to
 	// the loop, so one cancellation reaches the provider request, the compaction
 	// it triggers and the question tool alike.

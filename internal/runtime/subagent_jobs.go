@@ -44,6 +44,10 @@ type subAgentJob struct {
 	runCtx      context.Context
 	marker      *subAgentRunMarker
 	startedAt   time.Time
+	// ownerScope is the host/session registry scope that launched the job (from
+	// the run context). It is nil when the caller carried none, in which case the
+	// job is visible to every caller sharing this registry.
+	ownerScope any
 
 	mu        sync.Mutex
 	status    JobStatus
@@ -165,6 +169,29 @@ func subAgentRunMarkerFrom(ctx context.Context) *subAgentRunMarker {
 	return marker
 }
 
+// subAgentOwnerScopeKey carries an opaque owner identity (for the host: the
+// session owner) on the run context. A job launched from a scoped context
+// records it, and follow-up delivery only hands its report back to a caller
+// carrying the same scope. An unscoped caller (a direct test) stays unscoped.
+type subAgentOwnerScopeKey struct{}
+
+// WithSubAgentOwnerScope tags ctx with an opaque owner scope that background
+// sub-agent jobs launched beneath it remember. Reports from those jobs are
+// delivered only to follow-up calls carrying the same scope, so two hosts that
+// happened to share one job registry never see each other's reports. The host
+// keeps one scope per host instance, so a /new or /resume on the same host still
+// receives its surviving background jobs' reports.
+func WithSubAgentOwnerScope(ctx context.Context, scope any) context.Context {
+	if scope == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, subAgentOwnerScopeKey{}, scope)
+}
+
+func subAgentOwnerScopeFrom(ctx context.Context) any {
+	return ctx.Value(subAgentOwnerScopeKey{})
+}
+
 // Start launches run on its own goroutine and returns the job handle. Callers
 // choose the lifetime through ctx; startBackground passes a detached context.
 // run receives the job id and returns its report, session id and error.
@@ -179,6 +206,7 @@ func (r *SubAgentJobs) Start(agent, description, prompt string, ctx context.Cont
 		runCtx:      ctx,
 		marker:      subAgentRunMarkerFrom(ctx),
 		startedAt:   time.Now(),
+		ownerScope:  subAgentOwnerScopeFrom(ctx),
 		status:      JobRunning,
 		activity:    "Starting",
 		done:        make(chan struct{}),
@@ -425,14 +453,20 @@ func (r *SubAgentJobs) markRead(jobs []*subAgentJob) {
 }
 
 // deliverCompleted returns the finished, not-yet-delivered jobs' reports as user
-// messages and marks them delivered.
-func (r *SubAgentJobs) deliverCompleted() []agentcore.AgentMessage {
+// messages and marks them delivered. When scope is non-nil, a job launched under
+// a different owner scope is skipped: a registry shared between two owners must
+// never hand one owner's report to another. A job with no recorded scope (a
+// direct caller) stays visible.
+func (r *SubAgentJobs) deliverCompleted(scope any) []agentcore.AgentMessage {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	var msgs []agentcore.AgentMessage
 	for _, id := range r.order {
 		job := r.jobs[id]
 		if job == nil {
+			continue
+		}
+		if scope != nil && job.ownerScope != nil && job.ownerScope != scope {
 			continue
 		}
 		job.mu.Lock()
@@ -499,11 +533,14 @@ func (j *subAgentJob) describeMessageLocked() agentcore.AgentMessage {
 // pending reports whether jobs from the selected foreground run are still
 // active. A nil marker preserves the registry-wide behavior for direct tests and
 // tools; a real run does not wait for jobs launched by an earlier run.
-func (r *SubAgentJobs) pending(marker *subAgentRunMarker) bool {
+func (r *SubAgentJobs) pending(marker *subAgentRunMarker, scope any) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, job := range r.jobs {
 		if marker != nil && job.marker != marker {
+			continue
+		}
+		if scope != nil && job.ownerScope != nil && job.ownerScope != scope {
 			continue
 		}
 		job.mu.Lock()
@@ -524,10 +561,11 @@ func (r *SubAgentJobs) FollowUpMessages(ctx context.Context, _ *agentcore.AgentC
 	if r == nil {
 		return nil
 	}
-	if msgs := r.deliverCompleted(); len(msgs) > 0 {
+	scope := subAgentOwnerScopeFrom(ctx)
+	if msgs := r.deliverCompleted(scope); len(msgs) > 0 {
 		return msgs
 	}
-	if !r.pending(subAgentRunMarkerFrom(ctx)) {
+	if !r.pending(subAgentRunMarkerFrom(ctx), scope) {
 		return nil
 	}
 	// Wait for the next state change (a completion), bounded by the run's ctx.
@@ -539,7 +577,7 @@ func (r *SubAgentJobs) FollowUpMessages(ctx context.Context, _ *agentcore.AgentC
 	case <-ctx.Done():
 		return nil
 	}
-	return r.deliverCompleted()
+	return r.deliverCompleted(scope)
 }
 
 // statusLines renders the registry as a table for task_output (no job id given).

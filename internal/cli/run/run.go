@@ -219,6 +219,10 @@ func setupEnv(cwd, model, baseURL, protocol, providerName, apiKey string, noTool
 		// One parent-side context serves both the per-call resolver and the
 		// configured agents: a task child and a named-agent child therefore resolve
 		// their model, tools, isolation and hooks the same way.
+		hooksTrustCell := opts.hooksTrust
+		if hooksTrustCell == nil {
+			hooksTrustCell = runtime.NewHooksTrustCell()
+		}
 		bc := agentBuildContext{
 			cwd:          cwd,
 			policy:       policy,
@@ -230,8 +234,13 @@ func setupEnv(cwd, model, baseURL, protocol, providerName, apiKey string, noTool
 			apiKey:       apiKey,
 			jobs:         jobs,
 			shell:        shell,
+			authorize:    opts.authorize,
+			hooksTrusted: opts.hooksTrusted,
+			hooksTrust:   hooksTrustCell,
 		}
-		tools = append(tools, runtime.NewTaskTool(nil, sem, jobs).WithResolve(newTaskResolver(bc).resolve))
+		taskTool := runtime.NewTaskTool(nil, sem, jobs)
+		taskTool.SetHooksTrustCell(hooksTrustCell)
+		tools = append(tools, taskTool.WithResolve(newTaskResolver(bc).resolve))
 		// Custom sub-agents from config.toml `[[agents]]` / pigorc `agent add`: each
 		// becomes its own tool with its own prompt, tools, model, hooks and timeout.
 		// They are registered after the generic task tool so a definition can never
@@ -525,6 +534,39 @@ func AttachImageCapability(tools []agentcore.AgentTool, supports func() bool) {
 			tool.SetImagesSupported(supports)
 		case *agenttool.ViewImageTool:
 			tool.SetImagesSupported(supports)
+		}
+	}
+}
+
+// AttachAuthorizeToolCall installs fn as the permission gate inherited by every
+// sub-agent tool in tools (spec-host-standard-interface §3.3 item 3). It is the
+// late-binding seam for a host that creates its gate after the tool set has been
+// assembled: each *runtime.SubAgentTool hands fn to its goroutine-mode children,
+// so a child's side-effect calls are authorized by the parent's closure, session
+// grant and Approver. Nil leaves the tools' gates unchanged.
+func AttachAuthorizeToolCall(tools []agentcore.AgentTool, fn agentcore.AuthorizeToolCallFunc) {
+	if fn == nil {
+		return
+	}
+	for _, t := range tools {
+		if sub, ok := t.(*runtime.SubAgentTool); ok {
+			sub.SetAuthorize(fn)
+		}
+	}
+}
+
+// AttachHooksTrusted installs fn as the live hook-trust provider on every
+// sub-agent tool in tools. A child whose definition inherits project hooks then
+// resolves them with the host's current session trust on every spawn, so a
+// later /trust once, /trust off or ClearSessionGrants is observed without
+// rebuilding the tool set. Nil is a no-op.
+func AttachHooksTrusted(tools []agentcore.AgentTool, fn func() bool) {
+	if fn == nil {
+		return
+	}
+	for _, t := range tools {
+		if sub, ok := t.(*runtime.SubAgentTool); ok {
+			sub.SetHooksTrusted(fn)
 		}
 	}
 }

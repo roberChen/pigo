@@ -746,3 +746,73 @@ data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}
 		t.Errorf("recorded name = %q, want the model's raw %q", got, "read file")
 	}
 }
+
+// TestStreamedPartialsCarryNoTerminalStopReason pins the boundary between a
+// mid-stream snapshot and a terminal turn. Decoders emit snapshots on every
+// delta; only StreamDoneEvent may synthesize end_turn/tool_use. If a snapshot
+// already looked terminal, a consumer cancel or failed emit would leave the
+// interrupted partial in the transcript with a normal stop reason, so the cancel
+// path could no longer tell it apart from a completed stage.
+func TestStreamedPartialsCarryNoTerminalStopReason(t *testing.T) {
+	for _, tc := range parityScenarioSSE {
+		t.Run(tc.name, func(t *testing.T) {
+			events, final := feedSSE(t, decoderFor(tc.name), tc.body)
+			partials := 0
+			for _, ev := range events {
+				var partial agentcore.AssistantMessage
+				switch e := ev.(type) {
+				case StreamStartEvent:
+					partial = e.Partial
+				case StreamTextEvent:
+					partial = e.Partial
+				case StreamThinkingEvent:
+					partial = e.Partial
+				case StreamToolCallEvent:
+					partial = e.Partial
+				default:
+					continue
+				}
+				partials++
+				if partial.StopReason != "" {
+					t.Errorf("%s partial stop reason = %q, want empty until the terminal done event", ev.EventKind(), partial.StopReason)
+				}
+			}
+			if partials == 0 {
+				t.Fatalf("no streamed partial events: %v", eventKinds(events))
+			}
+			if final.StopReason != agentcore.StopReasonToolUse {
+				t.Errorf("terminal stop reason = %q, want tool_use", final.StopReason)
+			}
+		})
+	}
+}
+
+// TestPartialToolCallDoesNotInferTerminalStopReason covers a wire that sends a
+// tool-call delta before any finish reason: the snapshot must stay non-terminal,
+// while the final done message (Finish) still infers tool_use so the loop runs
+// the tool.
+func TestPartialToolCallDoesNotInferTerminalStopReason(t *testing.T) {
+	body := `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_x","function":{"name":"noop","arguments":"{}"}}]}}]}
+
+data: [DONE]
+
+`
+	events, final := feedSSE(t, NewOpenAIDecoder(), body)
+	sawToolPartial := false
+	for _, ev := range events {
+		tc, ok := ev.(StreamToolCallEvent)
+		if !ok {
+			continue
+		}
+		sawToolPartial = true
+		if tc.Partial.StopReason != "" {
+			t.Errorf("tool-call partial stop reason = %q, want empty", tc.Partial.StopReason)
+		}
+	}
+	if !sawToolPartial {
+		t.Fatal("no StreamToolCallEvent emitted")
+	}
+	if final.StopReason != agentcore.StopReasonToolUse {
+		t.Errorf("terminal stop reason = %q, want tool_use", final.StopReason)
+	}
+}

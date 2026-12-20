@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/roberChen/pigo/internal/agentcore"
@@ -36,19 +37,41 @@ import (
 // not swallow the message: the prompt falls back to plain text, so the operator
 // sees "the picture was not attached" instead of "submit failed".
 func (h *agentHost) Submit(ctx context.Context, req SubmitRequest) (SubmitResult, error) {
-	composed, err := h.ComposePrompt(req.Raw, req.Skills)
-	if err != nil {
-		return SubmitResult{}, err
-	}
-	content, cerr := ui.BuildUserContent(composed.Prompt)
-	if cerr != nil {
-		content = agentcore.ContentList{agentcore.NewTextContent(composed.Prompt)}
+	var (
+		text    string
+		content agentcore.ContentList
+	)
+	if len(req.Content) > 0 {
+		// Structured-content path (remote wire, spec-host-standard-interface
+		// §3.3 item 5a): the caller built the content, so Raw is never parsed for
+		// local image references and ui.BuildUserContent is skipped entirely.
+		// Skills, when present, render as one leading text block using the same
+		// framing as ComposePrompt (without appending Raw).
+		if body, _, _ := h.renderSkillText(req.Skills); body != "" {
+			content = append(content, agentcore.NewTextContent(body))
+		}
+		content = append(content, cloneContentList(req.Content)...)
+		text = agentcore.ContentToText(content)
+	} else {
+		composed, err := h.ComposePrompt(req.Raw, req.Skills)
+		if err != nil {
+			return SubmitResult{}, err
+		}
+		text = composed.Prompt
+		var cerr error
+		content, cerr = ui.BuildUserContent(composed.Prompt)
+		if cerr != nil {
+			content = agentcore.ContentList{agentcore.NewTextContent(composed.Prompt)}
+		}
 	}
 	display := req.Display
 	if display == "" {
 		display = req.Raw
 	}
-	p := QueuedPrompt{Text: composed.Prompt, Content: content, Display: display}
+	if display == "" {
+		display = firstTextBlockSummary(content)
+	}
+	p := QueuedPrompt{Text: text, Content: content, Display: display}
 
 	if h.spec.QueueBarrier != nil {
 		h.spec.QueueBarrier(BarrierBeforeEnqueue)
@@ -70,6 +93,27 @@ func (h *agentHost) Submit(ctx context.Context, req SubmitRequest) (SubmitResult
 		res.RunID = run.runID
 	}
 	return res, nil
+}
+
+// firstTextBlockSummary returns a short one-line preview of the first text block
+// in content, used as the queue/UI display when the caller supplied structured
+// content without a display string.
+func firstTextBlockSummary(content agentcore.ContentList) string {
+	for _, c := range content {
+		tc, ok := c.(agentcore.TextContent)
+		if !ok {
+			continue
+		}
+		s := strings.Join(strings.Fields(tc.Text), " ")
+		if s == "" {
+			continue
+		}
+		if runes := []rune(s); len(runes) > 80 {
+			s = string(runes[:80]) + "…"
+		}
+		return s
+	}
+	return ""
 }
 
 // startRunLocked is the single exit every path that starts a run goes through:
@@ -275,29 +319,70 @@ func (h *agentHost) drainQueuedPrompts() []agentcore.AgentMessage {
 }
 
 // Cancel stops the cancellable work in flight: the foreground run (whatever its
-// phase) or a manual compaction attempt or rebuild. It never touches the queue —
-// input the operator already sent survives an interrupt — and it returns false
-// when there is nothing cancellable (the sticky gate between two attempts, an
-// uncancellable maintenance op, or a closing host).
+// phase, until its Done frame is emitted), a manual compaction attempt, a
+// rebuild, or an in-flight /sh. It never touches the queue — input the operator
+// already sent survives an interrupt — and it returns false when there is
+// nothing cancellable (the sticky gate between two attempts, an uncancellable
+// maintenance op, a run that has already emitted Done, or a closing host).
 func (h *agentHost) Cancel() bool {
+	return h.CancelDetailed().Stopped
+}
+
+// CancelDetailed reads the active operation under stateMu, signals whatever is
+// cancellable and reports what it found (spec-host-standard-interface §3.3 item
+// 6). The operation precedence is run > maintenance > shell, and a run that has
+// already emitted Done is no longer active (the slot may still be held until the
+// deferred cleanup pops the queue). A non-cancellable maintenance op reports
+// Running=true with Stopped=false. Nothing is cancelled while the host is
+// closing: the finalizer already owns that.
+func (h *agentHost) CancelDetailed() CancelResult {
 	h.stateMu.Lock()
 	if h.closing {
 		h.stateMu.Unlock()
-		return false
+		return CancelResult{}
 	}
-	var cancel context.CancelFunc
+	var res CancelResult
+	var cancels []context.CancelFunc
 	switch {
-	case h.run != nil:
-		cancel = h.run.cancel
-	case h.maint != nil && (h.maint.kind == maintCompactAttempt || h.maint.kind == maintRebuild):
-		cancel = h.maint.cancel
+	case h.run != nil && !h.run.finished:
+		res.Operation, res.RunID, res.Running = CancelOpRun, h.run.runID, true
+		if h.run.cancel != nil {
+			cancels = append(cancels, h.run.cancel)
+		}
+	case h.maint != nil:
+		res.Running = true
+		switch h.maint.kind {
+		case maintCompactAttempt:
+			res.Operation = CancelOpCompactAttempt
+			if h.maint.cancel != nil {
+				cancels = append(cancels, h.maint.cancel)
+			}
+		case maintRebuild:
+			res.Operation = CancelOpRebuild
+			if h.maint.cancel != nil {
+				cancels = append(cancels, h.maint.cancel)
+			}
+		case maintReload, maintAutoReload:
+			res.Operation = CancelOpReload
+		case maintMCP:
+			res.Operation = CancelOpMCP
+		case maintFetch:
+			res.Operation = CancelOpFetch
+		case maintNewResume:
+			res.Operation = CancelOpNewResume
+		}
+	case h.shell != nil:
+		res.Operation, res.Running = CancelOpShell, true
+		if h.shell.cancel != nil {
+			cancels = append(cancels, h.shell.cancel)
+		}
 	}
+	res.Stopped = len(cancels) > 0
 	h.stateMu.Unlock()
-	if cancel == nil {
-		return false
+	for _, cancel := range cancels {
+		cancel()
 	}
-	cancel()
-	return true
+	return res
 }
 
 // NewSession starts a fresh session, persisting the outgoing one first.
@@ -334,7 +419,17 @@ func (h *agentHost) switchSession(resumeID string) (res SessionResult, err error
 	// end: the switch still happens.
 	saveErr := h.persist()
 
-	// 2. The new binding, assembled off the lock from everything the session does
+	// 2. Clear the outgoing session's grants before anything is wired for the new
+	// session: a new session never inherits the previous session's sessionTrusted
+	// or alwaysApproved. This is the drop half of the policy transition, serialised
+	// with ClearSessionGrants and /trust once under policyMu; switchSession's own
+	// path then builds the new binding, reminder registry, hooks and catalog (so it
+	// must NOT call ClearSessionGrants here).
+	h.policyMu.Lock()
+	h.dropSessionGrantsForSwitch()
+	h.policyMu.Unlock()
+
+	// 3. The new binding, assembled off the lock from everything the session does
 	// not own (the configuration generation, the tool set, the prompt, the skills
 	// and the shared collaborators).
 	h.stateMu.Lock()
@@ -372,6 +467,9 @@ func (h *agentHost) switchSession(resumeID string) (res SessionResult, err error
 	// The image gate is re-attached to this session's tool set: a /new or /resume
 	// replaces agentCtx, and the tools' gate must keep reading the applied model.
 	run.AttachImageCapability(tools, h.imageCap)
+	// Sub-agent tools carried into the new session keep the host's permission gate.
+	run.AttachAuthorizeToolCall(tools, h.authorizeToolCall)
+	run.AttachHooksTrusted(tools, h.hooksTrusted)
 
 	tc, _ := h.buildConfig(b)
 	shared := h.sharedSnapshot()
@@ -407,9 +505,17 @@ func (h *agentHost) switchSession(resumeID string) (res SessionResult, err error
 	h.trustInfo = trustInfo
 	b.slashReg = slashReg
 	h.resumeHint = resumeHint
+	// The conversation changed because the session did: discard any snapshot a
+	// previous run staged and publish the new history when its content actually
+	// differs (a fresh empty session from an empty one emits nothing).
+	h.pendingViews = nil
 	h.publishSnapshotLocked()
+	frame, viewChanged := h.commitViewLocked()
 	view := SessionView{Snapshot: h.Snapshot(), History: replayHistoryLocked(b, h.replayPrefix)}
 	h.stateMu.Unlock()
+	if viewChanged {
+		h.emit(frame)
+	}
 
 	return SessionResult{View: view, PreviousSaveErr: saveErr}, nil
 }

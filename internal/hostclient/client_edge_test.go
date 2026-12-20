@@ -32,7 +32,7 @@ import (
 	"time"
 
 	"github.com/roberChen/pigo/internal/agentcore"
-	"github.com/roberChen/pigo/internal/hostapi"
+	"github.com/roberChen/pigo/internal/hostapi/legacy"
 	"github.com/roberChen/pigo/internal/hostpath"
 	"github.com/roberChen/pigo/internal/hostserver"
 	pigoruntime "github.com/roberChen/pigo/internal/runtime"

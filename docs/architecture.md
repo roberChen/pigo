@@ -139,7 +139,7 @@ token 文件    server.token (0600)  token 文件  server.token (owner-only DACL
 
 | 方法 | 作用 |
 |---|---|
-| `hello` | 握手 + 版本协商 |
+| `hello` | 握手 + 版本协商；`HelloResult.Capabilities` 声明可选方法能力（如 `client.detach`） |
 | `server.status` | pid / 启动时间 / 会话数 |
 | `server.shutdown` | 优雅退出（`pigo serve stop`） |
 | `session.create` | 在当前 cwd 新建会话，返回 id |
@@ -150,6 +150,7 @@ token 文件    server.token (0600)  token 文件  server.token (owner-only DACL
 | `prompt` | 提交一轮，流式事件随连接返回，结果给最终文本 |
 | `cancel` | 取消当前 turn |
 | `permission.decide` | 回答 `permission_request` |
+| `client.detach` | 可选能力：客户端主动释放本连接拥有的会话与只读观察后，服务端才回包；包内释放完成后客户端再关 socket |
 
 ### 6.4 事件
 
@@ -196,6 +197,9 @@ hostserver.Server
 
 平台相关用例的原则：只对**传输本身**的用例加平台守卫（POSIX 的 socket 文件 / 权限位、Windows 的管道 DACL），其余用例一律走 endpoint 抽象（`Probe` / `Footprint`），这样两端跑的是同一份契约，而不是各写一套。
 
-后续：TUI 与 host 的解耦按 `tasks/spec-tui-host-split.md` 分阶段推进（先做**单进程**内的
-`internal/agenthost` 边界，不涉及跨进程）；在那之前 TUI 仍自行装配，Web UI 可直接复用
-`hostclient`，`-p` 增加 `--server` 走 host 这两项同样待定。
+后续：TUI 与 host 的解耦已完成单进程内的 `internal/agenthost` 边界（`tasks/spec-tui-host-split.md`）。
+跨进程与 HTTP 接口按 `tasks/spec-host-standard-interface.md` 分阶段（P0–P7）推进：`hostapi`
+升级到 v2、新增 `internal/hostmanager`（多会话/lease/subscription/hub）、`internal/hosthttp`
+（HTTP + SSE）、`internal/hostwire` 与 `internal/hostremote`；`hostserver.Factory`/
+`AgentSpec`/`envAgent`/`sessionState` 等旧实现退役，`hostserver` 只保留传输与鉴权。
+当前 `hostapi` v1 的 `EventMapper`、`permission.decide`、`prompt` 长 RPC 语义在 v2 中移除。

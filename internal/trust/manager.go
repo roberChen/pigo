@@ -14,33 +14,25 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+
+	"github.com/roberChen/pigo/internal/trustdecision"
 )
 
-// Decision is the tri-state trust value for a directory.
-type Decision int
+// Decision is the tri-state trust value for a directory. The definition lives
+// in the stdlib-only internal/trustdecision leaf so wire code can map it
+// without importing this package; the aliases keep every caller unchanged.
+type Decision = trustdecision.Decision
 
 const (
 	// Undecided means no decision is saved for the directory (or an explicit
 	// null entry). The caller should prompt the user and treat side-effect
 	// tools as requiring confirmation.
-	Undecided Decision = iota
+	Undecided = trustdecision.Undecided
 	// Trusted means side-effect tools may run without confirmation.
-	Trusted
+	Trusted = trustdecision.Trusted
 	// Untrusted means side-effect tools require confirmation.
-	Untrusted
+	Untrusted = trustdecision.Untrusted
 )
-
-// String returns a human-readable label for the decision.
-func (d Decision) String() string {
-	switch d {
-	case Trusted:
-		return "trusted"
-	case Untrusted:
-		return "untrusted"
-	default:
-		return "undecided"
-	}
-}
 
 // decisionFromBool maps a saved nullable boolean to a Decision. A nil pointer
 // (JSON null, or an absent entry) is Undecided.

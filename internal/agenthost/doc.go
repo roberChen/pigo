@@ -10,9 +10,11 @@
 //
 //   - Host (§4.3) — the command face: projections, execution, maintenance,
 //     configuration, and the tool-interaction port.
-//   - Event (§4.1) — the sealed event face. Twelve run-scoped frames plus three
-//     session-scoped frames carrying a monotonic revision. A front-end asserts
-//     on these directly instead of translating agentcore.AgentEvent.
+//   - Event (§4.1) — the sealed event face. Twelve run-scoped frames, three
+//     session-scoped frames carrying a monotonic revision, and the internal
+//     ViewChanged frame that keeps history ordered with the public stream. A
+//     front-end asserts on these directly instead of translating
+//     agentcore.AgentEvent.
 //   - Snapshot and the DTOs in snapshot.go (§6) — immutable value copies. The
 //     host never hands a front-end a pointer into its own state.
 //   - Prompter (§4.5) — the reverse request face, for the one case where the

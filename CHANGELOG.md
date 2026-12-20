@@ -94,8 +94,80 @@ interactive REPL/TUI.
   clean, and the TUI folds it into the transcript); `PIGO_PERF_LOG=<path>` (honored
   when `PIGO_PERF` is set) appends that report as one JSON line for soak and
   benchmark diffs.
+- **The host's permission gate now asks the TUI operator instead of silently
+  denying, and classifies tools by identity rather than name.** A side-effect
+  tool call in an untrusted directory used to have no way to ask a human (the
+  TUI path went straight to a denial), while the ad-hoc name list could be
+  bypassed by a tool that merely called itself `read`. The gate
+  (`internal/agenthost`) now keys on a built-in `ToolSafety` trait validated
+  against the concrete type declared in `agenttool`/`runtime`:
+  `read_only` and session-scoped orchestration tools run without asking;
+  `side_effect` built-ins and every MCP/plugin/custom/unknown tool — including a
+  same-named stub or a wrapper that does not forward the trait — go through the
+  approval seam. The TUI installs a local `Approver` that shows a confirmation
+  panel above the composer (`Allow once` / `Allow for this session` / `Deny`,
+  defaulting the highlight to Deny; `y`/`a`/`n`/`Esc` also answer). `always`
+  lasts only for the session and never writes `trust.json`, `--approve` seeds
+  only that session, timeout/cancel/error fail closed, and a denied call emits no
+  `tool.start`/`tool.end` frames and runs no tool. Goroutine sub-agents inherit
+  the same gate; the process-isolated sub-agent (`--subagent-rpc`) admits only
+  `read_only` tools until permission forwarding exists. New `Spec.Approver`,
+  `Spec.PermissionTimeout`, `Spec.Cwd`, `Spec.Trust`, `Spec.DenySideEffects` and
+  `Host.SetDenySideEffects` carry the policy, and `agentcore.AuthorizeToolCall` /
+  `agenttool.ToolExecutorConfig.AuthorizeToolCall` install it after PreToolUse
+  hooks on the final arguments. Untrusted TUI sessions therefore no longer
+  "deny without asking": the panel is shown and `--approve` skips it.
 
 ### Fixed
+- **Soak failure issues now carry the full failure evidence instead of a step
+  name.** Previously an issue said which step failed and attached one log tail;
+  a failing build, vet or unit test required opening the Actions run by hand,
+  and a longstay failure hid the acceptance counters and the run's own
+  configuration. Each failing step now writes `step-<id>.log` and its elapsed
+  seconds via the new `.github/scripts/step-run.sh`, and `soak-report.sh` renders
+  a richer issue body: run metadata (event, `run_attempt`, runner, Go version,
+  race flag, seed, artifact name and link), a verdict digest listing the non-zero
+  zero-tolerance counters, a step-results table with outcomes and durations, the
+  full `summary.json` table, the `config.json` parameters (durations shown in
+  seconds), a de-duplicated highlights block (`--- FAIL`, assertion lines,
+  `panic:`, `WARNING: DATA RACE`, `::error::`, compile/vet errors), labeled
+  per-step log sections (longstay failures also attach the host `server.log` and
+  recent events), and a byte-budget guard that truncates at a line boundary so
+  the body can never exceed GitHub's 65536-character issue limit. The rendered
+  report is also stored as `evidence/soak-report.md` in the artifact, and
+  rendering runs before the artifact upload so the linked artifact already
+  contains it. `soak.yml` captures the toolchain version, per-step timings and
+  step results (`evidence/steps.tsv`), and `.github/scripts/selftest.sh` covers
+  the new sections, duplicate-log de-duplication and the workflow contracts.
+- **The host attach/detach seam no longer drops events or races ownership.**
+  - `client.detach` is a new handshake-negotiated method advertised via
+    `HelloResult.Capabilities` (`client.detach`). `hostclient.Client.Close` sends
+    it and waits for the reply before tearing the socket down, so the host has
+    released the connection's owned sessions and read-only watches by the time
+    `Close` returns: a second client that immediately resumes the same session
+    no longer fails with `CodeForbidden` because the old connection's EOF had
+    not been processed yet. Old hosts omit the capability and the client keeps
+    the plain socket-close path; the handshake is bounded at 1s so an
+    unresponsive host cannot hang `Close`. `hostclient.FlushEvents(ctx)` is a new
+    opt-in delivery barrier that blocks until every session event queued at the
+    call has run through its subscriber. `pigo attach` uses it after a turn's
+    `Prompt` reply so the final deltas and `turn_end` are rendered before the
+    loop prints the turn tail, acts on a queued `/exit`, or prints the detach
+    line. The host now refuses new work on a connection after `client.detach`,
+    and in-flight claims/watches cannot re-register a session the detach
+    released.
+  - A detached connection is no longer sent `session_closed` for the session it
+    just released (that event would make `attach` print a misleading
+    "session closed" line between the final output and its own detach line).
+  - `agenthost.Cancel()` now returns `false` once a run's `Done` frame has been
+    emitted, instead of cancelling a finished run's context.
+  - Streamed assistant partial snapshots no longer carry a terminal
+    `StopReason`: only `StreamDoneEvent` applies `end_turn`/`tool_use`. A cancel
+    or failed emit landing between partial snapshots now marks the interrupted
+    partial `aborted` (stripping half-streamed thinking and tool calls while
+    keeping the text the user saw) instead of persisting it as a completed
+    stage, and the runtime backfill defensively clears any stop reason on a
+    snapshot.
 - **Tool progress, shutdown, and the host/TUI seam now follow their contracts
   under load.** `task` streams its child's full current-turn text but resets at
   each child turn and throttles by a doubling byte threshold, so a long answer

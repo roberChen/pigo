@@ -130,8 +130,21 @@ func (h *agentHost) ListModels(ctx context.Context) ([]ModelChoice, error) {
 // to no skill is reported in Missing (a skill can disappear on a reload) and
 // skipped; with nothing usable the prompt comes back unchanged.
 func (h *agentHost) ComposePrompt(prompt string, skills []SkillSelection) (ComposedPrompt, error) {
+	body, used, missing := h.renderSkillText(skills)
+	if len(used) == 0 {
+		return ComposedPrompt{Prompt: prompt, Missing: missing}, nil
+	}
+	return ComposedPrompt{Prompt: body + prompt, Used: used, Missing: missing}, nil
+}
+
+// renderSkillText renders the selected skills as the inline <skill> blocks the
+// composed prompt and the structured-content path share. The body is empty when
+// no skill resolved; the caller appends its own prompt text (or, for structured
+// content, uses the body as a leading content block) and never parses it for
+// image references.
+func (h *agentHost) renderSkillText(skills []SkillSelection) (body string, used, missing []string) {
 	if len(skills) == 0 {
-		return ComposedPrompt{Prompt: prompt}, nil
+		return "", nil, nil
 	}
 	h.stateMu.Lock()
 	b := h.binding
@@ -140,33 +153,29 @@ func (h *agentHost) ComposePrompt(prompt string, skills []SkillSelection) (Compo
 	if b != nil {
 		available = b.skills
 	}
-	var out ComposedPrompt
-	var body strings.Builder
+	var sb strings.Builder
 	for _, sel := range skills {
 		s := findSkill(available, sel.Name)
 		if s == nil {
-			out.Missing = append(out.Missing, sel.Name)
+			missing = append(missing, sel.Name)
 			continue
 		}
-		if len(out.Used) == 0 {
-			body.WriteString("The user selected the following skills for this message. Follow their instructions.\n\n")
+		if len(used) == 0 {
+			sb.WriteString("The user selected the following skills for this message. Follow their instructions.\n\n")
 		}
-		body.WriteString(`<skill name="` + escapeAttr(s.Frontmatter.Name) + `"`)
+		sb.WriteString(`<skill name="` + escapeAttr(s.Frontmatter.Name) + `"`)
 		if len(sel.Args) > 0 {
-			body.WriteString(` args="` + escapeAttr(strings.Join(sel.Args, " ")) + `"`)
+			sb.WriteString(` args="` + escapeAttr(strings.Join(sel.Args, " ")) + `"`)
 		}
-		body.WriteString(">\n")
-		body.WriteString(strings.TrimRight(s.ExpandArgs(sel.Args), "\n"))
-		body.WriteString("\n</skill>\n\n")
-		out.Used = append(out.Used, s.Frontmatter.Name)
+		sb.WriteString(">\n")
+		sb.WriteString(strings.TrimRight(s.ExpandArgs(sel.Args), "\n"))
+		sb.WriteString("\n</skill>\n\n")
+		used = append(used, s.Frontmatter.Name)
 	}
-	if len(out.Used) == 0 {
-		out.Prompt = prompt
-		return out, nil
+	if len(used) == 0 {
+		return "", nil, missing
 	}
-	body.WriteString(prompt)
-	out.Prompt = body.String()
-	return out, nil
+	return sb.String(), used, missing
 }
 
 // escapeAttr escapes a value for a <skill args="…"> attribute so a quote or an

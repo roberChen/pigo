@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/roberChen/pigo/internal/hostapi"
+	"github.com/roberChen/pigo/internal/hostapi/legacy"
 )
 
 // switchableAgent is a scripted agent that also implements ModelSwitcher, so the

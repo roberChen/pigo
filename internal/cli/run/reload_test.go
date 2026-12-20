@@ -215,3 +215,106 @@ func TestWatchedConfigFiles(t *testing.T) {
 		t.Error("a newly created pigorc should be detected")
 	}
 }
+
+// TestReloaderHookTrustInjection covers the host-injected hook-trust seam
+// (spec-host-standard-interface §3.3 item 3): an explicit ReloadSettings.HookTrusted
+// wins, then the Reloader's SetHookTrusted provider, and only then the legacy
+// Trusted(cwd) fallback. A project hook is present exactly when the resolved trust
+// is true.
+func TestReloaderHookTrustInjection(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("PIGO_HOME", home)
+	t.Setenv("PIGO_SKILLS_DIR", t.TempDir())
+	config.SetCurrentMCP(nil)
+	config.SetCurrentAgents(nil)
+	config.SetCurrentSkillOverrides(nil)
+
+	cwd := t.TempDir()
+	// The project layer holds one PreToolUse hook; ResolveHookSet merges it only
+	// when trusted.
+	projectDir := filepath.Join(cwd, ".pigo")
+	if err := os.MkdirAll(projectDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	hookJSON := `{"hooks":{"PreToolUse":[{"matcher":"^bash$","hooks":[{"type":"command","command":"true"}]}]}}`
+	if err := os.WriteFile(filepath.Join(projectDir, "config.json"), []byte(hookJSON), 0o600); err != nil {
+		t.Fatalf("write project config: %v", err)
+	}
+
+	env, err := SetupEnvIn(cwd, "openrouter/free", "", "", "", "", false, true, "prompt", nil, false, ToolPolicy{})
+	if err != nil {
+		t.Fatalf("SetupEnvIn: %v", err)
+	}
+	t.Cleanup(func() {
+		if env.Plugins != nil {
+			_ = env.Plugins.Close()
+		}
+		if env.Memory != nil {
+			_ = env.Memory.Close()
+		}
+		if env.MCP != nil {
+			_ = env.MCP.Close()
+		}
+	})
+
+	settings := baseSettings()
+	r := NewReloader(func() (ReloadSettings, error) { return settings, nil }, nil)
+	r.Seed(env)
+
+	hasProjectHook := func(res *ReloadResult) bool {
+		return len(res.Hooks["PreToolUse"]) > 0
+	}
+
+	// No provider, nil HookTrusted: legacy Trusted(cwd) fallback — untrusted.
+	res, err := r.Reload()
+	if err != nil {
+		t.Fatalf("Reload (fallback): %v", err)
+	}
+	if hasProjectHook(res) {
+		t.Fatal("project hook resolved while the legacy fallback says untrusted")
+	}
+
+	// Host provider true: project hook included.
+	trusted := true
+	r.SetHookTrusted(func() bool { return trusted })
+	res, err = r.Reload()
+	if err != nil {
+		t.Fatalf("Reload (provider true): %v", err)
+	}
+	if !hasProjectHook(res) {
+		t.Fatal("project hook missing while SetHookTrusted provider returns true")
+	}
+
+	// Provider flips to false: project hook dropped on the next reload.
+	trusted = false
+	res, err = r.Reload()
+	if err != nil {
+		t.Fatalf("Reload (provider false): %v", err)
+	}
+	if hasProjectHook(res) {
+		t.Fatal("project hook present while SetHookTrusted provider returns false")
+	}
+
+	// An explicit ReloadSettings.HookTrusted wins over the provider.
+	explicit := true
+	r.SetHookTrusted(func() bool { return false })
+	settings.HookTrusted = &explicit
+	res, err = r.Reload()
+	if err != nil {
+		t.Fatalf("Reload (explicit): %v", err)
+	}
+	if !hasProjectHook(res) {
+		t.Fatal("project hook missing while ReloadSettings.HookTrusted=true")
+	}
+
+	// Clearing the provider (nil) restores the legacy fallback.
+	settings.HookTrusted = nil
+	r.SetHookTrusted(nil)
+	res, err = r.Reload()
+	if err != nil {
+		t.Fatalf("Reload (cleared): %v", err)
+	}
+	if hasProjectHook(res) {
+		t.Fatal("project hook present after SetHookTrusted(nil) on an untrusted dir")
+	}
+}

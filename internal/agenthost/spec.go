@@ -10,6 +10,7 @@ import (
 	"github.com/roberChen/pigo/internal/plugin"
 	"github.com/roberChen/pigo/internal/provider"
 	"github.com/roberChen/pigo/internal/runtime"
+	"github.com/roberChen/pigo/internal/trust"
 )
 
 // This file defines the harness-side construction input (spec-tui-host-split
@@ -52,8 +53,34 @@ type Spec struct {
 	// one.
 	ResumeID string
 	// Approve grants session trust for the working directory before the first
-	// run, skipping the first-launch trust prompt.
+	// run, skipping the first-launch trust prompt. It is only the construction-
+	// time seed for the host's session-scoped sessionTrusted flag: after that the
+	// flag (not this field) is read, and ClearSessionGrants clears it for good.
+	// HTTP-transport sessions must always pass false.
 	Approve bool
+	// Cwd is the session's explicit working directory. Empty falls back to
+	// os.Getwd(); a non-empty value must be an existing directory.
+	Cwd string
+	// Trust is the shared persistent trust store. A host manager passes one
+	// instance to every session; nil makes assemble load the default path.
+	Trust *trust.Manager
+	// Approver is the permission gate's human-in-the-loop seam: it is asked to
+	// allow a side_effect tool call when neither the session nor the persistent
+	// trust decision is trusted. Nil means deny any such call (fail-closed).
+	Approver Approver
+	// PermissionTimeout bounds one Approver call: 0 uses the default (60s), a
+	// negative value waits with no timeout, a positive value is an explicit cap.
+	PermissionTimeout time.Duration
+	// AskTimeout bounds one Prompter.Ask call: 0 uses the default (300s), a
+	// negative value waits with no timeout, a positive value is an explicit cap.
+	AskTimeout time.Duration
+	// DenySideEffects is the construction-time initial value of the runtime
+	// deny-side-effects policy (only read_only tools pass). A manager flips it at
+	// runtime with Host.SetDenySideEffects as the owner's transport changes.
+	DenySideEffects bool
+	// OnSnapshotChanged, when non-nil, is signalled (non-blocking) after a
+	// snapshot is published. A manager debounces the signal to emit state.changed.
+	OnSnapshotChanged func()
 	// Skills is the pre-loaded skill set discovered at assembly time.
 	Skills []*runtime.Skill
 	// Plugins is the loaded plugin manager, or nil when none were discovered. It
@@ -109,6 +136,10 @@ type Spec struct {
 	// back to the desired generation. It is called outside stateMu. Production
 	// leaves it nil.
 	CommandCommitBarrier func()
+	// PolicyRebuildBarrier is a test-only stop inside the off-lock hooks/catalog
+	// rebuild a policy transition performs, called with phase "start" then "end".
+	// Both calls are outside stateMu (policyMu is held). Production leaves it nil.
+	PolicyRebuildBarrier func(phase string)
 }
 
 // Graces bounds the waits that have a bound at all. The zero value means the
@@ -163,6 +194,16 @@ func NewRunReloader(r *run.Reloader) Reloader {
 // Changed forwards to the wrapped reloader, tolerating a nil one.
 func (a runReloader) Changed() bool {
 	return a.r != nil && a.r.Changed()
+}
+
+// SetHookTrusted installs fn as the wrapped reloader's hook-trust provider, so
+// a reload resolves project hooks with the host's live session trust instead
+// of falling back to the legacy shared trust-manager lookup. A nil fn clears
+// the provider (nil is forwarded, not ignored).
+func (a runReloader) SetHookTrusted(fn func() bool) {
+	if a.r != nil {
+		a.r.SetHookTrusted(fn)
+	}
 }
 
 // Reload forwards to the wrapped reloader. (*run.Reloader).Reload returns a nil

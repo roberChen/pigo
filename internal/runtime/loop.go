@@ -91,6 +91,16 @@ type RunConfig struct {
 	// hook cannot loop forever. nil or a non-blocking decision lets the run end.
 	OnStop func(ctx context.Context, agentCtx *agentcore.AgentContext) *StopDecision
 
+	// OnHistoryCommit, when set, is called on the loop goroutine at the safe
+	// points where the committed message history changed: right before a
+	// TurnEndEvent is emitted (after the turn's assistant message and tool
+	// results are appended) and right before a successful CompactionEvent is
+	// emitted (after the rebuilt context is installed). ev is the event about to
+	// be emitted (a TurnEndEvent or a successful CompactionEvent), so a caller
+	// can pair the snapshot with its frame. The callback must copy msgs if it
+	// keeps them; it must not retain or mutate the slice.
+	OnHistoryCommit func(ev agentcore.AgentEvent, msgs agentcore.MessageList)
+
 	// Reminders holds the per-turn system-reminder providers (US-002, FR-1/FR-2).
 	// When non-empty, ephemeral <system-reminder> messages are injected into each
 	// turn's LLM request through the existing TransformContext seam, so they never
@@ -176,7 +186,24 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 		copy(out, agentCtx.Messages[startIdx:])
 		return out
 	}
+	notifyHistoryCommit := func(ev agentcore.AgentEvent) {
+		if cfg.OnHistoryCommit == nil {
+			return
+		}
+		switch e := ev.(type) {
+		case agentcore.TurnEndEvent:
+			cfg.OnHistoryCommit(ev, agentCtx.Messages)
+		case agentcore.CompactionEvent:
+			// A successful compaction (no error, not a retry, something folded)
+			// is the only compaction that rewrites the committed history; a
+			// failed or no-op attempt leaves the context untouched.
+			if e.ErrorMessage == "" && !e.Retrying && e.SummarizedCount > 0 {
+				cfg.OnHistoryCommit(ev, agentCtx.Messages)
+			}
+		}
+	}
 	emit := func(ev agentcore.AgentEvent) error {
+		notifyHistoryCommit(ev)
 		tel.observe(ev)
 		return stream.Emit(ctx, ev)
 	}

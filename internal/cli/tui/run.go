@@ -49,6 +49,14 @@ func Run(uiOpts Options, spec agenthost.Spec) error {
 	defer diag.Install(nil)
 
 	askCh := make(chan agenthost.AskMsg, askChanCap)
+	permCh := make(chan agenthost.PermissionMsg, permissionChanCap)
+	// The local Approver is the host's permission gate's human-in-the-loop seam
+	// (spec-host-standard-interface §8 P2): when a previous caller did not supply
+	// one, install the TUI's confirmation panel. An explicitly supplied Approver
+	// wins so an embedding caller (or a future remote mode) can keep its own.
+	if spec.Approver == nil {
+		spec.Approver = channelApprover{ch: permCh}
+	}
 	h, err := agenthost.New(spec, channelPrompter{ch: askCh})
 	if err != nil {
 		// No program was started, so nothing will drain the collector. With
@@ -80,7 +88,7 @@ func Run(uiOpts Options, spec agenthost.Spec) error {
 		}
 		history = view.History
 	}
-	m := NewModel(uiOpts, h, history, askCh)
+	m := NewModel(uiOpts, h, history, askCh).withPermissionChannel(permCh)
 
 	p := tea.NewProgram(m.withDiag(collector))
 	final, err := p.Run()

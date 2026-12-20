@@ -20,6 +20,7 @@ import (
 	"github.com/roberChen/pigo/internal/cli/config"
 	"github.com/roberChen/pigo/internal/diag"
 	"github.com/roberChen/pigo/internal/mcp"
+	"github.com/roberChen/pigo/internal/provider"
 	"github.com/roberChen/pigo/internal/runtime"
 )
 
@@ -437,4 +438,105 @@ func TestReportAgentResolution(t *testing.T) {
 	if buf.Len() != 0 {
 		t.Errorf("a fully inherited definition reported %q", buf.String())
 	}
+}
+
+// TestAgentPlanInheritsParentAuthorizer verifies a configured agent's child
+// RunConfig carries the parent session's permission gate (spec-host-standard-
+// interface §3.3 item 3, TC-PERM-016): the closure comes from
+// agentBuildContext.authorize and lands on Batch.ToolExecutorConfig.
+func TestAgentPlanInheritsParentAuthorizer(t *testing.T) {
+	calls := 0
+	gate := func(_ context.Context, call agentcore.AgentToolCall, _ agentcore.AgentTool) *agentcore.BeforeToolCallDecision {
+		calls++
+		return nil
+	}
+	bc := agentTestContext(t, "task", "read", "bash")
+	bc.authorize = gate
+	tool, err := buildAgentTool(config.AgentConfig{Name: "worker"}, "worker", bc)
+	if err != nil {
+		t.Fatalf("buildAgentTool: %v", err)
+	}
+	cfg := tool.Spec().NewRunConfig()
+	if cfg.Batch.ToolExecutorConfig.AuthorizeToolCall == nil {
+		t.Fatal("child RunConfig has no AuthorizeToolCall gate")
+	}
+	cfg.Batch.ToolExecutorConfig.AuthorizeToolCall(context.Background(), agentcore.AgentToolCall{Name: "bash"}, nil)
+	if calls != 1 {
+		t.Errorf("inherited gate called %d times, want 1", calls)
+	}
+}
+
+// TestAttachAuthorizeToolCallReachesSubAgents verifies the late-binding attach
+// helper hands the gate to every *runtime.SubAgentTool in a tool set (the host
+// creates its gate after assembly) and tolerates non-sub-agent tools and a nil
+// gate. Because the late-bound value is read when a child run is built (after
+// the factory), the test drives the child end to end with a scripted stream.
+func TestAttachAuthorizeToolCallReachesSubAgents(t *testing.T) {
+	var calls int
+	hits := 0
+	stream := func(ctx context.Context, _ string, _ provider.LlmContext, _ provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {
+		n := calls
+		calls++
+		s := provider.NewAssistantMessageEventStream(0)
+		go func() {
+			defer s.Close()
+			if n == 0 {
+				partial := agentcore.AssistantMessage{RoleField: agentcore.RoleAssistant}
+				withCall := partial
+				withCall.Content = agentcore.ContentList{agentcore.NewToolCallContent("c1", "echo", json.RawMessage(`{"description":"run echo"}`))}
+				final := withCall
+				final.StopReason = agentcore.StopReasonToolUse
+				_ = s.Emit(ctx, provider.StreamStartEvent{Partial: partial})
+				_ = s.Emit(ctx, provider.StreamToolCallEvent{Partial: withCall})
+				_ = s.Emit(ctx, provider.StreamDoneEvent{Message: final})
+				return
+			}
+			msg := agentcore.AssistantMessage{RoleField: agentcore.RoleAssistant, StopReason: agentcore.StopReasonEndTurn, Content: agentcore.ContentList{agentcore.NewTextContent("child done")}}
+			_ = s.Emit(ctx, provider.StreamStartEvent{Partial: agentcore.AssistantMessage{RoleField: agentcore.RoleAssistant}})
+			_ = s.Emit(ctx, provider.StreamTextEvent{Partial: msg})
+			_ = s.Emit(ctx, provider.StreamDoneEvent{Message: msg})
+		}()
+		return s, nil
+	}
+	reg := agenttool.NewToolRegistry()
+	_ = reg.Register(testEchoTool{name: "echo"})
+	sub := runtime.NewSubAgentTool(runtime.SubAgentSpec{
+		Name: "worker",
+		NewRunConfig: func() runtime.RunConfig {
+			return runtime.RunConfig{
+				LoopConfig: runtime.LoopConfig{Model: "child", Stream: stream},
+				Batch:      agenttool.BatchConfig{ToolExecutorConfig: agenttool.ToolExecutorConfig{Registry: reg}},
+			}
+		},
+	})
+	gate := func(context.Context, agentcore.AgentToolCall, agentcore.AgentTool) *agentcore.BeforeToolCallDecision {
+		hits++
+		return nil
+	}
+	tools := []agentcore.AgentTool{sub, &agenttool.ReadTool{Root: t.TempDir()}}
+	AttachAuthorizeToolCall(tools, nil) // nil is a no-op
+	AttachAuthorizeToolCall(tools, gate)
+
+	if _, err := sub.Execute(context.Background(), "call-1", json.RawMessage(`{"prompt":"go","mode":"sync"}`), nil); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if hits != 1 {
+		t.Errorf("late-bound gate called %d times, want 1", hits)
+	}
+}
+
+// testEchoTool is a minimal AgentTool used to prove the inherited gate sees a
+// child's tool call.
+type testEchoTool struct{ name string }
+
+func (e testEchoTool) Name() string        { return e.name }
+func (e testEchoTool) Description() string { return "echo fixture" }
+func (e testEchoTool) Schema() json.RawMessage {
+	return json.RawMessage(`{"type":"object","properties":{}}`)
+}
+func (e testEchoTool) ExecutionMode() agentcore.ToolExecutionMode {
+	return agentcore.ToolExecutionParallel
+}
+func (e testEchoTool) Execute(context.Context, string, json.RawMessage, agentcore.ToolUpdateFunc) (agentcore.AgentToolResult, error) {
+	return agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent("echo")}}, nil
 }

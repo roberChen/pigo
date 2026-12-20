@@ -29,6 +29,11 @@ type SessionView struct {
 // Snapshot is the host's published state at one instant: everything a front-end
 // needs to render, and nothing it could use to reach back into the host.
 type Snapshot struct {
+	// Rev is the session-scoped revision at which this snapshot was published.
+	// It comes from the same agentHost.rev counter that numbers the session-
+	// scoped event frames; it is the sole source for wire State.Rev and
+	// state.changed.rev. A frozen snapshot keeps the Rev it was frozen at.
+	Rev     uint64
 	Session SessionInfo
 	// Model is the applied configuration (the one the running or next run uses).
 	Model ModelInfo
@@ -138,10 +143,14 @@ type ServerStatus struct {
 // TrustInfo is the directory-trust state for the session's working directory.
 // Enabled is false when the trust manager is disabled; Found is false when no
 // decision exists above the directory, in which case Decision is Undecided.
+// SessionTrusted and AlwaysApproved are the host-owned session-level grants
+// (Spec.Approve or /trust once, and a permission Always) that never persist.
 type TrustInfo struct {
-	Enabled  bool
-	Found    bool
-	Decision trust.Decision
+	Enabled        bool
+	Found          bool
+	Decision       trust.Decision
+	SessionTrusted bool
+	AlwaysApproved bool
 }
 
 // CompactionInfo describes one successful compaction. At is the host's local

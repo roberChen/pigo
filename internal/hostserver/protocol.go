@@ -5,7 +5,7 @@
 // sides of the socket cannot drift: a change in hostapi is a change here.
 package hostserver
 
-import "github.com/roberChen/pigo/internal/hostapi"
+import "github.com/roberChen/pigo/internal/hostapi/legacy"
 
 // Envelope and its error type.
 type envelope = hostapi.Envelope
@@ -25,6 +25,7 @@ const (
 	methodPrompt           = hostapi.MethodPrompt
 	methodCancel           = hostapi.MethodCancel
 	methodPermissionDecide = hostapi.MethodPermissionDecide
+	methodClientDetach     = hostapi.MethodClientDetach
 )
 
 // Events.

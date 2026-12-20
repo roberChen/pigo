@@ -160,6 +160,13 @@ func streamAssistantResponse(ctx context.Context, agentCtx *agentcore.AgentConte
 	// 6. drain the stream, back-filling the partial into the context.
 	addedPartial := false
 	backfill := func(partial agentcore.AssistantMessage) {
+		// A snapshot is not a terminal turn. Providers are expected to leave
+		// StopReason empty on streamed partials, but the transcript must not rely
+		// on that: if a cancel or a failed emit interrupted the turn while the
+		// placeholder looked terminal (end_turn/tool_use), recordCancelledTurn
+		// would leave it as a completed stage instead of marking it aborted.
+		partial.StopReason = ""
+		partial.ErrorMessage = ""
 		if !addedPartial {
 			agentCtx.Messages = append(agentCtx.Messages, partial)
 			addedPartial = true

@@ -229,12 +229,15 @@ func TestG01_TranslateTable(t *testing.T) {
 
 	t.Run("compaction and telemetry frames", func(t *testing.T) {
 		tr, got := collect("run-10")
-		tr.OnEvent(agentcore.CompactionStartEvent{Reason: "threshold", Attempt: 2})
+		tr.OnEvent(agentcore.CompactionStartEvent{Reason: "threshold", TokensBefore: 900, Attempt: 2})
 		tr.OnEvent(agentcore.CompactionEvent{Reason: "threshold", TokensBefore: 100, TokensAfter: 40, SummarizedCount: 3, KeptCount: 2})
 		tr.OnEvent(agentcore.TelemetryEvent{Turns: 1})
 		cs, ok := (*got)[0].(CompactionStart)
 		if !ok || cs.Attempt != 2 || cs.RunID != "run-10" {
 			t.Fatalf("frame 0 = %#v, want CompactionStart{Attempt: 2}", (*got)[0])
+		}
+		if cs.Reason != "threshold" || cs.TokensBefore != 900 {
+			t.Fatalf("CompactionStart = %+v, want Reason=threshold TokensBefore=900", cs)
 		}
 		cp, ok := (*got)[1].(Compaction)
 		if !ok || cp.Ev.TokensAfter != 40 {

@@ -365,7 +365,9 @@ func TestP3_GateByState(t *testing.T) {
 				t.Errorf("Invoke(%q) while /sh is in flight = %v, want ErrBusy", line, err)
 			}
 		}
-		// Close is the only way out of a long /sh: Cancel does not own it.
+		// Close is the way out of a long /sh. (Cancel also cancels /sh since
+		// spec-host-standard-interface §3.3 item 6; Close is exercised here because
+		// this case is about the close protocol's shell grace.)
 		if err := h.Close(ctx); err != nil {
 			t.Fatalf("Close: %v", err)
 		}

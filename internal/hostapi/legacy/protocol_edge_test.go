@@ -128,6 +128,17 @@ func TestPayloadRoundTrips(t *testing.T) {
 	})
 
 	t.Run("HelloResult", func(t *testing.T) {
+		roundTripResult(t, HelloResult{Version: Version, PID: 42, Build: "dev", Started: wireT0, Capabilities: []string{CapabilityClientDetach}})
+	})
+	t.Run("ClientDetachParams", func(t *testing.T) {
+		roundTripParams(t, ClientDetachParams{Reason: "closed by client"})
+	})
+	t.Run("ClientDetachResult", func(t *testing.T) {
+		roundTripResult(t, ClientDetachResult{OK: true, Detached: 2, Watching: 1})
+	})
+	t.Run("HelloResultLegacyNoCapabilities", func(t *testing.T) {
+		// An older host omits the field; it must round-trip without gaining a
+		// capabilities key, and HasCapability must report false.
 		roundTripResult(t, HelloResult{Version: Version, PID: 42, Build: "dev", Started: wireT0})
 	})
 	t.Run("ServerStatusResult", func(t *testing.T) {
@@ -271,6 +282,12 @@ func TestPayloadJSONShape(t *testing.T) {
 			`{"version":1,"token":"tok","client":"attach"}`},
 		{"HelloResult", HelloResult{Version: 1, PID: 42, Build: "dev", Started: wireT0},
 			`{"version":1,"pid":42,"build":"dev","startedAt":"2024-05-01T12:30:15Z"}`},
+		{"HelloResultWithCapabilities", HelloResult{Version: 1, PID: 42, Build: "dev", Started: wireT0, Capabilities: []string{CapabilityClientDetach}},
+			`{"version":1,"pid":42,"build":"dev","startedAt":"2024-05-01T12:30:15Z","capabilities":["client.detach"]}`},
+		{"ClientDetachParams", ClientDetachParams{Reason: "closed by client"},
+			`{"reason":"closed by client"}`},
+		{"ClientDetachResult", ClientDetachResult{OK: true, Detached: 2, Watching: 1},
+			`{"ok":true,"detached":2,"watching":1}`},
 		{"ServerStatusResult", ServerStatusResult{PID: 42, Build: "dev", Started: wireT0, Sessions: 2, Socket: "/tmp/s.sock", Daemon: true},
 			`{"pid":42,"build":"dev","startedAt":"2024-05-01T12:30:15Z","sessions":2,"socket":"/tmp/s.sock","daemon":true}`},
 		{"SessionCreateParams", SessionCreateParams{Cwd: "/work", Model: "m", Title: "t"},
@@ -344,7 +361,9 @@ func TestPayloadFieldNamesAreStable(t *testing.T) {
 		"Envelope":               {"id", "method", "params", "result", "error", "event"},
 		"Error":                  {"code", "message", "data"},
 		"HelloParams":            {"version", "token", "client"},
-		"HelloResult":            {"version", "pid", "build", "startedAt"},
+		"HelloResult":            {"version", "pid", "build", "startedAt", "capabilities"},
+		"ClientDetachParams":     {"reason"},
+		"ClientDetachResult":     {"ok", "detached", "watching"},
 		"ServerStatusResult":     {"pid", "build", "startedAt", "sessions", "socket", "daemon"},
 		"SessionCreateParams":    {"cwd", "model", "title"},
 		"SessionInfo":            {"id", "cwd", "model", "provider", "title", "createdAt", "updatedAt", "running", "turnId"},
@@ -372,6 +391,8 @@ func TestPayloadFieldNamesAreStable(t *testing.T) {
 		"Error":                  reflect.TypeOf(Error{}),
 		"HelloParams":            reflect.TypeOf(HelloParams{}),
 		"HelloResult":            reflect.TypeOf(HelloResult{}),
+		"ClientDetachParams":     reflect.TypeOf(ClientDetachParams{}),
+		"ClientDetachResult":     reflect.TypeOf(ClientDetachResult{}),
 		"ServerStatusResult":     reflect.TypeOf(ServerStatusResult{}),
 		"SessionCreateParams":    reflect.TypeOf(SessionCreateParams{}),
 		"SessionInfo":            reflect.TypeOf(SessionInfo{}),
@@ -417,6 +438,7 @@ func TestMethodAndEventNamesAreStable(t *testing.T) {
 		"MethodPrompt":           MethodPrompt,
 		"MethodCancel":           MethodCancel,
 		"MethodPermissionDecide": MethodPermissionDecide,
+		"MethodClientDetach":     MethodClientDetach,
 	}
 	wantMethods := map[string]string{
 		"MethodHello":            "hello",
@@ -430,6 +452,7 @@ func TestMethodAndEventNamesAreStable(t *testing.T) {
 		"MethodPrompt":           "prompt",
 		"MethodCancel":           "cancel",
 		"MethodPermissionDecide": "permission.decide",
+		"MethodClientDetach":     "client.detach",
 	}
 	events := map[string]string{
 		"EventSession":        EventSession,
@@ -784,4 +807,28 @@ func mustJSON(t *testing.T, v any) json.RawMessage {
 		t.Fatalf("marshal: %v", err)
 	}
 	return raw
+}
+
+// TestHelloResultHasCapability pins the capability lookup: a new host advertises
+// client.detach, an old host sends no capabilities (or an unrelated one) and the
+// client must fall back to the plain socket-close path.
+func TestHelloResultHasCapability(t *testing.T) {
+	cases := []struct {
+		name string
+		r    HelloResult
+		want bool
+	}{
+		{"legacy_no_capabilities", HelloResult{Version: Version, PID: 1}, false},
+		{"empty_slice", HelloResult{Version: Version, Capabilities: []string{}}, false},
+		{"other_capability", HelloResult{Version: Version, Capabilities: []string{"something.else"}}, false},
+		{"client_detach", HelloResult{Version: Version, Capabilities: []string{CapabilityClientDetach}}, true},
+		{"client_detach_among_others", HelloResult{Version: Version, Capabilities: []string{"a", CapabilityClientDetach, "b"}}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.r.HasCapability(CapabilityClientDetach); got != tc.want {
+				t.Fatalf("HasCapability(%q) = %v, want %v", CapabilityClientDetach, got, tc.want)
+			}
+		})
+	}
 }

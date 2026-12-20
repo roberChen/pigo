@@ -138,12 +138,40 @@ func readMenuChoice(out io.Writer, in *bufio.Reader, prompt string, max, def int
 	}
 }
 
-// RegisterCommand installs the /trust action command, which saves or
+// CommandHooks is the host-injection seam for /trust (spec-host-standard-
+// interface §3.3 item 3). A host that owns session-scoped trust (agenthost)
+// supplies it so the command changes its own session state instead of the
+// shared trust.Manager session map: on/off persist the directory decision and
+// then call AfterDecision (which clears session grants and rebuilds hooks and
+// the command catalog), while once calls Once instead of SetSessionTrust.
+//
+// A nil *CommandHooks keeps the legacy REPL behavior: on/off call SetDecision
+// (off also ClearSessionTrust) and once calls SetSessionTrust on the shared
+// manager.
+type CommandHooks struct {
+	// AfterDecision runs after /trust on or /trust off persisted the decision.
+	// When non-nil, the command does not touch mgr.SetSessionTrust or
+	// mgr.ClearSessionTrust.
+	AfterDecision func()
+	// Once grants trust for the current session only. When non-nil it replaces
+	// mgr.SetSessionTrust(cwd).
+	Once func()
+}
+
+// RegisterCommand installs the /trust action command with the legacy shared-
+// manager behavior. It is equivalent to RegisterCommandWithHooks with nil
+// hooks.
+func RegisterCommand(reg *runtime.SlashRegistry, mgr *Manager, cwd string) {
+	RegisterCommandWithHooks(reg, mgr, cwd, nil)
+}
+
+// RegisterCommandWithHooks installs the /trust action command, which saves or
 // reports the current project's trust decision. It is an instance built-in
 // (AddBuiltin) because its closure captures the trust manager and cwd - state
 // out of reach of an init()-time global registration. mgr==nil is a no-op: the
 // command is not installed, so /trust reports unknown when trust is disabled.
-func RegisterCommand(reg *runtime.SlashRegistry, mgr *Manager, cwd string) {
+// hooks may be nil for the legacy shared-manager behavior.
+func RegisterCommandWithHooks(reg *runtime.SlashRegistry, mgr *Manager, cwd string, hooks *CommandHooks) {
 	if mgr == nil {
 		return
 	}
@@ -156,11 +184,24 @@ func RegisterCommand(reg *runtime.SlashRegistry, mgr *Manager, cwd string) {
 				if err := mgr.SetDecision(cwd, Trusted); err != nil {
 					return fmt.Sprintf("pigo: could not save trust: %v", err)
 				}
+				if hooks != nil && hooks.AfterDecision != nil {
+					hooks.AfterDecision()
+				}
 				return fmt.Sprintf("trusted %s (saved)", cwd)
 			case "off":
-				// Clear any active session grant first: IsTrusted checks
-				// session before the persisted decision, so without this an
-				// "always" granted earlier in the session would keep the dir
+				if hooks != nil && hooks.AfterDecision != nil {
+					// Host path: persist first, then let the host clear its own
+					// session grants. The shared manager's session map is never
+					// touched: it belongs to no single session.
+					if err := mgr.SetDecision(cwd, Untrusted); err != nil {
+						return fmt.Sprintf("pigo: could not save trust: %v", err)
+					}
+					hooks.AfterDecision()
+					return fmt.Sprintf("marked %s untrusted (saved); side-effect tools will ask", cwd)
+				}
+				// Legacy path: clear any active session grant first. IsTrusted
+				// checks session before the persisted decision, so without this
+				// an "always" granted earlier in the session would keep the dir
 				// trusted until restart and the message below would be a lie.
 				mgr.ClearSessionTrust(cwd)
 				if err := mgr.SetDecision(cwd, Untrusted); err != nil {
@@ -168,7 +209,11 @@ func RegisterCommand(reg *runtime.SlashRegistry, mgr *Manager, cwd string) {
 				}
 				return fmt.Sprintf("marked %s untrusted (saved); side-effect tools will ask", cwd)
 			case "once":
-				mgr.SetSessionTrust(cwd)
+				if hooks != nil && hooks.Once != nil {
+					hooks.Once()
+				} else {
+					mgr.SetSessionTrust(cwd)
+				}
 				return fmt.Sprintf("trusted %s for this session only (not saved)", cwd)
 			case "status":
 				res := mgr.NearestTrustDecision(cwd)

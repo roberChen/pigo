@@ -45,23 +45,34 @@ func (m Model) waitHostEvent() tea.Cmd {
 	}
 }
 
-// waitAsk returns the Cmd that blocks for the next question batch. It is the
-// read side of the long-lived ask channel Run created; the model re-arms it
-// after every batch (see the questionAskedMsg case in Update), so a second
-// question — from a later run or another child — is still delivered.
+// waitAsk returns the Cmd that blocks for the next question batch or permission
+// request. It is the read side of the long-lived operator channels Run created;
+// the model re-arms it after every panel closes, so a second question — or a
+// permission request — from a later run or another child is still delivered.
+//
+// Both channels share one reader on purpose: the UI has a single modal operator
+// slot, so while a question or permission panel is open nothing reads ahead and
+// the other channel's requests stay buffered until the slot frees.
 //
 // A closed channel returns nil, which is also how a run that ends while a
-// question is queued stops the chain.
+// request is queued stops the chain.
 func (m Model) waitAsk() tea.Cmd {
-	if m.askCh == nil {
+	if m.askCh == nil && m.permCh == nil {
 		return nil
 	}
-	ch := m.askCh
+	askCh, permCh := m.askCh, m.permCh
 	return func() tea.Msg {
-		msg, ok := <-ch
-		if !ok {
-			return nil
+		select {
+		case msg, ok := <-askCh:
+			if !ok {
+				return nil
+			}
+			return questionAskedMsg{questions: msg.Req.Questions, reply: msg.Reply}
+		case msg, ok := <-permCh:
+			if !ok {
+				return nil
+			}
+			return permissionAskedMsg{req: msg.Req, reply: msg.Reply, settled: msg.Settled}
 		}
-		return questionAskedMsg{questions: msg.Req.Questions, reply: msg.Reply}
 	}
 }

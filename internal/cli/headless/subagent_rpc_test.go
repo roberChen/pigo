@@ -18,6 +18,7 @@ import (
 	"github.com/roberChen/pigo/internal/cli/run"
 	"github.com/roberChen/pigo/internal/jsonrpc"
 	"github.com/roberChen/pigo/internal/runtime"
+	"github.com/roberChen/pigo/internal/sessionshell"
 )
 
 // TestFilterBuiltinTools verifies the subprocess tool filter: an empty name
@@ -117,4 +118,73 @@ func TestRunSubAgentRPCScannerError(t *testing.T) {
 	if !strings.Contains(errOut.String(), "subagent-rpc stdin") {
 		t.Errorf("stderr = %q, want it to mention 'subagent-rpc stdin'", errOut.String())
 	}
+}
+
+// TestSubAgentChildConfigFailClosed verifies the process-isolated child installs
+// the fail-closed permission gate (spec-host-standard-interface §3.3 item 3,
+// TC-PERM-017/026): only read_only built-in tools run; session and side_effect
+// tools are denied with an explanatory result, and an external tool that merely
+// reports a read-only name is not exempt.
+func TestSubAgentChildConfigFailClosed(t *testing.T) {
+	cwd := t.TempDir()
+	sh, err := sessionshell.New(sessionshell.Options{Dir: cwd})
+	if err != nil {
+		t.Fatalf("sessionshell.New: %v", err)
+	}
+	defer sh.Close()
+	tools, runCfg := subAgentChildConfig(cwd, sh, "test-model", "test-provider", nil, nil)
+	if runCfg.Batch.ToolExecutorConfig.AuthorizeToolCall == nil {
+		t.Fatal("process child config has no AuthorizeToolCall gate")
+	}
+	byName := make(map[string]agentcore.AgentTool, len(tools))
+	for _, tl := range tools {
+		byName[tl.Name()] = tl
+	}
+	gate := runCfg.Batch.ToolExecutorConfig.AuthorizeToolCall
+
+	read := byName["read"]
+	if read == nil {
+		t.Fatal("child tool set has no read tool")
+	}
+	if dec := gate(context.Background(), agentcore.AgentToolCall{ID: "1", Name: "read"}, read); dec != nil && dec.Block {
+		t.Errorf("read_only tool 'read' blocked by fail-closed gate: %+v", dec)
+	}
+
+	for _, name := range []string{"bash", "write", "edit", "todo"} {
+		tl := byName[name]
+		if tl == nil {
+			t.Fatalf("child tool set has no %q tool", name)
+		}
+		dec := gate(context.Background(), agentcore.AgentToolCall{ID: "2", Name: name}, tl)
+		if dec == nil || !dec.Block {
+			t.Errorf("%q was not blocked by the fail-closed gate", name)
+			continue
+		}
+		if dec.Content == nil || !strings.Contains(agentcore.ContentToText(*dec.Content), "denied") {
+			t.Errorf("%q denial has no explanatory message: %+v", name, dec)
+		}
+	}
+
+	// A same-named external stub must not be exempt: classification is by concrete
+	// built-in type identity, never by name.
+	stub := stubTool{name: "read"}
+	if dec := gate(context.Background(), agentcore.AgentToolCall{ID: "3", Name: "read"}, stub); dec == nil || !dec.Block {
+		t.Error("external tool named 'read' was not blocked (name-based exemption leaked in)")
+	}
+}
+
+// stubTool is an external AgentTool that reports a built-in name but declares no
+// Safety method; the gate must classify it as side_effect.
+type stubTool struct{ name string }
+
+func (s stubTool) Name() string        { return s.name }
+func (s stubTool) Description() string { return "stub" }
+func (s stubTool) Schema() json.RawMessage {
+	return json.RawMessage(`{"type":"object","properties":{}}`)
+}
+func (s stubTool) ExecutionMode() agentcore.ToolExecutionMode {
+	return agentcore.ToolExecutionParallel
+}
+func (s stubTool) Execute(context.Context, string, json.RawMessage, agentcore.ToolUpdateFunc) (agentcore.AgentToolResult, error) {
+	return agentcore.AgentToolResult{}, nil
 }

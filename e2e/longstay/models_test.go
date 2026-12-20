@@ -4,7 +4,7 @@ import (
 	"testing"
 
 	"github.com/roberChen/pigo/internal/cli/run"
-	"github.com/roberChen/pigo/internal/hostapi"
+	"github.com/roberChen/pigo/internal/hostapi/legacy"
 	"github.com/roberChen/pigo/internal/provider"
 )
 

@@ -1068,7 +1068,7 @@ func (c *tuiSoakCycle) directedCompactionSticky() {
 	// The no-op retry above emits no event, so without this frame the soak's
 	// compactions counter would stay zero forever and the event-card path would
 	// never be exercised.
-	c.applyMsg(hostEventMsg{ev: agenthost.Compaction{Ev: agentcore.CompactionEvent{
+	c.applyMsg(hostEventMsg{ev: agenthost.Compaction{RunID: "run-1", Ev: agentcore.CompactionEvent{
 		Reason:          "threshold",
 		TokensBefore:    4000,
 		TokensAfter:     1200,

@@ -8,6 +8,7 @@ package run
 import (
 	"github.com/roberChen/pigo/internal/agentcore"
 	"github.com/roberChen/pigo/internal/agenttool"
+	"github.com/roberChen/pigo/internal/runtime"
 	"github.com/roberChen/pigo/internal/sessionshell"
 )
 
@@ -25,6 +26,19 @@ type options struct {
 	// model whose real budget pigo cannot infer; everything derived from the window
 	// (the input budget, the ladder, the trigger) follows the override.
 	contextWindow int
+	// authorize is the session's permission gate, handed to every sub-agent tool
+	// the assembly builds so goroutine children inherit it (spec-host-standard-
+	// interface §3.3 item 3). Nil leaves children ungated.
+	authorize agentcore.AuthorizeToolCallFunc
+	// hooksTrusted is the effective hook trust for sub-agents that inherit the
+	// parent's hooks (spec-host-standard-interface §3.3 item 3). Nil falls back
+	// to the legacy Trusted(cwd) lookup; a host supplies an explicit value so
+	// session-level trust reaches inherited project hooks.
+	hooksTrusted *bool
+	// hooksTrust is the shared late-bound hook-trust cell a host installs after
+	// assembly (AttachHooksTrusted). When set it wins over hooksTrusted and is
+	// consulted on every sub-agent spawn.
+	hooksTrust *runtime.HooksTrustCell
 }
 
 // WithContextWindow overrides the context window PlanCompaction resolves for a
@@ -41,6 +55,30 @@ func WithContextWindow(tokens int) Option {
 // NewConfig — so they are all the same environment.
 func WithShell(sh *sessionshell.Shell) Option {
 	return func(o *options) { o.shell = sh }
+}
+
+// WithAuthorizeToolCall installs fn as the permission gate inherited by every
+// sub-agent tool the assembly builds (spec-host-standard-interface §3.3 item 3).
+// It is for a caller that already has its gate at assembly time; a host that
+// creates its gate later uses AttachAuthorizeToolCall on the assembled tools.
+func WithAuthorizeToolCall(fn agentcore.AuthorizeToolCallFunc) Option {
+	return func(o *options) { o.authorize = fn }
+}
+
+// WithHooksTrusted supplies the effective hook-trust value for sub-agents whose
+// definitions inherit the parent's hooks. nil means "not specified" (fall back
+// to Trusted(cwd)). It is the assembly-time counterpart of the host injection
+// on Reloader.SetHookTrusted.
+func WithHooksTrusted(trusted *bool) Option {
+	return func(o *options) { o.hooksTrusted = trusted }
+}
+
+// WithHooksTrust installs a shared late-bound hook-trust cell. It is the
+// assembly-time counterpart of AttachHooksTrusted: sub-agent tools built by the
+// assembly share the cell, and the host fills it (or re-fills it) as session
+// trust changes.
+func WithHooksTrust(cell *runtime.HooksTrustCell) Option {
+	return func(o *options) { o.hooksTrust = cell }
 }
 
 // resolveOptions folds opts into one value.

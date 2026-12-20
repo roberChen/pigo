@@ -29,7 +29,7 @@ import (
 
 	"github.com/roberChen/pigo/internal/agentcore"
 	"github.com/roberChen/pigo/internal/cli/run"
-	"github.com/roberChen/pigo/internal/hostapi"
+	"github.com/roberChen/pigo/internal/hostapi/legacy"
 	"github.com/roberChen/pigo/internal/session"
 	"github.com/roberChen/pigo/internal/trust"
 )
@@ -570,10 +570,12 @@ func TestE2E_PermissionApproveWritesFile(t *testing.T) {
 }
 
 // TestE2E_PermissionDenyPreventsWrite is the fail-closed counterpart: no answer
-// means the tool never runs, and the model is told why.
+// means the tool never runs, and the model is told why. A denied call never
+// enters the executor's run phase, so it produces no tool_start/tool_end frame
+// (spec-host-standard-interface §3.3: rejections finalize without an end).
 func TestE2E_PermissionDenyPreventsWrite(t *testing.T) {
 	cwd := t.TempDir()
-	_, baseURL := newFakeLLM(t,
+	llm, baseURL := newFakeLLM(t,
 		llmStep{Tool: &llmToolCall{Name: "write", Args: `{"description":"write the rejected output","path":"out.txt","content":"nope\n"}`}},
 		llmStep{Text: "blocked"},
 	)
@@ -588,12 +590,16 @@ func TestE2E_PermissionDenyPreventsWrite(t *testing.T) {
 	if res.Text != "blocked" {
 		t.Fatalf("final text = %q", res.Text)
 	}
-	end := toolEndByName(t, c, "write")
-	if !end.IsError {
-		t.Fatalf("denied write reported success: %+v", end)
+	if got := c.collectEvents(hostapi.SessionEventToolStart); len(got) != 0 {
+		t.Fatalf("denied write emitted tool_start: %+v", got)
 	}
-	if !strings.Contains(end.Result, "not trusted") {
-		t.Fatalf("denial reason = %q", end.Result)
+	if got := c.collectEvents(hostapi.SessionEventToolEnd); len(got) != 0 {
+		t.Fatalf("denied write emitted tool_end: %+v", got)
+	}
+	// The denial explanation still reached the model as the tool result.
+	llm.waitRequests(2)
+	if !wireContainsToolResult(llm.requestAt(1), "not trusted") {
+		t.Fatalf("denial reason did not reach the model: %+v", llm.requestAt(1).Messages)
 	}
 	if _, err := os.Stat(filepath.Join(cwd, "out.txt")); !os.IsNotExist(err) {
 		t.Fatalf("denied write created a file: %v", err)
@@ -661,9 +667,18 @@ func TestE2E_ToolPolicyIsStructural(t *testing.T) {
 		t.Fatalf("tool policy did not bound the schema: %v", names)
 	}
 
-	end := toolEndByName(t, c, "write")
-	if !end.IsError || !strings.Contains(end.Result, "unknown tool") {
-		t.Fatalf("out-of-policy tool was not rejected: %+v", end)
+	// The unknown tool is rejected in prepareToolCall, before a call starts, so
+	// the stream carries no tool_start/tool_end; the error result still reaches
+	// the model on the next request.
+	if got := c.collectEvents(hostapi.SessionEventToolStart); len(got) != 0 {
+		t.Fatalf("out-of-policy tool emitted tool_start: %+v", got)
+	}
+	if got := c.collectEvents(hostapi.SessionEventToolEnd); len(got) != 0 {
+		t.Fatalf("out-of-policy tool emitted tool_end: %+v", got)
+	}
+	llm.waitRequests(2)
+	if !wireContainsToolResult(llm.requestAt(1), "unknown tool") {
+		t.Fatalf("unknown-tool error did not reach the model: %+v", llm.requestAt(1).Messages)
 	}
 	if _, err := os.Stat(filepath.Join(cwd, "evil.txt")); !os.IsNotExist(err) {
 		t.Fatalf("out-of-policy tool wrote a file: %v", err)

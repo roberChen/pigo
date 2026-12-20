@@ -90,6 +90,9 @@ func TestG05_QueuedPromptSteersImmediatelyAfterToolBatch(t *testing.T) {
 	h, err := New(Spec{
 		Model: "queue-test", ProviderName: "queue-test", Provider: prov,
 		Tools: []agentcore.AgentTool{gate},
+		// The gate tool is a test-local type, so toolsafety classifies it as
+		// side_effect and the permission gate would otherwise block it.
+		Approve: true,
 	}, nil)
 	if err != nil {
 		t.Fatalf("New: %v", err)

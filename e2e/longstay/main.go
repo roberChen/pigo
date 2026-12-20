@@ -15,7 +15,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/roberChen/pigo/internal/hostapi"
+	"github.com/roberChen/pigo/internal/hostapi/legacy"
 	"github.com/roberChen/pigo/internal/hostclient"
 	"github.com/roberChen/pigo/internal/hostpath"
 )

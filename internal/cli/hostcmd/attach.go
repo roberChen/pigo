@@ -29,7 +29,7 @@ import (
 	"time"
 
 	"github.com/roberChen/pigo/internal/agentcore"
-	"github.com/roberChen/pigo/internal/hostapi"
+	"github.com/roberChen/pigo/internal/hostapi/legacy"
 	"github.com/roberChen/pigo/internal/hostclient"
 )
 
@@ -470,6 +470,15 @@ func (a *attacher) startTurn(sessionID, text string, done chan<- turnResult) boo
 
 	go func() {
 		res, err := a.client.Prompt(ctx, sessionID, text)
+		// The prompt reply and the turn's events share one socket stream, but the
+		// reply is delivered straight to this goroutine while the events go
+		// through the client's dispatcher queue. Without this barrier the loop
+		// can print the turn tail, act on a queued /exit and even print the
+		// detach line before the final deltas and turn_end are rendered. Flushing
+		// here does not stall unrelated RPCs: only this turn's completion waits.
+		flushCtx, flushCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = a.client.FlushEvents(flushCtx)
+		flushCancel()
 		cancel()
 		a.mu.Lock()
 		a.turnCancel = nil

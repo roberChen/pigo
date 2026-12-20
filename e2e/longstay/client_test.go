@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/roberChen/pigo/internal/agentcore"
-	"github.com/roberChen/pigo/internal/hostapi"
+	"github.com/roberChen/pigo/internal/hostapi/legacy"
 )
 
 func TestHandleOutcomeAcceptsCompactedTail(t *testing.T) {

@@ -37,6 +37,14 @@ type ToolExecutorConfig struct {
 	PrepareArguments agentcore.PrepareArgumentsFunc
 	BeforeToolCall   agentcore.BeforeToolCallFunc
 	AfterToolCall    agentcore.AfterToolCallFunc
+	// AuthorizeToolCall is the permission gate (spec-host-standard-interface
+	// §3.3 item 3). It runs after BeforeToolCall and its UpdatedInput has been
+	// re-validated, with the final call arguments and the same resolved tool
+	// object that will execute. Returning a decision with Block=true denies the
+	// call; its UpdatedInput is ignored (argument rewriting belongs to
+	// BeforeToolCall only). The executor resolves the tool exactly once, so the
+	// gate never re-looks it up by name.
+	AuthorizeToolCall agentcore.AuthorizeToolCallFunc
 	// MaxResultBytes overrides the executor-layer per-result text budget. Zero
 	// (the default) uses toolResultMaxBytes; a negative value disables the
 	// budget entirely.
@@ -65,9 +73,10 @@ func executeToolCall(ctx context.Context, cfg ToolExecutorConfig, call agentcore
 	tool, args, prep, isError := prepareToolCall(ctx, cfg, call)
 	if prep != nil {
 		// Prepare short-circuited (unknown tool / prepare error / validation /
-		// block / abort): finalize the error result without executing. Nothing
-		// was registered — a call that never runs has no attachment to hand out.
-		return finalizeToolCall(ctx, cfg, call, *prep, isError, emit)
+		// beforeToolCall block / authorization block / abort): the call never
+		// ran, so it has no attachment and no Start frame. Ending without an
+		// End frame keeps the stream free of an orphan tool.end.
+		return finalizeToolCallWithoutEnd(ctx, cfg, call, *prep, isError)
 	}
 
 	// 2. register the attachment BEFORE the start event. A front-end attaches
@@ -176,6 +185,25 @@ func prepareToolCall(ctx context.Context, cfg ToolExecutorConfig, call agentcore
 					return nil, nil, &r, true
 				}
 			}
+		}
+	}
+
+	// Authorization (permission gate): runs on the final arguments and the same
+	// resolved tool object, after hooks and re-validation, so an approval sees
+	// exactly what will execute. UpdatedInput is ignored; only Block counts.
+	if cfg.AuthorizeToolCall != nil {
+		finalCall := agentcore.AgentToolCall{ID: call.ID, Name: call.Name, Arguments: args}
+		if dec := cfg.AuthorizeToolCall(ctx, finalCall, tool); dec != nil && dec.Block {
+			r := agentcore.AgentToolResult{}
+			if dec.Content != nil {
+				r.Content = *dec.Content
+			} else {
+				r.Content = agentcore.ContentList{agentcore.NewTextContent(fmt.Sprintf("tool %q blocked by authorization", call.Name))}
+			}
+			if dec.Details != nil {
+				r.Details = *dec.Details
+			}
+			return nil, nil, &r, true
 		}
 	}
 

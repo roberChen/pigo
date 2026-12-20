@@ -78,7 +78,12 @@ func (f ReminderFunc) Reminder(ctx context.Context, msgs agentcore.MessageList) 
 // ReminderRegistry holds the reminder providers consulted each turn. The zero
 // value is usable (no providers → no injection); NewReminderRegistry is the
 // convenience constructor.
+//
+// The mutex guards provider registration and removal against a concurrent turn
+// that is consulting the registry. It is held only to copy the provider slice;
+// providers themselves run unlocked.
 type ReminderRegistry struct {
+	mu        sync.RWMutex
 	providers []ReminderProvider
 }
 
@@ -93,15 +98,52 @@ func NewReminderRegistry(providers ...ReminderProvider) *ReminderRegistry {
 
 // Register appends a provider. nil providers are ignored.
 func (r *ReminderRegistry) Register(p ReminderProvider) {
-	if p == nil {
+	if r == nil || p == nil {
 		return
 	}
+	r.mu.Lock()
 	r.providers = append(r.providers, p)
+	r.mu.Unlock()
+}
+
+// Unregister removes every provider whose Name matches name, preserving the
+// order of the rest. It is the hook-lifecycle seam: a host that rebuilds its
+// hook layer drops the pending SessionStart one-shot registered by the previous
+// hooks while keeping the non-hook providers (todo, goal, schedule) intact.
+func (r *ReminderRegistry) Unregister(name string) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	kept := r.providers[:0]
+	for _, p := range r.providers {
+		if p.Name() == name {
+			continue
+		}
+		kept = append(kept, p)
+	}
+	r.providers = kept
 }
 
 // Empty reports whether the registry has no providers (so callers can skip the
 // injection wiring entirely).
-func (r *ReminderRegistry) Empty() bool { return r == nil || len(r.providers) == 0 }
+func (r *ReminderRegistry) Empty() bool {
+	if r == nil {
+		return true
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return len(r.providers) == 0
+}
+
+// providerSnapshot copies the registered providers under the read lock so a
+// turn never iterates a slice a concurrent Register/Unregister is rewriting.
+func (r *ReminderRegistry) providerSnapshot() []ReminderProvider {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return append([]ReminderProvider(nil), r.providers...)
+}
 
 // Messages consults every provider in registration order and returns the
 // ephemeral reminder messages to inject this turn (one UserMessage per provider
@@ -114,7 +156,7 @@ func (r *ReminderRegistry) Messages(ctx context.Context, msgs agentcore.MessageL
 		return nil
 	}
 	var out []agentcore.AgentMessage
-	for _, p := range r.providers {
+	for _, p := range r.providerSnapshot() {
 		body, ok := p.Reminder(ctx, msgs)
 		if !ok || body == "" {
 			continue

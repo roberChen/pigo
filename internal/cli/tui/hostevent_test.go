@@ -94,6 +94,7 @@ func hostFrameSamples() []agenthost.Event {
 		agenthost.Notice{Rev: 1, Text: "note"},
 		agenthost.QueueUpdate{Rev: 2, Items: []agenthost.QueuedPrompt{{ID: 1, Text: "queued"}}},
 		agenthost.ReloadNotice{Rev: 3, Text: "configuration reloaded"},
+		agenthost.ViewChanged{Complete: true, ViewRev: 1},
 	}
 }
 

@@ -171,6 +171,16 @@ func (h *agentHost) finalize() {
 		timer.Stop()
 	}
 
+	// Step 3b: persist whatever the stopped run or maintenance produced after
+	// its own last save. This is the final durable write, done after every
+	// producer has exited and before any resource is torn down. Its failure is
+	// a close warning (CloseResult.PersistErr), not a close error: the process
+	// is shutting down and there is nothing left to retry.
+	var persistErr error
+	if perr := h.persist(); perr != nil {
+		persistErr = perr
+	}
+
 	// Step 4: the send group, then stop the drain side. The wait converges
 	// because drop is closed: a sender parked on a full channel leaves at once
 	// and the drainer is consuming meanwhile.
@@ -209,7 +219,9 @@ func (h *agentHost) finalize() {
 	// double-close the newest generation.
 	h.stateMu.Lock()
 	plugins, mcpMgr, memstore := h.plugins, h.mcp, h.memstore
+	shellInst, bashJobs := h.shellInst, h.bashJobs
 	h.plugins, h.mcp, h.memstore = nil, nil, nil
+	h.shellInst, h.bashJobs = nil, nil
 	h.stateMu.Unlock()
 	if plugins != nil {
 		if err := plugins.Close(); err != nil {
@@ -226,13 +238,39 @@ func (h *agentHost) finalize() {
 			closeErr = errors.Join(closeErr, fmt.Errorf("closing memory: %w", err))
 		}
 	}
+	// The shell and its background jobs are per-session resources too: closing
+	// the shell cancels its in-flight runs and closes any forked children, and
+	// KillAll stops background bash jobs that outlived their run. Neither
+	// reports an error, and both are idempotent.
+	if bashJobs != nil {
+		bashJobs.KillAll()
+	}
+	if shellInst != nil {
+		shellInst.Close()
+	}
 
-	// Step 7: freeze the snapshot and release the waiters. After frozen is set,
-	// publishSnapshotLocked is a no-op, so a late /sh finish (step 3 timed out)
-	// can neither publish nor restart the queue.
+	// Step 7: freeze the snapshot, record the close result and release the
+	// waiters. After frozen is set, publishSnapshotLocked is a no-op, so a late
+	// /sh finish (step 3 timed out) can neither publish nor restart the queue.
 	h.stateMu.Lock()
 	h.frozen.Store(h.snapshot.Load())
+	h.closeResult = CloseResult{
+		SaveWarning: h.runSaveWarning,
+		PersistErr:  persistErr,
+		ResumeHint:  h.resumeFrozen,
+		Closed:      closeErr == nil,
+	}
 	h.stateMu.Unlock()
 	h.closeErr = closeErr
 	close(h.closeDone)
+}
+
+// CloseResult reports the finalizer's outcome. It is meaningful once Close has
+// returned (or closeDone is closed); before that it is the zero value. It exists
+// because a Done frame can be dropped by the drainer during shutdown, and the
+// end-of-run save warning must still reach the caller (spec §3.3 item 6).
+func (h *agentHost) CloseResult() CloseResult {
+	h.stateMu.Lock()
+	defer h.stateMu.Unlock()
+	return h.closeResult
 }

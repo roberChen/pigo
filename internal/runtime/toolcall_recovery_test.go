@@ -51,8 +51,11 @@ func TestLoopRecoversFromMalformedToolArguments(t *testing.T) {
 	if got := countKind(kinds, agentcore.EventToolExecutionStart); got != 0 {
 		t.Errorf("expected no tool_execution_start for a rejected call, got %d", got)
 	}
-	if got := countKind(kinds, agentcore.EventToolExecutionEnd); got != 1 {
-		t.Errorf("expected the rejected call to be finalized once, got %d", got)
+	// A call that never started also never ends: the short-circuit paths
+	// (unknown tool, validation failure, hook/gate block) finalize without an
+	// End frame so the stream carries no orphan tool.end (TC-PERM-031/032).
+	if got := countKind(kinds, agentcore.EventToolExecutionEnd); got != 0 {
+		t.Errorf("expected no tool_execution_end for a rejected call, got %d", got)
 	}
 
 	var result agentcore.ToolResultMessage

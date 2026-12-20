@@ -37,14 +37,22 @@ var specRequiredFields = []string{
 	"Reloader",
 }
 
-// specOptionalFields are the three fields with a default.
+// specOptionalFields are the fields with a default (and the policy/trust
+// construction inputs added by spec-host-standard-interface).
 var specOptionalFields = []string{
 	"SessionStore",
 	"Graces",
 	"ContextWindow",
+	"Cwd",
+	"Trust",
+	"Approver",
+	"PermissionTimeout",
+	"AskTimeout",
+	"DenySideEffects",
+	"OnSnapshotChanged",
 }
 
-// specTestOnlyFields are the seven test hooks. Graces is deliberately not among
+// specTestOnlyFields are the eight test hooks. Graces is deliberately not among
 // them: it is a production field whose zero value means the default.
 var specTestOnlyFields = []string{
 	"QueueBarrier",
@@ -54,6 +62,13 @@ var specTestOnlyFields = []string{
 	"ReloadBarrier",
 	"JobShutdownBarrier",
 	"CommandCommitBarrier",
+	"PolicyRebuildBarrier",
+}
+
+// specProductionFuncFields are the production callbacks (not test barriers)
+// that are function-typed fields on Spec.
+var specProductionFuncFields = []string{
+	"OnSnapshotChanged",
 }
 
 // TestP1_SpecFields counts Spec's fields rather than trusting the compiler: a
@@ -63,12 +78,12 @@ func TestP1_SpecFields(t *testing.T) {
 	typ := reflect.TypeOf(Spec{})
 
 	t.Run("field count", func(t *testing.T) {
-		if got := typ.NumField(); got != 28 {
-			t.Fatalf("Spec has %d fields, want 28 (18 required + 3 optional + 7 test-only)", got)
+		if got := typ.NumField(); got != 36 {
+			t.Fatalf("Spec has %d fields, want 36 (18 required + 10 optional + 8 test-only)", got)
 		}
 		total := len(specRequiredFields) + len(specOptionalFields) + len(specTestOnlyFields)
-		if total != 28 {
-			t.Fatalf("the expected lists add up to %d, want 28", total)
+		if total != 36 {
+			t.Fatalf("the expected lists add up to %d, want 36", total)
 		}
 	})
 
@@ -141,8 +156,9 @@ func TestP1_SpecFields(t *testing.T) {
 				t.Fatalf("Spec.%s is %s, want a function", name, f.Type)
 			}
 		}
-		// The converse is the real guard: a seven-hundredth function field would
-		// mean a hook nobody documented, and Graces must not be counted here.
+		// The converse is the real guard: a stray function field would mean a hook
+		// nobody documented, and Graces must not be counted here. OnSnapshotChanged
+		// is the one production callback; every other func field must be a test hook.
 		var funcFields []string
 		for i := 0; i < typ.NumField(); i++ {
 			if typ.Field(i).Type.Kind() == reflect.Func {
@@ -150,7 +166,7 @@ func TestP1_SpecFields(t *testing.T) {
 			}
 		}
 		sort.Strings(funcFields)
-		want := append([]string(nil), specTestOnlyFields...)
+		want := append(append([]string(nil), specTestOnlyFields...), specProductionFuncFields...)
 		sort.Strings(want)
 		if !reflect.DeepEqual(funcFields, want) {
 			t.Fatalf("Spec's function fields = %v, want exactly %v", funcFields, want)
@@ -173,6 +189,7 @@ func TestP1_SpecFields(t *testing.T) {
 			{"ReportBarrier", "phase"},
 			{"ReloadBarrier", "phase"},
 			{"JobShutdownBarrier", "phase"},
+			{"PolicyRebuildBarrier", "phase"},
 		}
 		for _, check := range phaseChecks {
 			f, _ := typ.FieldByName(check.field)

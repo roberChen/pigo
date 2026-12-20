@@ -15,8 +15,9 @@ import (
 	"github.com/roberChen/pigo/internal/trust"
 )
 
-// snapshotFields is the §6 snapshot, in the spec's order.
+// snapshotFields is the §6 snapshot plus the host-owned Rev, in the spec's order.
 var snapshotFields = []string{
+	"Rev",
 	"Session",
 	"Model",
 	"Pending",
@@ -39,8 +40,8 @@ var snapshotFields = []string{
 func TestP1_SnapshotShape(t *testing.T) {
 	t.Run("snapshot fields", func(t *testing.T) {
 		typ := reflect.TypeOf(Snapshot{})
-		if typ.NumField() != 16 {
-			t.Fatalf("Snapshot has %d fields, want 16", typ.NumField())
+		if typ.NumField() != 17 {
+			t.Fatalf("Snapshot has %d fields, want 17", typ.NumField())
 		}
 		got := structFieldNames(typ)
 		want := append([]string(nil), snapshotFields...)
@@ -233,8 +234,8 @@ func TestP1_SnapshotShape(t *testing.T) {
 
 	t.Run("trust and gate", func(t *testing.T) {
 		info := reflect.TypeOf(TrustInfo{})
-		if info.NumField() != 3 {
-			t.Fatalf("TrustInfo has %d fields, want 3 (Enabled, Found, Decision)", info.NumField())
+		if info.NumField() != 5 {
+			t.Fatalf("TrustInfo has %d fields, want 5 (Enabled, Found, Decision, SessionTrusted, AlwaysApproved)", info.NumField())
 		}
 		decision, ok := info.FieldByName("Decision")
 		if !ok {
@@ -242,6 +243,15 @@ func TestP1_SnapshotShape(t *testing.T) {
 		}
 		if decision.Type != reflect.TypeOf(trust.Decision(0)) {
 			t.Fatalf("TrustInfo.Decision is %s, want trust.Decision", decision.Type)
+		}
+		for _, name := range []string{"SessionTrusted", "AlwaysApproved"} {
+			f, ok := info.FieldByName(name)
+			if !ok {
+				t.Fatalf("TrustInfo has no %s field", name)
+			}
+			if f.Type.Kind() != reflect.Bool {
+				t.Fatalf("TrustInfo.%s is %s, want bool", name, f.Type)
+			}
 		}
 		// The tri-state stays the trust package's own enum: a host-local copy
 		// would let the two drift.
@@ -341,13 +351,19 @@ func TestP1_OutcomeTypes(t *testing.T) {
 
 	t.Run("SubmitRequest", func(t *testing.T) {
 		typ := reflect.TypeOf(SubmitRequest{})
-		if got := structFieldNames(typ); !reflect.DeepEqual(got, []string{"Display", "Raw", "Skills"}) {
+		if got := structFieldNames(typ); !reflect.DeepEqual(got, []string{"Content", "Display", "Raw", "Skills"}) {
 			t.Fatalf("SubmitRequest fields = %v", got)
 		}
-		// The caller does not supply parsed content: the host composes, then
-		// parses. A Content field here would let a caller bypass the skill blocks.
-		if _, ok := typ.FieldByName("Content"); ok {
-			t.Fatal("SubmitRequest must not carry Content: the host builds it from Raw and Skills")
+		// Content is the optional structured-content pass-through for the wire
+		// path (spec-host-standard-interface §3.3 item 5a). There is deliberately
+		// no RawContent flag: non-empty Content selects the structured path, so
+		// the local path still builds content from Raw and Skills.
+		content, ok := typ.FieldByName("Content")
+		if !ok || content.Type != reflect.TypeOf(agentcore.ContentList(nil)) {
+			t.Fatalf("SubmitRequest.Content = %+v, want agentcore.ContentList", content)
+		}
+		if _, ok := typ.FieldByName("RawContent"); ok {
+			t.Fatal("SubmitRequest must not carry RawContent: non-empty Content is the selector")
 		}
 	})
 

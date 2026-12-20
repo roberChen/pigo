@@ -67,6 +67,11 @@ type Model struct {
 	// agenthost.AskMsg; the model answers it and re-arms waitAsk, so the next
 	// question (later run, another child) is delivered too. nil with no host.
 	askCh <-chan agenthost.AskMsg
+	// permCh is the long-lived permission channel Run created (spec §8 P2). A
+	// request arrives as an agenthost.PermissionMsg over the same reader as askCh
+	// (waitAsk), because the UI has one modal operator slot. nil when no local
+	// Approver is installed.
+	permCh <-chan agenthost.PermissionMsg
 	// commands is the host's slash-command catalog, read once at construction and
 	// refreshed after a session switch or a reload. Completion and /help read it;
 	// execution goes through Host.Invoke.
@@ -142,6 +147,10 @@ type Model struct {
 	// the run is blocked on the operator's answer, the prompt is shown above the
 	// composer, and the composer becomes the answer field.
 	ask *askPrompt
+	// permission is the pending permission request from the host's permission
+	// gate (spec-host-standard-interface §8 P2): the side-effect tool call is
+	// blocked until the operator allows once, allows for the session, or denies.
+	permission *permissionPrompt
 
 	// toolCards indexes the rich tool-call cards (#389, US-006) by tool-call id so
 	// a toolEndMsg can locate the card started earlier and flip its state / attach
@@ -816,7 +825,7 @@ func (m Model) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 		// The question tool is blocked on the run goroutine until the operator
 		// answers: show the batch, make the composer the free-text field, and keep
 		// draining the run so the spinner and cancel path stay live.
-		if m.ask != nil {
+		if m.ask != nil || m.permission != nil {
 			// There is one panel slot. The reader is not re-armed while a panel
 			// is open, so a second batch stays buffered on askCh; if one arrives
 			// anyway, keep the open panel rather than overwriting its reply
@@ -833,6 +842,27 @@ func (m Model) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 		// operator has finished the one on screen, which is the single-panel
 		// contract the host's Prompter relies on.
 		return m, m.input.Focus()
+
+	case permissionAskedMsg:
+		// A side-effect tool is blocked in the permission gate until the operator
+		// answers. The panel shares the one modal operator slot with the ask
+		// panel: if a question is already up, leave the permission request on the
+		// channel (the reader is not re-armed while a panel is open) so nothing
+		// overwrites a blocked request's reply channel.
+		if m.ask != nil || m.permission != nil {
+			return m, nil
+		}
+		m.permission = newPermissionPrompt(msg.req, msg.reply, msg.settled)
+		m.menu.close()
+		m.spinner.pin("Waiting for permission")
+		m.relayout()
+		return m, waitPermissionSettled(msg.settled)
+
+	case permissionSettledMsg:
+		// The host side returned without an answer (timeout, cancel, run end), so
+		// the prompt on screen can no longer do anything: close it and re-arm the
+		// reader for whatever comes next.
+		return m.settlePermission(msg)
 
 	case spinnerTickMsg:
 		// Children outlive one foreground stream (background ones outlive every run).
@@ -1252,6 +1282,7 @@ func (m Model) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 	case runEndMsg:
 		ask := m.ask
 		hadAsk := ask != nil
+		hadPermission := m.permission != nil
 		if ask != nil && ask.reply != nil {
 			// Release a blocked asker instead of dropping its panel silently: the
 			// run is over, so the empty answer is the honest close. The buffered
@@ -1260,6 +1291,18 @@ func (m Model) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 			case ask.reply <- agentcore.AskResponse{Answers: ask.answers}:
 			default:
 			}
+		}
+		if m.permission != nil {
+			// The run is over, so no tool call is waiting on this panel any more.
+			// Deny (the zero decision) instead of releasing an allow, and close the
+			// panel so it cannot linger over the composer.
+			if m.permission.reply != nil {
+				select {
+				case m.permission.reply <- agenthost.PermissionDecision{}:
+				default:
+				}
+			}
+			m.permission = nil
 		}
 		m.running = false
 		m.ask = nil
@@ -1303,7 +1346,7 @@ func (m Model) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 		// open, its reader was paused, so re-arm it for the next question and give
 		// the composer the keyboard back.
 		cmds := []tea.Cmd{fetchGitCmd(m.cwd), m.waitHostEvent()}
-		if hadAsk {
+		if hadAsk || hadPermission {
 			if c := m.waitAsk(); c != nil {
 				cmds = append(cmds, c)
 			}
@@ -1330,6 +1373,14 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	// through to a gate whose "Esc quits" branch would exit the program.
 	if m.ask != nil {
 		return m.handleAskKey(msg)
+	}
+	// A pending permission request is the same kind of blocking reverse request:
+	// the side-effect tool is parked in the permission gate until the operator
+	// answers, so the panel owns the keyboard ahead of every other mode. It is
+	// checked before the compacting gate for the same reason as ask: Esc must
+	// deny the request, not fall through to a "Esc quits" branch.
+	if m.permission != nil {
+		return m.handlePermissionKey(msg)
 	}
 	// The sticky compacting state owns the keyboard (compactstate.go): the context
 	// is over budget until an attempt succeeds, so the only meaningful inputs are
@@ -2726,6 +2777,12 @@ func (m Model) renderContent() string {
 		b.WriteString(ask)
 		b.WriteByte('\n')
 	}
+	// The permission panel sits in the same slot while a side-effect tool waits
+	// for approval (its rows are reserved by relayout as well).
+	if perm := m.permission.view(m.theme, width, height); perm != "" {
+		b.WriteString(perm)
+		b.WriteByte('\n')
+	}
 	// The autocomplete popup, when open, renders just above the input line as an
 	// overlay (it contributes no rows while idle, so the empty-shell layout is
 	// unchanged).
@@ -2934,7 +2991,7 @@ func (m *Model) relayout() {
 	if m.input.Fullscreen() {
 		m.input.SetFullHeight(m.fullscreenRows())
 	}
-	rows := m.height - 1 - m.input.Height() - m.menu.rows() - m.picker.rows() - m.modelPicker.rows() - m.skillPicker.rows() - m.skillArgForm.rows() - m.mcpPicker.rows() - m.skillChipsRows() - m.statusPanelHeight() - m.ask.rows(m.theme, m.width, m.height) - promptQueueRows(m.queuedPrompts())
+	rows := m.height - 1 - m.input.Height() - m.menu.rows() - m.picker.rows() - m.modelPicker.rows() - m.skillPicker.rows() - m.skillArgForm.rows() - m.mcpPicker.rows() - m.skillChipsRows() - m.statusPanelHeight() - m.ask.rows(m.theme, m.width, m.height) - m.permission.rows(m.theme, m.width, m.height) - promptQueueRows(m.queuedPrompts())
 	if m.running || m.compacting.active {
 		// The working spinner — or, between compaction attempts, the row explaining
 		// the stuck compacting state — occupies the row just above the input.
@@ -3058,7 +3115,19 @@ func (m Model) handleHostEvent(ev agenthost.Event) (tea.Model, tea.Cmd) {
 	case agenthost.CompactionStart:
 		return m.Update(compactionStartMsg{attempt: e.Attempt})
 	case agenthost.Compaction:
+		if e.RunID == "" {
+			// A manual /compact emits its own Compaction frame so a wire observer
+			// sees the outcome; the local TUI already folds the same result through
+			// compactDoneMsg (readout, checkpoint card, save warning). Ignoring the
+			// empty-RunID frame keeps it from being applied twice.
+			return m, m.waitHostEvent()
+		}
 		return m.Update(compactionMsg{ev: e.Ev})
+	case agenthost.ViewChanged:
+		// Internal history projection consumed by the hub. The local TUI re-reads
+		// history through SessionView / HistorySnapshot, so there is nothing to fold
+		// here — only the reader re-arm.
+		return m, m.waitHostEvent()
 	case agenthost.Telemetry:
 		return m.Update(telemetryMsg{ev: e.Ev})
 	case agenthost.Done:

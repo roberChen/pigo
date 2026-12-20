@@ -93,12 +93,14 @@ type ReloadOutcome struct {
 	Summary  []string
 }
 
-// SubmitRequest is one prompt handed to Submit. The caller does not supply
-// parsed content: the host composes Raw with Skills, and only then parses the
-// composed prompt into the queue item's Content. The order is fixed — parsing
-// first would drop the skill blocks.
+// SubmitRequest is one prompt handed to Submit. When Content is non-empty the
+// caller has already built the structured user message (the remote wire path):
+// the host uses it verbatim and never parses Raw for local image references.
+// When Content is empty the local path composes Raw with Skills and parses the
+// composed text with BuildUserContent.
 type SubmitRequest struct {
 	Raw     string
+	Content agentcore.ContentList
 	Skills  []SkillSelection
 	Display string
 }
@@ -120,6 +122,44 @@ const (
 	// decided by the calling path's own contract, never by the error alone.
 	SubmitRefused
 )
+
+// CloseResult reports the outcome of the close finalizer
+// (spec-host-standard-interface §3.3 item 6). SaveWarning is the last run's
+// end-of-run save failure; PersistErr is the final persist the finalizer
+// attempted; ResumeHint is the frozen resume command; Closed is true when the
+// finalizer finished without a close error. A wire mapper turns PersistErr
+// (preferred) or SaveWarning into session.close.saveWarning.
+type CloseResult struct {
+	SaveWarning error
+	PersistErr  error
+	ResumeHint  string
+	Closed      bool
+}
+
+// Cancel operation names (spec §3.3 item 6). They mirror the hostapi
+// CancelOp* constants; this package stays free of hostapi.
+const (
+	CancelOpRun            = "run"
+	CancelOpCompactAttempt = "compact-attempt"
+	CancelOpRebuild        = "rebuild"
+	CancelOpShell          = "shell"
+	CancelOpReload         = "reload"
+	CancelOpMCP            = "mcp"
+	CancelOpFetch          = "fetch"
+	CancelOpNewResume      = "new-resume"
+)
+
+// CancelResult reports the active operation at the moment CancelDetailed ran.
+// Operation is empty when nothing was active (idle, or attempts-between);
+// Stopped says a cancellable operation was actually signalled; Running says an
+// operation was still in its slot (including non-cancellable kinds); RunID is
+// set only for a run.
+type CancelResult struct {
+	Stopped   bool
+	Running   bool
+	Operation string
+	RunID     string
+}
 
 // SubmitResult is what Submit returns. RunID is set only for SubmitStarted.
 // QueueID is non-zero only for SubmitQueued: an awaiting-reload pending goes

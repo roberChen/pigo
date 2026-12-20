@@ -156,6 +156,8 @@ func TestG05_ReleaseBeforeSubmitTakesTheIdlePath(t *testing.T) {
 		Provider:     prov,
 		Tools:        []agentcore.AgentTool{gate},
 		QueueBarrier: barrier,
+		// gate is a test-local tool, so toolsafety classifies it as side_effect.
+		Approve: true,
 	}, nil)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -220,13 +222,14 @@ func TestG05_ReleaseBeforeSubmitTakesTheIdlePath(t *testing.T) {
 		}
 		return false
 	})
-	// Nobody ever queued or popped anything, so no QueueUpdate was published and
-	// the revision counter never moved.
+	// Nobody ever queued or popped anything, so no QueueUpdate was published.
+	// The revision counter still moves on the idle path now: registering the run
+	// publishes a snapshot, and every live snapshot publish bumps rev.
 	if ups := queueUpdates(log.snapshot()); len(ups) != 0 {
 		t.Fatalf("QueueUpdate frames = %+v, want none: the prompt took the idle path", ups)
 	}
-	if got := hh.revSnapshot(); got != revBefore {
-		t.Fatalf("rev moved from %d to %d on a Submit that never queued", revBefore, got)
+	if got := hh.revSnapshot(); got <= revBefore {
+		t.Fatalf("rev = %d, want it above %d after starting a run without queueing", got, revBefore)
 	}
 	if got := log.count(func(ev Event) bool { _, ok := ev.(RunStarted); return ok }); got != 2 {
 		t.Fatalf("RunStarted frames = %d, want 2 (one per prompt)", got)

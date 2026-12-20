@@ -28,9 +28,12 @@ type Event interface {
 // RunStarted is the first run-scoped frame of a run. RunID is allocated only in
 // the critical section that registers the run, so SubmitQueued and
 // SubmitAwaitingReload results carry no RunID: nothing has started yet.
+// Content is the deep-copied structured user message the run was started with;
+// it is what a hub derives its partial's userPrompt/content from.
 type RunStarted struct {
-	RunID  string
-	Prompt string
+	RunID   string
+	Prompt  string
+	Content agentcore.ContentList
 }
 
 // TextDelta is one increment of assistant text. It is a delta, not a cumulative
@@ -106,9 +109,13 @@ type SubAgentEnd struct {
 
 // CompactionStart announces one compaction attempt, retries included. Attempt
 // is the loop's own 1-based counter; the host must not increment it again.
+// Reason and TokensBefore mirror agentcore.CompactionStartEvent so a front-end
+// can explain what triggered the attempt.
 type CompactionStart struct {
-	RunID   string
-	Attempt int
+	RunID        string
+	Attempt      int
+	Reason       string
+	TokensBefore int
 }
 
 // Compaction reports a compaction result or retry.
@@ -157,6 +164,18 @@ type ReloadNotice struct {
 	Text string
 }
 
+// ViewChanged reports that the committed conversation changed, with a deep copy
+// of the full replayed history and the new ViewRev. It is internal to the
+// process: the host emits it on the same channel, immediately before the public
+// frame describing the same change (TurnEnd, Compaction, RunStarted), but it is
+// never mapped to a wire event — the hub consumes it and keeps its immutable
+// history shadow. Complete is always true: the frame carries the whole history.
+type ViewChanged struct {
+	History  agentcore.MessageList
+	Complete bool
+	ViewRev  uint64
+}
+
 // QueuedPrompt is one prompt waiting for its run. Content travels with the
 // queue item: keeping only the text would silently drop local image references
 // the moment a prompt is queued or resumed from the queue. Its ID is allocated
@@ -184,3 +203,4 @@ func (Done) isHostEvent()             {}
 func (Notice) isHostEvent()           {}
 func (QueueUpdate) isHostEvent()      {}
 func (ReloadNotice) isHostEvent()     {}
+func (ViewChanged) isHostEvent()      {}

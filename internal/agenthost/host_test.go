@@ -1,7 +1,7 @@
 package agenthost
 
 // Tests for the command face (host.go): *agentHost satisfies Host, and the
-// interface's method set is exactly the thirty-one methods of the spec.
+// interface's method set is exactly the thirty-six methods of the spec.
 //
 // The phase-1 skeleton assertions (a nil binding, panic stubs for every method)
 // were replaced when the migration landed the assembly in P3: New now assembles
@@ -26,18 +26,23 @@ import (
 var _ Host = (*agentHost)(nil)
 
 // hostMethodNames is the interface's method set as fixed by the spec: five
-// projections, five reports and the session view, six session/execution
-// methods, three maintenance methods, ten configuration methods, the tool
-// attachment, and the event channel.
+// projections and the history snapshot, five reports and the session view, the
+// session/execution methods plus the close/cancel result seams, three
+// maintenance methods, ten configuration methods, the two local policy seams,
+// the tool attachment, and the event channel.
 var hostMethodNames = []string{
 	"AttachTool",
 	"Cancel",
+	"CancelDetailed",
+	"ClearSessionGrants",
 	"Close",
+	"CloseResult",
 	"Commands",
 	"Compact",
 	"ComposePrompt",
 	"Events",
 	"FetchModels",
+	"HistorySnapshot",
 	"Invoke",
 	"ListModels",
 	"ListSessions",
@@ -52,6 +57,7 @@ var hostMethodNames = []string{
 	"ResumeHintBeforeClose",
 	"SessionReport",
 	"SessionView",
+	"SetDenySideEffects",
 	"SetMCP",
 	"SetModel",
 	"SetThinking",
@@ -72,8 +78,8 @@ func TestP1_HostImplemented(t *testing.T) {
 		if typ.Kind() != reflect.Interface {
 			t.Fatalf("Host is %s, want an interface", typ.Kind())
 		}
-		if typ.NumMethod() != 31 {
-			t.Fatalf("Host has %d methods, want 31", typ.NumMethod())
+		if typ.NumMethod() != 36 {
+			t.Fatalf("Host has %d methods, want 36", typ.NumMethod())
 		}
 		got := make([]string, 0, typ.NumMethod())
 		for i := 0; i < typ.NumMethod(); i++ {
@@ -142,8 +148,13 @@ func TestP1_HostImplemented(t *testing.T) {
 		if len(hh.txq) != 0 {
 			t.Fatalf("txq has %d frames right after New, want 0", len(hh.txq))
 		}
-		if hh.rev != 0 {
-			t.Fatalf("rev = %d right after New, want 0", hh.rev)
+		// New assembles and publishes once, so the revision counter has moved
+		// exactly once and the published snapshot carries that revision.
+		if hh.rev != 1 {
+			t.Fatalf("rev = %d right after New, want 1 (the initial snapshot publish)", hh.rev)
+		}
+		if got := hh.Snapshot().Rev; got != hh.rev {
+			t.Fatalf("Snapshot.Rev = %d, want the counter value %d", got, hh.rev)
 		}
 		select {
 		case <-hh.stopDrain:

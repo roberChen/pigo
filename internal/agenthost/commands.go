@@ -56,7 +56,7 @@ func (h *agentHost) buildCommandRegistry(live *cli.LiveConfig, b *binding, share
 		CLI:            h.spec.CliPrompts,
 		Disable:        h.spec.NoPromptTemplates,
 		ProjectDir:     filepath.Join(h.cwd, ".pigo", "prompts"),
-		ProjectTrusted: h.trust != nil && h.trust.IsTrusted(h.cwd),
+		ProjectTrusted: h.hooksTrusted(),
 	})
 	if err != nil {
 		// A bad template is logged and skipped: the returned registry still has
@@ -66,7 +66,13 @@ func (h *agentHost) buildCommandRegistry(live *cli.LiveConfig, b *binding, share
 	registerMCPCommand(reg, shared.mcp)
 	registerJobsCommand(reg, shared.bashJobs, shared.jobs)
 	registerShellCommand(reg, shared.shell)
-	trust.RegisterCommand(reg, h.trust, h.cwd)
+	// The host owns session-scoped trust: /trust on|off persist the decision and
+	// then clear the session grants and rebuild the hook layer + catalog, while
+	// /trust once sets the current session's grant through the policy transition.
+	trust.RegisterCommandWithHooks(reg, h.trust, h.cwd, &trust.CommandHooks{
+		AfterDecision: h.ClearSessionGrants,
+		Once:          h.trustOnce,
+	})
 	return reg
 }
 

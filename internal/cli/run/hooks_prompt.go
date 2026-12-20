@@ -23,6 +23,10 @@ import (
 	"github.com/roberChen/pigo/internal/runtime"
 )
 
+// UserPromptSubmitReminderName is the reminder-provider name
+// DispatchUserPromptSubmit registers for hook additionalContext.
+const UserPromptSubmitReminderName = "user-prompt-submit"
+
 // DispatchUserPromptSubmit runs the UserPromptSubmit event for a prompt about to
 // be submitted. It returns (block, reason): when block is true the caller must
 // NOT submit the prompt and should surface reason. When block is false and the
@@ -49,7 +53,7 @@ func DispatchUserPromptSubmit(ctx context.Context, d *hooks.Dispatcher, cfg *run
 		if cfg.Reminders == nil {
 			cfg.Reminders = runtime.NewReminderRegistry()
 		}
-		cfg.Reminders.Register(runtime.NewOneShotReminder("user-prompt-submit", dec.AdditionalContext))
+		cfg.Reminders.Register(runtime.NewOneShotReminder(UserPromptSubmitReminderName, dec.AdditionalContext))
 	}
 	return false, ""
 }

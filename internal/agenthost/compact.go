@@ -185,19 +185,37 @@ func (h *agentHost) compact(ctx context.Context) (CompactResult, error) {
 	if err != nil {
 		return CompactResult{}, err
 	}
-	if b.onEvent != nil {
-		b.onEvent(res.Event)
-	}
+	hs := h.hookSurfaceSnapshot(b)
 	ev := res.Event
 	if res.NoOp {
+		// Nothing was rewritten: the history and ViewRev stay untouched, but the
+		// result is still announced as a Compaction frame so a wire observer sees
+		// the same outcome the caller got in CompactResult.
+		if hs.onEvent != nil {
+			hs.onEvent(res.Event)
+		}
+		h.emit(Compaction{RunID: "", Ev: ev})
 		return CompactResult{
 			NoOp:    true,
 			Summary: fmt.Sprintf("nothing to compact (%s tokens, %d messages)", humanizeInt(res.Event.TokensBefore), len(res.Messages)),
 			Event:   &ev,
 		}, nil
 	}
+	// Applied: install the rewritten context first, publish the new history as
+	// ViewChanged, and only then emit the public Compaction frame — a front-end
+	// that reads history on seeing Compaction must already have the folded list.
+	h.stateMu.Lock()
 	b.agentCtx.Messages = res.Messages
 	b.compacted = true
+	viewFrame, viewChanged := h.commitViewLocked()
+	h.stateMu.Unlock()
+	if viewChanged {
+		h.emit(viewFrame)
+	}
+	if hs.onEvent != nil {
+		hs.onEvent(res.Event)
+	}
+	h.emit(Compaction{RunID: "", Ev: ev})
 	return CompactResult{
 		Applied: true,
 		Summary: fmt.Sprintf("context compacted: %s → %s tokens, summarized %d messages, kept %d",
@@ -238,8 +256,14 @@ func (h *agentHost) rebuild(ctx context.Context) (RebuildResult, error) {
 	if res.NoOp {
 		return RebuildResult{Summary: fmt.Sprintf("nothing to rebuild (%d tokens, %d messages)", before, len(msgs))}, nil
 	}
+	h.stateMu.Lock()
 	b.agentCtx.Messages = res.Messages
 	b.compacted = true
+	viewFrame, viewChanged := h.commitViewLocked()
+	h.stateMu.Unlock()
+	if viewChanged {
+		h.emit(viewFrame)
+	}
 	source := "checkpoint"
 	if !res.FromCheckpoint {
 		source = "compaction (no checkpoint)"

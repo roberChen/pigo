@@ -327,7 +327,7 @@ func TestCancelledJobNotDeliveredToNextRun(t *testing.T) {
 	})
 	<-started
 	cancel()
-	if jobs.pending(nil) {
+	if jobs.pending(nil, "") {
 		t.Fatal("a cancelled job keeps the next run alive")
 	}
 	<-job.done

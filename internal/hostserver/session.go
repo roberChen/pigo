@@ -15,7 +15,7 @@ import (
 
 	"github.com/roberChen/pigo/internal/agentcore"
 	"github.com/roberChen/pigo/internal/cli"
-	"github.com/roberChen/pigo/internal/hostapi"
+	"github.com/roberChen/pigo/internal/hostapi/legacy"
 	"github.com/roberChen/pigo/internal/session"
 )
 
@@ -187,8 +187,12 @@ func (s *sessionState) observe(c *conn) (hostapi.SessionResumeResult, bool) {
 	s.observers[c] = struct{}{}
 	// Register the delivery-side state while the session lock is still held: an
 	// event emitted between observe returning and c.watch would find no queue and
-	// be dropped.
-	c.watch(s)
+	// be dropped. A connection that already detached refuses the registration, so
+	// roll the observer entry back instead of leaving it orphaned.
+	if !c.watch(s) {
+		delete(s.observers, c)
+		return hostapi.SessionResumeResult{}, false
+	}
 	return rr, true
 }
 

@@ -1,267 +1,293 @@
-// This file defines the typed payloads for every host method and event. The
-// envelope layer (wire.go) carries them as raw JSON; hostclient/hostserver
-// (de)serialize these structs. Keeping them in one file makes the protocol
-// reviewable at a glance and forces a deliberate change whenever the contract
-// moves.
+// This file defines the v2 wire DTOs for content blocks, messages, ask and
+// permission reverse requests/responses, and tool interaction
+// (spec-host-standard-interface §4.7, §4.8, §4.9.3).
+//
+// Every exported field carries an explicit JSON tag. No field uses `any`,
+// `error`, `func`, `chan` or an interface; opaque JSON is json.RawMessage and
+// pointer fields mark genuinely optional (nullable/omitted) members.
 package hostapi
 
 import (
+	"bytes"
 	"encoding/json"
-	"time"
-
-	"github.com/roberChen/pigo/internal/agentcore"
 )
 
-// HelloParams is the first message a client sends. Token must match the host's
-// token file; Client is a free-form label ("attach", "tui", "web") used only for
-// status output.
-type HelloParams struct {
-	Version int    `json:"version"`
-	Token   string `json:"token"`
-	Client  string `json:"client,omitempty"`
-}
-
-// HelloResult reports the negotiated protocol and the host's identity.
-type HelloResult struct {
-	Version int       `json:"version"`
-	PID     int       `json:"pid"`
-	Build   string    `json:"build,omitempty"`
-	Started time.Time `json:"startedAt"`
-}
-
-// ServerStatusResult is the answer to server.status. Sessions counts live
-// (attached) sessions, not persisted ones.
-type ServerStatusResult struct {
-	PID      int       `json:"pid"`
-	Build    string    `json:"build,omitempty"`
-	Started  time.Time `json:"startedAt"`
-	Sessions int       `json:"sessions"`
-	Socket   string    `json:"socket,omitempty"`
-	Daemon   bool      `json:"daemon"`
-}
-
-// SessionCreateParams starts a new conversation on the host. Cwd defaults to the
-// host's own working directory when empty; it is recorded on the session header
-// and roots the built-in file/shell tools.
-type SessionCreateParams struct {
-	Cwd   string `json:"cwd,omitempty"`
-	Model string `json:"model,omitempty"`
-	// Title is an optional human label shown in session.list. It is not the
-	// model-facing prompt.
-	Title string `json:"title,omitempty"`
-}
-
-// SessionInfo is the metadata a UI shows in a session picker. It never carries
-// messages.
-type SessionInfo struct {
-	ID        string    `json:"id"`
-	Cwd       string    `json:"cwd,omitempty"`
-	Model     string    `json:"model,omitempty"`
-	Provider  string    `json:"provider,omitempty"`
-	Title     string    `json:"title,omitempty"`
-	CreatedAt time.Time `json:"createdAt"`
-	UpdatedAt time.Time `json:"updatedAt"`
-	// Running reports whether a turn is currently in flight for the session.
-	Running bool `json:"running,omitempty"`
-	// TurnID identifies the in-flight turn when Running is true.
-	TurnID string `json:"turnId,omitempty"`
-}
-
-// SessionCreateResult returns the new session's id and metadata.
-type SessionCreateResult struct {
-	Session SessionInfo `json:"session"`
-}
-
-// SessionListResult lists the sessions owned by the calling connection. A
-// connection cannot see another UI's sessions: isolation is the point of the
-// host, so the listing is per-connection by contract.
-type SessionListResult struct {
-	Sessions []SessionInfo `json:"sessions"`
-}
-
-// SessionResumeParams attaches to a persisted session. Ownership is per
-// connection; a session created by another connection is rejected with
-// CodeForbidden rather than silently shared.
-type SessionResumeParams struct {
-	ID string `json:"id"`
-}
-
-// SessionResumeResult returns the metadata plus the replayed conversation (the
-// root-to-leaf path since the last compaction checkpoint, exactly what a resumed
-// local run would seed into its context).
-type SessionResumeResult struct {
-	Session  SessionInfo           `json:"session"`
-	Messages agentcore.MessageList `json:"messages"`
-	// TurnID and EventSeq identify the running turn when a client reattaches to
-	// an ownerless, in-flight session. Events replays the retained log; live
-	// events continue with Seq values greater than EventSeq.
-	TurnID   string         `json:"turnId,omitempty"`
-	EventSeq uint64         `json:"eventSeq,omitempty"`
-	Events   []SessionEvent `json:"events,omitempty"`
-	// EventsTruncated means the bounded replay log lost its prefix. The client
-	// must use the final persisted transcript for an authoritative history.
-	EventsTruncated bool `json:"eventsTruncated,omitempty"`
-}
-
-// SessionCloseParams ends a session on the host. The conversation is already
-// persisted, so closing is not destructive.
-type SessionCloseParams struct {
-	ID string `json:"id"`
-}
-
-// SessionSetModelParams switches the model of an existing session. The
-// conversation, tools and memory stay; only the model (and the provider that
-// serves it) changes, so the next prompt runs on the new model. A session with a
-// turn in flight is rejected with CodeBusy: switching mid-turn would make the
-// turn's already-decided budget disagree with the model answering it.
-//
-// Model accepts the same forms as `pigo --model` and `/model <id>`: a concrete
-// id, or a bare provider name for that provider's default model.
-type SessionSetModelParams struct {
-	SessionID string `json:"sessionId"`
-	Model     string `json:"model"`
-}
-
-// SessionSetModelResult reports the session as it now is plus the budget the
-// host resolved for the new model. The budget is returned rather than recomputed
-// by the client because only the host knows the layered configuration
-// ([checkpoint]/[compaction], a per-model compact_at, a policy command) that
-// decides where auto-compaction fires — a client that re-derived it could
-// disagree with the loop it is driving.
-type SessionSetModelResult struct {
-	Session SessionInfo `json:"session"`
-	// ContextWindow is the model's combined budget (input + output).
-	ContextWindow int `json:"contextWindow,omitempty"`
-	// InputBudget is what a single request may carry (the input ceiling when the
-	// provider publishes one smaller than the window, else the window).
-	InputBudget int `json:"inputBudget,omitempty"`
-	// TriggerPoint is where automatic compaction fires, in tokens, measured
-	// against InputBudget. 0 means automatic compaction is off for this model.
-	TriggerPoint int `json:"triggerPoint,omitempty"`
-	// TriggerSource names the cap that decided the trigger point (ladder,
-	// reserve, configured, off) so a client can explain the number.
-	TriggerSource string `json:"triggerSource,omitempty"`
-}
-
-// PromptParams submits one user turn. Text is the literal prompt (images are not
-// part of v1 of the protocol; a UI that needs them can attach in a later
-// revision).
-type PromptParams struct {
-	SessionID string `json:"sessionId"`
-	Text      string `json:"text"`
-}
-
-// PromptResult is the terminal answer for a prompt request. Streaming deltas
-// arrive as session_event notifications while the request is outstanding, so a
-// UI can render progress; the result repeats the final text so a client that
-// ignores events still works.
-type PromptResult struct {
-	SessionID  string `json:"sessionId"`
-	Text       string `json:"text"`
-	StopReason string `json:"stopReason,omitempty"`
-	// Error is set when the turn ended in a failure the host recovered from
-	// (for example the provider returned an error message). A transport-level
-	// failure is reported as an envelope error instead.
-	Error string `json:"error,omitempty"`
-}
-
-// CancelParams asks the host to abort the session's in-flight turn.
-type CancelParams struct {
-	SessionID string `json:"sessionId"`
-}
-
-// PermissionDecideParams answers a permission_request. RequestID is the id from
-// the event; Always grants session-scoped trust for the session's directory so
-// later side-effect calls skip the prompt.
-type PermissionDecideParams struct {
-	SessionID string `json:"sessionId"`
-	RequestID string `json:"requestId"`
-	Approve   bool   `json:"approve"`
-	Always    bool   `json:"always,omitempty"`
-}
-
-// PermissionRequest is pushed to the owning connection when a side-effect tool
-// wants to run in an untrusted directory. Summary is a one-line preview,
-// produced by the same renderer the REPL's confirmation prompt uses.
-type PermissionRequest struct {
-	SessionID string `json:"sessionId"`
-	RequestID string `json:"requestId"`
-	TurnID    string `json:"turnId,omitempty"`
-	ToolName  string `json:"toolName"`
-	Summary   string `json:"summary,omitempty"`
-	// TimeoutMS is how long the host will wait before treating the request as
-	// denied. 0 means "until the client answers or the turn is cancelled".
-	TimeoutMS int `json:"timeoutMs,omitempty"`
-}
-
-// SessionClosedEvent tells the owner that a session ended (explicitly via
-// session.close, or because the host is shutting down).
-type SessionClosedEvent struct {
-	SessionID string `json:"sessionId"`
-	Reason    string `json:"reason,omitempty"`
-}
-
-// ServerShutdownEvent is broadcast before the host exits.
-type ServerShutdownEvent struct {
-	Reason string `json:"reason,omitempty"`
-}
-
-// Session event discriminants carried by SessionEvent.Type.
-const (
-	SessionEventAgentStart   = "agent_start"
-	SessionEventAgentEnd     = "agent_end"
-	SessionEventTextDelta    = "text_delta"
-	SessionEventThinking     = "thinking_delta"
-	SessionEventTurnEnd      = "turn_end"
-	SessionEventToolStart    = "tool_start"
-	SessionEventToolUpdate   = "tool_update"
-	SessionEventToolEnd      = "tool_end"
-	SessionEventCompaction   = "compaction"
-	SessionEventSubAgent     = "subagent_progress"
-	SessionEventSubAgentDone = "subagent_end"
-)
-
-// EventQueueOverflow is emitted locally by hostclient when its bounded event
-// queue dropped older streaming events. The final RPC result is authoritative.
-const EventQueueOverflow = "event_queue_overflow"
-
-// QueueOverflowEvent reports how many events were discarded before this notice.
-type QueueOverflowEvent struct {
-	Dropped uint64 `json:"dropped"`
-}
-
-// SessionEvent is one increment of a running session, pushed as an
-// EventSession notification. Only the fields relevant to Type are populated,
-// which keeps the wire shape small and the mapper trivial.
-type SessionEvent struct {
-	SessionID string `json:"sessionId"`
-	Type      string `json:"type"`
-	TurnID    string `json:"turnId,omitempty"`
-	Seq       uint64 `json:"seq,omitempty"`
-
-	// Text deltas (text_delta / thinking_delta) and the final turn text.
-	Text string `json:"text,omitempty"`
-
-	// Tool lifecycle.
+// WireContent is one content block. It is a value struct (no interface): the
+// concrete block kind is the Type discriminant. Arguments follows the same
+// invalid-JSON quoting contract as agentcore.ToolCallContent.MarshalJSON so a
+// malformed tool call never aborts serialization (§4.9.3).
+type WireContent struct {
+	Type       string          `json:"type"`
+	Text       string          `json:"text,omitempty"`
+	Thinking   string          `json:"thinking,omitempty"`
 	ToolCallID string          `json:"toolCallId,omitempty"`
-	ToolName   string          `json:"toolName,omitempty"`
+	Name       string          `json:"name,omitempty"`
 	Arguments  json.RawMessage `json:"arguments,omitempty"`
-	// Result is the final tool output for tool_end, and for tool_update the
-	// complete renderable state as of that update (replace, do not append).
-	Result  string `json:"result,omitempty"`
-	IsError bool   `json:"isError,omitempty"`
+	ImageData  string          `json:"imageData,omitempty"`
+	MimeType   string          `json:"mimeType,omitempty"`
+}
 
-	// Turn end.
-	Message *agentcore.AssistantMessage `json:"message,omitempty"`
+// MarshalJSON tolerates malformed tool-call arguments the same way
+// agentcore.ToolCallContent does: empty arguments encode as "{}"; invalid JSON
+// bytes encode as a JSON string of the raw bytes so one truncated tool call
+// cannot abort the whole frame.
+func (c WireContent) MarshalJSON() ([]byte, error) {
+	args := c.Arguments
+	if c.Type == "toolCall" {
+		trimmed := bytes.TrimSpace(args)
+		switch {
+		case len(trimmed) == 0:
+			args = json.RawMessage("{}")
+		case !json.Valid(trimmed):
+			s, err := json.Marshal(string(args))
+			if err != nil {
+				return nil, err
+			}
+			args = s
+		}
+	}
+	type wire struct {
+		Type       string          `json:"type"`
+		Text       string          `json:"text,omitempty"`
+		Thinking   string          `json:"thinking,omitempty"`
+		ToolCallID string          `json:"toolCallId,omitempty"`
+		Name       string          `json:"name,omitempty"`
+		Arguments  json.RawMessage `json:"arguments,omitempty"`
+		ImageData  string          `json:"imageData,omitempty"`
+		MimeType   string          `json:"mimeType,omitempty"`
+	}
+	return json.Marshal(wire{
+		Type: c.Type, Text: c.Text, Thinking: c.Thinking, ToolCallID: c.ToolCallID,
+		Name: c.Name, Arguments: args, ImageData: c.ImageData, MimeType: c.MimeType,
+	})
+}
 
-	// Compaction.
-	TokensBefore    int    `json:"tokensBefore,omitempty"`
-	TokensAfter     int    `json:"tokensAfter,omitempty"`
-	SummarizedCount int    `json:"summarizedCount,omitempty"`
-	KeptCount       int    `json:"keptCount,omitempty"`
-	CompactionError string `json:"compactionError,omitempty"`
+// UnmarshalJSON restores quoted-invalid tool arguments back to raw bytes,
+// mirroring agentcore.ToolCallContent.UnmarshalJSON.
+func (c *WireContent) UnmarshalJSON(data []byte) error {
+	type wire struct {
+		Type       string          `json:"type"`
+		Text       string          `json:"text,omitempty"`
+		Thinking   string          `json:"thinking,omitempty"`
+		ToolCallID string          `json:"toolCallId,omitempty"`
+		Name       string          `json:"name,omitempty"`
+		Arguments  json.RawMessage `json:"arguments,omitempty"`
+		ImageData  string          `json:"imageData,omitempty"`
+		MimeType   string          `json:"mimeType,omitempty"`
+	}
+	var w wire
+	if err := json.Unmarshal(data, &w); err != nil {
+		return err
+	}
+	args := bytes.TrimSpace(w.Arguments)
+	if len(args) > 0 && args[0] == '"' {
+		var s string
+		if err := json.Unmarshal(args, &s); err == nil {
+			args = json.RawMessage(s)
+		}
+	}
+	c.Type = w.Type
+	c.Text = w.Text
+	c.Thinking = w.Thinking
+	c.ToolCallID = w.ToolCallID
+	c.Name = w.Name
+	c.Arguments = args
+	c.ImageData = w.ImageData
+	c.MimeType = w.MimeType
+	return nil
+}
 
-	// Sub-agent progress.
-	Description string `json:"description,omitempty"`
-	Activity    string `json:"activity,omitempty"`
+// WireContentList is the static-typed content block list used on the wire.
+type WireContentList []WireContent
+
+// WireTokenUsage is assistant token accounting.
+type WireTokenUsage struct {
+	InputTokens  int `json:"inputTokens"`
+	OutputTokens int `json:"outputTokens"`
+}
+
+// WireUserInstructionBlock is the compaction checkpoint's user-instruction
+// section (§4.9.3).
+type WireUserInstructionBlock struct {
+	Summary  string   `json:"summary,omitempty"`
+	Verbatim []string `json:"verbatim,omitempty"`
+}
+
+// WireMessage is the independent wire representation of a conversation
+// message (§4.9.3). Role is one of user/assistant/toolResult/compaction; the
+// role-specific fields are populated for the matching role and omitted
+// otherwise. Timestamp is Unix milliseconds (the one exception to the
+// RFC3339Nano rule).
+type WireMessage struct {
+	Role           string          `json:"role"`
+	Content        WireContentList `json:"content"`
+	Timestamp      int64           `json:"timestamp"`
+	Origin         string          `json:"origin,omitempty"`
+	ContentOmitted bool            `json:"contentOmitted,omitempty"`
+
+	// Assistant-only fields.
+	API           string          `json:"api,omitempty"`
+	Provider      string          `json:"provider,omitempty"`
+	Model         string          `json:"model,omitempty"`
+	Usage         *WireTokenUsage `json:"usage,omitempty"`
+	StopReason    string          `json:"stopReason,omitempty"`
+	ErrorMessage  string          `json:"errorMessage,omitempty"`
+	ResponseModel string          `json:"responseModel,omitempty"`
+	ResponseID    string          `json:"responseId,omitempty"`
+
+	// Tool-result-only fields.
+	ToolCallID     string          `json:"toolCallId,omitempty"`
+	ToolName       string          `json:"toolName,omitempty"`
+	IsError        bool            `json:"isError,omitempty"`
+	Details        json.RawMessage `json:"details,omitempty"`
+	DetailsOmitted bool            `json:"detailsOmitted,omitempty"`
+
+	// Compaction-only fields. CompactionDetails shares the "details" JSON key
+	// with a tool result; the two shapes never appear on the same role.
+	Summary           string                    `json:"summary,omitempty"`
+	TokensBefore      int                       `json:"tokensBefore,omitempty"`
+	CoveredMessages   int                       `json:"coveredMessages,omitempty"`
+	UserInstructions  *WireUserInstructionBlock `json:"userInstructions,omitempty"`
+	CompactionDetails json.RawMessage           `json:"-"`
+}
+
+// MarshalJSON flattens CompactionDetails onto the shared "details" key so a
+// compaction checkpoint keeps the frozen field name.
+func (m WireMessage) MarshalJSON() ([]byte, error) {
+	type wire WireMessage
+	aux := wire(m)
+	aux.CompactionDetails = nil
+	base, err := json.Marshal(aux)
+	if err != nil {
+		return nil, err
+	}
+	if len(m.CompactionDetails) == 0 {
+		return base, nil
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(base, &obj); err != nil {
+		return nil, err
+	}
+	obj["details"] = cloneRaw(m.CompactionDetails)
+	return json.Marshal(obj)
+}
+
+// UnmarshalJSON reads the shared "details" key into either Details (tool
+// result) or CompactionDetails (compaction) by role.
+func (m *WireMessage) UnmarshalJSON(data []byte) error {
+	type wire WireMessage
+	var w wire
+	if err := json.Unmarshal(data, &w); err != nil {
+		return err
+	}
+	*m = WireMessage(w)
+	if w.Role == "compaction" {
+		m.CompactionDetails = cloneRaw(w.Details)
+		m.Details = nil
+	}
+	return nil
+}
+
+// WireAssistantMessage is the assistant-role wire message used by turn.end and
+// history (§4.4/§4.9).
+type WireAssistantMessage struct {
+	Role          string          `json:"role"`
+	Content       WireContentList `json:"content"`
+	API           string          `json:"api,omitempty"`
+	Provider      string          `json:"provider,omitempty"`
+	Model         string          `json:"model,omitempty"`
+	Usage         *WireTokenUsage `json:"usage,omitempty"`
+	StopReason    string          `json:"stopReason,omitempty"`
+	ErrorMessage  string          `json:"errorMessage,omitempty"`
+	Timestamp     int64           `json:"timestamp"`
+	ResponseModel string          `json:"responseModel,omitempty"`
+	ResponseID    string          `json:"responseId,omitempty"`
+}
+
+// WireToolResult is the toolResult-role wire message used by turn.end and
+// history.
+type WireToolResult struct {
+	Role           string          `json:"role"`
+	ToolCallID     string          `json:"toolCallId"`
+	ToolName       string          `json:"toolName"`
+	Content        WireContentList `json:"content"`
+	Details        json.RawMessage `json:"details,omitempty"`
+	DetailsOmitted bool            `json:"detailsOmitted,omitempty"`
+	IsError        bool            `json:"isError"`
+	Timestamp      int64           `json:"timestamp"`
+	ContentOmitted bool            `json:"contentOmitted,omitempty"`
+}
+
+// WireAskQuestion is one question in an ask.request (§4.7). There is no
+// header field; agentcore.AskQuestion has none.
+type WireAskQuestion struct {
+	Question string   `json:"question"`
+	Options  []string `json:"options"`
+	Multi    bool     `json:"multi"`
+}
+
+// WireAskAnswer is the operator's answer to one question, aligned by index.
+type WireAskAnswer struct {
+	Selected []string `json:"selected"`
+	Text     string   `json:"text"`
+}
+
+// WireAskRequest is the reverse request sent for the question tool (§4.7).
+type WireAskRequest struct {
+	SessionID string            `json:"sessionId"`
+	RequestID string            `json:"requestId"`
+	Questions []WireAskQuestion `json:"questions"`
+	TimeoutMs int               `json:"timeoutMs"`
+}
+
+// WireAskResponse is the result returned for an ask.request.
+type WireAskResponse struct {
+	Answers []WireAskAnswer `json:"answers"`
+}
+
+// WirePermissionRequest is the reverse request sent for side-effect tool
+// approval (§4.7). Summary comes from the final call arguments; cwd is the
+// session's effective cwd.
+type WirePermissionRequest struct {
+	SessionID string `json:"sessionId"`
+	RequestID string `json:"requestId"`
+	CallID    string `json:"callId"`
+	ToolName  string `json:"toolName"`
+	Summary   string `json:"summary"`
+	Cwd       string `json:"cwd"`
+	TimeoutMs int    `json:"timeoutMs"`
+}
+
+// WirePermissionResponse is the result returned for a permission.request.
+type WirePermissionResponse struct {
+	Allow  bool `json:"allow"`
+	Always bool `json:"always"`
+}
+
+// WireToolAttachment is the result of tool.attach (§4.8).
+type WireToolAttachment struct {
+	AttachmentID string `json:"attachmentId"`
+	CallID       string `json:"callId"`
+	Closed       bool   `json:"closed"`
+}
+
+// WireToolView is a tool attachment's rendered view payload (§4.8).
+type WireToolView struct {
+	Kind        string          `json:"kind"`
+	Text        string          `json:"text"`
+	Data        json.RawMessage `json:"data,omitempty"`
+	DataOmitted bool            `json:"dataOmitted,omitempty"`
+}
+
+// WireToolInput is the tool.input payload (§4.8). Input is opaque JSON.
+type WireToolInput struct {
+	AttachmentID string          `json:"attachmentId"`
+	InputSeq     uint64          `json:"inputSeq"`
+	Input        json.RawMessage `json:"input"`
+}
+
+// WireToolInputResult is the result of tool.input and tool.detach.
+type WireToolInputResult struct {
+	OK        bool `json:"ok"`
+	Duplicate bool `json:"duplicate,omitempty"`
 }

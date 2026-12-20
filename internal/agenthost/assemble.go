@@ -58,16 +58,30 @@ func (h *agentHost) assemble() error {
 	h.creds = provider.NewCredentialStore(nil)
 	h.creds.SetOverride(h.spec.ProviderName, h.spec.APIKey)
 
-	cwd, _ := os.Getwd()
+	cwd := h.spec.Cwd
+	if cwd == "" {
+		cwd, _ = os.Getwd()
+	} else {
+		info, err := os.Stat(cwd)
+		if err != nil || !info.IsDir() {
+			return fmt.Errorf("agenthost: working directory %q is not an existing directory", cwd)
+		}
+	}
 	h.cwd = cwd
 
 	// Project trust (US-018): a load failure or an unresolvable cwd is
 	// non-fatal — trust is disabled (nil manager), /status reports it as
-	// "disabled" and the trust-gated hook layer is skipped.
-	mgr, mgrErr := trust.NewManager(trust.DefaultPath())
-	if mgrErr != nil {
-		diag.Diagf("trust store unavailable, trust disabled: %v", mgrErr)
-		mgr = nil
+	// "disabled" and the trust-gated hook layer is skipped. A shared manager from
+	// the Spec (hostmanager injects one) is reused as-is so concurrent sessions
+	// share one underlying trust.json writer.
+	mgr := h.spec.Trust
+	if mgr == nil {
+		var mgrErr error
+		mgr, mgrErr = trust.NewManager(trust.DefaultPath())
+		if mgrErr != nil {
+			diag.Diagf("trust store unavailable, trust disabled: %v", mgrErr)
+			mgr = nil
+		}
 	}
 	if cwd == "" && mgr != nil {
 		diag.Diagf("cannot resolve working directory, trust disabled")
@@ -79,6 +93,12 @@ func (h *agentHost) assemble() error {
 	h.plugins = h.spec.Plugins
 	h.mcp = h.spec.MCP
 	h.reloader = h.spec.Reloader
+	// The reloader resolves project hooks itself; point it at the host's live
+	// trust (sessionTrusted || persisted) so a reload keeps the same hook layer
+	// the permission gate and command catalog use.
+	if setter, ok := h.reloader.(interface{ SetHookTrusted(func() bool) }); ok {
+		setter.SetHookTrusted(h.hooksTrusted)
+	}
 	h.jobs = runtime.SubAgentJobsFromTools(h.spec.Tools)
 	h.schedule = agenttool.ScheduleFromTools(h.spec.Tools)
 	h.memstore = run.MemoryStoreFromTools(h.spec.Tools)
@@ -121,6 +141,14 @@ func (h *agentHost) assemble() error {
 	// a /model switch to a text-only model stops read/view_image handing it a
 	// picture without rebuilding the tool set.
 	run.AttachImageCapability(b.tools, h.imageCap)
+	// Goroutine-mode sub-agent tools inherit the host's permission gate
+	// (spec-host-standard-interface §3.3 item 3). The gate is created with the
+	// host, after the tool set was assembled, so it is late-bound into each
+	// sub-agent tool here; children then share the session grant and Approver.
+	run.AttachAuthorizeToolCall(b.tools, h.authorizeToolCall)
+	// Inherited project hooks in a child resolve with the host's live trust, so a
+	// later /trust once, /trust off or ClearSessionGrants reaches the next spawn.
+	run.AttachHooksTrusted(b.tools, h.hooksTrusted)
 
 	// The plan is resolved once more through buildConfig so the applied
 	// generation carries a fresh ResponseMeta and the seams the run needs; the
@@ -153,6 +181,11 @@ func (h *agentHost) assemble() error {
 	h.trustInfo = trustInfo
 	b.slashReg = slashReg
 	h.resumeHint = resumeHint
+	// Seed the baseline history WITHOUT emitting ViewChanged: New publishes no
+	// frames at all, and HistorySnapshot is the initial-value seam for a fresh
+	// host. The copy is taken under the lock like any other history projection.
+	h.viewHistory = replayHistoryLocked(b, h.replayPrefix)
+	h.viewRev = 0
 	h.publishSnapshotLocked()
 	h.stateMu.Unlock()
 	return nil
@@ -311,7 +344,7 @@ func (h *agentHost) wireHooks(b *binding, resume bool) {
 		WarnLog:    diag.Writer(),
 		Shell:      h.shellInst,
 	}
-	trusted := h.spec.Approve || (h.trust != nil && h.trust.IsTrusted(h.cwd))
+	trusted := h.hooksTrusted()
 	var base func(agentcore.AgentEvent)
 	if n := plugin.NewEventNotifier(h.plugins, diag.Writer()); n != nil {
 		base = n.Handle
@@ -378,6 +411,26 @@ func (h *agentHost) imageCap() bool {
 	return cfg != nil && provider.ModelSupportsImages(cfg.ProviderName, cfg.Model)
 }
 
+// hookSurface is the binding's hook layer at one instant. A policy transition
+// rebuilds the layer under stateMu, so every reader takes a snapshot instead of
+// touching the binding fields directly; a run that started before a rebuild
+// keeps the old dispatcher until it ends (spec §3.3 known window).
+type hookSurface struct {
+	deps       run.HookDeps
+	dispatcher *hooks.Dispatcher
+	onEvent    func(agentcore.AgentEvent)
+}
+
+// hookSurfaceSnapshot reads the binding's current hook layer under stateMu.
+func (h *agentHost) hookSurfaceSnapshot(b *binding) hookSurface {
+	h.stateMu.Lock()
+	defer h.stateMu.Unlock()
+	if b == nil {
+		return hookSurface{}
+	}
+	return hookSurface{deps: b.hookDeps, dispatcher: b.dispatcher, onEvent: b.onEvent}
+}
+
 // buildConfig resolves one run's configuration from the desired generation and
 // the binding it will run under. It returns the applied turnConfig (for
 // `applied` and the snapshot) and the runtime config handed to StartRun.
@@ -422,6 +475,12 @@ func (h *agentHost) buildConfig(b *binding) (*turnConfig, runtime.RunConfig) {
 		Batch: agenttool.BatchConfig{
 			ToolExecutorConfig: agenttool.ToolExecutorConfig{
 				Registry: b.reg,
+				// The permission gate is installed unconditionally, outside the
+				// dispatcher check below: hooks only exist when a dispatcher was
+				// built, but the gate must run even with no hooks configured and
+				// even when no BeforeToolCall seam is present. It reads the
+				// policy live on every call.
+				AuthorizeToolCall: h.authorizeToolCall,
 				// The one and only place the tool-interaction surface is wired
 				// (spec §4.9): the executor asks the host for one attachment per
 				// call, and the host's implementation is tool-agnostic — it uses
@@ -436,12 +495,21 @@ func (h *agentHost) buildConfig(b *binding) (*turnConfig, runtime.RunConfig) {
 		MemoryRoot: b.memoryRoot,
 	}
 	run.AttachCompaction(&cfg, plan)
+	// Live history projection: at every safe point where the loop changed the
+	// committed messages (a turn end or a successful compaction), stage a copy of
+	// the full replayed history; the pump flushes it as ViewChanged immediately
+	// before the matching public frame.
+	prefix := h.historyCommitPrefix()
+	cfg.OnHistoryCommit = func(ev agentcore.AgentEvent, msgs agentcore.MessageList) {
+		h.queueHistoryCommit(ev, prefix, msgs)
+	}
 	// Per-turn wiring of the tool-execution + Stop seams. Installed here, once
 	// per run: InstallSeams chains, so installing it on a shared RunConfig twice
 	// would dispatch every hook twice. PrepareNextTurn cannot carry it (its
 	// signature never sees the RunConfig).
-	if b.dispatcher != nil {
-		run.InstallSeams(&cfg, b.dispatcher, b.hookDeps)
+	hs := h.hookSurfaceSnapshot(b)
+	if hs.dispatcher != nil {
+		run.InstallSeams(&cfg, hs.dispatcher, hs.deps)
 	}
 	// Background sub-agent reports and due reminders ride the follow-up seam.
 	cfg.GetFollowUpMessages = run.FollowUps(shared.jobs, shared.schedule)

@@ -125,6 +125,9 @@ func (h *agentHost) applyReload(out ReloadOutcome) (ReloadResult, error) {
 	// A reload replaces the whole tool set: re-attach the image gate to the new
 	// tools, or read/view_image would assume every model accepts pictures.
 	run.AttachImageCapability(tools, h.imageCap)
+	// The reload built fresh sub-agent tools; give them the host's gate too.
+	run.AttachAuthorizeToolCall(tools, h.authorizeToolCall)
+	run.AttachHooksTrusted(tools, h.hooksTrusted)
 
 	b := &binding{
 		header:     old.header,

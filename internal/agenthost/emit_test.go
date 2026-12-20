@@ -13,6 +13,7 @@ import (
 // end to end, with the revisions monotonic on the wire.
 func TestP3_DispatcherDelivers(t *testing.T) {
 	h := newTestHost(t)
+	base := h.rev // New publishes the initial snapshot, which bumps rev.
 
 	h.stateMu.Lock()
 	h.publishLocked(Notice{Text: "first"})
@@ -30,16 +31,16 @@ func TestP3_DispatcherDelivers(t *testing.T) {
 		}
 	}
 	n1, ok := got[0].(Notice)
-	if !ok || n1.Text != "first" || n1.Rev != 1 {
-		t.Fatalf("frame 0 = %#v, want Notice{Rev: 1, first}", got[0])
+	if !ok || n1.Text != "first" || n1.Rev != base+1 {
+		t.Fatalf("frame 0 = %#v, want Notice{Rev: %d, first}", got[0], base+1)
 	}
 	q, ok := got[1].(QueueUpdate)
-	if !ok || q.Rev != 2 || len(q.Items) != 1 || q.Items[0].Text != "queued" {
-		t.Fatalf("frame 1 = %#v, want QueueUpdate{Rev: 2}", got[1])
+	if !ok || q.Rev != base+2 || len(q.Items) != 1 || q.Items[0].Text != "queued" {
+		t.Fatalf("frame 1 = %#v, want QueueUpdate{Rev: %d}", got[1], base+2)
 	}
 	n2, ok := got[2].(Notice)
-	if !ok || n2.Text != "second" || n2.Rev != 3 {
-		t.Fatalf("frame 2 = %#v, want Notice{Rev: 3, second}", got[2])
+	if !ok || n2.Text != "second" || n2.Rev != base+3 {
+		t.Fatalf("frame 2 = %#v, want Notice{Rev: %d, second}", got[2], base+3)
 	}
 }
 

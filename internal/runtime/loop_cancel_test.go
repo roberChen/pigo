@@ -121,3 +121,101 @@ func awaitResult(t *testing.T, s *LoopEventStream) agentcore.MessageList {
 	}
 	return msgs
 }
+
+// decoderEvents drives the production OpenAI decoder over a short stream that
+// produces thinking, answer text and a tool call. The returned events are the
+// real partial snapshots a provider emits while streaming.
+func decoderEvents(t *testing.T) []provider.AssistantMessageEvent {
+	t.Helper()
+	dec := provider.NewOpenAIDecoder()
+	var events []provider.AssistantMessageEvent
+	payloads := []string{
+		`{"choices":[{"delta":{"reasoning_content":"considering carefully"}}]}`,
+		`{"choices":[{"delta":{"content":"partial answer"}}]}`,
+		`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"read","arguments":"{}"}}]}}]}`,
+		`{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+	}
+	for _, payload := range payloads {
+		evs, err := dec.Decode([]byte(payload))
+		if err != nil {
+			t.Fatalf("decode %s: %v", payload, err)
+		}
+		events = append(events, evs...)
+	}
+	evs, err := dec.Finish()
+	if err != nil {
+		t.Fatalf("finish: %v", err)
+	}
+	return append(events, evs...)
+}
+
+// TestCancelledPartialFromRealDecoderIsAbortedAndStripsNonText covers the
+// regression behind the soak transcript mismatches: a partial produced by a
+// real decoder already carried a terminal StopReason, so when a cancel landed
+// between reading the next partial and emitting it, the loop mistook the
+// interrupted snapshot for a finished stage and persisted it as end_turn/tool_use.
+// Now the snapshot is non-terminal; the cancel path marks it aborted and drops
+// its half-streamed thinking/tool calls while keeping the text the user saw.
+func TestCancelledPartialFromRealDecoderIsAbortedAndStripsNonText(t *testing.T) {
+	events := decoderEvents(t)
+	streamFn := func(ctx context.Context, model string, llm provider.LlmContext, sc provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {
+		s := provider.NewAssistantMessageEventStream(len(events) + 1)
+		for _, ev := range events {
+			if err := s.Emit(ctx, ev); err != nil {
+				s.SetError(err)
+				s.Close()
+				return s, nil
+			}
+		}
+		s.Close()
+		return s, nil
+	}
+	// A buffered provider stream hands the loop the next partial immediately, so
+	// cancelling when the text partial is observed makes the loop's own emit of
+	// the following tool-call partial fail — the exact race the soak hit.
+	cfg := newFauxRunCfg(&fauxProvider{})
+	cfg.Stream = streamFn
+	agentCtx := &agentcore.AgentContext{Messages: agentcore.MessageList{
+		agentcore.UserMessage{RoleField: agentcore.RoleUser, Content: agentcore.ContentList{agentcore.NewTextContent("go")}},
+	}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := agentLoop(ctx, agentCtx, cfg)
+	sawText := false
+	for ev := range s.Events() {
+		up, ok := ev.(agentcore.MessageUpdateEvent)
+		if !ok {
+			continue
+		}
+		text, ok := up.AssistantMessageEvent.(provider.StreamTextEvent)
+		if !ok || agentcore.ContentToText(text.Partial.Content) == "" {
+			continue
+		}
+		sawText = true
+		cancel()
+		// Stop consuming: the loop is about to emit the next partial, and with
+		// the context cancelled and no receiver that emit must fail. This is the
+		// deterministic form of the cancel-vs-emit race the soak hit.
+		break
+	}
+	if !sawText {
+		t.Fatal("the loop never surfaced the text partial; the cancel race was not exercised")
+	}
+	msgs := awaitResult(t, s)
+	final := agentcore.LastAssistantOf(msgs)
+	if final == nil {
+		t.Fatalf("cancelled run produced no assistant message: %+v", msgs)
+	}
+	if final.StopReason != agentcore.StopReasonAborted {
+		t.Fatalf("stop reason = %q, want aborted (a streamed partial must never look terminal)", final.StopReason)
+	}
+	if got := agentcore.ContentToText(final.Content); got != "partial answer" {
+		t.Fatalf("preserved text = %q, want the partial answer", got)
+	}
+	if got := agentcore.ThinkingText(final.Content); got != "" {
+		t.Fatalf("aborted partial kept half-streamed thinking %q", got)
+	}
+	if calls := final.ToolCalls(); len(calls) != 0 {
+		t.Fatalf("aborted partial kept half-streamed tool calls: %+v", calls)
+	}
+}

@@ -530,6 +530,7 @@ pigo attach --list
 - **权限问题由客户端回答**：目录不受信任时，host 把工具确认作为事件推给会话的属主，`attach` 就地转成 `[y]es / [a]lways / [N]o` 提问。**没有答案就是拒绝**——客户端断开、超时或输入为空都不会放行副作用工具。`always` 只授权当前会话，不会扩散到其它连接或同目录的其它会话；`--permission-timeout` 可配置等待时限（默认直到回答或断开）。`pigo serve --approve` 则和 `-a` 一样，直接为启动目录授予本次运行的信任。
 - **切模型不换会话**：`session.setModel` 在两个 turn 之间把会话切到另一个模型（或裸 provider 名），工具、memory、MCP、hook 与对话全部保留，只替换每轮使用的 model/provider/stream 与**按新模型重算的压缩计划**（窗口、输入预算、触发点）。turn 运行中切换会被 `CodeBusy` 拒绝——那一轮已经按旧模型的预算决定了要不要压缩，中途换模型会让"谁在回答"和"按谁的窗口压缩"对不上。结果里带回的预算是 host 侧算好的权威值，客户端不该自己重算：`[checkpoint]`/`[compaction]`、per-model `compact_at` 和策略命令都在 host 的分层配置里。`hostclient.Client.SetModel` 是这条方法的客户端入口（`pigo attach` 目前仍只有 `/sessions` / `/exit`，尚未接上它）。
 - **host 拥有 turn**：客户端断开不会中断正在跑的轮次；运行中可通过 `session.resume` 只读重连，按 `turnId` 与递增 `seq` 回放保留的事件并继续接收后续事件（回放窗口有界，溢出会明确标记）；轮次结束后再 resume 可拿回完整历史（含压缩点之后的上下文）。
+- **断开是一次同步交接，不是和 EOF 赛跑**：host 在 `hello` 结果里通过 `Capabilities` 声明 `client.detach`；`hostclient.Client.Close` 先发这条握手并等到回包（上限 1 秒）再关 socket，服务端在回包前已经释放本连接拥有的会话与只读观察，所以紧接着用另一条连接 `session.resume` 同一个会话不会撞上 `CodeForbidden`（旧连接 EOF 还没被读循环处理）。不识别的老 host 不发该能力，客户端照旧直接关 socket；握手失败也只是退回那条路径。attach 在一轮的 `Prompt` 返回后用 `FlushEvents` 等这一轮的事件全部进入渲染回调，再打印收尾、处理排队输入或打印 detach 行，避免最后几段 delta 出现在收尾之后。被 `client.detach` 释放的连接不会再收到刚放手会话的 `session_closed`，也不会再被允许 claim/watch 新会话。
 - **取消是一轮正常的结局，不是故障**：`cancel`（`attach` 里的 Ctrl-C）让这一轮以 `aborted` 结束，已经流式输出给客户端的文字留在结果里、也写进磁盘上的历史，`error` 字段保持为空——客户端据此渲染中止提示而不是报错。还没产出任何文字就被取消时，host 同样补一条 `aborted` 的空轮次，否则 resume 会停在一句没人回答的提问上。取消后会话照常可用。
 - **host 组装真实 run**：`pigo serve` 接受与普通运行相同的 `-m/--provider/--base-url/-n/--allowed-tools/--system-prompt` 等参数，`run.SetupEnvIn` 以会话的 cwd 为根装配工具与系统提示词，因此同一个 host 可以服务不同目录下的会话。hook 也是同一套：host 会话会触发与 REPL / TUI / `-p` 完全相同的 9 个 hook 点（含 `SessionStart`、`UserPromptSubmit`、`SessionEnd`、`PreCompact`），不存在"守护进程里少了几个事件"的情况。
 
@@ -718,11 +719,13 @@ DeepSeek 的 616K 不是猜的：官方只公布"输入 + 输出受上下文长�
 
 ## 项目信任
 
-副作用工具（`bash` / `write` / `edit`）在**未信任**或**未决定**的目录下需要逐次确认。信任状态按目录三态（Trusted / Untrusted / Undecided）持久化为 JSON。
+副作用工具（`bash` / `write` / `edit`）在**未信任**或**未决定**的目录下需要逐次确认。信任状态按目录三态（Trusted / Untrusted / Undecided）持久化为 JSON。权限门按**工具身份**（而不是工具名）分类：`read`/`view_image`/`grep`/`find`/`webfetch`/`websearch`/`pigo_config`/`bash_jobs`/`question` 等只读工具与 `todo`/`bash_output`/`schedule_*`/`goal_*`/`task`/`task_output` 等会话内编排工具免确认；`bash`/`kill_bash`/`write`/`edit`/`memory_search` 以及所有 MCP/plugin/自定义/未知工具一律需要批准（同名 stub 不豁免）。子 Agent 继承同一道门。
 
 - 首次在某目录启动 REPL 时会提示是否信任。
+- TUI 中未信任目录的副作用调用会在输入框上方弹出确认面板：标题给出工具名与一行参数摘要（PreToolUse hook 改写参数后的**最终**参数）以及 cwd，提供 `Allow once`（仅本次）/ `Allow for this session`（本会话后续同类调用不再问，不写 `trust.json`）/ `Deny` 三项。`↑`/`↓`（或 `k`/`j`）移动高亮、`Enter` 确认、`y` 允许一次、`a` 本会话允许、`n`/`Esc`/`Ctrl+C` 拒绝（**不会**退出程序或取消 run）、数字键 `1`-`3` 直选；高亮默认停在 `Deny`，误按 Enter 只会拒绝。面板与 `question` 共用同一个模态槽位。超时、取消、run 结束或 Approver 出错一律按**拒绝**处理（fail-closed）：被拒的调用不会执行、不发 `tool.start`/`tool.end` 帧、不注册附件，模型会收到带解释文案的工具结果并可以继续。
 - `--approve` / `-a` 为本次运行一次性授予会话级信任，跳过首次提示并免逐次确认。
 - `--approve` **只免掉确认，不放大权限**：`--allowed-tools` / `--disallowed-tools` 划定的边界是硬边界（见[工具级准入](#工具级准入)），边界外的工具不在工具集中，`-a` 也无法调用。
+- `--http-deny-side-effects`（`pigo serve`）直接拒绝所有非只读工具（`session` 类如 `todo`/`task` 也拒绝），即使目录已持久化信任或会话已有授权；`read` 等只读工具仍可用。
 
 ---
 
@@ -1582,17 +1585,24 @@ git push origin v0.2.0
 
 **定时与手动触发**的 run 失败时（含长稳本身失败）自动新建 issue；同一天（按北京时间）重复失败只在原 issue 下追加评论，避免刷屏。CI 调用时不报 issue：失败已经挂在对应的 commit／PR 上，再开一条只是把同一个信号说两遍；fork PR 的 token 还是只读的，写 issue 会让那一步变红。
 
-issue 正文包含：
+issue 正文在失败现场一次性带齐能直接定位问题的信息，不需要先点进 run 日志或下载 artifact：
 
-- 失败步骤（构建 / vet / 测试 / 长稳 / 进程内长稳，带 outcome）
-- `summary.json` 的指标表（`protocolErrors`、`transportErrors`、`hostErrors`、`missingEvents` 等）
-- 长稳（或失败所在步骤）日志尾部
-- 本地复现命令（含 `-race` 构建步骤；longstay 一层还会带上 `summary.json` 记下的 `-seed`）
-- 指向本次 run 的 artifact（保留 14 天）
+- **运行元数据**：失败步骤与 outcome、请求时长、触发事件（`schedule` / `workflow_dispatch`）、重跑次数（`run_attempt > 1` 时标出第几次）、分支、commit、Run ID、runner 平台、Go 版本、是否 `-race`、本次 `seed`、artifact 名称与下载链接（artifact 保留 14 天）
+- **判据速览**：`summary.json` 里非零的零容忍／关键计数器（`protocolErrors`、`transportErrors`、`hostErrors`、`missingEvents`、`queueOverflows`、`replayTruncated`、`turnsUnverified`、`modelSwitchTurnsWrong`）；若 `pass=true` 或计数器全零，明确指出失败来自其它步骤或覆盖门槛
+- **步骤结果表**：每个步骤的 `outcome` 与实际耗时（秒）；跳过的步骤用 `—` 占位
+- **本轮指标**：完整的 `summary.json` 指标表（`protocolErrors`、`transportErrors`、`hostErrors`、`missingEvents` 等）
+- **运行配置**：`config.json` 的关键参数（Duration、Seed、Scenario、并发、注入率、工具集合、`ModelSwitchEvery` 等），时长字段换算成秒
+- **失败要点**：从失败步骤日志里去重摘出的关键行（`--- FAIL`、断言所在的 `_test.go` 行、`panic:`、`WARNING: DATA RACE`、Actions `::error::`、编译／vet 错误），最多 40 行
+- **协议违例**：种类计数（兼容 JSON 的 `{"kind":...}` 与文本的 `protocol_error kind=...` 两种写法）、`summary.json` 计数与导出的前 8 条原文；导出文件截到 200 条时明确说明
+- **分标签日志小节**：每个真正失败的步骤各带自己的日志尾部（构建／vet／测试／构建 pigo／构建 longstay／长稳／进程内长稳）；longstay 失败时附带 `longstay.log`、host `server.log` 与最近事件尾部；同一路径只渲染一次
+- **本地复现命令**（含 `-race` 构建步骤；longstay 一层还会带上 `summary.json` 记下的 `-seed`；只有进程内长稳失败时换成进程内复现命令）
+- 正文超过 GitHub issue 65536 字符上限时在行边界截断并注明，同时把完整正文 `soak-report.md` 一并放进 artifact
 
-上报逻辑在 `.github/scripts/soak-failure-issue.sh`，渲染在 `soak-report.sh`，两者都由 `.github/scripts/selftest.sh` 覆盖，并由 CI 的 `Helper scripts` job 在每次提交上跑一遍——上报路径本身也在 CI 里被测试。
+每个可能失败的步骤都通过 `.github/scripts/step-run.sh` 留下 `step-<id>.log` 与 `step-<id>.elapsed`；`Collect step results` 把它们汇总为 `evidence/steps.tsv`。`Render failure report` 在 `Upload evidence` **之前**运行，所以 issue 链接指向的 artifact 里已经包含同一份 `soak-report.md` 与各步骤日志。
 
-> artifact 只收脱敏文件（`summary.json`、`config.json`、各日志的尾部）。`home/` 目录含 `server.token` 与 session 提示词，公开仓库的 artifact 谁都能下载，因此不上传，见 [e2e/longstay/README.md](e2e/longstay/README.md) 的安全提示。
+上报逻辑在 `.github/scripts/soak-failure-issue.sh`，渲染在 `soak-report.sh`，步骤日志包装在 `step-run.sh`，三者都由 `.github/scripts/selftest.sh` 覆盖（含新参数、重复日志去重、截断守卫与 `soak.yml` 契约断言），并由 CI 的 `Helper scripts` job 在每次提交上跑一遍——上报路径本身也在 CI 里被测试。
+
+> artifact 只收脱敏文件（`summary.json`、`config.json`、各步骤日志、`steps.tsv`、`soak-report.md` 与 `events.jsonl`／`server.log` 的尾部）。`home/` 目录含 `server.token` 与 session 提示词，公开仓库的 artifact 谁都能下载，因此不上传，见 [e2e/longstay/README.md](e2e/longstay/README.md) 的安全提示。
 
 本地等价命令：
 

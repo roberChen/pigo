@@ -17,7 +17,7 @@ import (
 	"fmt"
 
 	"github.com/roberChen/pigo/internal/compaction"
-	"github.com/roberChen/pigo/internal/hostapi"
+	"github.com/roberChen/pigo/internal/hostapi/legacy"
 )
 
 // longstayModels is the rotation, starting with the model the host boots on.

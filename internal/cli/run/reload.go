@@ -55,6 +55,13 @@ type ReloadSettings struct {
 	Approve      bool
 	MemoryConfig config.MemorySettings
 
+	// HookTrusted is the hook-trust input for this reload's project-hook layer.
+	// A host that owns session-level trust (agenthost) injects the effective
+	// value so a reloaded session keeps its project hooks; nil means "not
+	// specified" and falls back to the legacy Trusted(cwd) check so REPL,
+	// headless and older callers keep their behavior.
+	HookTrusted *bool
+
 	// Messages are the non-fatal things reading the layers produced: script output,
 	// a bad pigorc option, a malformed config.toml, a rejected definition, a provider
 	// that was removed. They are shown to the user; a reload never fails over them.
@@ -86,6 +93,10 @@ type Reloader struct {
 	// current is the assembly the run is using now: the baseline a reload diffs
 	// against, and the state source for the stores a reload must carry over.
 	current *Env
+	// hookTrusted, when set, supplies the effective hook trust for a reload. It
+	// is how a host injects its session-level grant (sessionTrusted || persisted)
+	// without the reloader reading the shared trust manager's session map.
+	hookTrusted func() bool
 }
 
 // fileStamp is the identity of a config file for change detection: its size and
@@ -132,6 +143,20 @@ func (r *Reloader) Seed(env Env) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.current = &env
+}
+
+// SetHookTrusted installs a provider consulted for hook trust on every reload.
+// It is the host-injection seam: agenthost wraps a *Reloader and installs its
+// live sessionTrusted/persisted decision here, so a reload resolves project
+// hooks with the same trust the host's permission gate uses. Passing nil clears
+// the provider and restores the legacy Trusted(cwd) fallback.
+func (r *Reloader) SetHookTrusted(fn func() bool) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.hookTrusted = fn
+	r.mu.Unlock()
 }
 
 // Changed reports whether any watched config file changed since the last reload
@@ -198,9 +223,21 @@ func (r *Reloader) Reload() (*ReloadResult, error) {
 
 	// Hooks are re-resolved from the same layers the reload just published, so a
 	// hook added or removed in a pigorc/config.json takes effect now. A malformed
-	// layer is reported in the summary but does not undo the reload.
+	// layer is reported in the summary but does not undo the reload. Trust comes
+	// from the explicitly injected settings value first, then the host provider,
+	// and only then from the legacy Trusted(cwd) fallback.
+	r.mu.Lock()
+	provider := r.hookTrusted
+	r.mu.Unlock()
+	hookTrusted := Trusted(next.Cwd)
+	switch {
+	case settings.HookTrusted != nil:
+		hookTrusted = *settings.HookTrusted
+	case provider != nil:
+		hookTrusted = provider()
+	}
 	var set hooks.HookSet
-	if resolved, err := ResolveHookSet(next.Cwd, Trusted(next.Cwd)); err != nil {
+	if resolved, err := ResolveHookSet(next.Cwd, hookTrusted); err != nil {
 		settings.Messages = append(settings.Messages, "hooks disabled: "+err.Error())
 	} else {
 		set = resolved

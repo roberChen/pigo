@@ -24,6 +24,11 @@ import (
 	"github.com/roberChen/pigo/internal/runtime"
 )
 
+// SessionStartReminderName is the reminder-provider name DispatchSessionStart
+// registers. A host that rebuilds its hook layer uses it to drop the pending
+// one-shot context of the previous hooks without touching todo/goal providers.
+const SessionStartReminderName = "session-start"
+
 // DispatchSessionStart runs the SessionStart event once at run start. source is
 // "startup" for a fresh run or "resume" when continuing an existing session; it
 // is carried in the HookInput so hooks can differentiate. Any additionalContext
@@ -46,6 +51,6 @@ func DispatchSessionStart(ctx context.Context, d *hooks.Dispatcher, cfg *runtime
 		if cfg.Reminders == nil {
 			cfg.Reminders = runtime.NewReminderRegistry()
 		}
-		cfg.Reminders.Register(runtime.NewOneShotReminder("session-start", dec.AdditionalContext))
+		cfg.Reminders.Register(runtime.NewOneShotReminder(SessionStartReminderName, dec.AdditionalContext))
 	}
 }

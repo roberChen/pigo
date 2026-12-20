@@ -49,6 +49,33 @@ type agentBuildContext struct {
 	jobs         *runtime.SubAgentJobs
 	// shell is the session's shell; every spawn forks its own from it.
 	shell *sessionshell.Shell
+	// authorize is the parent session's permission gate (spec-host-standard-
+	// interface §3.3 item 3). It is handed to every goroutine-mode child RunConfig
+	// so the child's side-effect tool calls pass through the same session grant
+	// and Approver as the parent. Nil leaves the child ungated (legacy drivers).
+	authorize agentcore.AuthorizeToolCallFunc
+	// hooksTrusted is the effective hook trust for a child whose definition sets
+	// inherit_hooks. Nil falls back to Trusted(cwd) (legacy drivers); a host
+	// supplies an explicit value so session-level trust reaches inherited
+	// project hooks.
+	hooksTrusted *bool
+	// hooksTrust is the shared late-bound cell a host fills after tool assembly.
+	// When it has a provider, that provider wins over hooksTrusted at spawn time
+	// so a mid-session trust change (/trust once, /trust off, ClearSessionGrants)
+	// is observed by the next child without rebuilding the tool set.
+	hooksTrust *runtime.HooksTrustCell
+}
+
+// hooksTrustInput resolves the hook-trust input for one spawn: the late-bound
+// cell wins when installed, otherwise the static construction-time value.
+func (bc agentBuildContext) hooksTrustInput() *bool {
+	if bc.hooksTrust != nil {
+		if fn := bc.hooksTrust.Fn(); fn != nil {
+			v := fn()
+			return &v
+		}
+	}
+	return bc.hooksTrusted
 }
 
 // buildAgentTools turns the configured agent definitions into sub-agent tools.
@@ -126,6 +153,9 @@ type agentPlan struct {
 	Isolation runtime.SubAgentIsolation
 	// Hooks are the child's own hooks, resolved for the calling directory.
 	Hooks hooks.HookSet
+	// Def is the definition the plan was built from, kept so the spawn factory
+	// can resolve hooks per spawn when a live hook-trust provider is installed.
+	Def config.AgentConfig
 }
 
 // planFromDef resolves a configured agent definition into a plan. The parent's
@@ -144,7 +174,8 @@ func planFromDef(def config.AgentConfig, name string, bc agentBuildContext) (age
 		AllowTools:    def.Tools,
 		ContextWindow: def.ContextWindow,
 		Timeout:       time.Duration(def.TimeoutSeconds) * time.Second,
-		Hooks:         agentHookSet(def, bc.cwd),
+		Hooks:         agentHookSetWithTrust(def, bc.cwd, bc.hooksTrustInput()),
+		Def:           def,
 	}
 	if m := strings.TrimSpace(def.Model); m != "" {
 		model, prov, providerName, err := resolveChildModel(m, def.Provider, bc)
@@ -191,6 +222,15 @@ func (p agentPlan) spec(bc agentBuildContext) runtime.SubAgentSpec {
 		if bc.shell != nil {
 			sh = bc.shell.Fork()
 		}
+		// When the assembly carries a live hook-trust cell, resolve the child's
+		// hooks now from the definition: a trust change since assembly
+		// (ClearSessionGrants, /trust once) is then observed by the next spawn
+		// instead of being frozen into the tool at build time.
+		own := hookSet
+		if bc.hooksTrust != nil && bc.hooksTrust.Fn() != nil {
+			trusted := bc.hooksTrustInput()
+			own = agentHookSetWithTrust(p.Def, bc.cwd, trusted)
+		}
 		tools := ChildToolSetIn(bc.cwd, bc.policy, sh)
 		if len(p.AllowTools) > 0 {
 			tools, _ = filterAgentTools(tools, p.AllowTools, p.Name)
@@ -203,7 +243,14 @@ func (p agentPlan) spec(bc agentBuildContext) runtime.SubAgentSpec {
 				Stream:        provider.StreamFnFromProvider(p.Provider),
 				GetAPIKey:     creds.GetAPIKey,
 			},
-			Batch: agenttool.BatchConfig{ToolExecutorConfig: agenttool.ToolExecutorConfig{Registry: ToolRegistry(tools)}},
+			Batch: agenttool.BatchConfig{ToolExecutorConfig: agenttool.ToolExecutorConfig{
+				Registry: ToolRegistry(tools),
+				// Inherit the parent session's permission gate (spec-host-standard-
+				// interface §3.3 item 3): a goroutine child's side-effect tool calls
+				// are authorized by the same closure, same session grant and same
+				// Approver — a child cannot bypass the parent's gate.
+				AuthorizeToolCall: bc.authorize,
+			}},
 		}
 		// Children compact like a top-level run: the child model's own window and
 		// input ceiling, the configured ladder/reserve, and the user's policy. A
@@ -211,7 +258,7 @@ func (p agentPlan) spec(bc agentBuildContext) runtime.SubAgentSpec {
 		// must use the same numbers the parent would for that model, unless the
 		// definition (or the call) stated the window.
 		AttachCompaction(&cfg, PlanCompaction(p.ProviderName, p.Model, WithShell(sh), WithContextWindow(p.ContextWindow)))
-		if d := hooks.NewDispatcher(hookSet, bc.cwd, diag.Writer(), hooks.WithShell(sh)); d != nil {
+		if d := hooks.NewDispatcher(own, bc.cwd, diag.Writer(), hooks.WithShell(sh)); d != nil {
 			deps := HookDeps{ProjectDir: bc.cwd, WarnLog: diag.Writer(), Shell: sh}
 			InstallToolSeams(&cfg, d, deps)
 			// A child ends on SubagentStop, not the parent's Stop event.
@@ -228,6 +275,7 @@ func (p agentPlan) spec(bc agentBuildContext) runtime.SubAgentSpec {
 		ThinkingLevel: p.Thinking,
 		Timeout:       p.Timeout,
 		Jobs:          bc.jobs,
+		HooksTrust:    bc.hooksTrust,
 	}
 	if spec.Description == "" {
 		spec.Description = "Delegate work to the " + p.Name + " sub-agent."
@@ -339,11 +387,20 @@ func filterAgentTools(tools []agentcore.AgentTool, allow []string, agentName str
 	return out, nil
 }
 
-// agentHookSet resolves an agent's hooks: its own definitions plus, when
-// inherit_hooks is set, the resolved global/project hook set (which already
-// includes any pigorc hooks). The agent's own hooks come first so they run before
-// inherited ones, matching the usual precedence.
+// agentHookSet resolves an agent's hooks with the legacy trust lookup (nil
+// explicit value). It is kept for callers that have no session-level trust
+// context; assembly paths go through agentHookSetWithTrust.
 func agentHookSet(def config.AgentConfig, cwd string) hooks.HookSet {
+	return agentHookSetWithTrust(def, cwd, nil)
+}
+
+// agentHookSetWithTrust resolves an agent's hooks: its own definitions plus,
+// when inherit_hooks is set, the resolved global/project hook set (which already
+// includes any pigorc hooks). hooksTrusted, when non-nil, is the host-injected
+// effective trust (sessionTrusted || persisted); nil falls back to Trusted(cwd)
+// so REPL/headless keep their behavior. The agent's own hooks come first so they
+// run before inherited ones, matching the usual precedence.
+func agentHookSetWithTrust(def config.AgentConfig, cwd string, hooksTrusted *bool) hooks.HookSet {
 	var set hooks.HookSet
 	for _, h := range def.Hooks {
 		canonical, ok := hooks.CanonicalEvent(h.Event)
@@ -371,7 +428,11 @@ func agentHookSet(def config.AgentConfig, cwd string) hooks.HookSet {
 	if !def.InheritHooks {
 		return set
 	}
-	inherited, err := ResolveHookSet(cwd, Trusted(cwd))
+	trusted := Trusted(cwd)
+	if hooksTrusted != nil {
+		trusted = *hooksTrusted
+	}
+	inherited, err := ResolveHookSet(cwd, trusted)
 	if err != nil {
 		diag.Diagf("agent %q: inherited hooks disabled: %v", def.Name, err)
 		return set

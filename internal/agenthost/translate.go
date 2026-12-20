@@ -37,7 +37,7 @@ import (
 //	                                       reports an unrecognised type (§6)
 //	SubAgentProgressEvent               -> SubAgentProgress
 //	SubAgentEndEvent                    -> SubAgentEnd
-//	CompactionStartEvent                -> CompactionStart{Attempt}
+//	CompactionStartEvent                -> CompactionStart{Attempt, Reason, TokensBefore}
 //	CompactionEvent                     -> Compaction{Ev}
 //	TelemetryEvent                      -> Telemetry{Ev}
 //	AgentStartEvent / AgentEndEvent /
@@ -178,7 +178,7 @@ func (t *translator) OnEvent(ev agentcore.AgentEvent) {
 		if t.onCompactionStart != nil {
 			t.onCompactionStart(e.Attempt)
 		}
-		t.emit(CompactionStart{RunID: t.runID, Attempt: e.Attempt})
+		t.emit(CompactionStart{RunID: t.runID, Attempt: e.Attempt, Reason: e.Reason, TokensBefore: e.TokensBefore})
 	case agentcore.CompactionEvent:
 		// A successful compaction (no error, not a retry, something folded) is
 		// the only thing that rewrites the context into checkpoint + tail, so it

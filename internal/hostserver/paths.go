@@ -9,7 +9,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/roberChen/pigo/internal/hostapi"
+	"github.com/roberChen/pigo/internal/hostapi/legacy"
 	"github.com/roberChen/pigo/internal/hostpath"
 )
 

@@ -47,6 +47,7 @@ func (h *agentHost) pump(run *activeRun) {
 		}
 		h.stateMu.Lock()
 		if h.run == run {
+			run.finished = true
 			h.run = nil
 		}
 		// Done is the fallback for a compaction the run ended inside of: the
@@ -68,14 +69,16 @@ func (h *agentHost) pump(run *activeRun) {
 	defer fin()
 
 	// The first run-scoped frame. RunStarted is emitted before the hook so a
-	// blocked prompt still satisfies "every RunID has a start and an end".
-	h.emit(RunStarted{RunID: run.runID, Prompt: run.prompt.Text})
+	// blocked prompt still satisfies "every RunID has a start and an end". The
+	// structured content is deep-copied: the frame must not alias the queued
+	// prompt, which the run goroutine appends to the context.
+	h.emit(RunStarted{RunID: run.runID, Prompt: run.prompt.Text, Content: cloneContentList(run.prompt.Content)})
 
 	h.stateMu.Lock()
 	b := h.binding
 	h.stateMu.Unlock()
 	if b == nil || b.agentCtx == nil {
-		h.emit(Done{RunID: run.runID, Err: fmt.Errorf("agenthost: no session binding")})
+		h.emitDone(run, Done{RunID: run.runID, Err: fmt.Errorf("agenthost: no session binding")})
 		return
 	}
 
@@ -83,18 +86,22 @@ func (h *agentHost) pump(run *activeRun) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	// Tag the run with this host's job scope so background sub-agent jobs it
+	// launches are isolated from any other host sharing the registry.
+	ctx = runtime.WithSubAgentOwnerScope(ctx, h.jobScope)
 
 	// UserPromptSubmit runs before the prompt is committed to the context: a
 	// block aborts the turn without leaving a dangling user message, and the
 	// notice goes through the one sequencer so its revision is monotonic.
-	if b.dispatcher != nil {
+	hs := h.hookSurfaceSnapshot(b)
+	if hs.dispatcher != nil {
 		pc := runtime.RunConfig{Reminders: h.remindersSnapshot()}
-		if block, reason := runcli.DispatchUserPromptSubmit(ctx, b.dispatcher, &pc, b.hookDeps, run.prompt.Text); block {
+		if block, reason := runcli.DispatchUserPromptSubmit(ctx, hs.dispatcher, &pc, hs.deps, run.prompt.Text); block {
 			h.stateMu.Lock()
 			h.reminders = pc.Reminders
 			h.publishLocked(Notice{Text: "prompt blocked by hook: " + reason})
 			h.stateMu.Unlock()
-			h.emit(Done{RunID: run.runID, Err: fmt.Errorf("prompt blocked by hook: %s", reason)})
+			h.emitDone(run, Done{RunID: run.runID, Err: fmt.Errorf("prompt blocked by hook: %s", reason)})
 			return
 		}
 		// The hook may have registered reminder providers for this turn only.
@@ -113,6 +120,11 @@ func (h *agentHost) pump(run *activeRun) {
 		RoleField: agentcore.RoleUser,
 		Content:   content,
 	})
+	// The user message is now committed: publish the new history before the run
+	// starts producing frames, so a front-end that saw RunStarted can already see
+	// the prompt in the history. A hook-blocked prompt returned above and never
+	// reaches here, so it publishes nothing.
+	h.commitCurrentView()
 
 	tc, cfg := h.buildConfig(b)
 	// A model whose provider never resolved (no credentials, or a host built
@@ -121,7 +133,7 @@ func (h *agentHost) pump(run *activeRun) {
 	// front-end renders the Done error like any other, and the operator can see
 	// which model could not be reached.
 	if tc.Provider == nil {
-		h.emit(Done{RunID: run.runID, Err: fmt.Errorf("no provider configured for model %q", tc.Model)})
+		h.emitDone(run, Done{RunID: run.runID, Err: fmt.Errorf("no provider configured for model %q", tc.Model)})
 		return
 	}
 	// The applied generation is stored here, right before the run uses it, and
@@ -160,8 +172,12 @@ func (h *agentHost) pump(run *activeRun) {
 		OnText:    tr.OnText,
 		OnTurnEnd: tr.OnTurnEnd,
 		OnEvent: func(ev agentcore.AgentEvent) {
-			if b.onEvent != nil {
-				b.onEvent(ev)
+			// The loop staged a history snapshot right before emitting this event;
+			// flush it first so ViewChanged precedes the public frame describing
+			// the same change (TurnEnd, Compaction).
+			h.flushPendingView(ev)
+			if hs.onEvent != nil {
+				hs.onEvent(ev)
 			}
 			tr.OnEvent(ev)
 		},
@@ -178,7 +194,30 @@ func (h *agentHost) pump(run *activeRun) {
 	if perr := h.persist(); perr != nil {
 		saveWarning = perr
 	}
-	h.emit(Done{RunID: run.runID, Err: err, SaveWarning: saveWarning})
+	h.stateMu.Lock()
+	h.runSaveWarning = saveWarning
+	h.stateMu.Unlock()
+	// Publish any final history change the event stream did not carry (a
+	// cancelled run records a terminal assistant turn in finish(), and a
+	// compaction/follow-up rewrite may not have produced its own TurnEnd). This
+	// runs before Done so a front-end reading history when it sees Done has the
+	// final conversation.
+	h.commitCurrentView()
+	h.emitDone(run, Done{RunID: run.runID, Err: err, SaveWarning: saveWarning})
+}
+
+// emitDone publishes the run's final frame and marks the run finished in the
+// same step. The mark happens first so a front-end that reacts to Done with
+// Cancel() can never reach a cancel func for a run that is already over, while
+// the run slot itself stays registered until the deferred finish has popped the
+// queue (a prompt submitted in that window must queue, not race the idle path).
+// Every Done site in pump goes through here; the deferred finish also marks the
+// run finished so a panic exit cannot leave it cancellable.
+func (h *agentHost) emitDone(run *activeRun, done Done) {
+	h.stateMu.Lock()
+	run.finished = true
+	h.stateMu.Unlock()
+	h.emit(done)
 }
 
 // enterAutoCompact records that the loop started its own compaction attempt

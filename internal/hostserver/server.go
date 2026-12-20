@@ -23,7 +23,7 @@ import (
 
 	"github.com/roberChen/pigo/internal/agentcore"
 	"github.com/roberChen/pigo/internal/diag"
-	"github.com/roberChen/pigo/internal/hostapi"
+	"github.com/roberChen/pigo/internal/hostapi/legacy"
 	"github.com/roberChen/pigo/internal/hostpath"
 	"github.com/roberChen/pigo/internal/runtime"
 	"github.com/roberChen/pigo/internal/session"
@@ -483,7 +483,13 @@ func (s *Server) closeSessionIf(st *sessionState, reason string, keep func(*sess
 		agent.Close()
 	}
 	if owner != nil {
-		_ = owner.notify(eventSessionClosed, hostapi.SessionClosedEvent{SessionID: st.id, Reason: reason})
+		// A connection that explicitly detached (or whose socket is already
+		// gone) is letting go of its sessions; telling it a session it was just
+		// released "closed" would make attach print a misleading session-closed
+		// line between its final output and the detach line.
+		if !owner.isDetached() {
+			_ = owner.notify(eventSessionClosed, hostapi.SessionClosedEvent{SessionID: st.id, Reason: reason})
+		}
 		owner.release(st.id)
 	}
 	st.closeObservers(reason)
@@ -493,11 +499,22 @@ func (s *Server) closeSessionIf(st *sessionState, reason string, keep func(*sess
 // ending it. A turn in flight keeps running (the host, not the UI, owns it) and
 // the handler closes the orphan once it finishes; an idle session is closed
 // immediately.
-func (s *Server) detachSession(st *sessionState) {
+//
+// owner restricts the detach to the connection that still holds the session:
+// nil means "detach regardless" (the owner-vanished path). When a non-nil
+// owner has already lost the session to a reconnecting client (for example the
+// old connection detached explicitly and a new one adopted the session before
+// the old socket's close handler ran), detaching again would strip the new
+// owner's session, so the call is a no-op.
+func (s *Server) detachSession(st *sessionState, owner *conn, reason string) {
 	st.mu.Lock()
+	if owner != nil && st.owner != owner {
+		st.mu.Unlock()
+		return
+	}
 	st.owner = nil
 	st.mu.Unlock()
-	s.closeSessionIfUnattached(st, "client disconnected")
+	s.closeSessionIfUnattached(st, reason)
 }
 
 // adoptSession hands a live, idle, unowned session to a reconnecting client
@@ -516,6 +533,13 @@ func (s *Server) adoptSession(id string, c *conn) (*sessionState, bool) {
 	}
 	st.mu.Lock()
 	if st.closed || st.running || st.owner != nil || st.agent == nil {
+		st.mu.Unlock()
+		return nil, false
+	}
+	// A client.detach may have released this connection while the resume was in
+	// flight. Taking ownership here would strand the session on a connection
+	// that has promised to let go of it (and whose socket is about to close).
+	if c.isDetached() {
 		st.mu.Unlock()
 		return nil, false
 	}
@@ -558,8 +582,10 @@ func (s *Server) reserveSession(c *conn, st *sessionState) bool {
 	if s.isShuttingDown() || s.sessions[st.id] != nil {
 		return false
 	}
+	if !c.claim(st) {
+		return false
+	}
 	s.sessions[st.id] = st
-	c.claim(st)
 	return true
 }
 
@@ -593,13 +619,19 @@ func (s *Server) publishSession(c *conn, st *sessionState) bool {
 	}
 	s.sessions[st.id] = st
 	s.mu.Unlock()
-	c.claim(st)
+	if !c.claim(st) {
+		// The connection detached while the agent was assembling. Release the
+		// reservation so it cannot linger as an unowned live session; the caller
+		// will fail the request because publishSession returns false.
+		s.detachSession(st, c, "client disconnected")
+		return false
+	}
 
 	st.mu.Lock()
 	owner := st.owner
 	st.mu.Unlock()
 	if owner == nil || owner.isClosed() {
-		s.detachSession(st)
+		s.detachSession(st, nil, "client disconnected")
 	}
 	return true
 }
@@ -669,11 +701,35 @@ func (c *conn) handleHello(env envelope) {
 	c.client = p.Client
 	c.mu.Unlock()
 	c.reply(env.ID, hostapi.HelloResult{
-		Version: Version,
-		PID:     c.srv.pid,
-		Build:   c.srv.cfg.Build,
-		Started: c.srv.startedAt,
+		Version:      Version,
+		PID:          c.srv.pid,
+		Build:        c.srv.cfg.Build,
+		Started:      c.srv.startedAt,
+		Capabilities: []string{hostapi.CapabilityClientDetach},
 	})
+}
+
+// handleClientDetach releases everything this connection owns or watches and
+// replies only after the release has completed. A client that waits for the
+// reply can then hand its sessions to another connection with no window in
+// which the old connection still looks like their owner (which is the race
+// that used to make an immediate re-resume fail with CodeForbidden).
+//
+// It is idempotent: a repeated request, or one racing the socket EOF teardown,
+// reports zero released attachments because the first drain consumed them.
+// Detached connections refuse every other method until they close.
+func (c *conn) handleClientDetach(env envelope) {
+	var p hostapi.ClientDetachParams
+	if err := env.DecodeParams(&p); err != nil {
+		c.replyError(env.ID, codeInvalidParams, err.Error())
+		return
+	}
+	reason := p.Reason
+	if reason == "" {
+		reason = "client detached"
+	}
+	detached, watching := c.releaseSessions(reason)
+	c.reply(env.ID, hostapi.ClientDetachResult{OK: true, Detached: detached, Watching: watching})
 }
 
 func (c *conn) handleServerStatus(env envelope) {

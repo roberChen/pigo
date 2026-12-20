@@ -22,9 +22,10 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/roberChen/pigo/internal/hostapi"
+	"github.com/roberChen/pigo/internal/hostapi/legacy"
 	"github.com/roberChen/pigo/internal/hostpath"
 )
 
@@ -75,6 +76,14 @@ type Client struct {
 	closed         bool
 	readErr        error
 	callbackErrors uint64
+	// enqueued counts events appended to queue and resolved counts those that
+	// have left the pipeline (delivered to subscribers, or evicted under
+	// backpressure). FlushEvents snapshots enqueued and waits for resolved to
+	// reach it, which is the ordering barrier a caller needs when an RPC reply
+	// can overtake the events that preceded it on the socket.
+	enqueued   uint64
+	resolved   uint64
+	resolvedCh chan struct{}
 
 	hello    hostapi.HelloResult
 	closeCh  chan struct{}
@@ -83,6 +92,14 @@ type Client struct {
 	permSig  chan struct{}
 	dispDone chan struct{}
 	permDone chan struct{}
+
+	// used records whether this connection ever asked the host for session
+	// state. Close only runs the client.detach handshake when there is something
+	// to release, so status/stop/shutdown-probe connections stay one-RPC.
+	used atomic.Bool
+	// detachOnce makes the optional client.detach handshake run at most once,
+	// even when Close is called concurrently or in a cleanup after an error.
+	detachOnce sync.Once
 }
 
 // result is one request's outcome.
@@ -137,15 +154,16 @@ func Connect(opts Options) (*Client, error) {
 		return nil, ErrNotRunning{Dir: opts.Dir, Socket: socket}
 	}
 	c := &Client{
-		nc:       nc,
-		opt:      opts,
-		pending:  make(map[string]chan result),
-		closeCh:  make(chan struct{}),
-		doneCh:   make(chan struct{}),
-		queueSig: make(chan struct{}, 1),
-		permSig:  make(chan struct{}, 1),
-		dispDone: make(chan struct{}),
-		permDone: make(chan struct{}),
+		nc:         nc,
+		opt:        opts,
+		pending:    make(map[string]chan result),
+		closeCh:    make(chan struct{}),
+		doneCh:     make(chan struct{}),
+		queueSig:   make(chan struct{}, 1),
+		permSig:    make(chan struct{}, 1),
+		resolvedCh: make(chan struct{}),
+		dispDone:   make(chan struct{}),
+		permDone:   make(chan struct{}),
 	}
 	go c.read()
 	go c.dispatchLoop()
@@ -233,14 +251,27 @@ func (c *Client) fail(err error) {
 // hung one, and nothing would ever resend it.
 func (c *Client) enqueue(env hostapi.Envelope) {
 	c.mu.Lock()
+	if c.closed {
+		// The dispatcher drains what was already queued and then exits on
+		// closeCh; appending after that point would strand the event forever
+		// and leave a FlushEvents waiter blocked on a target that can no longer
+		// resolve.
+		c.mu.Unlock()
+		return
+	}
 	if len(c.queue) >= maxQueuedEvents {
 		if at := firstDroppable(c.queue); at >= 0 {
 			c.queue = append(c.queue[:at], c.queue[at+1:]...)
 			c.dropped++
+			// The evicted event left the pipeline (it will never be delivered);
+			// count it as resolved so a FlushEvents barrier does not wait for a
+			// dropped increment that no longer exists.
+			c.resolveLocked()
 		} else {
 			// Every queued event is a lifecycle event: report the loss the same
 			// way (the client re-reads the final result) instead of letting the
-			// queue grow without bound.
+			// queue grow without bound. The incoming event is simply not
+			// enqueued, so it is not part of the barrier's target either.
 			c.dropped++
 			c.mu.Unlock()
 			c.nudgeDispatcher()
@@ -248,8 +279,56 @@ func (c *Client) enqueue(env hostapi.Envelope) {
 		}
 	}
 	c.queue = append(c.queue, env)
+	c.enqueued++
 	c.mu.Unlock()
 	c.nudgeDispatcher()
+}
+
+// resolveLocked marks one queued event as having left the pipeline (delivered
+// or evicted) and wakes every FlushEvents waiter. A caller must hold c.mu.
+func (c *Client) resolveLocked() {
+	c.resolved++
+	if c.resolvedCh != nil {
+		close(c.resolvedCh)
+		c.resolvedCh = nil
+	}
+}
+
+// FlushEvents blocks until every event that had been appended to the client's
+// session-event queue when FlushEvents was called has been delivered to its
+// subscribers (or dropped under backpressure), or until ctx ends.
+//
+// It is the ordering barrier a caller needs when an RPC response can overtake
+// the server events that preceded it on the same socket: the reader goroutine
+// enqueues events and wakes the dispatcher, while the response goes straight
+// to the caller, so Prompt returning does not imply the turn's deltas and
+// turn_end have been rendered yet. Prompt deliberately does not wait for this
+// itself — a blocked subscriber must not stall unrelated RPCs — so a UI that
+// renders from callbacks opts in at the points where order matters.
+//
+// Permission events use their own dispatcher and are not part of this barrier.
+func (c *Client) FlushEvents(ctx context.Context) error {
+	c.mu.Lock()
+	target := c.enqueued
+	c.mu.Unlock()
+	for {
+		c.mu.Lock()
+		if c.resolved >= target {
+			c.mu.Unlock()
+			return nil
+		}
+		ch := c.resolvedCh
+		if ch == nil {
+			ch = make(chan struct{})
+			c.resolvedCh = ch
+		}
+		c.mu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 }
 
 // nudgeDispatcher wakes the event dispatcher without blocking.
@@ -337,6 +416,11 @@ func (c *Client) drainEvents() {
 		c.queue = c.queue[1:]
 		c.mu.Unlock()
 		c.deliver(env)
+		// Resolve after the callbacks ran, so a FlushEvents waiter observes the
+		// event only once its subscribers have rendered it.
+		c.mu.Lock()
+		c.resolveLocked()
+		c.mu.Unlock()
 	}
 }
 
@@ -455,8 +539,38 @@ func (c *Client) Socket() string {
 	return hostpath.SocketPath(c.opt.Dir)
 }
 
+// detachTimeout bounds the optional client.detach handshake during Close. A
+// host that stops answering must not make Close hang: after the bound the
+// socket closes anyway and the host's EOF path releases the same sessions.
+const detachTimeout = time.Second
+
+// detach releases this connection's sessions on the host before the socket is
+// torn down. It is a best-effort, capability-gated handshake: an older host
+// (or a connection that never claimed session state) skips it and keeps the
+// plain close-the-socket behaviour, and a failure is ignored because the
+// socket-close path detaches the same sessions server-side.
+//
+// The handshake exists to close the ownership race: without it a client that
+// closes its socket and a second client that immediately resumes the same
+// session can interleave so the resume sees the old connection as owner and
+// fails with CodeForbidden.
+func (c *Client) detach() {
+	if !c.hello.HasCapability(hostapi.CapabilityClientDetach) || !c.used.Load() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), detachTimeout)
+	defer cancel()
+	var out hostapi.ClientDetachResult
+	_ = c.callAs(ctx, hostapi.MethodClientDetach, hostapi.ClientDetachParams{Reason: "closed by client"}, &out)
+}
+
 // Close tears the connection down.
 func (c *Client) Close() error {
+	// Release owned/watched sessions on the host before tearing the socket down
+	// so a session can be resumed by another connection immediately after Close
+	// returns. The handshake is bounded and skipped when the host does not
+	// advertise client.detach.
+	c.detachOnce.Do(c.detach)
 	c.fail(errors.New("hostclient: closed by client"))
 	// Close the socket *before* waiting for the reader: it is parked in Read, so
 	// waiting first would burn the whole grace period on a healthy peer (Close
@@ -625,6 +739,7 @@ func (c *Client) Shutdown() error {
 // CreateSession starts a conversation rooted at cwd (empty means the host's own
 // working directory).
 func (c *Client) CreateSession(cwd, model, title string) (hostapi.SessionInfo, error) {
+	c.used.Store(true)
 	var out hostapi.SessionCreateResult
 	err := c.request(hostapi.MethodSessionCreate, hostapi.SessionCreateParams{Cwd: cwd, Model: model, Title: title}, &out)
 	return out.Session, err
@@ -659,6 +774,7 @@ func (c *Client) ListSessions() ([]hostapi.SessionInfo, error) {
 
 // Resume attaches to a persisted session and returns its replayed conversation.
 func (c *Client) Resume(id string) (hostapi.SessionResumeResult, error) {
+	c.used.Store(true)
 	var out hostapi.SessionResumeResult
 	err := c.request(hostapi.MethodSessionResume, hostapi.SessionResumeParams{ID: id}, &out)
 	return out, err

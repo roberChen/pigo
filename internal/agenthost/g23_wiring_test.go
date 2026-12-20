@@ -195,6 +195,7 @@ func TestG23_Wiring(t *testing.T) {
 			ProviderName: "queue-test",
 			Provider:     prov,
 			Tools:        []agentcore.AgentTool{gate},
+			Approve:      true,
 		}, nil)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -333,6 +334,7 @@ func TestG23_Wiring(t *testing.T) {
 			ProviderName: "queue-test",
 			Provider:     prov,
 			Tools:        []agentcore.AgentTool{gate},
+			Approve:      true,
 		}, nil)
 		if err != nil {
 			t.Fatalf("New: %v", err)

@@ -154,6 +154,7 @@ func newP7Host(t *testing.T, tool *probeTool, callID string) (*agentHost, *toolC
 		ProviderName: "p7-test",
 		Provider:     prov,
 		Tools:        []agentcore.AgentTool{tool},
+		Approve:      true,
 	}, nil)
 	if err != nil {
 		t.Fatalf("New: %v", err)
