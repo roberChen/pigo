@@ -180,6 +180,172 @@ done
 # 未知参数必须报错退出，否则拼错选项会静默生成一份缺字段的报告。
 expect_rc 2 "未知参数被拒" -- "$here/soak-report.sh" --nope x
 
+# ---- 详细报告：元数据、判据速览、步骤结果、运行配置、失败要点、多日志、截断 ----
+echo "== soak-report.sh 详细信息 =="
+printf '记录工具链\tsuccess\t1s\n构建\tsuccess\t3s\n测试\tfailure\t12s\n长稳\tskipped\t—\n' >"$tmp/steps.tsv"
+cat >"$tmp/config.json" <<'JSON'
+{
+  "Duration": 7200000000000,
+  "Seed": 12345,
+  "Scenario": "normal",
+  "InitialClients": 6,
+  "MaxClients": 16,
+  "MinClientLifetime": 2000000000,
+  "MaxClientLifetime": 6000000000,
+  "LLMLatency": 25000000,
+  "LLMErrorRate": 0.03,
+  "ModelSwitchEvery": 2,
+  "RequireTaskCoverage": false,
+  "Tools": "read,write,bash"
+}
+JSON
+printf '{"kind":"tool_result_mismatch","error":"a"}\n{"kind":"tool_result_mismatch","error":"b"}\n{"kind":"reply_mismatch","error":"c"}\n' >"$tmp/protocol.log"
+printf '=== RUN   TestSomething\n    soak_test.go:33: Cancel() = true after the run ended\n--- FAIL: TestSomething (1.5s)\nFAIL\npanic: boom\n' >"$tmp/fail.log"
+printf 'WARNING: DATA RACE\nRead at 0x00 by goroutine 7\n' >"$tmp/inproc.log"
+"$here/soak-report.sh" \
+	--summary "$tmp/summary.json" \
+	--run-url "https://example.invalid/run/7" \
+	--run-id 7 \
+	--commit abcdef1234567890 \
+	--ref master \
+	--duration 2h \
+	--event schedule \
+	--attempt 2 \
+	--runner "Linux/X64" \
+	--go-version go1.27.0 \
+	--race true \
+	--seed 12345 \
+	--artifact-name soak-9 \
+	--artifact-url "https://example.invalid/run/7#artifacts" \
+	--failed "测试(failure)" \
+	--steps "$tmp/steps.tsv" \
+	--config "$tmp/config.json" \
+	--protocol "$tmp/protocol.log" \
+	--log "测试=$tmp/fail.log" \
+	--log "进程内长稳=$tmp/inproc.log" \
+	--log "测试重复=$tmp/fail.log" \
+	--repro "go test ./..." >"$tmp/detail.md" 2>"$tmp/detail.err"
+rc=$?
+if [ "$rc" = 0 ]; then ok "详细报告渲染成功"; else no "详细报告渲染成功" "$(cat "$tmp/detail.err")"; fi
+
+check() {
+	local needle=$1 label=$2
+	if grep -qF "$needle" "$tmp/detail.md"; then
+		ok "详细报告包含 $label"
+	else
+		no "详细报告包含 $label" "$(grep -n '###' "$tmp/detail.md" | head -20)"
+	fi
+}
+check '| 触发事件 | `schedule` |' '触发事件行'
+check '| Run 尝试 | 第 2 次 |' '重跑次数行（attempt>1）'
+check '| Runner | `Linux/X64` |' 'runner 行'
+check '| Go | `go1.27.0` |' 'Go 版本行'
+check '| Race | `true` |' 'race 行'
+check '| Seed | `12345` |' 'seed 行'
+check '| Artifact | `soak-9`' 'artifact 名称'
+check '[下载](https://example.invalid/run/7#artifacts)' 'artifact 链接'
+check '### 判据速览' '判据速览小节'
+check '`hostErrors=2`' '判据速览列出非零计数器'
+check '### 步骤结果' '步骤结果表'
+check '| 测试 | `failure` | 12s |' '失败步骤 outcome 与耗时'
+check '| 长稳 | `skipped` | — |' '跳过步骤耗时占位'
+check '### 运行配置（config.json）' '运行配置小节'
+check '| `Duration` | 7200s |' '运行配置把 Duration 渲染成秒'
+check '| `Tools` | read,write,bash |' '运行配置带工具集合'
+check '### 失败要点' '失败要点小节'
+check 'Cancel() = true after the run ended' '失败要点摘出测试断言行'
+check 'WARNING: DATA RACE' '失败要点摘出 DATA RACE'
+check 'panic: boom' '失败要点摘出 panic'
+check '测试 · 日志尾部' '按标签渲染日志小节'
+check '进程内长稳 · 日志尾部' '第二份日志也有自己的小节'
+check '共 `3` 条（完整列表在 artifact 的 `protocol-errors.log`）' '协议违例计数'
+check 'tool_result_mismatch' '协议违例种类统计'
+check 'reply_mismatch' '协议违例第二种'
+# 同一路径通过两个标签传入时只渲染一次，避免重复占正文。
+if [ "$(grep -c 'panic: boom' "$tmp/detail.md")" -ge 2 ] && [ "$(grep -c '测试重复 · 日志尾部' "$tmp/detail.md")" = "0" ]; then
+	ok "重复日志路径只渲染一次（按首个标签）"
+else
+	no "重复日志路径只渲染一次（按首个标签）" "$(grep -c '测试 · 日志尾部' "$tmp/detail.md") / $(grep -c '测试重复 · 日志尾部' "$tmp/detail.md")"
+fi
+
+# 日志行数上限可调；正文超长时在行边界截断并写明，保证不超过 issue 65536 字符硬上限。
+SOAK_REPORT_LOG_LINES=2 "$here/soak-report.sh" --summary "" --log "x=$tmp/fail.log" >"$tmp/short.md" 2>&1
+if grep -q '最后 2 行，共 ' "$tmp/short.md"; then
+	ok "日志尾部行数可配置"
+else
+	no "日志尾部行数可配置" "$(head -10 "$tmp/short.md")"
+fi
+SOAK_REPORT_MAX_BYTES=300 "$here/soak-report.sh" --summary "$tmp/summary.json" --log "x=$tmp/fail.log" >"$tmp/trunc.md" 2>&1
+if grep -q '报告超过 300 字节，后续内容已截断' "$tmp/trunc.md" && [ "$(wc -c <"$tmp/trunc.md" | tr -d ' ')" -le 600 ]; then
+	ok "超长正文在行边界截断并说明"
+else
+	no "超长正文在行边界截断并说明" "bytes=$(wc -c <"$tmp/trunc.md")"
+fi
+
+# summary 缺失（构建/测试阶段就失败）时报告仍然成立，且判据速览不炸。
+"$here/soak-report.sh" --failed "构建(failure)" --log "构建=$tmp/fail.log" >"$tmp/nosummary.md" 2>&1
+if [ $? -eq 0 ] && grep -q '构建 · 日志尾部' "$tmp/nosummary.md" && ! grep -q '判据速览' "$tmp/nosummary.md"; then
+	ok "缺 summary.json 时跳过指标与判据速览"
+else
+	no "缺 summary.json 时跳过指标与判据速览" "$(head -20 "$tmp/nosummary.md")"
+fi
+
+echo "== step-run.sh =="
+(cd "$tmp" && bash "$here/step-run.sh" demo bash -c 'echo out; echo err >&2; exit 3') >"$tmp/step.out" 2>&1
+if [ $? -eq 3 ]; then ok "step-run 原样返回失败退出码"; else no "step-run 原样返回失败退出码" "$(cat "$tmp/step.out")"; fi
+if grep -q '^out$' "$tmp/step-demo.log" && grep -q '^err$' "$tmp/step-demo.log"; then
+	ok "step-run 同时捕获 stdout 与 stderr"
+else
+	no "step-run 同时捕获 stdout 与 stderr" "$(cat "$tmp/step-demo.log" 2>/dev/null)"
+fi
+if [ -f "$tmp/step-demo.elapsed" ] && [[ $(cat "$tmp/step-demo.elapsed") =~ ^[0-9]+$ ]]; then
+	ok "step-run 记录耗时（秒）"
+else
+	no "step-run 记录耗时（秒）" "$(cat "$tmp/step-demo.elapsed" 2>/dev/null)"
+fi
+
+echo "== soak.yml 报告契约 =="
+# 失败报告必须覆盖：每个可能失败的步骤留日志、步骤结果表、配置与元数据进正文、
+# 报告进 artifact、artifact 上传在渲染之前。
+for pair in \
+	"step-logs:bash .github/scripts/step-run.sh build go build ./..." \
+	"vet-step:bash .github/scripts/step-run.sh vet go vet ./..." \
+	"test-step:bash .github/scripts/step-run.sh test go test -race ./..." \
+	"longstay-elapsed:echo \"\$elapsed\" > step-longstay.elapsed" \
+	"inproc-elapsed:echo \"\$(( \$(date +%s) - start ))\" > step-inproc.elapsed" \
+	"steps-tsv:>evidence/steps.tsv" \
+	"render-step:- name: Render failure report" \
+	"report-config:--config evidence/config.json" \
+	"report-steps:--steps evidence/steps.tsv" \
+	"report-meta:--event \"\${{ github.event_name }}\"" \
+	"report-attempt:--attempt \"\${{ github.run_attempt }}\"" \
+	"report-runner:--runner \"\${{ runner.os }}/\${{ runner.arch }}\"" \
+	"report-go:--go-version \"\$go_version\"" \
+	"report-artifact:--artifact-name \"soak-\${{ github.run_number }}\"" \
+	"report-in-artifact:cp -f soak-report.md evidence/soak-report.md" \
+	"issue-fallback:报告渲染步骤失败，未能生成完整正文"; do
+	needle=${pair#*:}
+	if grep -Fq -- "$needle" "$soak_yml"; then
+		ok "soak.yml 含 ${pair%%:*}"
+	else
+		no "soak.yml 含 ${pair%%:*}" "缺: $needle"
+	fi
+done
+# 渲染必须在上传 artifact 之前：否则 issue 链到的 artifact 里没有这份报告。
+render_line=$(grep -n -- '- name: Render failure report' "$soak_yml" | cut -d: -f1)
+upload_line=$(grep -n -- '- name: Upload evidence' "$soak_yml" | cut -d: -f1)
+if [ -n "$render_line" ] && [ -n "$upload_line" ] && [ "$render_line" -lt "$upload_line" ]; then
+	ok "失败报告在上传 artifact 之前渲染"
+else
+	no "失败报告在上传 artifact 之前渲染" "render=$render_line upload=$upload_line"
+fi
+# 失败层挂载自己的日志：构建失败时不能只把 longstay 日志当正文。
+if grep -Fq '"OUTCOME_BUILD:构建:step-build.log"' "$soak_yml" && grep -Fq 'add_log "长稳（longstay）" "longstay.log"' "$soak_yml"; then
+	ok "失败层按步骤挂载各自的日志"
+else
+	no "失败层按步骤挂载各自的日志" "soak.yml 缺少按层挂日志"
+fi
+
 echo "== soak-failure-issue.sh（假 gh） =="
 # 一个最小的 gh 替身：把每次调用的子命令记到 $GH_LOG，并用 $GH_STATE 里的数字
 # 模拟"当前 open issue 编号"。

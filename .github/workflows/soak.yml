@@ -120,28 +120,42 @@ jobs:
         with:
           go-version: stable
 
+      # 工具链版本进 issue 报告：runner 的 stable 会随时间漂移，复现一次旧失败
+      # 时必须知道当时用的是哪个 Go。
+      - name: Record toolchain
+        id: toolchain
+        run: |
+          go version | sed 's/^go version //' | tee step-toolchain.log > step-go-version.txt
+
       # 下限写死在脚本里而不是依赖 input 的默认值：手动触发时把 duration 改成 30s
       # 也应该被拦下来，否则「十分钟的长稳」会悄悄退化成一次冒烟。
       - name: Check duration
         id: duration
         run: |
-          seconds=$(bash .github/scripts/soak-duration.sh "$SOAK_DURATION" "$SOAK_MIN_DURATION" "$SOAK_MAX_DURATION")
+          set -o pipefail
+          start=$(date +%s)
+          rc=0
+          seconds=$(bash .github/scripts/soak-duration.sh "$SOAK_DURATION" "$SOAK_MIN_DURATION" "$SOAK_MAX_DURATION" 2>&1 | tee step-duration.log | tail -n1) || rc=$?
+          echo "$(( $(date +%s) - start ))" > step-duration.elapsed
+          [ "$rc" -eq 0 ] || exit "$rc"
           echo "seconds=$seconds" >>"$GITHUB_OUTPUT"
           echo "请求时长 $SOAK_DURATION（${seconds}s），允许范围 $SOAK_MIN_DURATION..$SOAK_MAX_DURATION"
 
       # ---- 冒烟阶段：构建 + 测试，全绿才值得占用十分钟 ----
 
+      # 每个可能失败的步骤都通过 step-run.sh 留下 step-<id>.log 与耗时：报告在
+      # 失败时把失败步骤的日志尾部与关键行直接放进 issue，而不是只报一个步骤名。
       - name: Build
         id: build
-        run: go build ./...
+        run: bash .github/scripts/step-run.sh build go build ./...
 
       - name: Vet
         id: vet
-        run: go vet ./...
+        run: bash .github/scripts/step-run.sh vet go vet ./...
 
       - name: Test
         id: test
-        run: go test -race ./...
+        run: bash .github/scripts/step-run.sh test go test -race ./...
 
       - name: Build pigo for the soak
         id: binary
@@ -149,10 +163,10 @@ jobs:
           # -race 让数据竞争从「偶发线上问题」变成当场失败，值得用更多 CPU 换来。
           # 它只支持本 job 所在的 linux/amd64，正好够用。
           if [ "$SOAK_RACE" = "true" ]; then
-            go build -race -o pigo-soak ./cmd/pigo
+            bash .github/scripts/step-run.sh binary go build -race -o pigo-soak ./cmd/pigo
             echo "已构建 -race 版 pigo"
           else
-            go build -o pigo-soak ./cmd/pigo
+            bash .github/scripts/step-run.sh binary go build -o pigo-soak ./cmd/pigo
             echo "已构建普通 pigo"
           fi
 
@@ -161,7 +175,7 @@ jobs:
         run: |
           # 先编译成独立二进制再运行，而不是 go tool longstay：go tool 是父进程，
           # timeout 的 SIGINT 只会送到它，长稳进程收不到，最终被 SIGKILL，什么都写不出来。
-          go build -o longstay ./e2e/longstay
+          bash .github/scripts/step-run.sh harness go build -o longstay ./e2e/longstay
 
       # ---- 长稳阶段 ----
 
@@ -188,6 +202,7 @@ jobs:
             timeout --signal=INT --kill-after=120s "$((SOAK_SECONDS + 900))s" \
             ./longstay "${args[@]}" 2>&1 | tee longstay.log || rc=$?
           elapsed=$(( $(date +%s) - start ))
+          echo "$elapsed" > step-longstay.elapsed
 
           # 提前退出的判定必须自己写。longstay 把 SIGINT 当作「正常停止」——它做完整
           # 的优雅关闭后返回 0，因为那在交互使用下是对的。但在这里，被 timeout 打断
@@ -222,12 +237,19 @@ jobs:
           # cycles/msgs/askActions/compactions…）只在 -v 下打印，缺了它们，
           # inproc-soak.log 与 step summary 里只剩一句 "ok <pkg> 21s"，看不出
           # 这一轮到底跑了哪些场景（compactions=0 这种信号也就被埋掉了）。
+          start=$(date +%s)
+          rc=0
           GORACE=halt_on_error=1 \
             PIGO_SOAK=1 \
             PIGO_SOAK_DURATION="$dur" \
             PIGO_SOAK_SEED="$SOAK_SEED" \
             go test -race -timeout "$((secs + 300))s" -v -run '^TestSoak_' -count=1 \
-              ./internal/agenthost/ ./internal/cli/tui/ 2>&1 | tee inproc-soak.log
+              ./internal/agenthost/ ./internal/cli/tui/ 2>&1 | tee inproc-soak.log || rc=$?
+          echo "$(( $(date +%s) - start ))" > step-inproc.elapsed
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::进程内长稳退出码 $rc"
+            exit "$rc"
+          fi
 
           # 「跑过了」要自己证明：go test -run '^TestSoak_' 在没有测试匹配时照样退出
           # 0（[no tests to run]），而两个长稳在 PIGO_SOAK 未设置时会 t.Skip。少了这
@@ -247,6 +269,8 @@ jobs:
           {
             echo "## 长稳结果（$SOAK_DURATION）"
             echo
+            echo "Go：\`$(cat step-go-version.txt 2>/dev/null || echo unknown)\` · race：\`${SOAK_RACE}\` · seed：\`${SOAK_SEED:-（随机）}\`"
+            echo
             bash .github/scripts/soak-summary.sh e2e-results/soak/summary.json
             if [ -f inproc-soak.log ]; then
               echo
@@ -256,6 +280,30 @@ jobs:
               echo '```'
             fi
           } >>"$GITHUB_STEP_SUMMARY"
+
+      # 把每一步的 outcome 与耗时写成 TSV，issue 报告用它渲染「步骤结果」表。
+      # 放在 Collect 之前：报告和 artifact 都需要这份表格。
+      - name: Collect step results
+        if: always()
+        run: |
+          mkdir -p evidence
+          emit() { # <id> <name> <outcome>
+            local id=$1 name=$2 outcome=$3 elapsed="—"
+            [ -f "step-${id}.elapsed" ] && elapsed="$(cat "step-${id}.elapsed")s"
+            printf '%s\t%s\t%s\n' "$name" "$outcome" "$elapsed"
+          }
+          {
+            emit toolchain "记录工具链" "${{ steps.toolchain.outcome }}"
+            emit duration "时长校验" "${{ steps.duration.outcome }}"
+            emit build "构建" "${{ steps.build.outcome }}"
+            emit vet "vet" "${{ steps.vet.outcome }}"
+            emit test "测试" "${{ steps.test.outcome }}"
+            emit binary "构建 pigo" "${{ steps.binary.outcome }}"
+            emit harness "构建 longstay" "${{ steps.harness.outcome }}"
+            emit longstay "长稳" "${{ steps.longstay.outcome }}"
+            emit inproc "进程内长稳" "${{ steps.inproc.outcome }}"
+          } >evidence/steps.tsv
+          cat evidence/steps.tsv
 
       # artifact 只收脱敏后的尾巴。home/ 含 server.token 与 session 提示词，公开
       # 仓库的 artifact 谁都能下载（见 e2e/longstay/README.md 的安全提示）；事件的
@@ -275,36 +323,25 @@ jobs:
           # 协议违例整轮保留：events.jsonl 太密，尾部 200 行只够十几秒，而失败时
           # 第一手线索就在这里（harness 已把它单独写成有界文件）。
           cp -f e2e-results/soak/protocol-errors.log evidence/ 2>/dev/null || true
+          # 失败步骤自己的日志：构建/vet/测试的错误原文必须能直接从 issue 看到，
+          # 而不是只写一句"测试(failure)"再让人点进 run 日志翻。
+          for f in step-*.log; do
+            [ -f "$f" ] && cp -f "$f" evidence/
+          done
+          cp -f step-*.elapsed evidence/ 2>/dev/null || true
+          cp -f step-go-version.txt evidence/ 2>/dev/null || true
           du -sh e2e-results/soak 2>/dev/null || true
           ls -la evidence
 
-      - name: Upload evidence
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: soak-${{ github.run_number }}
-          if-no-files-found: ignore
-          retention-days: 14
-          path: evidence/
-
-      # 只要有任何一步没成功就开 issue。用 failure()：被 timeout 包裹的 longstay 以
-      # 124/130 退出同样算失败，而 cancelled（人主动停掉）不该开 issue。
-      - name: Open or update failure issue
-        id: report
-        # 只有定时与手动触发才报 issue：CI 里失败已经挂在 commit / PR 上，再开一条
-        # 只是把同一个信号说两遍；fork PR 的 token 还是只读的，写 issue 会变红。
-        #
-        # 用白名单而不是「不等于 workflow_call」：GitHub 文档说被调用工作流的 github
-        # 上下文关联的是调用方，于是那里的 event_name 是 push / pull_request 而不是
-        # workflow_call。无论语义如何，push 和 pull_request 都不等于 schedule 或
-        # workflow_dispatch，白名单在两种情况下都正确。
+      # 失败报告在 artifact 上传之前渲染：先归档证据，再生成正文，最后上传，
+      # 这样 issue 正文与 artifact 里的 soak-report.md 是同一份内容，issue 链接
+      # 指向的 artifact 也已经存在。
+      - name: Render failure report
+        id: render
         if: failure() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-          GITHUB_RUN_ID: ${{ github.run_id }}
-          GITHUB_SERVER_URL: ${{ github.server_url }}
           # 失败步骤直接从各 step 的 outcome 拼出来，带上中文名便于阅读。
+          OUTCOME_TOOLCHAIN: ${{ steps.toolchain.outcome }}
           OUTCOME_DURATION: ${{ steps.duration.outcome }}
           OUTCOME_BUILD: ${{ steps.build.outcome }}
           OUTCOME_VET: ${{ steps.vet.outcome }}
@@ -316,6 +353,7 @@ jobs:
         run: |
           failed=""
           for pair in \
+            "OUTCOME_TOOLCHAIN:记录工具链" \
             "OUTCOME_DURATION:时长校验" \
             "OUTCOME_BUILD:构建" \
             "OUTCOME_VET:vet" \
@@ -355,16 +393,51 @@ jobs:
             repro="PIGO_SOAK=1 PIGO_SOAK_DURATION=30s PIGO_SOAK_SEED=${SOAK_SEED:-1} go test -race -run '^TestSoak_' -count=1 ./internal/agenthost/ ./internal/cli/tui/"
           fi
 
-          # 同理：只有 inproc 真的失败（且 longstay 没失败）时才挂它的日志。
+          # 日志小节按失败层挂载：只有真的失败的步骤才带自己的日志，且 longstay
+          # 失败时同时带上 host 日志尾部与协议违例；调用方把同一份日志按"失败层"
+          # 和"兜底"重复传入时报告脚本会去重。
           log_arg=()
-          if [ "${OUTCOME_LONGSTAY:-skipped}" != "failure" ] && [ "$OUTCOME_INPROC" = "failure" ] && [ -f inproc-soak.log ]; then
-            log_arg=(--log inproc-soak.log)
-          elif [ -f longstay.log ]; then
-            log_arg=(--log longstay.log)
-          elif [ -f inproc-soak.log ]; then
-            log_arg=(--log inproc-soak.log)
+          add_log() {
+            if [ -n "${2:-}" ] && [ -s "$2" ]; then
+              log_arg+=(--log "$1=$2")
+            fi
+          }
+          for spec in \
+            "OUTCOME_TOOLCHAIN:记录工具链:step-toolchain.log" \
+            "OUTCOME_DURATION:时长校验:step-duration.log" \
+            "OUTCOME_BUILD:构建:step-build.log" \
+            "OUTCOME_VET:vet:step-vet.log" \
+            "OUTCOME_TEST:测试:step-test.log" \
+            "OUTCOME_BINARY:构建 pigo:step-binary.log" \
+            "OUTCOME_HARNESS:构建 longstay:step-harness.log"; do
+            var=${spec%%:*}
+            rest=${spec#*:}
+            name=${rest%%:*}
+            file=${rest#*:}
+            if [ "${!var:-skipped}" = "failure" ]; then
+              add_log "$name" "$file"
+            fi
+          done
+          # longstay 层：harness 日志 + host 日志尾部 + 最近事件。只有真的失败
+          # （且不是被更早的步骤跳过）才挂，避免把不相关的日志塞满 issue。
+          if [ "${OUTCOME_LONGSTAY:-skipped}" = "failure" ]; then
+            add_log "长稳（longstay）" "longstay.log"
+            add_log "host server.log" "evidence/server.log.tail"
+            add_log "events.jsonl" "evidence/events.jsonl.tail"
+          fi
+          if [ "${OUTCOME_INPROC:-skipped}" = "failure" ]; then
+            add_log "进程内长稳（host + TUI）" "inproc-soak.log"
+          fi
+          # 兜底：没有任何具名层可挂时，至少带上最可能解释失败的那份日志。
+          if [ "${#log_arg[@]}" -eq 0 ]; then
+            if [ -s longstay.log ]; then
+              add_log "日志尾部" "longstay.log"
+            elif [ -s inproc-soak.log ]; then
+              add_log "日志尾部" "inproc-soak.log"
+            fi
           fi
 
+          go_version="$(cat step-go-version.txt 2>/dev/null || true)"
           bash .github/scripts/soak-report.sh \
             --summary e2e-results/soak/summary.json \
             --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
@@ -372,11 +445,62 @@ jobs:
             --commit "${{ github.sha }}" \
             --ref "${{ github.ref_name }}" \
             --duration "$SOAK_DURATION" \
+            --event "${{ github.event_name }}" \
+            --attempt "${{ github.run_attempt }}" \
+            --runner "${{ runner.os }}/${{ runner.arch }}" \
+            --go-version "$go_version" \
+            --race "$SOAK_RACE" \
+            --seed "$SOAK_SEED" \
+            --artifact-name "soak-${{ github.run_number }}" \
+            --artifact-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}#artifacts" \
             --failed "${failed:-未知步骤}" \
             --protocol evidence/protocol-errors.log \
+            --config evidence/config.json \
+            --steps evidence/steps.tsv \
             "${log_arg[@]}" \
             --repro "$repro" >soak-report.md
+          # 报告本身也进 artifact：issue 正文被截断或以后被编辑时，artifact 里
+          # 仍是完整一份。
+          cp -f soak-report.md evidence/soak-report.md
+          echo "报告正文 $(wc -c <soak-report.md | tr -d ' ') 字节，日志小节 ${#log_arg[@]} 个"
 
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: soak-${{ github.run_number }}
+          if-no-files-found: ignore
+          retention-days: 14
+          path: evidence/
+
+      # 只要有任何一步没成功就开 issue。用 failure()：被 timeout 包裹的 longstay 以
+      # 124/130 退出同样算失败，而 cancelled（人主动停掉）不该开 issue。
+      - name: Open or update failure issue
+        id: report
+        # 只有定时与手动触发才报 issue：CI 里失败已经挂在 commit / PR 上，再开一条
+        # 只是把同一个信号说两遍；fork PR 的 token 还是只读的，写 issue 会变红。
+        #
+        # 用白名单而不是「不等于 workflow_call」：GitHub 文档说被调用工作流的 github
+        # 上下文关联的是调用方，于是那里的 event_name 是 push / pull_request 而不是
+        # workflow_call。无论语义如何，push 和 pull_request 都不等于 schedule 或
+        # workflow_dispatch，白名单在两种情况下都正确。
+        if: failure() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+        run: |
+          # Render failure report 在极少数情况下可能没写出正文（例如脚本自身
+          # 报错）。上报必须仍然发生，归档里留个占位说明，而不是让这条 issue
+          # 悄悄消失。
+          if [ ! -s soak-report.md ]; then
+            {
+              echo "冒烟在 **${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}** 失败。"
+              echo
+              echo "报告渲染步骤失败，未能生成完整正文；详见该 run 的日志与 artifact。"
+            } >soak-report.md
+          fi
           bash .github/scripts/soak-failure-issue.sh soak-report.md
 
       # 让失败在 run 页面上直接可点，而不是藏在日志末尾。
