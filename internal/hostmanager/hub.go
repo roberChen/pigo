@@ -218,8 +218,11 @@ func (h *SessionHub) publish(origin agenthost.Event, wire *hostapi.WireEvent) {
 	wire.SessionID = h.sessionID
 	h.appendRingLocked(wire)
 	h.partial = h.derivePartialLocked(origin)
-	h.broadcastLocked(OutFrame{Event: wire}, h.seq)
+	overflowed := h.broadcastLocked(OutFrame{Event: wire}, h.seq)
 	h.mu.Unlock()
+	for _, id := range overflowed {
+		h.failSubRequests(id, "overflow")
+	}
 	// A published snapshot accompanies every finished run, so the state.changed
 	// for it arrives promptly rather than only on the next host signal.
 	if _, isDone := origin.(agenthost.Done); isDone {
@@ -321,26 +324,65 @@ func (h *SessionHub) setHistory(list agentcore.MessageList, viewRev uint64) {
 }
 
 // broadcastLocked enqueues a frame on every subscription, removing any that
-// overflows and leaving it a resync.required frame (§4.4 rule 3). The caller
+// overflows and leaving it a resync.required frame (§4.4 rule 3). It returns the
+// ids of the subscriptions it removed, so the caller can fail the pending reverse
+// requests bound to them after releasing h.mu (§4.7, TC-PERM-034). The caller
 // holds h.mu.
-func (h *SessionHub) broadcastLocked(f OutFrame, lastSeq uint64) {
+func (h *SessionHub) broadcastLocked(f OutFrame, lastSeq uint64) []string {
 	limits := h.m.cfg.Limits
+	var overflowed []string
 	for id, sub := range h.subs {
 		if !sub.enqueue(f, limits.MaxSubscriberEvents, limits.MaxSubscriberBytes,
 			h.m.cfg.ControlQueueItems, h.m.cfg.ControlQueueBytes) {
 			delete(h.subs, id)
 			sub.fail(hostapi.ResyncOverflow, lastSeq, h.sessionID)
 			h.m.stats.overflow.Add(1)
+			overflowed = append(overflowed, id)
 		}
 	}
+	return overflowed
 }
 
 // publishControl enqueues an unsequenced control notification on every
 // subscription. It never touches the ring or the Seq counter.
 func (h *SessionHub) publishControl(frame *hostapi.WireEvent) {
 	h.mu.Lock()
-	h.broadcastLocked(OutFrame{Event: frame}, h.seq)
+	overflowed := h.broadcastLocked(OutFrame{Event: frame}, h.seq)
 	h.mu.Unlock()
+	for _, id := range overflowed {
+		h.failSubRequests(id, "overflow")
+	}
+}
+
+// failSubRequests fails the pending reverse requests bound to one control
+// subscription. It is called after the hub and subscription locks are released,
+// so a removal, expiry, replacement or overflow always fails its requests at once
+// instead of leaving them queued on a stream nobody will read (§4.7,
+// TC-PERM-034).
+func (h *SessionHub) failSubRequests(subID, reason string) {
+	if subID == "" {
+		return
+	}
+	h.m.router.FailSubscription(subID, reason)
+}
+
+// ownerControlSub returns the live control subscription of the session's owner
+// lease whose role is owner (§4.7): a reverse request is delivered to that
+// subscription and never to an observer's (TC-PERM-012). A lease holds at most
+// one subscription per session (a new attach replaces it), so the first match is
+// the only match.
+func (h *SessionHub) ownerControlSub(leaseID string) (*Subscription, bool) {
+	if leaseID == "" {
+		return nil, false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, sub := range h.subs {
+		if sub.ownerLease == leaseID && sub.role == hostapi.RoleOwner && !sub.Closed() {
+			return sub, true
+		}
+	}
+	return nil, false
 }
 
 // ---------- attach ----------
@@ -376,16 +418,27 @@ type attachResult struct {
 }
 
 // attach computes the replay window, the history page and the partial, and
-// registers the subscription, all in one critical section.
+// registers the subscription, all in one critical section. A subscription this
+// attach replaces fails its pending reverse requests outside the hub lock
+// (§4.7, TC-PERM-034).
 func (h *SessionHub) attach(req attachRequest) (attachResult, error) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	res, replaced, err := h.attachLocked(req)
+	h.mu.Unlock()
+	for _, id := range replaced {
+		h.failSubRequests(id, "replaced")
+	}
+	return res, err
+}
 
+// attachLocked is attach for a caller that already holds h.mu. It reports the
+// ids of the subscriptions the attach replaced.
+func (h *SessionHub) attachLocked(req attachRequest) (attachResult, []string, error) {
 	res := attachResult{Epoch: h.epoch, LastSeq: h.seq, Partial: h.partial}
 	if req.afterSeq > h.seq {
 		// Defense in depth: opSessionResume already validated afterSeq against
 		// the sequence before claiming ownership or loading a session (§4.4).
-		return attachResult{}, hostapi.NewError(hostapi.CodeInvalidParams,
+		return attachResult{}, nil, hostapi.NewError(hostapi.CodeInvalidParams,
 			"afterSeq is ahead of the session sequence; the client must not send it")
 	}
 
@@ -402,7 +455,7 @@ func (h *SessionHub) attach(req attachRequest) (attachResult, error) {
 		// not a zero-byte page (§4.3/§4.9 item 9).
 		pageBytes, perr := historyPageBudget(h.m.cfg.Limits, req.maxBytes)
 		if perr != nil {
-			return attachResult{}, perr
+			return attachResult{}, nil, perr
 		}
 		res.Replay = []hostapi.WireEvent{}
 		res.ReplayFrom = h.seq
@@ -434,10 +487,11 @@ func (h *SessionHub) attach(req attachRequest) (attachResult, error) {
 		res.ReplayTo = h.seq
 	}
 
+	var replaced []string
 	if req.subscribe {
-		res.Sub = h.newSubLocked(req, res.ReplayTo)
+		res.Sub, replaced = h.newSubLocked(req, res.ReplayTo)
 	}
-	return res, nil
+	return res, replaced, nil
 }
 
 // ringCoversLocked reports whether the ring still holds every event after
@@ -453,8 +507,12 @@ func (h *SessionHub) ringCoversLocked(afterSeq uint64) bool {
 }
 
 // newSubLocked registers a new subscription whose live stream starts after
-// replayTo. The caller holds h.mu.
-func (h *SessionHub) newSubLocked(req attachRequest, replayTo uint64) *Subscription {
+// replayTo. It returns the new subscription and the ids of the subscriptions it
+// replaced, whose pending reverse requests the caller fails after releasing h.mu
+// (§4.7, TC-PERM-034: a replaced subscription fails its requests immediately).
+// The caller holds h.mu.
+func (h *SessionHub) newSubLocked(req attachRequest, replayTo uint64) (*Subscription, []string) {
+	var replaced []string
 	if req.replace && req.leaseID != "" {
 		for id, old := range h.subs {
 			if old.ownerLease == req.leaseID {
@@ -463,6 +521,7 @@ func (h *SessionHub) newSubLocked(req attachRequest, replayTo uint64) *Subscript
 				// resync and end.
 				old.fail(hostapi.ResyncReplaced, h.seq, h.sessionID)
 				h.m.stats.replaced.Add(1)
+				replaced = append(replaced, id)
 			}
 		}
 	}
@@ -487,7 +546,7 @@ func (h *SessionHub) newSubLocked(req attachRequest, replayTo uint64) *Subscript
 		defer recoverGoroutine("sub-expiry", h.sessionID)
 		h.expireSub(sub, hostapi.ResyncDetached)
 	})
-	return sub
+	return sub, replaced
 }
 
 // expireSub removes one subscription whose first-open window or reconnect grace
@@ -505,6 +564,9 @@ func (h *SessionHub) expireSub(sub *Subscription, reason string) {
 	h.mu.Unlock()
 	sub.fail(reason, lastSeq, h.sessionID)
 	h.m.stats.expired.Add(1)
+	// The first-open window or the reconnect grace ran out: no answer can arrive
+	// for this subscription any more (§4.7, TC-ASK-007).
+	h.failSubRequests(sub.id, "expired")
 }
 
 // Sub returns a live subscription by id.
@@ -513,26 +575,6 @@ func (h *SessionHub) Sub(id string) (*Subscription, bool) {
 	defer h.mu.Unlock()
 	sub, ok := h.subs[id]
 	return sub, ok
-}
-
-// removeSub detaches one subscription. A resync reason leaves a resync.required
-// frame behind; any other reason (a session close) just ends the stream.
-func (h *SessionHub) removeSub(id, reason string) {
-	h.mu.Lock()
-	sub, ok := h.subs[id]
-	if ok {
-		delete(h.subs, id)
-	}
-	lastSeq := h.seq
-	h.mu.Unlock()
-	if !ok {
-		return
-	}
-	if isResyncReason(reason) {
-		sub.fail(reason, lastSeq, h.sessionID)
-		return
-	}
-	sub.end(reason)
 }
 
 // removeLeaseSubs detaches every subscription owned by leaseID, used when the
@@ -551,9 +593,10 @@ func (h *SessionHub) removeLeaseSubs(leaseID, reason string) int {
 	for _, sub := range gone {
 		if isResyncReason(reason) {
 			sub.fail(reason, lastSeq, h.sessionID)
-			continue
+		} else {
+			sub.end(reason)
 		}
-		sub.end(reason)
+		h.failSubRequests(sub.id, reason)
 	}
 	return len(gone)
 }
@@ -911,6 +954,7 @@ func (h *SessionHub) publishSessionClosed(reason string) {
 			h.m.cfg.Limits.MaxSubscriberBytes+len(ev.Data)+eventEnvelopeOverhead,
 			h.m.cfg.ControlQueueItems, h.m.cfg.ControlQueueBytes)
 		sub.end(reason)
+		h.failSubRequests(sub.id, reason)
 	}
 }
 

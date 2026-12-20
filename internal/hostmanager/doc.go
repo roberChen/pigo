@@ -5,8 +5,10 @@
 // per-session event hub (session-level Seq, immutable replay ring, immutable
 // Partial, history shadow and pinned history snapshots), subscriptions with
 // their overflow rule, ownership and the deny-side-effects policy transitions,
-// the cwd and invoke allowlists, the prompt/create idempotency tables, and the
-// close and shutdown sequences.
+// the cwd and invoke allowlists, the prompt/create idempotency tables, the
+// reverse-request table that turns agenthost's permission/ask seams into
+// permission.request/ask.request frames on the owner lease's control stream
+// (§4.7), and the close and shutdown sequences.
 //
 // The transports (a local NDJSON socket, HTTP+SSE) call exactly two entry
 // points: Hello to create or renew a lease, and Call for every other rpc method.

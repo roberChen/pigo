@@ -137,6 +137,12 @@ func New(cfg Config) (*Manager, error) {
 		}
 	}
 	m.router = newRequestRouter()
+	// The reverse-request table runs on the manager's clock (so request timeouts
+	// are deterministic under the fake clock) and delivers through the manager's
+	// real hook: the owner lease's control subscription (§4.7, §8 P4). The hook
+	// stays a seam — SetDelivery(nil) disables routing and is fail-closed.
+	m.router.SetClock(cfg.Clock)
+	m.router.SetDelivery(m.deliverReverseRequest)
 	m.scheduleSweep()
 	return m, nil
 }
@@ -149,8 +155,32 @@ func (m *Manager) Config() Config { return m.cfg }
 // Limits returns the hello.limits object.
 func (m *Manager) Limits() hostapi.Limits { return m.cfg.Limits }
 
-// Router exposes the reverse-request table (P4 fills in the delivery side).
+// Router exposes the reverse-request table: the pending table, the failure hooks
+// and the transport-facing ResolveResponse seam (§4.7).
 func (m *Manager) Router() *RequestRouter { return m.router }
+
+// ResolveResponse settles one pending reverse request from a client's JSON-RPC
+// response. It is the manager-level form of RequestRouter.ResolveResponse for a
+// transport that holds the manager rather than the router (§4.7, P5/P6).
+//
+// It passes no epoch, so the §4.7 epoch leg is skipped; a transport that knows
+// the session's current epoch calls ResolveResponseEpoch instead. Skipping the
+// epoch leg is sound because a pending row cannot outlive an epoch change (a
+// session close/finalize, lease release, subscription replacement or
+// reassembly fails its rows), while the lease binding, the "srv-" id and the
+// session ownership still apply (see RequestRouter.ResolveResponseEpoch).
+func (m *Manager) ResolveResponse(leaseID string, resp *hostapi.Response) bool {
+	return m.router.ResolveResponse(leaseID, resp)
+}
+
+// ResolveResponseEpoch settles one pending reverse request from a client's
+// JSON-RPC response and enforces the §4.7 epoch binding when epoch is non-empty:
+// a response from another epoch is ignored like a cross-lease answer and the
+// row stays pending. An empty epoch skips the epoch comparison (see
+// RequestRouter.ResolveResponseEpoch).
+func (m *Manager) ResolveResponseEpoch(leaseID, epoch string, resp *hostapi.Response) bool {
+	return m.router.ResolveResponseEpoch(leaseID, epoch, resp)
+}
 
 // Stats returns the manager counters.
 func (m *Manager) Stats() Stats {

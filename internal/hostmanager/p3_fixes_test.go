@@ -1707,6 +1707,14 @@ func subQueueStats(sub *Subscription) (queued, control, controlBytes, totalBytes
 	return len(sub.queue), sub.control, sub.controlBytes, sub.bytes
 }
 
+// subRequestCount reports the subscription's pending reverse-request counter,
+// the §4.7 item-cap accounting that subQueueStats does not expose.
+func subRequestCount(sub *Subscription) int {
+	sub.mu.Lock()
+	defer sub.mu.Unlock()
+	return sub.requests
+}
+
 // controlFrameOfSize builds an unsequenced state.changed frame whose estimated
 // OutFrame size is exactly size bytes (payload plus the envelope overhead), so
 // the control byte budget can be exercised with exact arithmetic.

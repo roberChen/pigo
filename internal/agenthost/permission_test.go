@@ -241,6 +241,11 @@ func TestP2_ApproverFailClosed(t *testing.T) {
 		if dec == nil || !dec.Block {
 			t.Fatalf("cancelled request allowed the call: %+v", dec)
 		}
+		text := agentcore.ContentToText(*dec.Content)
+		if !strings.Contains(text, "cancelled") {
+			t.Errorf("denial message = %q, want it to mention the cancellation", text)
+		}
+		assertPermissionGuidance(t, text)
 	})
 
 	t.Run("timeout denies", func(t *testing.T) {
@@ -257,13 +262,35 @@ func TestP2_ApproverFailClosed(t *testing.T) {
 		if dec == nil || !dec.Block {
 			t.Fatalf("timed-out request allowed the call: %+v", dec)
 		}
-		if text := agentcore.ContentToText(*dec.Content); !strings.Contains(text, "timed out") {
+		text := agentcore.ContentToText(*dec.Content)
+		if !strings.Contains(text, "timed out") {
 			t.Errorf("denial message = %q, want it to mention the timeout", text)
 		}
+		assertPermissionGuidance(t, text)
 		if elapsed := time.Since(start); elapsed > 2*time.Second {
 			t.Errorf("timeout took %v, want it bounded by the configured 20ms", elapsed)
 		}
 	})
+}
+
+// assertPermissionGuidance checks the TC-PERM-022 tail of a host-authored
+// permission block message: it names the ways out, stays one bounded line and
+// carries no token, path or stack.
+func assertPermissionGuidance(t *testing.T, text string) {
+	t.Helper()
+	for _, want := range []string{"TUI", "trust this project with /trust", "--approve"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("permission block message %q is missing the actionable guidance %q", text, want)
+		}
+	}
+	if len(text) > 300 || strings.Contains(text, "\n") {
+		t.Errorf("permission block message %q, want one bounded line", text)
+	}
+	for _, bad := range []string{"goroutine", ".go:", "Bearer", "token="} {
+		if strings.Contains(text, bad) {
+			t.Errorf("permission block message %q leaks %q", text, bad)
+		}
+	}
 }
 
 // TestP2_PermissionRequestContents pins what the Approver sees: the tool name,

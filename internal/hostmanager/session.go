@@ -375,6 +375,12 @@ func (s *Session) startClose(reason string) {
 	s.closing = true
 	s.closingReason = reason
 	s.mu.Unlock()
+	// A session that started closing can no longer answer a reverse request:
+	// failing them here (not only in the finalizer) means no permission/ask
+	// waiter outlives the close request and none of them can hold the close
+	// sequence (§4.7, TC-PERM-023). deleteSession repeats the call as an
+	// idempotent backstop.
+	s.m.router.FailSession(s.id, reason)
 	go s.finalize(reason)
 }
 

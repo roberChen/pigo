@@ -12,6 +12,7 @@ package hostmanager
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sync"
 	"time"
@@ -74,7 +75,8 @@ type Subscription struct {
 	bytes        int
 	controlBytes int // control frames' bytes, counted against the control byte cap
 	pending      int // sequenced frames in queue (control frames are budgeted separately)
-	control      int // control frames (never replayed) counted against the control cap
+	control      int // control frames (notifications and reverse requests) in queue
+	requests     int // pending reverse requests in queue: the §4.7 item-cap count
 	closed       bool
 	reason       string
 	notify       chan struct{}
@@ -156,11 +158,23 @@ func (s *Subscription) Closed() bool {
 // Sequenced frames are bounded by maxEvents and maxBytes. Control traffic is
 // bounded by controlItems and controlBytes as well (§4.7, TC-PERM-034): control
 // notifications are idempotent and never replayed, so the oldest queued control
-// frame is dropped to make room (rule 4). A control frame that still does not
-// fit — it exceeds the whole control budget on its own, or only sequenced
-// frames are left to be dropped — overflows the subscription instead of being
-// appended out of budget.
+// *notification* is dropped to make room (rule 4). A control notification that
+// still does not fit — it exceeds the whole control budget on its own, or only
+// frames that must not be dropped are left — behaves as the §4.7 eviction rule
+// fixes: when the queue still holds a pending reverse request the notification
+// itself is dropped (the pending requests survive and the subscription stays),
+// and only a queue with no pending request left overflows. A reverse request is
+// never routed through this path: enqueueRequest refuses instead of evicting.
+//
+// s.control counts every control frame for the notification bound, while the
+// §4.7 item cap on pending reverse requests is counted separately (s.requests in
+// enqueueRequest), so queued notifications can never crowd out a request.
 func (s *Subscription) enqueue(f OutFrame, maxEvents, maxBytes, controlItems, controlBytes int) bool {
+	if f.Request != nil {
+		// Defense in depth: a reverse request must never be enqueued through the
+		// eviction-capable path (see enqueueRequest).
+		return s.enqueueRequest(f)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -182,6 +196,12 @@ func (s *Subscription) enqueue(f OutFrame, maxEvents, maxBytes, controlItems, co
 			}
 		}
 		if overBudget() {
+			if s.hasRequestLocked() {
+				// §4.7/TC-PERM-034: pending reverse requests are never evicted to
+				// make room for a notification — the notification is dropped
+				// instead and the subscription keeps running.
+				return true
+			}
 			return false
 		}
 	}
@@ -196,18 +216,73 @@ func (s *Subscription) enqueue(f OutFrame, maxEvents, maxBytes, controlItems, co
 	if f.Event != nil && f.Event.Seq > s.lastSeq {
 		s.lastSeq = f.Event.Seq
 	}
+	s.notifyLocked()
+	return true
+}
+
+// enqueueRequest hands one reverse request to this subscription's control
+// stream (§4.7, TC-PERM-034). Unlike a control notification it is never dropped
+// or evicted to make room: the frame is either appended within the §4.7 item cap
+// (counted in pending reverse requests, so queued notifications cannot crowd it
+// out), the control byte cap and the total queue cap, or the call reports false
+// and the caller fails the request at once. A closed subscription refuses it too.
+//
+// The request is already bound to this subscription through
+// RequestRouter.bindSubscription, so a refusal never leaves an unreachable row
+// behind: register settles it.
+func (s *Subscription) enqueueRequest(f OutFrame) bool {
+	if f.Request == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	if s.hub == nil {
+		return false
+	}
+	cfg := s.hub.m.cfg
+	size := f.size()
+	if s.requests >= cfg.ControlQueueItems ||
+		s.controlBytes+size > cfg.ControlQueueBytes ||
+		s.bytes+size > cfg.Limits.MaxSubscriberBytes {
+		return false
+	}
+	s.queue = append(s.queue, f)
+	s.bytes += size
+	s.control++
+	s.controlBytes += size
+	s.requests++
+	s.notifyLocked()
+	return true
+}
+
+// notifyLocked wakes a waiting Next without blocking. The caller holds s.mu.
+func (s *Subscription) notifyLocked() {
 	select {
 	case s.notify <- struct{}{}:
 	default:
 	}
-	return true
 }
 
-// dropOldestControlLocked removes the oldest control frame from the queue and
-// reports whether one was found. The caller holds s.mu.
+// hasRequestLocked reports whether the queue holds a pending reverse request.
+// The caller holds s.mu.
+func (s *Subscription) hasRequestLocked() bool {
+	for _, f := range s.queue {
+		if f.Request != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// dropOldestControlLocked removes the oldest queued control *notification* from
+// the queue and reports whether one was found. A queued reverse request is never
+// dropped (§4.7). The caller holds s.mu.
 func (s *Subscription) dropOldestControlLocked() bool {
 	for i, f := range s.queue {
-		if f.isControl() {
+		if f.Request == nil && f.isControl() {
 			size := f.size()
 			s.bytes -= size
 			s.controlBytes -= size
@@ -234,6 +309,7 @@ func (s *Subscription) fail(reason string, lastSeq uint64, sessionID string) {
 	s.controlBytes = 0
 	s.pending = 0
 	s.control = 0
+	s.requests = 0
 	frame := controlEvent(hostapi.EventTypeResyncRequired, sessionID, "",
 		hostapi.WireResyncRequiredData{SessionID: sessionID, LastSeq: lastSeq, Reason: reason})
 	terminal := OutFrame{Event: frame}
@@ -287,6 +363,12 @@ func (s *Subscription) stopTimerLocked() {
 // subscription ends, or ctx is done. The first call marks the stream opened and
 // stops the first-open window (§5.2).
 //
+// A queued reverse request whose pending row already failed (timeout, cancel,
+// lease release, detach, a scope failure that keeps the subscription alive) is
+// skipped rather than delivered: the client must never be shown a prompt the
+// manager gave up on, and its answer would be ignored anyway (§4.7). The frame's
+// queue accounting was already decremented when it was popped.
+//
 // When the queue is drained and the subscription has ended, Next returns
 // ErrSubscriptionEnded; the transport then ends the stream.
 func (s *Subscription) Next(ctx context.Context) (OutFrame, error) {
@@ -300,11 +382,19 @@ func (s *Subscription) Next(ctx context.Context) (OutFrame, error) {
 			if f.isControl() {
 				s.control--
 				s.controlBytes -= size
+				if f.Request != nil {
+					s.requests--
+				}
 			} else {
 				s.pending--
 			}
 			s.mu.Unlock()
+			// Dequeuing any frame proves the transport is draining the stream,
+			// so the first-open window ends even when the frame is skipped.
 			s.markOpened()
+			if f.Request != nil && !s.requestLive(f.Request) {
+				continue
+			}
 			return f, nil
 		}
 		if s.closed {
@@ -319,6 +409,27 @@ func (s *Subscription) Next(ctx context.Context) (OutFrame, error) {
 			return OutFrame{}, ctx.Err()
 		}
 	}
+}
+
+// requestLive reports whether the pending reverse request behind a queued frame
+// is still outstanding. It runs after Next released sub.mu: the router's lock is
+// a leaf, so the check cannot form a lock-order cycle. A subscription built
+// without a manager (unit tests) cannot check and delivers the frame; a frame
+// whose id does not parse as a server-generated request id has no pending row
+// and is treated as stale.
+func (s *Subscription) requestLive(req *hostapi.Request) bool {
+	if s.hub == nil || s.hub.m == nil {
+		return true
+	}
+	var id string
+	if err := json.Unmarshal(req.ID, &id); err != nil {
+		return false
+	}
+	requestID, ok := hostapi.ParseServerRequestID(id)
+	if !ok {
+		return false
+	}
+	return s.hub.m.router.isPending(requestID)
 }
 
 // markOpened records that the transport is draining the stream, ending the

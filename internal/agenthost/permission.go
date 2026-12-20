@@ -22,6 +22,14 @@ const (
 	DefaultAskTimeout        = 300 * time.Second
 )
 
+// PermissionGuidanceText is the actionable tail of the permission block messages
+// the host itself authors (TC-PERM-022): when a derived timeout or cancellation
+// ends the wait before the Approver answers, the model-visible text still names
+// the ways out. It stays one bounded line and carries no token, no path and no
+// stack. The manager appends the same text to its own permission failures so
+// the two layers cannot drift.
+const PermissionGuidanceText = "answer the permission prompt in the TUI, trust this project with /trust, or start pigo with --approve"
+
 // PermissionRequest is what an Approver is asked about: one side-effect tool
 // call in an untrusted session. InputPreview is the one-line summary of the
 // final arguments (after hooks and schema re-validation), for display only.
@@ -132,11 +140,14 @@ func (h *agentHost) authorizeToolCall(ctx context.Context, call agentcore.AgentT
 	dec, err := h.spec.Approver.ApproveTool(reqCtx, req)
 	if err != nil {
 		if reqCtx.Err() == context.DeadlineExceeded {
-			return blockDecision(fmt.Sprintf("tool %q blocked: permission request timed out", call.Name))
+			return blockDecision(fmt.Sprintf("tool %q blocked: permission request timed out (%s)", call.Name, PermissionGuidanceText))
 		}
 		if reqCtx.Err() == context.Canceled {
-			return blockDecision(fmt.Sprintf("tool %q blocked: permission request was cancelled", call.Name))
+			return blockDecision(fmt.Sprintf("tool %q blocked: permission request was cancelled (%s)", call.Name, PermissionGuidanceText))
 		}
+		// An Approver error is carried as-is: the manager's error already ends
+		// with the same actionable guidance, so appending it again would repeat
+		// it.
 		return blockDecision(fmt.Sprintf("tool %q blocked: permission request failed: %v", call.Name, err))
 	}
 	if !dec.Allow {

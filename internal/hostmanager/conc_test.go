@@ -1370,17 +1370,25 @@ func TestPendingReverseRequestsDoNotBlockAndConverge(t *testing.T) {
 	}
 }
 
-// TestApproverAndPrompterFailClosedWithoutBlocking is the P3 half of
-// TC-CONC-018: with no delivery path wired the manager's approver denies and
-// its prompter errors, both immediately — no RPC or run waits for a client that
-// cannot be reached.
+// TestApproverAndPrompterFailClosedWithoutBlocking is TC-CONC-018: with no
+// reachable control stream (from P4 on the routing is live, so "unreachable"
+// means the session has no owner or no live owner-role subscription) the
+// manager's approver denies and its prompter errors, both immediately — no RPC
+// or run ever waits for a client that cannot be reached (§4.7, TC-ASK-005).
 func TestApproverAndPrompterFailClosedWithoutBlocking(t *testing.T) {
 	f := newFixture(t)
 	lease := f.localLease()
-	f.create(lease)
+	created := f.create(lease)
 	cfg := f.factory.lastConfig()
 	if cfg.Approver == nil || cfg.Prompter == nil {
 		t.Fatal("the session config must carry the manager's approver and prompter")
+	}
+	// The session's owner releases its lease: nothing can answer a reverse
+	// request for it any more, and the manager must fail closed at once rather
+	// than queue a request on a stream that does not exist.
+	f.m.ReleaseLease(lease)
+	if got := liveSession(t, f, created.Session.ID).OwnerLease(); got != "" {
+		t.Fatalf("the session is still owned by %q after the lease release", got)
 	}
 
 	type result struct {
@@ -1396,11 +1404,16 @@ func TestApproverAndPrompterFailClosedWithoutBlocking(t *testing.T) {
 	}()
 	select {
 	case got := <-permDone:
-		if got.err != nil {
-			t.Fatalf("approver error = %v, want a fail-closed deny without an error", got.err)
-		}
 		if got.dec.Allow {
 			t.Fatalf("approver decision = %+v, want deny with no control stream", got.dec)
+		}
+		// P4: a failure the operator did not cause carries an explanation the
+		// model can read (TC-PERM-022), not a silent deny.
+		if got.err == nil {
+			t.Fatal("the approver denied without explaining why no client could be asked")
+		}
+		if !strings.Contains(got.err.Error(), "trust this project with /trust") {
+			t.Fatalf("approver error = %q, want the actionable guidance of TC-PERM-022", got.err)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("the approver blocked with no control stream")
@@ -1418,8 +1431,14 @@ func TestApproverAndPrompterFailClosedWithoutBlocking(t *testing.T) {
 		if err == nil {
 			t.Fatal("the prompter answered without a control stream; it must error")
 		}
+		if strings.Contains(err.Error(), "token") || strings.Contains(err.Error(), "goroutine") {
+			t.Fatalf("prompter error = %q, want a bounded message with no internals", err)
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("the prompter blocked with no control stream")
+	}
+	if got := f.m.router.Pending(); got != 0 {
+		t.Fatalf("pending reverse requests after two fail-closed calls = %d, want 0", got)
 	}
 }
 
