@@ -7,7 +7,7 @@
 - 断线后随时重连；
 - 运行中的会话只读恢复并续传事件，turn 结束后恢复写权限；
 - 多客户端并发 prompt、mock LLM 延迟、抖动和可配置 5xx；
-- `turnId` / `seq` 连续性检查、跨会话串流检查、最终回复一致性检查；
+- `epoch` / `seq` 连续性检查、跨会话串流检查、最终回复一致性检查；
 - 工具往返：默认覆盖 `read` / `grep` / `find`、真实 shell 与后台任务、`write` / `edit`、图片、回环 `webfetch`、`todo`、`memory_search`、无交互 `question` 错误路径和 `schedule_*` 生命周期；客户端校验工具的**真实执行结果**，写改工具还校验磁盘后置条件；
 - `task` 子 Agent：同步/异步派发、真实嵌套工具调用、job 列表/单job等待/批量等待/`wait_all`、自动 follow-up、失败传播、progress/done 事件及独立持久化 transcript；**迟到报告**：上一轮因注入 500 提前结束时未交付的异步报告，在当前轮运行期间由 pigo 作为 follow-up 注入，多触发一轮回答——mock 记录该阶段，客户端按计划外的轮次接受并计入 `turnsLateReport`；允许的额外轮数取自 mock 记录到的最高阶段（`lateReportStage - planRounds`），所以一次注入两份报告时多出的两轮同样合法，额外轮数合计记入 `lateReportStages`；
 - 会话内切模型：turn 之间把 session 切到轮转中的下一个模型，校验新会话头、provider 不变、**压缩计划按新模型重算**（窗口 / 输入预算 / 触发点），并由 mock 证明下一 turn 的请求真的用了新模型 id；
@@ -15,7 +15,7 @@
 
 ### 校验模型：一份计划，两个进程各自推导
 
-mock LLM 的回复是 prompt 中标记 token 的纯函数：`[[longstay:<token>]]` 决定这条回复的 thinking、正文、以及可配置数量的工具调用阶段。客户端从**同一个 token** 独立推导出一份计划（`plan.go`），再拿实际收到的 `turn_end` 消息和工具结果逐阶段比对，因此双方不需要共享任何可变状态：
+mock LLM 的回复是 prompt 中标记 token 的纯函数：`[[longstay:<token>]]` 决定这条回复的 thinking、正文、以及可配置数量的工具调用阶段。客户端从**同一个 token** 独立推导出一份计划（`plan.go`），再拿实际收到的 `turn.end` 消息和工具结果逐阶段比对，因此双方不需要共享任何可变状态：
 
 - 正文/thinking 必须逐字节等于计划，错位或缺字都会记录 `stage_*_mismatch`；
 - 工具调用的名称、参数必须等于计划，工具结果必须包含该文件独有的标记；计划中的每次调用都会按框架的 `description` 契约补齐必填字段（`task` 等自带 `description` 参数的工具保持不变），避免被 host 的 schema 校验整体拒绝；
@@ -54,7 +54,7 @@ host 以 `--provider openai` 启动，所以切换只改 model id，provider 保
 2. `model_switch_budget`：host 返回的窗口 / 输入预算 / 触发点必须与 pigo 内置上限表一致，且触发点严格落在预算内——**旧模型窗口没有刷新**这一历史缺陷就死在这一条上；`models_test.go` 还直接拿 `run.PlanCompactionIn` 的真实结果做对照，防止断言与实现漂移；
 3. `turn_model_mismatch`：切换后的下一个 turn，mock 实际收到的 `model` 字段必须等于新模型（mock 是唯一看得到线上请求的一方，成功 RPC 本身不能证明这一点）。
 
-切换只在 turn 之间发生：进行中的 turn 会被 host 以 `CodeBusy` 拒绝，观察中的 turn 与所有权尚未释放的连接会被当作正常竞争重试，只有其他错误才计为违例。`modelSwitchEvery > 0` 且 `modelSwitchesVerified == 0` 视为失败，「一次都没切」和「切了但坏了」不能混为一谈。
+切换只在 turn 之间尝试：v2 下运行中的 `setModel` 会记为待生效（下一轮生效），维护操作期间返回 `ERR_BUSY`；观察中的 turn 与所有权尚未释放的连接会被当作正常竞争重试，只有其他错误才计为违例。`modelSwitchEvery > 0` 且 `modelSwitchesVerified == 0` 视为失败，「一次都没切」和「切了但坏了」不能混为一谈。
 
 `-require-task-coverage` 会把上述证据变成通过条件：所选每一种 task 子类型及对应 output 必须至少成功验证一次，不能只凭“其他工具没报错”通过。普通随机 `-llm-error-rate` 仍注入父 Agent 请求，`task_error` 专门覆盖子 Agent 失败，避免把预期子错误误判为 host 缺陷。
 
@@ -156,7 +156,7 @@ GORACE=halt_on_error=1 go tool longstay -duration 10m -pigo ./pigo-soak -output 
 | `home/` | host 的临时状态目录、父/子 session 持久化文件；子 Agent 文件带 `parentSession` 和 `subAgent=task` |
 | `work/client-*` | 各客户端工作目录；预置文本标记与 1×1 PNG，`created-*` / `editable-*` 用于校验真实写入和编辑 |
 
-摘要包含客户端启动/重连/接管次数、并发峰值、prompt 完成/取消数、mock 请求/5xx、协议/传输/host 错误、重复事件、未修复事件缺口、队列溢出、回放截断以及 goroutine/heap 的起止采样。计划校验另有独立计数：`toolVerifications`（通过标记校验的工具结果）、`turnsVerified` / `turnsUnverified`（按计划完整跑完 / 无法解释的提前结束）、`turnsDegraded` 与 `degradedResults`（由注入 500 引起的预期降级）、`turnsCompacted`（压缩后以摘要或压缩前尾部正常收尾）、`turnsLateReport`（上一轮未交付的异步子 Agent 报告注入当前轮、多出回答的 turn 数；允许的额外轮数按 mock 记录到的最高阶段算，不是写死一轮）、`lateReportStages`（这些 turn 多出的回答轮数合计）、`taskLateReports`（最终 transcript 校验中识别出的跨轮迟到报告数）、`transcriptsVerified`（最终 transcript 校验次数），以及切模型证据：`modelSwitchesVerified`（通过会话头与预算校验的切换次数）、`modelSwitchTurnsWrong`（切后 turn 的线上模型 id 不符次数）、`modelSwitchEvery`。`verifications` 是实际执行的最终重连次数，`verificationSkips` 则记录没有持久化历史、无需重连的客户端及原因。连接失败会先进行有界重试，健康检查只有连续失败才计为 host 故障；健康 RPC 和关闭 RPC 都有超时，测试框架自身不会因 host 卡住而无限等待。非 prompt 的客户端 RPC（`create` / `resume` / `cancel`）由 `-call-timeout` 约束，默认 30s，与 hostclient 自己的预算一致：`resume` 要做真实的工作（读 JSONL、重放事件），2 核 CI 上开着 `-race` 跑十几个客户端时几秒钟很正常，把它算成协议违例只会制造假警报；真正卡死的 host 仍会被健康检查与墙钟兜底抓住。
+摘要包含客户端启动/重连/接管次数、并发峰值、prompt 完成/取消数、mock 请求/5xx、协议/传输/host 错误、重复事件、事件缺口（`gapsObserved`：连续事件流上首次观测到的缺失 seq 总数；`gapsRepaired`：其中后来被回放/实时事件补齐的数量；`missingEvents`：最终重连验证时仍未修复的缺口）、队列溢出、回放截断（`replayTruncated`：增量路径 `includeHistory=false` 下 ring 未能覆盖游标导致真实回放失败的次数；完整重建返回 history 时的 `eventsTruncated` 按 §4.4 仅作诊断，记入事件日志而不计为失败）以及 goroutine/heap 的起止采样。计划校验另有独立计数：`toolVerifications`（通过标记校验的工具结果）、`turnsVerified` / `turnsUnverified`（按计划完整跑完 / 无法解释的提前结束）、`turnsDegraded` 与 `degradedResults`（由注入 500 引起的预期降级）、`turnsCompacted`（压缩后以摘要或压缩前尾部正常收尾）、`turnsLateReport`（上一轮未交付的异步子 Agent 报告注入当前轮、多出回答的 turn 数；允许的额外轮数按 mock 记录到的最高阶段算，不是写死一轮）、`lateReportStages`（这些 turn 多出的回答轮数合计）、`taskLateReports`（最终 transcript 校验中识别出的跨轮迟到报告数）、`transcriptsVerified`（最终 transcript 校验次数），以及切模型证据：`modelSwitchesVerified`（通过会话头与预算校验的切换次数）、`modelSwitchTurnsWrong`（切后 turn 的线上模型 id 不符次数）、`modelSwitchEvery`。`verifications` 是实际执行的最终重连次数，`verificationSkips` 则记录没有持久化历史、无需重连的客户端及原因。连接失败会先进行有界重试，健康检查只有连续失败才计为 host 故障；健康 RPC 和关闭 RPC 都有超时，测试框架自身不会因 host 卡住而无限等待。非 prompt 的客户端 RPC（`create` / `resume` / `cancel`）由 `-call-timeout` 约束，默认 30s，与 hostclient 自己的预算一致：`resume` 要做真实的工作（读 JSONL、重放事件），2 核 CI 上开着 `-race` 跑十几个客户端时几秒钟很正常，把它算成协议违例只会制造假警报；真正卡死的 host 仍会被健康检查与墙钟兜底抓住。
 
 **安全提示：** 产物目录中的 `home/server.token` 可用于连接本次 host，session 文件还可能包含用户提示词。长稳结束后只应把脱敏后的 `summary.json` 和必要的错误片段用于 CI/问题报告，不要直接公开整个产物目录。
 
@@ -164,7 +164,7 @@ GORACE=halt_on_error=1 go tool longstay -duration 10m -pigo ./pigo-soak -output 
 
 同时满足：
 
-1. 协议错误、非预期传输错误、host 错误、未修复事件缺口、回放截断、未解释的不完整 turn 均为 0；
+1. 协议错误、非预期传输错误、host 错误、观测到的 seq 缺口（`gapsObserved`）、未修复事件缺口、回放截断、未解释的不完整 turn 均为 0；
 2. 至少发生一次 prompt、一次正常完成和一次断线重连；
 3. 并发客户端数大于 1；
 4. mock LLM 确实收到请求；

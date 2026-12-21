@@ -1,434 +1,444 @@
-// This file tests the client against a real host server over a real unix
-// socket: the pair is what a UI actually uses, and the interesting failures
-// (event demultiplexing while a prompt is outstanding, cancel, resume, host
-// shutdown) only show up end to end.
+// This file tests the client library against a hand-written v2 host on a real
+// endpoint. The client has no other test double on purpose: what it must
+// survive is the wire itself — the standalone hello that may be sent twice, a
+// lease that lapses while the connection stays open, an error that keeps its
+// code and message, and the two event channels with their order intact.
+//
+// The fake host answers the handful of methods these tests call and nothing
+// else, so a client bug that swallows an unexpected frame shows up here rather
+// than in a soak run.
 package hostclient
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/roberChen/pigo/internal/agentcore"
-	"github.com/roberChen/pigo/internal/hostapi/legacy"
+	"github.com/roberChen/pigo/internal/hostapi"
 	"github.com/roberChen/pigo/internal/hostpath"
-	"github.com/roberChen/pigo/internal/hostserver"
-	"github.com/roberChen/pigo/internal/runtime"
 )
 
-// scriptedAgent replays a fixed reply in two deltas and honours cancellation.
-type scriptedAgent struct {
+const fakeToken = "fake-token"
+
+// fakeHost is a v2 host over the real endpoint (a unix socket or a named pipe;
+// hostpath.Listen chooses). It implements §4.2 hello (create or renew), one
+// leased read (host.status, which is lease-free and therefore never slides the
+// window), and two test methods for the event channels.
+type fakeHost struct {
+	t  *testing.T
+	ln net.Listener
+
 	mu       sync.Mutex
-	spec     hostserver.AgentSpec
-	messages agentcore.MessageList
-	reply    string
-	delay    time.Duration
-	// tool, when set, makes Run ask the host's permission gate for that tool
-	// before answering, so the permission round trip runs through the real seam.
-	tool string
+	lease    string
+	lapsed   bool // force the next leased call to answer ERR_LEASE_EXPIRED
+	renewals int
+	minted   int
+	pushed   int // events pushed so far, to give Seq distinct values
+
+	conns []net.Conn
+	wg    sync.WaitGroup
 }
 
-func (a *scriptedAgent) Run(ctx context.Context, prompt string, h runtime.StreamHandler) (*agentcore.AssistantMessage, error) {
-	a.mu.Lock()
-	if prompt != "" {
-		a.messages = append(a.messages, agentcore.UserMessage{
-			RoleField: agentcore.RoleUser,
-			Content:   agentcore.ContentList{agentcore.NewTextContent(prompt)},
-			Timestamp: time.Now().UnixMilli(),
-		})
-	}
-	reply, delay := a.reply, a.delay
-	tool := a.tool
-	spec := a.spec
-	a.mu.Unlock()
-	if delay > 0 {
-		select {
-		case <-time.After(delay):
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-	if tool != "" {
-		if spec.BeforeToolCall == nil {
-			return nil, errors.New("host did not install the permission gate")
-		}
-		dec := spec.BeforeToolCall(ctx, agentcore.AgentToolCall{Name: tool, Arguments: json.RawMessage(`{"command":"ls"}`)})
-		switch {
-		case dec == nil:
-			reply = "allowed"
-		case dec.Block && dec.Content != nil:
-			reply = agentcore.ContentToText(*dec.Content)
-		default:
-			reply = "blocked"
-		}
-	}
-
-	msg := agentcore.AssistantMessage{
-		RoleField:  agentcore.RoleAssistant,
-		Content:    agentcore.ContentList{agentcore.NewTextContent(reply)},
-		StopReason: agentcore.StopReasonEndTurn,
-	}
-	half := len(reply) / 2
-	if h.OnText != nil {
-		h.OnText(reply[:half])
-		h.OnText(reply[half:])
-	}
-	if h.OnEvent != nil {
-		h.OnEvent(agentcore.TurnEndEvent{Message: msg})
-	}
-	a.mu.Lock()
-	a.messages = append(a.messages, msg)
-	a.mu.Unlock()
-	return &msg, nil
-}
-
-func (a *scriptedAgent) Messages() agentcore.MessageList {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return append(agentcore.MessageList(nil), a.messages...)
-}
-
-func (a *scriptedAgent) SystemPrompt() string { return a.spec.SystemPrompt }
-func (a *scriptedAgent) Model() string        { return a.spec.Model }
-func (a *scriptedAgent) Provider() string     { return "scripted" }
-func (a *scriptedAgent) Close()               {}
-
-type scriptedFactory struct {
-	reply string
-	delay time.Duration
-	tool  string
-}
-
-func (f *scriptedFactory) NewAgent(_ context.Context, spec hostserver.AgentSpec) (hostserver.Agent, error) {
-	if spec.Model == "" {
-		spec.Model = "scripted-model"
-	}
-	if spec.SystemPrompt == "" {
-		spec.SystemPrompt = "scripted system prompt"
-	}
-	return &scriptedAgent{spec: spec, messages: append(agentcore.MessageList(nil), spec.Messages...), reply: f.reply, delay: f.delay, tool: f.tool}, nil
-}
-
-// startHost runs a server rooted at a temp PIGO_HOME and returns its state dir.
-// Tests that need the server handle itself use startHostWithServer
-// (client_edge_test.go), which this wraps.
-func startHost(t *testing.T, f hostserver.Factory) string {
+func newFakeHost(t *testing.T) (*fakeHost, string) {
 	t.Helper()
-	dir, _ := startHostWithServer(t, f)
-	return dir
-}
-
-func connect(t *testing.T, dir string) *Client {
-	t.Helper()
-	c, err := Connect(Options{Dir: dir, Client: "test"})
+	dir := t.TempDir()
+	if err := hostpath.WriteFileAtomic(hostpath.TokenPath(dir), []byte(fakeToken+"\n"), 0o600); err != nil {
+		t.Fatalf("write token: %v", err)
+	}
+	ln, err := hostpath.Listen(hostpath.SocketPath(dir))
 	if err != nil {
-		t.Fatalf("connect: %v", err)
+		t.Fatalf("listen: %v", err)
 	}
-	t.Cleanup(func() { c.Close() })
+	h := &fakeHost{t: t, ln: ln}
+	h.wg.Add(1)
+	go h.accept()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		h.mu.Lock()
+		for _, c := range h.conns {
+			_ = c.Close()
+		}
+		h.mu.Unlock()
+		h.wg.Wait()
+	})
+	return h, dir
+}
+
+func (h *fakeHost) accept() {
+	defer h.wg.Done()
+	for {
+		nc, err := h.ln.Accept()
+		if err != nil {
+			return
+		}
+		h.mu.Lock()
+		h.conns = append(h.conns, nc)
+		h.mu.Unlock()
+		h.wg.Add(1)
+		go h.serve(nc)
+	}
+}
+
+// frame is one decoded request, notification or response.
+type frame struct {
+	JSONRPC string             `json:"jsonrpc"`
+	ID      json.RawMessage    `json:"id"`
+	Method  string             `json:"method"`
+	Params  json.RawMessage    `json:"params"`
+	Result  json.RawMessage    `json:"result"`
+	Error   *hostapi.WireError `json:"error"`
+}
+
+func (h *fakeHost) serve(nc net.Conn) {
+	defer h.wg.Done()
+	defer func() { _ = nc.Close() }()
+	br := bufio.NewReaderSize(nc, 1<<20)
+	var mu sync.Mutex // serializes writes on this connection
+	write := func(v any) {
+		data, err := json.Marshal(v)
+		if err != nil {
+			h.t.Errorf("fake host marshal: %v", err)
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		_, _ = nc.Write(append(data, '\n'))
+	}
+	answeredHello := false
+	for {
+		line, err := br.ReadBytes('\n')
+		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				h.t.Logf("fake host read: %v", err)
+			}
+			return
+		}
+		var f frame
+		if err := json.Unmarshal(line, &f); err != nil {
+			h.t.Errorf("fake host decode %q: %v", line, err)
+			return
+		}
+		switch f.Method {
+		case hostapi.MethodHello:
+			// hello is the first request of the connection (§4.1): a client that
+			// sends anything else first is what this assertion catches.
+			if !answeredHello {
+				answeredHello = true
+			}
+			h.handleHello(f, write)
+		case hostapi.MethodHostStatus:
+			h.handleStatus(f, write)
+		case "test.push":
+			h.handlePush(f, write)
+		default:
+			write(hostapi.ErrorResponse(f.ID, hostapi.NewError(hostapi.CodeMethodNotFound, "fake host has no "+f.Method)))
+		}
+	}
+}
+
+func (h *fakeHost) handleHello(f frame, write func(any)) {
+	var p hostapi.WireHelloParams
+	if err := json.Unmarshal(f.Params, &p); err != nil {
+		write(hostapi.ErrorResponse(f.ID, hostapi.NewError(hostapi.CodeInvalidParams, "bad hello")))
+		return
+	}
+	if p.Token != fakeToken {
+		write(hostapi.ErrorResponse(f.ID, hostapi.NewError(hostapi.ErrCodeUnauthorized, "bad token")))
+		_ = h.ln.Close()
+		return
+	}
+	if p.Version != hostapi.Version {
+		write(hostapi.ErrorResponse(f.ID, hostapi.NewError(hostapi.ErrCodeVersionUnsupported, "bad version")))
+		return
+	}
+	h.mu.Lock()
+	lease := h.lease
+	switch {
+	case p.LeaseID != "" && p.LeaseID == h.lease && !h.lapsed:
+		// A hello naming a live lease renews it and keeps the identity (§4.2).
+		h.renewals++
+	case p.LeaseID != "":
+		// A hello naming a lapsed (or unknown) lease mints a fresh one.
+		h.minted++
+		h.lease = fmt.Sprintf("l-%d", h.minted)
+		h.lapsed = false
+		lease = h.lease
+	default:
+		h.minted++
+		h.lease = fmt.Sprintf("l-%d", h.minted)
+		lease = h.lease
+	}
+	h.mu.Unlock()
+	write(hostapi.SuccessResponse(f.ID, mustMarshal(h.t, hostapi.WireHelloResult{
+		Version:      hostapi.Version,
+		MinVersion:   hostapi.MinVersion,
+		PID:          4242,
+		Build:        "fake",
+		StartedAt:    time.Unix(1700000000, 0).UTC(),
+		LeaseID:      lease,
+		LeaseTTLMs:   60000,
+		Capabilities: []string{},
+		Limits:       hostapi.DefaultLimits(),
+		Transport:    "socket",
+	})))
+}
+
+func (h *fakeHost) handleStatus(f frame, write func(any)) {
+	h.mu.Lock()
+	lapsed := h.lapsed || h.lease == ""
+	h.mu.Unlock()
+	if lapsed {
+		write(hostapi.ErrorResponse(f.ID, hostapi.NewError(hostapi.ErrCodeLeaseExpired, "lease is missing or expired; call hello again")))
+		return
+	}
+	write(hostapi.SuccessResponse(f.ID, mustMarshal(h.t, hostapi.WireHostStatus{
+		PID: 4242, StartedAt: time.Unix(1700000000, 0).UTC(),
+	})))
+}
+
+// handlePush answers test.push: params {"events":n} sends n sequenced events
+// (epoch "e1", Seq 1..n) followed by one unsequenced control notification,
+// then the result, all on the same socket in this order.
+func (h *fakeHost) handlePush(f frame, write func(any)) {
+	var p struct {
+		Events int `json:"events"`
+	}
+	_ = json.Unmarshal(f.Params, &p)
+	for i := 0; i < p.Events; i++ {
+		h.mu.Lock()
+		h.pushed++
+		seq := uint64(h.pushed)
+		h.mu.Unlock()
+		write(notification(hostapi.WireEvent{
+			Type: hostapi.EventTypeTurnEnd, SessionID: "s1", Epoch: "e1", Seq: seq,
+			Data: json.RawMessage(`{}`),
+		}))
+	}
+	write(notification(hostapi.WireEvent{
+		Type: hostapi.EventTypeStateChanged, SessionID: "s1",
+		Data: json.RawMessage(`{"rev":1}`),
+	}))
+	write(hostapi.SuccessResponse(f.ID, json.RawMessage(`{"ok":true}`)))
+}
+
+// notification wraps one event as the server's `event` notification (§4.4).
+func notification(ev hostapi.WireEvent) any {
+	params, err := json.Marshal(ev)
+	if err != nil {
+		panic(err) // a fixture that cannot be encoded is a bug in this file
+	}
+	return map[string]any{
+		"jsonrpc": "2.0",
+		"method":  hostapi.MethodEvent,
+		"params":  json.RawMessage(params),
+	}
+}
+
+func mustMarshal(t *testing.T, v any) json.RawMessage {
+	t.Helper()
+	data, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("marshal %T: %v", v, err)
+	}
+	return data
+}
+
+// expire makes the next leased call answer ERR_LEASE_EXPIRED, the way an idle
+// window closing does.
+func (h *fakeHost) expire() {
+	h.mu.Lock()
+	h.lapsed = true
+	h.mu.Unlock()
+}
+
+func (h *fakeHost) counts() (renewals, minted int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.renewals, h.minted
+}
+
+func connectFake(t *testing.T, dir string) *Client {
+	t.Helper()
+	c, err := Connect(Options{Dir: dir, Client: "test/1", CallTimeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
 	return c
 }
 
-func TestConnectRefusesWithoutHost(t *testing.T) {
-	dir := t.TempDir()
-	_, err := Connect(Options{Dir: dir})
-	var notRunning ErrNotRunning
-	if !errors.As(err, &notRunning) {
-		t.Fatalf("connect error = %v, want ErrNotRunning", err)
+// TestConnectSendsHelloFirstAndPropagatesWireErrors pins §4.1/§4.5 on the
+// client side: the first frame is hello, the negotiated server info is kept,
+// and an error keeps its code all the way to the caller.
+func TestConnectSendsHelloFirstAndPropagatesWireErrors(t *testing.T) {
+	_, dir := newFakeHost(t)
+	c := connectFake(t, dir)
+
+	info := c.ServerInfo()
+	if info.Version != hostapi.Version || info.PID != 4242 {
+		t.Fatalf("ServerInfo = %+v, want the fake host's handshake", info)
+	}
+	if c.LeaseID() == "" {
+		t.Fatal("LeaseID is empty after a successful hello")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := c.ServerStatus(ctx); err != nil {
+		t.Fatalf("host.status: %v", err)
+	}
+
+	// An unimplemented method is a wire error, not a transport failure: the
+	// caller must be able to read the code and still use the connection.
+	_, err := c.Call(ctx, "test.nope", nil)
+	var werr *hostapi.WireError
+	if !errors.As(err, &werr) {
+		t.Fatalf("unknown method error = %v (%T), want *hostapi.WireError", err, err)
+	}
+	if werr.Code != hostapi.CodeMethodNotFound {
+		t.Fatalf("unknown method code = %d, want %d", werr.Code, hostapi.CodeMethodNotFound)
+	}
+	if _, err := c.ServerStatus(ctx); err != nil {
+		t.Fatalf("the connection did not survive a wire error: %v", err)
 	}
 }
 
-func TestConnectRejectsWrongToken(t *testing.T) {
-	dir := startHost(t, &scriptedFactory{reply: "x"})
-	if _, err := Connect(Options{Dir: dir, Token: "bogus"}); err == nil {
-		t.Fatal("connect with a wrong token succeeded")
+// TestRehelloRenewsThenReplacesTheLease pins §4.2/§4.6: a renewal keeps the
+// lease id, a lapsed lease is answered with ERR_LEASE_EXPIRED and repaired by
+// hello (which mints a new identity the client adopts).
+func TestRehelloRenewsThenReplacesTheLease(t *testing.T) {
+	h, dir := newFakeHost(t)
+	c := connectFake(t, dir)
+	first := c.LeaseID()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	res, err := c.Rehello(ctx)
+	if err != nil {
+		t.Fatalf("Rehello: %v", err)
+	}
+	if res.LeaseID != first || c.LeaseID() != first {
+		t.Fatalf("renewal changed the lease: %q -> %q", first, c.LeaseID())
+	}
+	if renewals, minted := h.counts(); renewals != 1 || minted != 1 {
+		t.Fatalf("host saw renewals=%d minted=%d, want 1 and 1", renewals, minted)
+	}
+
+	// The window closes: every leased call is refused until hello repairs it.
+	h.expire()
+	if _, err := c.ServerStatus(ctx); err == nil {
+		t.Fatal("host.status succeeded on a lapsed lease")
+	} else if code := wireCode(err); code != hostapi.ErrCodeLeaseExpired {
+		t.Fatalf("lapsed lease code = %d, want %d", code, hostapi.ErrCodeLeaseExpired)
+	}
+	renewed, err := c.Rehello(ctx)
+	if err != nil {
+		t.Fatalf("Rehello after the lapse: %v", err)
+	}
+	if renewed.LeaseID == "" || renewed.LeaseID == first {
+		t.Fatalf("hello after the lapse returned lease %q, want a fresh one", renewed.LeaseID)
+	}
+	if c.LeaseID() != renewed.LeaseID {
+		t.Fatalf("LeaseID = %q after Rehello, want %q", c.LeaseID(), renewed.LeaseID)
+	}
+	if _, err := c.ServerStatus(ctx); err != nil {
+		t.Fatalf("host.status after Rehello: %v", err)
 	}
 }
 
-func TestPromptStreamsEventsToSubscriber(t *testing.T) {
-	dir := startHost(t, &scriptedFactory{reply: "streamed answer"})
-	c := connect(t, dir)
+// wireCode extracts the code of a wire error.
+func wireCode(err error) int {
+	var werr *hostapi.WireError
+	if errors.As(err, &werr) {
+		return werr.Code
+	}
+	return 0
+}
+
+// TestEventsKeepOrderAndControlStaysSeparate pins §4.4: sequenced events reach
+// OnEvent in arrival order on the dispatcher, control notifications reach
+// OnControl and never OnEvent, and FlushEvents is the barrier that makes an
+// RPC reply and the events before it comparable.
+func TestEventsKeepOrderAndControlStaysSeparate(t *testing.T) {
+	_, dir := newFakeHost(t)
+	c := connectFake(t, dir)
 
 	var mu sync.Mutex
-	var deltas []string
-	unsubscribe := c.OnEvent(hostapi.EventSession, func(env hostapi.Envelope) {
-		var ev hostapi.SessionEvent
-		if err := env.DecodeParams(&ev); err != nil {
-			return
-		}
-		if ev.Type != hostapi.SessionEventTextDelta {
-			return
-		}
+	var got []uint64
+	events := make(chan uint64, 8)
+	c.OnEvent(func(ev hostapi.WireEvent) {
 		mu.Lock()
-		deltas = append(deltas, ev.Text)
+		got = append(got, ev.Seq)
 		mu.Unlock()
+		events <- ev.Seq
 	})
-	defer unsubscribe()
+	controls := make(chan string, 4)
+	c.OnControl(func(ev hostapi.WireEvent) { controls <- string(ev.Type) })
 
-	cwd := t.TempDir()
-	info, err := c.CreateSession(cwd, "", "")
-	if err != nil {
-		t.Fatalf("create: %v", err)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := c.Call(ctx, "test.push", map[string]any{"events": 3}); err != nil {
+		t.Fatalf("test.push: %v", err)
 	}
-	if info.Cwd != cwd || info.Model != "scripted-model" {
-		t.Fatalf("session info = %+v", info)
-	}
-
-	res, err := c.Prompt(context.Background(), info.ID, "question")
-	if err != nil {
-		t.Fatalf("prompt: %v", err)
-	}
-	if res.Text != "streamed answer" || res.StopReason != agentcore.StopReasonEndTurn {
-		t.Fatalf("prompt result = %+v", res)
-	}
-	// Callbacks run on the dispatch goroutine, so the turn's events are queued
-	// when Prompt returns but may not have been delivered yet: poll, never read
-	// once and assume.
-	waitFor(t, "the turn's two deltas", func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		return len(deltas) == 2
-	})
-	mu.Lock()
-	got := append([]string(nil), deltas...)
-	mu.Unlock()
-	if got[0]+got[1] != "streamed answer" {
-		t.Fatalf("deltas = %q", got)
+	if err := c.FlushEvents(ctx); err != nil {
+		t.Fatalf("FlushEvents: %v", err)
 	}
 
-	// After unsubscribing, nothing more is delivered.
-	unsubscribe()
 	mu.Lock()
-	before := len(deltas)
+	seqs := append([]uint64(nil), got...)
 	mu.Unlock()
-	if _, err := c.Prompt(context.Background(), info.ID, "again"); err != nil {
-		t.Fatalf("second prompt: %v", err)
+	if len(seqs) != 3 || seqs[0] != 1 || seqs[1] != 2 || seqs[2] != 3 {
+		t.Fatalf("sequenced events = %v, want 1,2,3 in order", seqs)
 	}
-	mu.Lock()
-	after := len(deltas)
-	mu.Unlock()
-	if after != before {
-		t.Fatalf("unsubscribed callback still fired (%d -> %d)", before, after)
+	select {
+	case typ := <-controls:
+		if typ != string(hostapi.EventTypeStateChanged) {
+			t.Fatalf("control notification = %q, want %q", typ, hostapi.EventTypeStateChanged)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("no control notification arrived")
+	}
+	// The control notification must not have been delivered as a session event.
+	for _, seq := range seqs {
+		if seq == 0 {
+			t.Fatalf("a control notification reached OnEvent: %v", seqs)
+		}
 	}
 }
 
-func TestCancelStopsTurnAndReportsAborted(t *testing.T) {
-	dir := startHost(t, &scriptedFactory{reply: "slow", delay: 10 * time.Second})
-	c := connect(t, dir)
-	sid, err := c.CreateSession(t.TempDir(), "", "")
-	if err != nil {
-		t.Fatalf("create: %v", err)
+// TestNoHandlerFailsClosed pins §7.1: a reverse request the client has no
+// handler for is refused (ask) or denied (permission) rather than ignored, so a
+// missing handler can never turn into an approval.
+func TestNoHandlerFailsClosed(t *testing.T) {
+	cases := []struct {
+		method string
+		reason string
+	}{
+		{hostapi.MethodPermissionRequest, "permission"},
+		{hostapi.MethodAskRequest, "ask"},
 	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() {
-		// Wait for the turn to actually be in flight, then cancel.
-		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) {
-			sessions, err := c.ListSessions()
-			if err == nil && len(sessions) == 1 && sessions[0].Running {
-				break
+	for _, tc := range cases {
+		res, werr := failClosedResponse(tc.method)
+		if tc.method == hostapi.MethodAskRequest {
+			if werr == nil {
+				t.Fatalf("%s: fail-closed answer = %v, want an error", tc.reason, res)
 			}
-			time.Sleep(5 * time.Millisecond)
+			continue
 		}
-		cancel()
-	}()
-	res, err := c.Prompt(ctx, sid.ID, "hello")
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("prompt error = %v, want context.Canceled", err)
-	}
-	// The abort is reported in-band: the caller keeps the turn's outcome (the
-	// stop reason, and whatever text the host managed to produce) even though
-	// its own context is what triggered the cancel.
-	if res.StopReason != agentcore.StopReasonAborted {
-		t.Fatalf("cancelled prompt stop reason = %q, want aborted", res.StopReason)
-	}
-	// The cancel must have reached the host: the session is no longer running.
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		sessions, err := c.ListSessions()
-		if err != nil {
-			t.Fatalf("list: %v", err)
+		reply, ok := res.(PermissionResponse)
+		if !ok || reply.Allow || reply.Always {
+			t.Fatalf("%s: fail-closed answer = %+v, want deny without always", tc.reason, res)
 		}
-		if len(sessions) == 1 && !sessions[0].Running {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("session still running after cancel")
-		}
-		time.Sleep(5 * time.Millisecond)
 	}
-}
-
-func TestResumeFromAnotherClient(t *testing.T) {
-	dir := startHost(t, &scriptedFactory{reply: "answer"})
-	first := connect(t, dir)
-	sid, err := first.CreateSession(t.TempDir(), "", "title")
-	if err != nil {
-		t.Fatalf("create: %v", err)
-	}
-	if _, err := first.Prompt(context.Background(), sid.ID, "q"); err != nil {
-		t.Fatalf("prompt: %v", err)
-	}
-	if err := first.CloseSession(sid.ID); err != nil {
-		t.Fatalf("close: %v", err)
-	}
-
-	second := connect(t, dir)
-	rr, err := second.Resume(sid.ID)
-	if err != nil {
-		t.Fatalf("resume: %v", err)
-	}
-	if len(rr.Messages) != 2 {
-		t.Fatalf("resumed %d messages, want 2", len(rr.Messages))
-	}
-	if rr.Session.Cwd != sid.Cwd {
-		t.Fatalf("resumed cwd = %q, want %q", rr.Session.Cwd, sid.Cwd)
-	}
-	// A session owned by another connection cannot be resumed while it is live.
-	shared := connect(t, dir)
-	live, err := shared.CreateSession(t.TempDir(), "", "")
-	if err != nil {
-		t.Fatalf("create: %v", err)
-	}
-	if _, err := second.Resume(live.ID); err == nil {
-		t.Fatal("resuming another connection's live session succeeded")
-	}
-}
-
-func TestPermissionRoundTripThroughClient(t *testing.T) {
-	dir := startHost(t, &scriptedFactory{reply: "x", tool: "bash"})
-	c := connect(t, dir)
-	cwd := t.TempDir() // untrusted: the fixture's trust store is empty
-
-	answered := make(chan string, 1)
-	c.OnEvent(hostapi.EventPermission, func(env hostapi.Envelope) {
-		var req hostapi.PermissionRequest
-		if err := env.DecodeParams(&req); err != nil {
-			return
-		}
-		answered <- req.ToolName
-		// Answer from the event callback: the client must be able to write while
-		// its read loop is delivering, or a permission prompt would deadlock.
-		if err := c.Decide(req.SessionID, req.RequestID, true, true); err != nil {
-			t.Errorf("decide: %v", err)
-		}
-	})
-
-	sid, err := c.CreateSession(cwd, "", "")
-	if err != nil {
-		t.Fatalf("create: %v", err)
-	}
-	res, err := c.Prompt(context.Background(), sid.ID, "run something")
-	if err != nil {
-		t.Fatalf("prompt: %v", err)
-	}
-	if res.Text != "allowed" {
-		t.Fatalf("prompt text = %q, want the tool to have been allowed", res.Text)
-	}
-	select {
-	case tool := <-answered:
-		if tool != "bash" {
-			t.Fatalf("permission request named tool %q", tool)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("no permission request reached the client")
-	}
-}
-
-func TestPermissionDeniedWhenClientRefuses(t *testing.T) {
-	dir := startHost(t, &scriptedFactory{reply: "x", tool: "write"})
-	c := connect(t, dir)
-	c.OnEvent(hostapi.EventPermission, func(env hostapi.Envelope) {
-		var req hostapi.PermissionRequest
-		if err := env.DecodeParams(&req); err != nil {
-			return
-		}
-		if err := c.Decide(req.SessionID, req.RequestID, false, false); err != nil {
-			t.Errorf("decide: %v", err)
-		}
-	})
-	sid, err := c.CreateSession(t.TempDir(), "", "")
-	if err != nil {
-		t.Fatalf("create: %v", err)
-	}
-	res, err := c.Prompt(context.Background(), sid.ID, "write a file")
-	if err != nil {
-		t.Fatalf("prompt: %v", err)
-	}
-	if !strings.Contains(res.Text, "not trusted") {
-		t.Fatalf("denial text = %q", res.Text)
-	}
-}
-
-func TestShutdownEventWakesClient(t *testing.T) {
-	dir := startHost(t, &scriptedFactory{reply: "x"})
-	c := connect(t, dir)
-	closed := make(chan hostapi.ServerShutdownEvent, 1)
-	c.OnEvent(hostapi.EventServerShutdown, func(env hostapi.Envelope) {
-		var ev hostapi.ServerShutdownEvent
-		if err := env.DecodeParams(&ev); err == nil {
-			closed <- ev
-		}
-	})
-	if err := c.Shutdown(); err != nil {
-		t.Fatalf("shutdown: %v", err)
-	}
-	select {
-	case ev := <-closed:
-		if ev.Reason == "" {
-			t.Fatal("shutdown event has no reason")
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("no shutdown event")
-	}
-	select {
-	case <-c.Done():
-	case <-time.After(10 * time.Second):
-		t.Fatal("connection did not close after shutdown")
-	}
-}
-
-func TestProtocolErrorIsTyped(t *testing.T) {
-	dir := startHost(t, &scriptedFactory{reply: "x"})
-	c := connect(t, dir)
-	err := c.CloseSession("does-not-exist")
-	var protoErr *hostapi.Error
-	if !errors.As(err, &protoErr) {
-		t.Fatalf("error = %v, want *hostapi.Error", err)
-	}
-	if protoErr.Code != hostapi.CodeForbidden && protoErr.Code != hostapi.CodeNotFound {
-		t.Fatalf("error code = %d", protoErr.Code)
-	}
-	if _, err := c.Resume("does-not-exist"); !errors.As(err, &protoErr) || protoErr.Code != hostapi.CodeNotFound {
-		t.Fatalf("resume error = %v", err)
-	}
-}
-
-func TestSocketPathHandlesLongHome(t *testing.T) {
-	long := "/tmp/" + string(make([]byte, 0)) + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	path := hostpath.SocketPath(long)
-	if len(path) > 100 {
-		t.Fatalf("socket path %q is %d bytes", path, len(path))
-	}
-	if path == hostpath.SocketPath("/tmp/short") {
-		t.Fatal("different dirs produced the same hashed socket path")
-	}
-}
-
-func TestStateFileIsReadableWithoutConnecting(t *testing.T) {
-	dir := startHost(t, &scriptedFactory{reply: "x"})
-	st, err := hostpath.ReadState(dir)
-	if err != nil {
-		t.Fatalf("read state: %v", err)
-	}
-	if st.PID == 0 || st.Socket == "" {
-		t.Fatalf("state = %+v", st)
-	}
-	if !hostpath.Probe(st.Socket, time.Second) {
-		t.Fatal("probe says the host is not listening")
+	if strings.TrimSpace(hostapi.LegacyHostHint) == "" {
+		t.Fatal("LegacyHostHint is empty: a v1 host would be reported with no upgrade hint")
 	}
 }

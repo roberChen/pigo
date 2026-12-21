@@ -38,10 +38,12 @@ func Probe(endpoint string, timeout time.Duration) bool {
 
 // Footprint lists every artifact a host leaves behind in dir, sorted so callers
 // that print or poll them get a stable order. On POSIX that includes the socket
-// file; on Windows the pipe is not a file, so only the token and state file
-// appear.
+// file; on Windows the pipe is not a file, so the endpoint does not appear. The
+// single-instance lock file and the daemon readiness file are listed on both:
+// the next start treats a leftover lock file as harmless, and a clean shutdown
+// still removes either.
 func Footprint(dir string) []string {
-	return append(socketArtifact(dir), StatePath(dir), TokenPath(dir))
+	return append(socketArtifact(dir), StatePath(dir), TokenPath(dir), LockPath(dir), ReadyPath(dir))
 }
 
 // RemoveAll removes the host's endpoint, state and token. Missing entries are

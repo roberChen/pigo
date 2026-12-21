@@ -4,7 +4,7 @@ import (
 	"testing"
 
 	"github.com/roberChen/pigo/internal/cli/run"
-	"github.com/roberChen/pigo/internal/hostapi/legacy"
+	"github.com/roberChen/pigo/internal/hostapi"
 	"github.com/roberChen/pigo/internal/provider"
 )
 
@@ -60,14 +60,13 @@ func TestModelWindowsMatchBuiltinTable(t *testing.T) {
 func TestVerifySwitchBudgetMatchesResolvedPlan(t *testing.T) {
 	for _, model := range longstayModels {
 		plan := run.PlanCompactionIn(t.TempDir(), providerNameOpenAI, model)
-		res := hostapi.SessionSetModelResult{
-			Session:       hostapi.SessionInfo{Model: model, Provider: providerNameOpenAI},
-			ContextWindow: plan.ContextWindow,
+		resolved := hostapi.WireModelInfo{ID: model, Provider: providerNameOpenAI, Budget: hostapi.WireBudgetInfo{
+			LoopWindow:    plan.ContextWindow,
 			InputBudget:   plan.InputBudget,
 			TriggerPoint:  plan.TriggerPoint,
 			TriggerSource: string(plan.TriggerInfo.Source),
-		}
-		if err := verifySwitchBudget(res); err != nil {
+		}}
+		if err := verifySwitchBudget(resolved); err != nil {
 			t.Fatalf("%s: rejected the host's own plan: %v", model, err)
 		}
 	}
@@ -79,14 +78,15 @@ func TestVerifySwitchBudgetMatchesResolvedPlan(t *testing.T) {
 func TestVerifySwitchBudgetRejectsStalePlan(t *testing.T) {
 	// Pretend the session switched to the 1M model but kept the 200K plan.
 	plan := run.PlanCompactionIn(t.TempDir(), providerNameOpenAI, "mock-claude-chat")
-	res := hostapi.SessionSetModelResult{
-		Session:       hostapi.SessionInfo{Model: "mock-gemini-chat", Provider: providerNameOpenAI},
-		ContextWindow: plan.ContextWindow,
+	// The host reports the model it switched to, but the budget is still the
+	// 200K plan of the model it came from.
+	stale := hostapi.WireModelInfo{ID: "mock-gemini-chat", Provider: providerNameOpenAI, Budget: hostapi.WireBudgetInfo{
+		LoopWindow:    plan.ContextWindow,
 		InputBudget:   plan.InputBudget,
 		TriggerPoint:  plan.TriggerPoint,
 		TriggerSource: string(plan.TriggerInfo.Source),
-	}
-	if err := verifySwitchBudget(res); err == nil {
+	}}
+	if err := verifySwitchBudget(stale); err == nil {
 		t.Fatal("a plan left over from the previous model was accepted")
 	}
 }
@@ -96,27 +96,30 @@ func TestVerifySwitchBudgetRejectsStalePlan(t *testing.T) {
 func TestVerifySwitchBudgetRejectsIncoherentNumbers(t *testing.T) {
 	const model = "mock-claude-chat"
 	window, _ := longstayModelWindow(model)
-	base := hostapi.SessionSetModelResult{
-		Session:       hostapi.SessionInfo{Model: model, Provider: providerNameOpenAI},
-		ContextWindow: window,
+	base := hostapi.WireModelInfo{ID: model, Provider: providerNameOpenAI, Budget: hostapi.WireBudgetInfo{
+		LoopWindow:    window,
 		InputBudget:   window,
 		TriggerPoint:  window * 8 / 10,
 		TriggerSource: "ladder",
-	}
+	}}
 	if err := verifySwitchBudget(base); err != nil {
 		t.Fatalf("the baseline was rejected: %v", err)
 	}
-	cases := map[string]func(*hostapi.SessionSetModelResult){
-		"unknown model":      func(r *hostapi.SessionSetModelResult) { r.Session.Model = "mystery" },
-		"zero window":        func(r *hostapi.SessionSetModelResult) { r.ContextWindow = 0 },
-		"budget over window": func(r *hostapi.SessionSetModelResult) { r.InputBudget = window + 1 },
-		"zero budget":        func(r *hostapi.SessionSetModelResult) { r.InputBudget = 0 },
-		"trigger at budget":  func(r *hostapi.SessionSetModelResult) { r.TriggerPoint = r.InputBudget },
-		"trigger above":      func(r *hostapi.SessionSetModelResult) { r.TriggerPoint = r.InputBudget + 1 },
-		"trigger zero":       func(r *hostapi.SessionSetModelResult) { r.TriggerPoint = 0 },
-		"off source":         func(r *hostapi.SessionSetModelResult) { r.TriggerSource = "off" },
-		"unknown source":     func(r *hostapi.SessionSetModelResult) { r.TriggerSource = "vibes" },
-		"empty source":       func(r *hostapi.SessionSetModelResult) { r.TriggerSource = "" },
+	cases := map[string]func(*hostapi.WireModelInfo){
+		"unknown model":      func(r *hostapi.WireModelInfo) { r.ID = "mystery" },
+		"zero window":        func(r *hostapi.WireModelInfo) { r.Budget.LoopWindow = 0 },
+		"budget over window": func(r *hostapi.WireModelInfo) { r.Budget.InputBudget = window + 1 },
+		"zero budget":        func(r *hostapi.WireModelInfo) { r.Budget.InputBudget = 0 },
+		"trigger at budget": func(r *hostapi.WireModelInfo) {
+			r.Budget.TriggerPoint = r.Budget.InputBudget
+		},
+		"trigger above": func(r *hostapi.WireModelInfo) {
+			r.Budget.TriggerPoint = r.Budget.InputBudget + 1
+		},
+		"trigger zero":   func(r *hostapi.WireModelInfo) { r.Budget.TriggerPoint = 0 },
+		"off source":     func(r *hostapi.WireModelInfo) { r.Budget.TriggerSource = "off" },
+		"unknown source": func(r *hostapi.WireModelInfo) { r.Budget.TriggerSource = "vibes" },
+		"empty source":   func(r *hostapi.WireModelInfo) { r.Budget.TriggerSource = "" },
 	}
 	for name, mutate := range cases {
 		candidate := base

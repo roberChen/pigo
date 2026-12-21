@@ -937,11 +937,14 @@ func TestGoroutinesReturnToBaselineAcrossSessionRounds(t *testing.T) {
 	}
 }
 
-// TestLeaseExpiryDuringARunKeepsTheTurn is TC-CONC-016: the owner lease expires
-// while a turn is in flight; the session becomes ownerless, its grants are
-// cleared and the deny policy falls back to the host flag, but the turn is not
-// cancelled and an observer can take over the view while the owner token waits
-// for the run to end before claiming ownership.
+// TestLeaseExpiryDuringARunKeepsTheTurn is TC-CONC-016 for the HTTP transport
+// (only an HTTP lease expires by idle TTL; a socket lease lives as long as its
+// connection, §5.1): the owner lease expires while a turn is in flight; the
+// session becomes ownerless, its grants are cleared and the deny policy stays
+// on the host flag, but the turn is not cancelled and an observer can take over
+// the view while the owner token waits for the run to end before claiming
+// ownership. The local-policy leg of the test (a local owner sees
+// denySideEffects=false) is asserted at the takeover below.
 func TestLeaseExpiryDuringARunKeepsTheTurn(t *testing.T) {
 	limits := hostapi.DefaultLimits()
 	limits.LeaseTTLMs = 100
@@ -951,7 +954,7 @@ func TestLeaseExpiryDuringARunKeepsTheTurn(t *testing.T) {
 		c.DenySideEffects = true
 	})
 	installDelivery(f)
-	owner := f.localLease()
+	owner := f.hello(f.m.NewHTTPPrincipal("conn-http-run", hostapi.RoleOwner))
 	created := f.create(owner)
 	id := created.Session.ID
 	host := f.factory.last()
@@ -1019,7 +1022,7 @@ func TestLeaseExpiryDuringARunKeepsTheTurn(t *testing.T) {
 		t.Fatalf("pending reverse requests after lease expiry = %d, want 0", got)
 	}
 
-	// The old lease is gone; re-hello with its id mints a fresh one.
+	// The old lease is gone; a reconnect mints a fresh one.
 	fresh := f.hello(f.m.NewLocalPrincipal("conn-reconnect"))
 	if fresh == owner {
 		t.Fatal("a fresh hello reused the expired lease id")

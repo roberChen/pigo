@@ -257,6 +257,11 @@ func TestRemoveAllRemovesOnlyHostFiles(t *testing.T) {
 	if err := os.WriteFile(socket, nil, 0o600); err != nil {
 		t.Fatalf("seed socket file: %v", err)
 	}
+	// A readiness file a slow daemon child wrote after its parent gave up is
+	// part of the footprint too: cleanup must remove it.
+	if err := os.WriteFile(ReadyPath(dir), []byte(socket), 0o600); err != nil {
+		t.Fatalf("seed ready file: %v", err)
+	}
 	// An unrelated file must survive: RemoveAll owns three names, not the dir.
 	keep := filepath.Join(dir, "config.json")
 	if err := os.WriteFile(keep, []byte("{}"), 0o600); err != nil {

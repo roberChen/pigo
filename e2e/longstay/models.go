@@ -17,7 +17,7 @@ import (
 	"fmt"
 
 	"github.com/roberChen/pigo/internal/compaction"
-	"github.com/roberChen/pigo/internal/hostapi/legacy"
+	"github.com/roberChen/pigo/internal/hostapi"
 )
 
 // longstayModels is the rotation, starting with the model the host boots on.
@@ -81,24 +81,28 @@ func nextLongstayModel(current string) string {
 // budget with room left for the reply. A stale plan — the old model's window
 // still attached — fails the first assertion, which is the regression this
 // scenario exists for.
-func verifySwitchBudget(res hostapi.SessionSetModelResult) error {
-	want, ok := longstayModelWindow(res.Session.Model)
+// The model the host resolved for the switch, whichever half of the snapshot it
+// landed in (pending while queued, model once applied), carries the budget: the
+// window, input budget, trigger point and trigger source the next run will use.
+func verifySwitchBudget(model hostapi.WireModelInfo) error {
+	budget := model.Budget
+	want, ok := longstayModelWindow(model.ID)
 	if !ok {
-		return fmt.Errorf("unknown model %q in the rotation", res.Session.Model)
+		return fmt.Errorf("unknown model %q in the rotation", model.ID)
 	}
-	if res.ContextWindow != want {
-		return fmt.Errorf("context window %d, want %d", res.ContextWindow, want)
+	if budget.LoopWindow != want {
+		return fmt.Errorf("context window %d, want %d", budget.LoopWindow, want)
 	}
-	if res.InputBudget <= 0 || res.InputBudget > want {
-		return fmt.Errorf("input budget %d is not within (0, %d]", res.InputBudget, want)
+	if budget.InputBudget <= 0 || budget.InputBudget > want {
+		return fmt.Errorf("input budget %d is not within (0, %d]", budget.InputBudget, want)
 	}
-	if res.TriggerPoint <= 0 || res.TriggerPoint >= res.InputBudget {
-		return fmt.Errorf("trigger point %d is not within (0, input budget %d)", res.TriggerPoint, res.InputBudget)
+	if budget.TriggerPoint <= 0 || budget.TriggerPoint >= budget.InputBudget {
+		return fmt.Errorf("trigger point %d is not within (0, input budget %d)", budget.TriggerPoint, budget.InputBudget)
 	}
-	switch compaction.TriggerSource(res.TriggerSource) {
+	switch compaction.TriggerSource(budget.TriggerSource) {
 	case compaction.TriggerSourceLadder, compaction.TriggerSourceReserve, compaction.TriggerSourceConfigured:
 	default:
-		return fmt.Errorf("trigger source %q is not a settlement of a live plan", res.TriggerSource)
+		return fmt.Errorf("trigger source %q is not a settlement of a live plan", budget.TriggerSource)
 	}
 	return nil
 }

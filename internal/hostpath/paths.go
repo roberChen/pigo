@@ -40,6 +40,13 @@ func TokenPath(dir string) string { return filepath.Join(dir, "server.token") }
 // StatePath returns the state-file path for dir.
 func StatePath(dir string) string { return filepath.Join(dir, "server.json") }
 
+// ReadyPath returns the path of the daemon readiness file for dir: the private
+// marker a detached host writes (holding its socket path) once it listens and
+// its parent removes after reading. It is part of the host's footprint so
+// cleanup removes a stray one even when a slow child wrote it after the parent
+// stopped waiting for it.
+func ReadyPath(dir string) string { return filepath.Join(dir, ".daemon-ready") }
+
 // State is the content of the state file. It is informational only: every
 // mutating request still requires a live connection and the token, so a stale
 // or tampered state file cannot be used to act on the host.

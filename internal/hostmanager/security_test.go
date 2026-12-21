@@ -344,6 +344,51 @@ func TestInvokeWhitelistMatrix(t *testing.T) {
 	}
 }
 
+// TestInvokeRequiresTheCapabilityEvenForALocalPrincipal pins m3: the invoke
+// capability is checked before the local-socket exemption, so a narrowed local
+// principal that lost CapInvoke answers ERR_UNAVAILABLE instead of invoking
+// everything on its Local flag. A normal local principal (CapInvoke +
+// InvokeAll) still invokes any command.
+func TestInvokeRequiresTheCapabilityEvenForALocalPrincipal(t *testing.T) {
+	f := newFixture(t)
+
+	narrowed := f.m.NewLocalPrincipal("conn-narrowed")
+	if !narrowed.Local {
+		t.Fatal("test setup: NewLocalPrincipal did not build a local principal")
+	}
+	narrowed.Capabilities = removeCap(narrowed.Capabilities, hostapi.CapInvoke)
+	if narrowed.CanInvoke() {
+		t.Fatal("test setup: the narrowed principal still holds the invoke capability")
+	}
+	narrowLease := f.hello(narrowed)
+	created := f.create(narrowLease)
+	f.factory.last().setInvokeOut(agenthost.Outcome{Text: "ok", Action: true})
+
+	_, err := f.call(narrowLease, hostapi.MethodSessionInvoke,
+		hostapi.WireSessionInvokeParams{SessionID: created.Session.ID, Line: "/status"})
+	if got := errCodeOf(t, err); got != hostapi.ErrCodeUnavailable {
+		t.Fatalf("narrowed local principal invoke: code = %d, want unavailable (err %v)", got, err)
+	}
+	// Even a command that would be on a local allowlist is refused: the
+	// capability gate comes first, not the Local flag.
+	_, err = f.call(narrowLease, hostapi.MethodSessionInvoke,
+		hostapi.WireSessionInvokeParams{SessionID: created.Session.ID, Line: "/anything at all"})
+	if got := errCodeOf(t, err); got != hostapi.ErrCodeUnavailable {
+		t.Fatalf("narrowed local principal invoke (other line): code = %d, want unavailable (err %v)", got, err)
+	}
+
+	// A normal local principal is unaffected: CapInvoke + InvokeAll still run
+	// every command, /trust included.
+	normal := f.localLease()
+	normalCreated := f.create(normal)
+	for _, line := range []string{"/status", "/trust on", "/anything at all"} {
+		if _, err := f.call(normal, hostapi.MethodSessionInvoke,
+			hostapi.WireSessionInvokeParams{SessionID: normalCreated.Session.ID, Line: line}); err != nil {
+			t.Fatalf("normal local principal invoke %q: %v", line, err)
+		}
+	}
+}
+
 // TestObserverCapabilityMatrixAndHelloCaps is TC-SEC-001/004/013: an observer
 // token is read-only, its hello announces history.page only when it may read
 // history, and every write/owner method answers ERR_FORBIDDEN.

@@ -7,8 +7,9 @@
 // store, the approver and the policy come from the server's own configuration,
 // which is why they never cross the wire.
 //
-// P5 replaces the old hostserver.DefaultFactory with this one; until then both
-// stay frozen side by side (the old path is what `pigo serve` runs today).
+// This is the only production factory: P5 moved `pigo serve` onto the manager
+// and deleted the old hostserver.DefaultFactory, so there is one place that
+// turns CLI settings plus a SessionConfig into a session runtime.
 package hostmanager
 
 import (

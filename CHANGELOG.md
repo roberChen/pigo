@@ -117,6 +117,67 @@ interactive REPL/TUI.
   `agenttool.ToolExecutorConfig.AuthorizeToolCall` install it after PreToolUse
   hooks on the final arguments. Untrusted TUI sessions therefore no longer
   "deny without asking": the panel is shown and `--approve` skips it.
+- **The host's local transport is protocol v2 (JSON-RPC 2.0 over the socket) and
+  `pigo attach` / `hostclient` speak it.** `pigo serve` and `pigo attach` now use
+  the host manager through the v2 control profile
+  (`spec-host-standard-interface`):
+  - `hello` negotiates version 2 and returns the lease id, capabilities, limits
+    and transport; requests are correlated by `id`, batches run in order and
+    answer with one array, an unknown method answers `-32601` without closing
+    the connection, and `maxFrameBytes` (32 MiB) bounds every line. A v1 client
+    that sends `hello` with another version (or no version) gets
+    `ERR_VERSION_UNSUPPORTED (1012)` and the socket closes. A v2 client that
+    meets a v1 host (`hello` answering `-32601`/`-32602`, or a result that is not
+    a v2 handshake) reports "host speaks protocol v1; restart pigo serve or
+    upgrade pigo" and sends nothing further; `pigo serve status` and
+    `pigo serve stop` print the same hint for a live v1 host instead of
+    misreporting it as stale or absent. **A running v1 daemon must be restarted
+    after upgrading.**
+  - The server keeps a bounded outbound queue per connection, isolates a
+    per-subscription overflow with `resync.required` (only that subscription is
+    dropped; the connection and its other sessions keep streaming), enforces the
+    frame cap, runs request batches, recovers a panicking handler per request
+    and per batch item into `-32603` with the generic message, and orders
+    `host.shutdown` so clients see `server.shutdown` before the transport closes.
+  - A connection's lease lives as long as the connection: on the local socket
+    the lease never expires from idle time, so a connected client keeps its
+    sessions owned. (The HTTP transport's sliding TTL arrives with the HTTP
+    transport.)
+  - `pigo attach` is rewritten for v2: `session.prompt` returns immediately and
+    the turn's event stream is rendered until `done`; permission confirmations
+    are answered as reverse requests (`y`/`a`/`n`, fail-closed on EOF or
+    disconnect); `ask.request` fails closed with an error; a running session can
+    be observed read-only and is adopted once its turn settles;
+    `resync.required` re-subscribes without resending a prompt;
+    `ERR_LEASE_EXPIRED (1018)` triggers a one-shot renew-and-resume recovery;
+    `session.closed` is terminal and exits cleanly; `--list` shows the sessions
+    visible to the connection; and `--cwd`/`--model` reach `session.create`.
+  - `pigo serve` uses the host manager directly: `--approve` applies only to the
+    session spec and no longer writes the shared trust store, the state directory
+    is created `0700`, the token and socket are `0600`, and a single-instance
+    lock refuses a second host on the same directory.
+  - `hostclient` is rewritten for v2: hello/rehello lease handling, request
+    correlation, reverse-request dispatch with fail-closed defaults, separate
+    sequenced-event and control channels, a bounded event queue with an overflow
+    notice, `FlushEvents`, request batching (`CallBatch`), history paging, typed
+    method wrappers and v1-host detection. Its production imports stay
+    `hostapi`, `hostpath` and the standard library, pinned by a guard test. The
+    longstay soak harness now drives the v2 client.
+
+### Changed
+- **`--permission-timeout` no longer treats `0` as "wait forever", and
+  `--ask-timeout` is new.** Under the v2 permission gate, `--permission-timeout 0`
+  selects the protocol default (60s); a negative value waits until the client
+  answers or the turn is cancelled; a positive value is an explicit bound.
+  `--ask-timeout` bounds an `ask.request`: `0` selects the default (300s) and a
+  negative value sets no timeout.
+- **A `client.detach` connection stays valid.** Under protocol v2 `client.detach`
+  releases the lease's owned sessions, observers, pending reverse requests and
+  subscriptions before it replies, and the connection and its lease remain
+  usable: the same connection may create or resume again, and a repeated detach
+  is an idempotent no-op. Connection EOF releases the lease the same way without
+  cancelling a running turn. This replaces v1's "a detached connection refuses
+  new work".
 
 ### Fixed
 - **Soak failure issues now carry the full failure evidence instead of a step
@@ -140,22 +201,21 @@ interactive REPL/TUI.
   step results (`evidence/steps.tsv`), and `.github/scripts/selftest.sh` covers
   the new sections, duplicate-log de-duplication and the workflow contracts.
 - **The host attach/detach seam no longer drops events or races ownership.**
-  - `client.detach` is a new handshake-negotiated method advertised via
-    `HelloResult.Capabilities` (`client.detach`). `hostclient.Client.Close` sends
-    it and waits for the reply before tearing the socket down, so the host has
-    released the connection's owned sessions and read-only watches by the time
-    `Close` returns: a second client that immediately resumes the same session
-    no longer fails with `CodeForbidden` because the old connection's EOF had
-    not been processed yet. Old hosts omit the capability and the client keeps
-    the plain socket-close path; the handshake is bounded at 1s so an
-    unresponsive host cannot hang `Close`. `hostclient.FlushEvents(ctx)` is a new
+  - `client.detach` releases the connection's lease on the host *before* it
+    replies: owned sessions become ownerless (a running turn keeps going),
+    observers are removed, pending ask/permission requests fail, and the
+    connection's subscriptions are dropped. `hostclient.Client.Close` sends it and
+    waits (bounded at 1s) before tearing the socket down, so the release has
+    completed by the time `Close` returns and a second client that immediately
+    resumes the same session no longer fails with `CodeForbidden` because the old
+    connection's EOF had not been processed yet. Under protocol v2 the connection
+    and its lease stay valid after `client.detach`: the same connection may
+    `session.create` or `session.resume` again, and a repeated `client.detach` is
+    an idempotent no-op — this is a deliberate change from v1, where a connection
+    that had detached refused new work. Connection EOF performs the same release
+    without cancelling a running turn. `hostclient.FlushEvents(ctx)` remains an
     opt-in delivery barrier that blocks until every session event queued at the
-    call has run through its subscriber. `pigo attach` uses it after a turn's
-    `Prompt` reply so the final deltas and `turn_end` are rendered before the
-    loop prints the turn tail, acts on a queued `/exit`, or prints the detach
-    line. The host now refuses new work on a connection after `client.detach`,
-    and in-flight claims/watches cannot re-register a session the detach
-    released.
+    call has run through its subscriber.
   - A detached connection is no longer sent `session_closed` for the session it
     just released (that event would make `attach` print a misleading
     "session closed" line between the final output and its own detach line).

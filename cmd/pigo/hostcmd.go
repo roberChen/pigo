@@ -49,6 +49,7 @@ type serveFlags struct {
 	daemon            bool
 	dir               string
 	permissionTimeout time.Duration
+	askTimeout        time.Duration
 }
 
 func runServe(args []string, version string, out, errOut io.Writer) int {
@@ -60,7 +61,8 @@ func runServe(args []string, version string, out, errOut io.Writer) int {
 	registerFlags(fs, &sf.cliOptions)
 	fs.BoolVar(&sf.daemon, "daemon", false, "detach: start the host in the background and return once it is listening")
 	fs.StringVar(&sf.dir, "dir", "", "host state directory (socket, token, log); default $PIGO_HOME")
-	fs.DurationVar(&sf.permissionTimeout, "permission-timeout", 0, "how long a tool permission request waits for its client before denial (0 waits until answer or disconnect)")
+	fs.DurationVar(&sf.permissionTimeout, "permission-timeout", 0, "how long a tool permission request waits for its client before denial: 0 uses the protocol default (60s), a negative value waits until the client answers or the turn is cancelled")
+	fs.DurationVar(&sf.askTimeout, "ask-timeout", 0, "how long an ask.request waits for its client before failing: 0 uses the protocol default (300s), a negative value waits until the client answers or the turn is cancelled")
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
 			return 0
@@ -110,6 +112,7 @@ func runServe(args []string, version string, out, errOut io.Writer) int {
 		Daemon:            sf.daemon,
 		Approve:           resolved.approve,
 		PermissionTimeout: sf.permissionTimeout,
+		AskTimeout:        sf.askTimeout,
 		Build:             version,
 		Factory:           factory,
 		// The daemon child re-execs with the same argv minus --daemon, so it

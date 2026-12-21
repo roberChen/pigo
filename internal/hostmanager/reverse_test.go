@@ -513,7 +513,7 @@ func TestNegativeTimeoutWaitsWithoutSpontaneousFailure(t *testing.T) {
 		c.PermissionTimeout = -time.Second
 		c.AskTimeout = -time.Second
 	})
-	lease := f.localLease()
+	lease := f.hello(f.m.NewHTTPPrincipal("conn-http-sweep", hostapi.RoleOwner))
 	created := f.create(lease)
 	sub, _ := f.m.Subscription(created.SubscriptionID)
 	approver, prompter := reverseSeams(t, f, 0)
@@ -625,7 +625,7 @@ func TestApproverAndAskHonourCallerContextCancel(t *testing.T) {
 // "lease-released" and ignores a late answer.
 func TestLeaseReleaseFailsPendingPermissionAndAsk(t *testing.T) {
 	f := newFixture(t)
-	lease := f.localLease()
+	lease := f.hello(f.m.NewHTTPPrincipal("conn-http-sweep", hostapi.RoleOwner))
 	created := f.create(lease)
 	sub, _ := f.m.Subscription(created.SubscriptionID)
 	approver, prompter := reverseSeams(t, f, 0)
@@ -681,7 +681,7 @@ func TestLeaseExpirySweepFailsPendingRequests(t *testing.T) {
 		c.Limits = limits
 		c.SweepInterval = 10 * time.Millisecond
 	})
-	lease := f.localLease()
+	lease := f.hello(f.m.NewHTTPPrincipal("conn-http-sweep", hostapi.RoleOwner))
 	created := f.create(lease)
 	sub, _ := f.m.Subscription(created.SubscriptionID)
 	approver, prompter := reverseSeams(t, f, 0)

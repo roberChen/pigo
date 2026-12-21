@@ -18,6 +18,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/roberChen/pigo/internal/hostpath"
 )
 
 // daemonChildEnv marks a re-exec'd host so runStart does not detach again.
@@ -44,7 +46,7 @@ func startDaemon(opts ServeOptions, dir string, out, errOut io.Writer) int {
 	if ready == "" {
 		// A private file in the state dir: the child writes the socket path once
 		// it listens, the parent waits for it, then removes it.
-		ready = filepath.Join(dir, ".daemon-ready")
+		ready = hostpath.ReadyPath(dir)
 	}
 	_ = os.Remove(ready)
 

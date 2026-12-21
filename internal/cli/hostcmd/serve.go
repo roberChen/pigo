@@ -22,12 +22,19 @@ import (
 	"time"
 
 	"github.com/roberChen/pigo/internal/cli/run"
-	"github.com/roberChen/pigo/internal/diag"
 	"github.com/roberChen/pigo/internal/hostclient"
+	"github.com/roberChen/pigo/internal/hostmanager"
 	"github.com/roberChen/pigo/internal/hostpath"
 	"github.com/roberChen/pigo/internal/hostserver"
-	"github.com/roberChen/pigo/internal/trust"
 )
+
+// statusTimeout bounds the host.status probe `serve status` makes.
+const statusTimeout = 5 * time.Second
+
+// stopTimeout bounds the host.shutdown RPC. The host finalizes its sessions
+// before answering (the session close grace defaults to 15s), so this must be
+// comfortably longer than that.
+const stopTimeout = 60 * time.Second
 
 // ServeOptions is the resolved configuration for `pigo serve`.
 type ServeOptions struct {
@@ -35,16 +42,26 @@ type ServeOptions struct {
 	Dir string
 	// Daemon asks the parent process to detach the host and exit.
 	Daemon bool
-	// Approve pre-grants session trust for the launch directory, mirroring
-	// --approve: side-effect tools then skip the permission prompt.
+	// Approve mirrors --approve: a session the host creates for a local client is
+	// seeded as trusted for its working directory, so the first-launch trust
+	// prompt is skipped. It is handed to the manager (Config.Approve) instead of
+	// being written into the shared trust store at startup: a serve must not grant
+	// persistent trust on its own, and the manager clears the per-session grant
+	// whenever the owner changes (§6.2).
 	Approve bool
 	// PermissionTimeout bounds how long a tool permission request may wait for
-	// its owning client. Zero waits until answer, cancel or disconnect.
+	// its owning client (Spec.PermissionTimeout). Zero uses the protocol default
+	// (60s); a negative value waits until the client answers or the turn is
+	// cancelled; a positive value is the explicit bound (§4.7, §7.3).
 	PermissionTimeout time.Duration
+	// AskTimeout bounds an ask.request (Spec.AskTimeout). Zero uses the protocol
+	// default (300s); a negative value waits until the client answers or the
+	// turn is cancelled.
+	AskTimeout time.Duration
 	// Build is reported to clients.
 	Build string
 	// Factory assembles the agent behind each session. Required.
-	Factory hostserver.Factory
+	Factory hostmanager.SpecFactory
 	// LogPath is where a daemon's stdout/stderr go. Empty means the default
 	// under Dir.
 	LogPath string
@@ -90,29 +107,21 @@ func runStart(opts ServeOptions, out, errOut io.Writer) int {
 		return startDaemon(opts, dir, out, errOut)
 	}
 
-	// The trust manager is built here (rather than left to NewServer) whenever
-	// --approve needs it, because session trust lives in the manager instance:
-	// granting it on a throwaway copy would leave the server's own gate untouched.
-	var mgr *trust.Manager
-	if opts.Approve {
-		m, terr := trust.NewManager(trust.DefaultPath())
-		if terr != nil {
-			// Trust is a safety gate, not a config: a failure here means side-effect
-			// tools will prompt (and, with no client attached, be denied), so it is
-			// a diagnostic rather than a startup failure.
-			diag.Diagf("pigo serve: trust: %v", terr)
-		} else if cwd, err := os.Getwd(); err == nil {
-			m.SetSessionTrust(cwd)
-			mgr = m
-		}
-	}
-
+	// The host is the v2 local transport over the host manager: the manager owns
+	// sessions, leases, subscriptions and the shared trust store (it loads the
+	// store itself, so the CLI no longer builds one or pre-grants anything).
+	//
+	// A detached start is a re-exec of this same path (daemon.go), so the daemon
+	// child — and only it — carries the marker in its environment. That is what
+	// host.status reports as `daemon` (§4.2): the foreground start and the child
+	// run identical code, and only the marker tells them apart.
 	srv, err := hostserver.NewServer(hostserver.Config{
 		Dir:               dir,
 		Factory:           opts.Factory,
-		Trust:             mgr,
+		Approve:           opts.Approve,
 		PermissionTimeout: opts.PermissionTimeout,
-		Daemon:            false,
+		AskTimeout:        opts.AskTimeout,
+		Daemon:            os.Getenv(daemonChildEnv) == "1",
 		Build:             opts.Build,
 	})
 	if err != nil {
@@ -149,14 +158,44 @@ func runStatus(opts ServeOptions, out, errOut io.Writer) int {
 	if dir == "" {
 		dir = hostpath.DefaultDir()
 	}
+	// A failed hostclient.Connect can mean three different things, and the
+	// state-file fallback below is only right for one of them.
+	//
+	// A live v1 host is the trap: it keeps the same token/state files and answers
+	// hello with -32602/-32601, so Connect fails and the state-file fallback
+	// would call a perfectly healthy (if outdated) host "not responding" and tell
+	// the operator to delete a live host's footprint (§4.2, §5.5, TC-COMPAT-006).
+	// The client already knows it is a v1 host; say so and what to do instead.
 	c, err := hostclient.Connect(hostclient.Options{Dir: dir, Client: "serve status"})
 	if err == nil {
 		defer c.Close()
-		st, serr := c.ServerStatus()
+		ctx, cancel := context.WithTimeout(context.Background(), statusTimeout)
+		st, serr := c.ServerStatus(ctx)
+		cancel()
 		if serr == nil {
 			fmt.Fprintf(out, "pid %d, up since %s, %d live session(s), socket %s\n",
-				st.PID, st.Started.Local().Format(time.RFC3339), st.Sessions, st.Socket)
+				st.PID, st.StartedAt.Local().Format(time.RFC3339), st.Sessions, st.Socket)
 			return 0
+		}
+	} else {
+		var legacy *hostclient.ErrLegacyHost
+		var nr hostclient.ErrNotRunning
+		switch {
+		case errors.As(err, &legacy):
+			// The state file cannot tell a live v1 host from a crashed one, so
+			// the legacy diagnosis is the answer — never the stale-state lines.
+			fmt.Fprintln(out, legacy)
+			return 1
+		case errors.As(err, &nr):
+			// Nobody is listening; the state file decides between "never ran"
+			// and "died without cleaning up".
+		default:
+			// Any other refusal (an endpoint owned by another user, an
+			// unauthorized or unsupported hello, a token file that cannot be
+			// read) is the real reason and must not be relabeled as a stale host
+			// or as "no host".
+			fmt.Fprintf(out, "pigo serve status: %v\n", err)
+			return 1
 		}
 	}
 	st, rerr := hostpath.ReadState(dir)
@@ -181,12 +220,40 @@ func runStop(opts ServeOptions, out, errOut io.Writer) int {
 	}
 	c, err := hostclient.Connect(hostclient.Options{Dir: dir, Client: "serve stop"})
 	if err != nil {
-		fmt.Fprintln(errOut, "pigo serve stop: no running host")
+		// Same three cases as runStatus: a live v1 host is reported as such
+		// (restart it), not as "no running host"; any other refusal is surfaced
+		// instead of being mislabeled as an absent host.
+		var legacy *hostclient.ErrLegacyHost
+		var nr hostclient.ErrNotRunning
+		switch {
+		case errors.As(err, &legacy):
+			fmt.Fprintf(errOut, "pigo serve stop: %v\n", legacy)
+		case errors.As(err, &nr):
+			fmt.Fprintln(errOut, "pigo serve stop: no running host")
+		default:
+			fmt.Fprintf(errOut, "pigo serve stop: %v\n", err)
+		}
 		return 1
 	}
 	defer c.Close()
-	if err := c.Shutdown(); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), stopTimeout)
+	res, err := c.Shutdown(ctx)
+	cancel()
+	if err != nil {
 		fmt.Fprintf(errOut, "pigo serve stop: %v\n", err)
+		return 1
+	}
+	if !res.OK {
+		// host.shutdown answers a result rather than an RPC error when it timed
+		// out or only partly finished (§6.4): report what the host said.
+		switch {
+		case res.TimedOut:
+			fmt.Fprintln(errOut, "pigo serve stop: host did not finish shutting down within its grace period")
+		case res.Error != nil:
+			fmt.Fprintf(errOut, "pigo serve stop: %v\n", res.Error)
+		default:
+			fmt.Fprintln(errOut, "pigo serve stop: host reported an incomplete shutdown")
+		}
 		return 1
 	}
 	// Wait for the files to go away so `stop` returning means the host is gone.
@@ -205,11 +272,14 @@ func runStop(opts ServeOptions, out, errOut io.Writer) int {
 	return 0
 }
 
-// hostFilesGone reports whether the host's socket, state and token files are all
-// removed. It is what makes `serve stop` mean "fully shut down" rather than
-// "stopped accepting".
+// hostFilesGone reports whether the host's socket, state, token, lock and
+// readiness files are all removed. It is what makes `serve stop` mean "fully
+// shut down" rather than "stopped accepting".
 func hostFilesGone(dir string) bool {
-	for _, path := range []string{hostpath.SocketPath(dir), hostpath.StatePath(dir), hostpath.TokenPath(dir)} {
+	for _, path := range []string{
+		hostpath.SocketPath(dir), hostpath.StatePath(dir), hostpath.TokenPath(dir),
+		hostpath.LockPath(dir), hostpath.ReadyPath(dir),
+	} {
 		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 			return false
 		}
@@ -235,14 +305,15 @@ type FactoryOptions struct {
 	AppendSystemPrompt []string
 }
 
-// NewFactory builds the production agent factory from the CLI's resolved
-// settings.
-func NewFactory(o FactoryOptions) (*hostserver.DefaultFactory, error) {
+// NewFactory builds the production session factory from the CLI's resolved
+// settings. It is the manager's SpecFactory: the CLI keeps every provider and
+// config decision, and the host package never parses a flag.
+func NewFactory(o FactoryOptions) (hostmanager.SpecFactory, error) {
 	level, err := run.ResolveThinkingLevel(o.ThinkingLevel)
 	if err != nil {
 		return nil, err
 	}
-	return &hostserver.DefaultFactory{
+	return hostmanager.NewProdFactory(hostmanager.ProdConfig{
 		Model:              o.Model,
 		BaseURL:            o.BaseURL,
 		Protocol:           o.Protocol,
@@ -255,5 +326,5 @@ func NewFactory(o FactoryOptions) (*hostserver.DefaultFactory, error) {
 		Policy:             o.Policy,
 		SystemPrompt:       o.SystemPrompt,
 		AppendSystemPrompt: o.AppendSystemPrompt,
-	}, nil
+	}), nil
 }

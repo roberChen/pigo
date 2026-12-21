@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 
+	"github.com/roberChen/pigo/internal/diag"
 	"github.com/roberChen/pigo/internal/hostapi"
 )
 
@@ -83,12 +84,20 @@ func (m *Manager) dispatch(ctx context.Context, lease *Lease, method string, par
 
 // decodeParams unmarshals a params object. An empty object is accepted (the
 // method then fails its own required-field check with a clearer message).
+//
+// A decode failure carries a fixed user-facing message: encoding/json's error
+// text names the Go type it was decoding into ("cannot unmarshal array into Go
+// value of type hostapi.WireSessionIDParams"), which leaks the host's internals
+// and tells the client nothing it can act on (§4.5, §4.9.14). The detail goes to
+// diagnostics; the structured data carries a machine-readable reason instead.
 func decodeParams(raw json.RawMessage, dst any) error {
 	if len(raw) == 0 {
 		return nil
 	}
 	if err := json.Unmarshal(raw, dst); err != nil {
-		return hostapi.NewError(hostapi.CodeInvalidParams, "invalid params: "+sanitizeMessage(err.Error()))
+		diag.Diagf("hostmanager: decode params: %v", err)
+		return hostapi.NewErrorData(hostapi.CodeInvalidParams, "invalid params",
+			map[string]string{"reason": "type_mismatch"})
 	}
 	return nil
 }

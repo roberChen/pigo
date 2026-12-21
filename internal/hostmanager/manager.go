@@ -53,6 +53,12 @@ type Manager struct {
 	sweepTimer Timer
 	closed     bool
 	shutdownCh chan struct{}
+	// shutdownDone is closed once Shutdown finished finalizing every session and
+	// releasing every lease. A transport waits on it before cutting connections
+	// and deleting its files, so a signalled host never removes state while a
+	// transcript is still being persisted (§6.4, TC-LIFE-001).
+	shutdownDone chan struct{}
+	shutdownOnce sync.Once
 
 	idGen   idCounter
 	stats   stats
@@ -111,16 +117,17 @@ func New(cfg Config) (*Manager, error) {
 		cfg.Trust = mgr
 	}
 	m := &Manager{
-		cfg:        cfg,
-		factory:    cfg.Factory,
-		leases:     make(map[string]*Lease),
-		sessions:   make(map[string]*sessionEntry),
-		reserved:   make(map[string]bool),
-		promptIdem: make(map[string]promptIdemEntry),
-		createIdem: make(map[string]createIdemEntry),
-		closeCache: make(map[string]closeCacheEntry),
-		shutdownCh: make(chan struct{}),
-		started:    cfg.Clock.Now(),
+		cfg:          cfg,
+		factory:      cfg.Factory,
+		leases:       make(map[string]*Lease),
+		sessions:     make(map[string]*sessionEntry),
+		reserved:     make(map[string]bool),
+		promptIdem:   make(map[string]promptIdemEntry),
+		createIdem:   make(map[string]createIdemEntry),
+		closeCache:   make(map[string]closeCacheEntry),
+		shutdownCh:   make(chan struct{}),
+		shutdownDone: make(chan struct{}),
+		started:      cfg.Clock.Now(),
 	}
 	if m.factory == nil {
 		m.factory = NewProdFactory(ProdConfig{})
@@ -276,14 +283,28 @@ func (l *Lease) touch(now time.Time) {
 	l.mu.Unlock()
 }
 
-// expiredAt reports whether the lease has been idle longer than ttl.
-func (l *Lease) expiredAt(now time.Time, ttl time.Duration) bool {
+// lapsed reports whether the lease is no longer usable at now: a closed lease
+// always is, and the idle window only applies when ttlApplies is true (see
+// leaseTTLApplies).
+func (l *Lease) lapsed(now time.Time, ttl time.Duration, ttlApplies bool) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.closed {
 		return true
 	}
-	return now.Sub(l.lastActivity) > ttl
+	return ttlApplies && now.Sub(l.lastActivity) > ttl
+}
+
+// leaseTTLApplies reports whether the idle TTL governs a lease.
+//
+// A connection-scoped lease — a local socket connection — lives exactly as long
+// as its connection: §5.1 "socket 连接存活即 lease 存活" and D13 "socket 的连接
+// 创建租约、断开即释放". It is released by the connection's EOF, by
+// client.detach or by an explicit shutdown, never by sitting idle at a prompt.
+// Only the HTTP transport, whose leases are minted and renewed by hello and
+// survive a dropped SSE stream, keeps the sliding TTL.
+func leaseTTLApplies(p *Principal) bool {
+	return p != nil && !p.Local && p.Transport != transportSocket
 }
 
 // Hello creates or renews a lease for a principal and returns the handshake
@@ -314,7 +335,7 @@ func (m *Manager) Hello(p *Principal, params hostapi.WireHelloParams) (hostapi.W
 	var lease *Lease
 	if params.LeaseID != "" {
 		if existing, ok := m.leases[params.LeaseID]; ok &&
-			!existing.expiredAt(now, m.cfg.leaseTTL()) &&
+			!existing.lapsed(now, m.cfg.leaseTTL(), leaseTTLApplies(existing.p)) &&
 			p.sameIdentity(existing.p) {
 			lease = existing
 			lease.touch(now)
@@ -390,7 +411,9 @@ func (m *Manager) leaseCapabilities(p *Principal) []string {
 	return caps
 }
 
-// lease looks up a live lease, expiring it when its TTL elapsed.
+// lease looks up a live lease, expiring it when its idle TTL elapsed. A
+// connection-scoped lease never expires from idleness (leaseTTLApplies): only
+// ReleaseLease (connection EOF / detach) or shutdown releases it.
 func (m *Manager) lease(id string) (*Lease, bool) {
 	if id == "" {
 		return nil, false
@@ -402,7 +425,7 @@ func (m *Manager) lease(id string) (*Lease, bool) {
 	if !ok {
 		return nil, false
 	}
-	if l.expiredAt(now, m.cfg.leaseTTL()) {
+	if l.lapsed(now, m.cfg.leaseTTL(), leaseTTLApplies(l.p)) {
 		m.releaseLease(id, "expired")
 		return nil, false
 	}
@@ -549,11 +572,12 @@ func (m *Manager) sweep() {
 	}
 	now := m.cfg.Clock.Now()
 
-	// Expired leases.
+	// Expired leases. A connection-scoped lease (local socket) lives as long as
+	// its connection and is never swept by the idle TTL (leaseTTLApplies).
 	m.mu.Lock()
 	var expired []string
 	for id, l := range m.leases {
-		if l.expiredAt(now, m.cfg.leaseTTL()) {
+		if l.lapsed(now, m.cfg.leaseTTL(), leaseTTLApplies(l.p)) {
 			expired = append(expired, id)
 		}
 	}
@@ -597,6 +621,9 @@ func (m *Manager) Shutdown(ctx context.Context, reason string) hostapi.WireShutd
 		sessions = append(sessions, e.session)
 	}
 	m.mu.Unlock()
+	// Whatever path runs this shutdown — the host.shutdown rpc, a signal watcher
+	// or a test — completion is announced exactly once when it returns.
+	defer m.shutdownOnce.Do(func() { close(m.shutdownDone) })
 
 	// Step 1: tell every connected client the host is going away.
 	shutdownFrame := controlEvent(hostapi.EventTypeServerShutdown, "", "",
@@ -677,6 +704,11 @@ func (m *Manager) Shutdown(ctx context.Context, reason string) hostapi.WireShutd
 	}
 	return res
 }
+
+// ShutdownDone is closed once Shutdown finished finalizing every session and
+// releasing every lease. A transport waits on it before cutting its connections
+// and removing its files (§6.4, TC-LIFE-001).
+func (m *Manager) ShutdownDone() <-chan struct{} { return m.shutdownDone }
 
 // Wait blocks until the manager has shut down or ctx is done.
 func (m *Manager) Wait(ctx context.Context) error {

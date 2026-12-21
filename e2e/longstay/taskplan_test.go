@@ -165,3 +165,10 @@ func TestSuccessfulTaskSessionMatchesIgnoreFailedJobs(t *testing.T) {
 		t.Fatalf("successful sessions = %+v", matches)
 	}
 }
+
+// mustJSON encodes one fixture value for a chat request body. It is used only
+// by locally built request fixtures, which are known to be serializable.
+func mustJSON(value any) []byte {
+	data, _ := json.Marshal(value)
+	return data
+}

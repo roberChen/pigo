@@ -11,17 +11,26 @@ import (
 // metrics contains only lock-free counters. It is safe to read for periodic
 // summaries while client goroutines and the mock server are active.
 type metrics struct {
-	clientsStarted        atomic.Int64
-	reconnects            atomic.Int64
-	prompts               atomic.Int64
-	completed             atomic.Int64
-	aborted               atomic.Int64
-	providerErrors        atomic.Int64
-	protocolErrors        atomic.Int64
-	transportErrors       atomic.Int64
-	hostErrors            atomic.Int64
-	duplicates            atomic.Int64
+	clientsStarted  atomic.Int64
+	reconnects      atomic.Int64
+	prompts         atomic.Int64
+	completed       atomic.Int64
+	aborted         atomic.Int64
+	providerErrors  atomic.Int64
+	protocolErrors  atomic.Int64
+	transportErrors atomic.Int64
+	hostErrors      atomic.Int64
+	duplicates      atomic.Int64
+	// missingEvents is the number of observed gaps still unrepaired when the
+	// final reconnect verification runs. gapsObserved is the number of missing
+	// seqs ever detected at the moment a live stream jumped over them, and
+	// gapsRepaired the subset later filled by a replayed or live event. A resume
+	// with history can supersede an outstanding gap (dropping it from
+	// missingEvents), but never from gapsObserved: an observed gap is a host
+	// violation even if a later full rebuild makes the client whole again.
 	missingEvents         atomic.Int64
+	gapsObserved          atomic.Int64
+	gapsRepaired          atomic.Int64
 	queueOverflows        atomic.Int64
 	replayTruncated       atomic.Int64
 	adoptions             atomic.Int64

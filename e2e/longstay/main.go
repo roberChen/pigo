@@ -15,7 +15,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/roberChen/pigo/internal/hostapi/legacy"
+	"github.com/roberChen/pigo/internal/hostapi"
 	"github.com/roberChen/pigo/internal/hostclient"
 	"github.com/roberChen/pigo/internal/hostpath"
 )
@@ -322,7 +322,8 @@ func (r *runner) monitorHealth(ctx context.Context) {
 			if r.monitor == nil {
 				continue
 			}
-			if _, err := r.monitor.ServerStatus(); err != nil {
+			status, err := r.probeHost(ctx)
+			if err != nil {
 				streak++
 				r.log.write("health_error", map[string]any{"error": err.Error(), "streak": streak})
 				if streak >= healthFailureThreshold {
@@ -331,10 +332,35 @@ func (r *runner) monitorHealth(ctx context.Context) {
 				}
 				continue
 			}
+			_ = status
 			streak = 0
 		}
 	}
 }
+
+// probeHost runs one health read. host.status is a lease-free call (§4.4), and
+// a local socket connection's lease now lives exactly as long as the connection
+// (manager.leaseTTLApplies: socket leases have no idle TTL, only the HTTP
+// transport's sliding TTL — the planned P6 monitor transport). A healthy socket
+// monitor therefore should not see ERR_LEASE_EXPIRED; the rehello below is kept
+// as the spec's answer (§4.6) for a host or a future transport that does expire
+// a lease, so one expiry costs a renewal rather than a health failure. The
+// monitor owns no session, so a fresh lease costs nothing to re-establish.
+func (r *runner) probeHost(ctx context.Context) (hostapi.WireHostStatus, error) {
+	status, err := r.monitor.ServerStatus(ctx)
+	if err == nil || !isCode(err, hostapi.ErrCodeLeaseExpired) {
+		return status, err
+	}
+	if _, rerr := r.monitor.Rehello(ctx); rerr != nil {
+		return status, fmt.Errorf("renew lease: %w", rerr)
+	}
+	r.log.write("lease_renewed", map[string]any{"lease": r.monitor.LeaseID()})
+	return r.monitor.ServerStatus(ctx)
+}
+
+// shutdownRPCTimeout bounds the host.shutdown RPC. The host finalizes its
+// sessions before answering (session close grace defaults to 15s).
+const shutdownRPCTimeout = 60 * time.Second
 
 // healthFailureThreshold is how many consecutive failed probes make a host
 // failure. Two probes is ~4s with the default interval, which is long enough
@@ -353,10 +379,10 @@ func (r *runner) printSummaries(ctx context.Context) {
 			return
 		case <-ticker.C:
 			m := &r.metrics
-			fmt.Printf("elapsed=%s clients=%d prompts=%d completed=%d reconnects=%d mock=%d errors=%d/%d/%d gaps=%d\n",
+			fmt.Printf("elapsed=%s clients=%d prompts=%d completed=%d reconnects=%d mock=%d errors=%d/%d/%d gapsObserved=%d gapsRepaired=%d missing=%d\n",
 				time.Since(start).Round(time.Second), r.connectedClients.Load(), m.prompts.Load(), m.completed.Load(),
 				m.reconnects.Load(), r.mock.requests.Load(), m.protocolErrors.Load(), m.transportErrors.Load(),
-				m.hostErrors.Load(), m.missingEvents.Load())
+				m.hostErrors.Load(), m.gapsObserved.Load(), m.gapsRepaired.Load(), m.missingEvents.Load())
 		}
 	}
 }
@@ -399,6 +425,7 @@ func (r *runner) healthy() bool {
 		m.transportErrors.Load() != 0 ||
 		m.hostErrors.Load() != 0 ||
 		m.missingEvents.Load() != 0 ||
+		m.gapsObserved.Load() != 0 ||
 		m.replayTruncated.Load() != 0 ||
 		m.turnsUnverified.Load() != 0 ||
 		m.prompts.Load() == 0 ||
@@ -453,7 +480,17 @@ func (r *runner) healthy() bool {
 // finish writes the final summary and shuts everything down.
 func (r *runner) finish(ok bool) int {
 	if r.monitor != nil {
-		if err := r.monitor.Shutdown(); err != nil && !isCode(err, hostapi.CodeUnavailable) {
+		// host.shutdown finalizes every session before it answers, so the RPC
+		// needs more than the default call timeout.
+		ctx, cancel := context.WithTimeout(context.Background(), shutdownRPCTimeout)
+		res, err := r.monitor.Shutdown(ctx)
+		cancel()
+		switch {
+		case err != nil && !isCode(err, hostapi.ErrCodeClosed) && !isCode(err, hostapi.ErrCodeUnavailable):
+			r.metrics.hostErrors.Add(1)
+			ok = false
+		case err == nil && !res.OK:
+			// The host answered but reported an incomplete or timed-out shutdown.
 			r.metrics.hostErrors.Add(1)
 			ok = false
 		}
@@ -482,11 +519,12 @@ func (r *runner) finish(ok bool) int {
 		fmt.Fprintln(os.Stderr, "longstay: write summary:", err)
 		ok = false
 	}
-	fmt.Printf("%s elapsed=%s prompts=%d reconnects=%d mock=%d errors=%d/%d/%d gaps=%d artifacts=%s\n",
+	fmt.Printf("%s elapsed=%s prompts=%d reconnects=%d mock=%d errors=%d/%d/%d gapsObserved=%d gapsRepaired=%d missing=%d replayTruncated=%d artifacts=%s\n",
 		map[bool]string{true: "PASS", false: "FAIL"}[ok], r.cfg.Duration,
 		r.metrics.prompts.Load(), r.metrics.reconnects.Load(), r.mock.requests.Load(),
 		r.metrics.protocolErrors.Load(), r.metrics.transportErrors.Load(), r.metrics.hostErrors.Load(),
-		r.metrics.missingEvents.Load(), r.outputDir)
+		r.metrics.gapsObserved.Load(), r.metrics.gapsRepaired.Load(), r.metrics.missingEvents.Load(),
+		r.metrics.replayTruncated.Load(), r.outputDir)
 	if !ok {
 		return 1
 	}
@@ -515,6 +553,8 @@ func (r *runner) summary(ok bool) map[string]any {
 		"verifications":         m.verifications.Load(),
 		"verificationSkips":     m.verificationSkips.Load(),
 		"missingEvents":         m.missingEvents.Load(),
+		"gapsObserved":          m.gapsObserved.Load(),
+		"gapsRepaired":          m.gapsRepaired.Load(),
 		"queueOverflows":        m.queueOverflows.Load(),
 		"replayTruncated":       m.replayTruncated.Load(),
 		"toolVerifications":     m.toolVerifications.Load(),

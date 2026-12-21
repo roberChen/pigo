@@ -1285,11 +1285,15 @@ func (m *Manager) opSessionInvoke(ctx context.Context, lease *Lease, params json
 	if line == "" {
 		return nil, hostapi.NewError(hostapi.CodeInvalidParams, "line is required")
 	}
-	if lease.p.Local {
-		// Local socket: every command is allowed, /trust included (§5.4).
-	} else if !lease.p.CanInvoke() {
+	// The capability is checked before the local exemption: a local socket
+	// principal normally holds CapInvoke and InvokeAll (NewLocalPrincipal), but a
+	// narrowed local principal that lost the capability must still answer
+	// ERR_UNAVAILABLE rather than slip past the allowlist on its Local flag
+	// (§4.2, §6.2).
+	if !lease.p.CanInvoke() {
 		return nil, hostapi.NewError(hostapi.ErrCodeUnavailable, "capability not granted: "+hostapi.CapInvoke)
-	} else {
+	}
+	if !lease.p.Local {
 		first := firstToken(line)
 		if !m.invokeAllowed(lease.p, first) {
 			return nil, hostapi.NewError(hostapi.ErrCodeForbidden,

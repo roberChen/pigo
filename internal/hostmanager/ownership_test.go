@@ -876,9 +876,9 @@ func TestPersistenceRestoreAfterClose(t *testing.T) {
 	}
 }
 
-// TestLeaseRenewAndExpiry is TC-SESSION-019: an active lease is renewed by
-// hello and by calls, an idle one expires, and expiry releases its ownership
-// and subscriptions without cancelling the running turn.
+// TestLeaseRenewAndExpiry is TC-SESSION-019 for the HTTP transport: an active
+// lease is renewed by hello and by calls, an idle one expires, and expiry
+// releases its ownership and subscriptions without cancelling the running turn.
 func TestLeaseRenewAndExpiry(t *testing.T) {
 	limits := hostapi.DefaultLimits()
 	limits.LeaseTTLMs = 500
@@ -905,8 +905,10 @@ func TestLeaseRenewAndExpiry(t *testing.T) {
 		}
 	}
 
-	// 2. Expiry: an idle lease's next call answers ERR_LEASE_EXPIRED.
-	expiring := f.localLease()
+	// 2. Expiry: an idle HTTP lease's next call answers ERR_LEASE_EXPIRED. A
+	// local socket lease never expires from idleness: it lives as long as its
+	// connection (§5.1, D13) — see TestSocketLeaseLivesUntilReleased.
+	expiring := f.hello(f.m.NewHTTPPrincipal("conn-http-expire", hostapi.RoleOwner))
 	created := f.create(expiring)
 	id := created.Session.ID
 	host := f.factory.last()
@@ -931,6 +933,132 @@ func TestLeaseRenewAndExpiry(t *testing.T) {
 	}
 	if _, ok := f.m.lease(expiring); ok {
 		t.Fatal("the expired lease is still resolvable")
+	}
+}
+
+// TestSocketLeaseLivesUntilReleased pins §5.1 "socket 连接存活即 lease 存活" and
+// D13 "socket 的连接创建租约、断开即释放": a connection-scoped lease survives
+// any idle window past leaseTtlMs (ownership, subscription and lease-free calls
+// all stay valid) and is released only by ReleaseLease (connection EOF/close)
+// or shutdown — never by the idle sweeper.
+func TestSocketLeaseLivesUntilReleased(t *testing.T) {
+	limits := hostapi.DefaultLimits()
+	limits.LeaseTTLMs = 500
+	limits.SubTTLMs = 1_000_000
+	f := newFixture(t, func(c *Config) {
+		c.Limits = limits
+		// Sweep by hand far past the TTL: the sweeper must not pick the lease.
+		c.SweepInterval = time.Hour
+	})
+
+	lease := f.localLease()
+	created := f.create(lease)
+	id := created.Session.ID
+	host := f.factory.last()
+	sub, ok := f.m.Subscription(created.SubscriptionID)
+	if !ok {
+		t.Fatal("create returned no subscription")
+	}
+
+	// Many times the idle TTL, with the sweeper run in between.
+	for i := 0; i < 4; i++ {
+		f.clock.Advance(2 * time.Second)
+		f.m.sweep()
+	}
+	if s := liveSession(t, f, id); s.OwnerLease() != lease {
+		t.Fatalf("owner after 16x leaseTtl = %q, want the socket lease %q", s.OwnerLease(), lease)
+	}
+	if _, ok := f.m.Subscription(created.SubscriptionID); !ok {
+		t.Fatal("the idle socket lease's subscription disappeared")
+	}
+	// The lease still drives the session and the lease-free call still resolves.
+	if _, err := f.call(lease, hostapi.MethodHostStatus, struct{}{}); err != nil {
+		t.Fatalf("host.status on an idle socket lease: %v", err)
+	}
+	if _, err := f.call(lease, hostapi.MethodSessionList, hostapi.WireSessionListParams{}); err != nil {
+		t.Fatalf("session.list on an idle socket lease: %v", err)
+	}
+	// A live event still reaches the subscription.
+	emitAndWait(t, f, id, host, agenthost.Notice{Rev: 1, Text: "still here"})
+	frame := nextFrame(t, sub)
+	if frame.Event.Type != hostapi.EventTypeNotice {
+		t.Fatalf("subscription frame = %q, want notice (the idle lease is still subscribed)", frame.Event.Type)
+	}
+
+	// ReleaseLease (the connection EOF path) is what ends it: the session goes
+	// ownerless and the subscription is told to resync.
+	f.m.ReleaseLease(lease)
+	if s := liveSession(t, f, id); s.OwnerLease() != "" {
+		t.Fatalf("owner after ReleaseLease = %q, want ownerless", s.OwnerLease())
+	}
+	frames := drainUntilEnd(t, sub)
+	if len(frames) == 0 || frames[len(frames)-1].Event == nil ||
+		frames[len(frames)-1].Event.Type != hostapi.EventTypeResyncRequired {
+		t.Fatalf("released lease's subscription frames = %v, want trailing resync.required", eventTypes(frames))
+	}
+	var rd hostapi.WireResyncRequiredData
+	eventData(t, frames[len(frames)-1].Event, &rd)
+	if rd.Reason != hostapi.ResyncLeaseReleased {
+		t.Fatalf("resync reason = %q, want %q", rd.Reason, hostapi.ResyncLeaseReleased)
+	}
+	if _, ok := f.m.lease(lease); ok {
+		t.Fatal("the released lease is still resolvable")
+	}
+}
+
+// TestHelloWithDeadLeaseIDMintsFresh pins §4.2: a hello that presents a lease id
+// which no longer exists — unknown, released, or an HTTP lease whose idle TTL
+// elapsed — creates a fresh lease instead of resurrecting the old one.
+func TestHelloWithDeadLeaseIDMintsFresh(t *testing.T) {
+	limits := hostapi.DefaultLimits()
+	limits.LeaseTTLMs = 500
+	f := newFixture(t, func(c *Config) {
+		c.Limits = limits
+		c.SweepInterval = time.Hour // expire by hand through Call/Hello
+	})
+	p := f.m.NewHTTPPrincipal("conn-http-dead", hostapi.RoleOwner)
+
+	// An unknown id mints a fresh lease.
+	unknown, err := f.m.Hello(p, hostapi.WireHelloParams{Version: hostapi.Version, LeaseID: "l-does-not-exist"})
+	if err != nil {
+		t.Fatalf("hello with an unknown lease id: %v", err)
+	}
+	if unknown.LeaseID == "" || unknown.LeaseID == "l-does-not-exist" {
+		t.Fatalf("hello with an unknown lease id returned %q", unknown.LeaseID)
+	}
+
+	// A released id mints a fresh lease.
+	released, err := f.m.Hello(p, hostapi.WireHelloParams{Version: hostapi.Version})
+	if err != nil {
+		t.Fatalf("hello: %v", err)
+	}
+	// Slide the lease before releasing it (hello itself does not count as a leak
+	// of the TTL; a call does).
+	if _, err := f.call(released.LeaseID, hostapi.MethodSessionList, hostapi.WireSessionListParams{}); err != nil {
+		t.Fatalf("session.list: %v", err)
+	}
+	f.m.ReleaseLease(released.LeaseID)
+	afterRelease, err := f.m.Hello(p, hostapi.WireHelloParams{Version: hostapi.Version, LeaseID: released.LeaseID})
+	if err != nil {
+		t.Fatalf("hello with a released lease id: %v", err)
+	}
+	if afterRelease.LeaseID == released.LeaseID {
+		t.Fatalf("hello with the released lease id %q resurrected it", released.LeaseID)
+	}
+
+	// An HTTP lease whose idle TTL elapsed is gone too: hello with its id mints
+	// a fresh lease rather than renewing an expired one.
+	expired, err := f.m.Hello(p, hostapi.WireHelloParams{Version: hostapi.Version})
+	if err != nil {
+		t.Fatalf("hello: %v", err)
+	}
+	f.clock.Advance(600 * time.Millisecond)
+	afterExpiry, err := f.m.Hello(p, hostapi.WireHelloParams{Version: hostapi.Version, LeaseID: expired.LeaseID})
+	if err != nil {
+		t.Fatalf("hello with an expired lease id: %v", err)
+	}
+	if afterExpiry.LeaseID == expired.LeaseID {
+		t.Fatalf("hello with the expired lease id %q renewed it instead of minting a fresh lease", expired.LeaseID)
 	}
 }
 

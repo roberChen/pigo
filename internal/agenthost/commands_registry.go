@@ -272,7 +272,18 @@ func applyModelSwitch(live *cli.LiveConfig, args string) string {
 			id, name, imageSupportSummary(name, id))
 	}
 	model := provider.CanonicalizeModel(id)
-	prov, providerName, err := provider.ResolveProvider(model, live.BaseURL, live.Protocol, "", os.Getenv)
+	// A session whose endpoint the host fixed at startup (--base-url or
+	// --protocol) keeps its provider: the switch changes the model id, not where
+	// the request goes. Handing the id to the heuristic chain without the live
+	// provider name sends it to OpenRouter — a different registry row, so a
+	// different API-key env var and a different context-window figure for the
+	// very same endpoint — which is the mis-route the fetched-catalog branch
+	// above already refuses to make.
+	pinned := ""
+	if strings.TrimSpace(live.BaseURL) != "" || strings.TrimSpace(live.Protocol) != "" {
+		pinned = live.ProviderName
+	}
+	prov, providerName, err := provider.ResolveProvider(model, live.BaseURL, live.Protocol, pinned, os.Getenv)
 	if err != nil {
 		return fmt.Sprintf("model: cannot switch to %q: %v", id, err)
 	}

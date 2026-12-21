@@ -520,21 +520,24 @@ pigo attach 20260720-1530-abcd
 pigo attach --list
 ```
 
-`attach` 是行式客户端：输入提问回车即跑一轮，回答流式打印；`/sessions` 列出本连接的会话，`/exit` 或 Ctrl-D 断开（会话历史留在磁盘上，随时可以 `attach <id>` 或 `--resume` 回来），Ctrl-C 取消正在跑的那一轮。
+`serve` 与 `attach` 拥有独立的参数面（`pigo serve --help` / `pigo attach --help`）：`serve` 额外接受 `--daemon`、`--dir`、`--permission-timeout`、`--ask-timeout`，并复用普通运行的全部装配参数（`-m` / `--provider` / `--base-url` / `-n` / `--allowed-tools` / `--system-prompt` 等，语义完全一致）；`attach` 接受 `--dir`、`--list`/`-l`、`--cwd`/`-C`、`--model`/`-m`。
+
+`attach` 是行式客户端：输入提问回车即跑一轮，回答流式打印；`/sessions` 列出本连接的会话，`/exit` 或 Ctrl-D 断开（会话历史留在磁盘上，随时可以 `attach <id>` 或 `--resume` 回来），Ctrl-C 取消正在跑的那一轮（空闲时断开连接）。`--cwd`/`--model` 只作用于新建的会话。
 
 几个契约值得记住：
 
-- **一个 host 一个进程**：endpoint、token 与状态文件都由 `--dir`／`$PIGO_HOME` 决定；POSIX 上 socket 与 token 是 0600，Windows 上管道和 token 文件都只授权当前用户（DACL），重复 `serve` 会被拒绝而不是抢占已有 host。`--dir` 让测试与多实例互不干扰。
-- **传输按平台选择，协议不变**：两端说的都是同一套 NDJSON，`internal/hostpath` 负责把它落到具体传输上。Windows 的管道名是状态目录的哈希（管道命名空间任何本地用户都能枚举，明文路径会泄露目录布局），因此 Windows 上状态目录里只有 `server.token` 与 `server.json` 两个文件，没有 socket 文件；崩溃也不会留下可清理的残余，下一次 `serve` 直接重新绑定。客户端连接后还会校验管道 owner 必须是当前用户，其他人抢先占用同名管道也拿不到 token。
-- **会话属于创建它的连接**：另一条连接既看不到也驱动不了你的会话（`session.list` 只返回自己的），所以两个 UI 同时 attach 不会互相打断。
-- **权限问题由客户端回答**：目录不受信任时，host 把工具确认作为事件推给会话的属主，`attach` 就地转成 `[y]es / [a]lways / [N]o` 提问。**没有答案就是拒绝**——客户端断开、超时或输入为空都不会放行副作用工具。`always` 只授权当前会话，不会扩散到其它连接或同目录的其它会话；`--permission-timeout` 可配置等待时限（默认直到回答或断开）。`pigo serve --approve` 则和 `-a` 一样，直接为启动目录授予本次运行的信任。
-- **切模型不换会话**：`session.setModel` 在两个 turn 之间把会话切到另一个模型（或裸 provider 名），工具、memory、MCP、hook 与对话全部保留，只替换每轮使用的 model/provider/stream 与**按新模型重算的压缩计划**（窗口、输入预算、触发点）。turn 运行中切换会被 `CodeBusy` 拒绝——那一轮已经按旧模型的预算决定了要不要压缩，中途换模型会让"谁在回答"和"按谁的窗口压缩"对不上。结果里带回的预算是 host 侧算好的权威值，客户端不该自己重算：`[checkpoint]`/`[compaction]`、per-model `compact_at` 和策略命令都在 host 的分层配置里。`hostclient.Client.SetModel` 是这条方法的客户端入口（`pigo attach` 目前仍只有 `/sessions` / `/exit`，尚未接上它）。
-- **host 拥有 turn**：客户端断开不会中断正在跑的轮次；运行中可通过 `session.resume` 只读重连，按 `turnId` 与递增 `seq` 回放保留的事件并继续接收后续事件（回放窗口有界，溢出会明确标记）；轮次结束后再 resume 可拿回完整历史（含压缩点之后的上下文）。
-- **断开是一次同步交接，不是和 EOF 赛跑**：host 在 `hello` 结果里通过 `Capabilities` 声明 `client.detach`；`hostclient.Client.Close` 先发这条握手并等到回包（上限 1 秒）再关 socket，服务端在回包前已经释放本连接拥有的会话与只读观察，所以紧接着用另一条连接 `session.resume` 同一个会话不会撞上 `CodeForbidden`（旧连接 EOF 还没被读循环处理）。不识别的老 host 不发该能力，客户端照旧直接关 socket；握手失败也只是退回那条路径。attach 在一轮的 `Prompt` 返回后用 `FlushEvents` 等这一轮的事件全部进入渲染回调，再打印收尾、处理排队输入或打印 detach 行，避免最后几段 delta 出现在收尾之后。被 `client.detach` 释放的连接不会再收到刚放手会话的 `session_closed`，也不会再被允许 claim/watch 新会话。
-- **取消是一轮正常的结局，不是故障**：`cancel`（`attach` 里的 Ctrl-C）让这一轮以 `aborted` 结束，已经流式输出给客户端的文字留在结果里、也写进磁盘上的历史，`error` 字段保持为空——客户端据此渲染中止提示而不是报错。还没产出任何文字就被取消时，host 同样补一条 `aborted` 的空轮次，否则 resume 会停在一句没人回答的提问上。取消后会话照常可用。
+- **一个 host 一个进程**：endpoint、token、状态文件与单实例锁都由 `--dir`／`$PIGO_HOME` 决定；状态目录是 `0700`，POSIX 上 socket 与 token 是 `0600`，Windows 上管道和 token 文件都只授权当前用户（DACL）。`listen` 前先拿 OS 建议锁（`server.lock`），两个进程同时启动也只会有一个 host；崩溃留下的锁文件不带锁，下一次 `serve` 直接接手。`--dir` 让测试与多实例互不干扰。
+- **传输按平台选择，协议是 v2（JSON-RPC 2.0 NDJSON）**：两端说的都是同一套控制协议，`internal/hostpath` 只负责把它落到具体传输上。`hello` 协商版本 2 并创建/续租一个**连接租约**（lease）：本地 socket 的租约与连接同生命周期，空闲不会过期，连接断开即释放。请求按 `id` 关联，批量请求按序执行并返回一个数组；未知方法回 `-32601` 且不断开连接；每行有 32 MiB 上限。Windows 的管道名是状态目录的哈希（管道命名空间任何本地用户都能枚举，明文路径会泄露目录布局），因此 Windows 上状态目录里只有 `server.token`、`server.json`、`server.lock` 等文件，没有 socket 文件；崩溃也不会留下可清理的残余，下一次 `serve` 直接重新绑定。客户端连接后还会校验管道 owner 必须是当前用户，其他人抢先占用同名管道也拿不到 token。
+- **协议版本不混跑**：v1 客户端 `hello` 到 v2 服务端会收到 `ERR_VERSION_UNSUPPORTED (1012)` 并被断开；v2 客户端遇到仍在运行的 v1 host 会提示「host speaks protocol v1; restart pigo serve or upgrade pigo」，`pigo serve status` / `stop` 对 v1 host 也给出同一提示而不是误报为陈旧或不存在。**升级后需要重启正在运行的 host 守护进程。**
+- **会话所有权与可见性**：会话属于创建它的**租约**（本地即连接）；`session.list` 只返回本租约可见的会话——自己拥有或正在观察的、无属主的，以及磁盘上可恢复的持久化摘要，别人拥有的会话既不列出也不能驱动，所以两个 UI 同时 attach 不会互相打断。
+- **权限问题由客户端回答**：目录不受信任时，host 通过反向请求 `permission.request` 把工具确认发给会话属主的控制流，`attach` 就地转成 `[y]es / [a]lways / [N]o` 提问（`y` 允许一次，`a` 本会话后续放行，其余一律拒绝）。**没有答案就是拒绝**——客户端断开、超时或输入为空都不会放行副作用工具。`always` 只授权当前会话，不会扩散到其它连接或同目录的其它会话。`--permission-timeout` 控制等待时限：`0` 用协议默认 60s，负数表示等到客户端回答或该轮被取消，正数为显式上限；`--ask-timeout` 控制 `question` 工具的 `ask.request`：`0` 用默认 300s，负数不设超时。`pigo serve --approve` 只对本地 socket 会话生效（经会话的 `Spec.Approve`），**不再**写入共享信任存储，也不影响其它连接或后续 owner。
+- **切模型不换会话**：`session.setModel` 在会话内把模型切到另一个模型（或裸 provider 名），工具、memory、MCP、hook 与对话全部保留，只替换每轮使用的 model/provider/stream 与**按新模型重算的压缩计划**（窗口、输入预算、触发点）。turn 运行中切换会被记为 **pending**，下一轮生效；维护操作（compact / rebuild / reload / fetch 等）期间返回 `ERR_BUSY`——那一轮已经按旧模型的预算决定了要不要压缩，中途换模型会让"谁在回答"和"按谁的窗口压缩"对不上。结果里带回的预算和快照是 host 侧算好的权威值，客户端不该自己重算：`[checkpoint]`/`[compaction]`、per-model `compact_at` 和策略命令都在 host 的分层配置里。`hostclient.Client.SetModel` 是这条方法的客户端入口（`pigo attach` 目前仍只有 `/sessions` / `/exit`，尚未接上它）。
+- **host 拥有 turn**：客户端断开不会中断正在跑的轮次；`session.prompt` 立即返回 `started` 或 `queued`（运行中的第二次 prompt 会排队，而不是报 busy），输出以带 `epoch` + 递增 `seq` 的事件流送达，`done` 结束一轮。运行中可通过 `session.resume` 以只读观察者身份重连并续传事件，轮次结束后再次 resume 接管为属主；回放窗口有界，慢消费者只摘除该会话的订阅并收到 `resync.required`（连接和同连接其它会话不受影响），`eventsTruncated` 在增量回放被淘汰时置位（完整重建返回 history 时仅作诊断）。`attach` 自动完成观察→接管。
+- **断开是一次同步交接，不是和 EOF 赛跑**：`hostclient.Client.Close` 先发 `client.detach` 并等回包（上限 1 秒）再关 socket；服务端在回包前已经释放本连接租约拥有的会话（running 的轮次不取消）、只读观察、未决反向请求与订阅，所以紧接着用另一条连接 `session.resume` 同一个会话不会撞上 `ERR_FORBIDDEN`（旧连接 EOF 还没被读循环处理）。与 v1 不同，v2 里 detach 之后**连接和租约仍然有效**：同一连接可以再次 `session.create`/`session.resume`，重复 detach 是幂等空操作；连接 EOF 也会释放租约并同样不取消运行中的轮次。
+- **取消是一轮正常的结局，不是故障**：`session.cancel`（`attach` 里的 Ctrl-C）返回 `{cancelled, running, operation, runId}`，被取消的 run 以 `done.error = ERR_CANCELLED (1015)` 结束，已经流式输出的文字留在结果里、也写进磁盘上的历史，客户端据此渲染中止提示而不是报错。还没产出任何文字就被取消时，同样补一条 `aborted` 的空轮次，否则 resume 会停在一句没人回答的提问上。取消后会话照常可用。
 - **host 组装真实 run**：`pigo serve` 接受与普通运行相同的 `-m/--provider/--base-url/-n/--allowed-tools/--system-prompt` 等参数，`run.SetupEnvIn` 以会话的 cwd 为根装配工具与系统提示词，因此同一个 host 可以服务不同目录下的会话。hook 也是同一套：host 会话会触发与 REPL / TUI / `-p` 完全相同的 9 个 hook 点（含 `SessionStart`、`UserPromptSubmit`、`SessionEnd`、`PreCompact`），不存在"守护进程里少了几个事件"的情况。
 
-`serve`/`attach` 目前都不取代 TUI：它们证明拆分可行，并给 Web UI 与 `-p --server` 留好了接口。
+`serve`/`attach` 目前都不取代 TUI：它们证明拆分可行，并给 Web UI（HTTP + SSE，规格 P6）与 `-p --server` 留好了接口。
 
 一对多长稳可靠性验证使用 `go tool longstay`（不属于 `go test`）：真实 host 与 Windows 命名管道/Linux unix socket、mock LLM、客户端随时加入/退出/恢复、事件连续性校验和 JSONL 结果报告；可配置调用强度，覆盖真实 shell/后台任务、文件写入与编辑、图片、回环 webfetch、memory、todo、schedule 生命周期，以及 `task` 同步/异步子 Agent、批量结果回收、自动 follow-up、失败传播和独立 transcript；`-model-switch-every` 还会在 turn 之间反复切换会话模型，并用 mock 实际收到的请求证明新模型真的在作答、压缩计划也跟着换了窗口。用法见 [`e2e/longstay/README.md`](e2e/longstay/README.md)。
 
@@ -1493,6 +1496,7 @@ git push origin v0.2.0
 | `PIGO_PERF` / `PIGO_PERF_LOG` | 性能观测：每次 run 结束时打印一行汇总 / 追加一行 JSON 报告（见[性能观测](#性能观测perf)） |
 | `~/.pigo/sessions` | 会话存储（JSONL） |
 | `~/.pigo/server.sock` / `.token` / `.json` | `pigo serve` 的 endpoint（POSIX 上是 unix socket 文件）、bearer token（POSIX 0600，Windows 仅当前用户 DACL）与状态文件；Windows 上 endpoint 是命名管道，不落盘 |
+| `~/.pigo/server.lock` | `pigo serve` 的单实例建议锁（进程存活期间持有；残留文件不带锁，不阻塞下一次启动） |
 | `~/.pigo/server.log` | `pigo serve --daemon` 的 stdout/stderr |
 | `~/.pigo/plugins` | 外部插件 |
 | `~/.pigo/prompts` | 提示词模板（pi 对齐；`pigo install` 的安装目标） |

@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/roberChen/pigo/internal/agentcore"
-	"github.com/roberChen/pigo/internal/hostapi/legacy"
 )
 
 func TestHandleOutcomeAcceptsCompactedTail(t *testing.T) {
@@ -16,7 +15,7 @@ func TestHandleOutcomeAcceptsCompactedTail(t *testing.T) {
 	s.handleOutcome(turnOutcome{
 		attempt: 1,
 		token:   "compacted-token",
-		result:  hostapi.PromptResult{Text: "working on compacted-token (stage 2)"},
+		result:  promptResult{Text: "working on compacted-token (stage 2)"},
 	})
 	if got := r.metrics.turnsCompacted.Load(); got != 1 {
 		t.Fatalf("turnsCompacted = %d, want 1", got)
@@ -42,7 +41,7 @@ func TestFinishTraceAcceptsOneLateReportStage(t *testing.T) {
 	planStages := 1 + planRounds(token)
 	r := &runner{cfg: Config{Scenario: ScenarioNormal}, mock: mock}
 	s := &clientState{runner: r, attempt: 1, connected: true}
-	s.trace = &turnTrace{token: token, stage: planStages + 1, pending: map[string]plannedCall{}, results: map[string]hostapi.SessionEvent{}, active: true}
+	s.trace = &turnTrace{token: token, stage: planStages + 1, pending: map[string]plannedCall{}, results: map[string]toolResult{}, active: true}
 
 	// Without the late-report record, one extra stage is an unexplained
 	// incomplete turn (the pre-fix behaviour).
@@ -54,7 +53,7 @@ func TestFinishTraceAcceptsOneLateReportStage(t *testing.T) {
 	// With the mock's record of the report folded into the turn, the extra stage
 	// is accepted and counted.
 	mock.recordLateReportStage(token, planRounds(token)+1)
-	s.trace = &turnTrace{token: token, stage: planStages + 1, pending: map[string]plannedCall{}, results: map[string]hostapi.SessionEvent{}, active: true}
+	s.trace = &turnTrace{token: token, stage: planStages + 1, pending: map[string]plannedCall{}, results: map[string]toolResult{}, active: true}
 	s.finishTrace(s.trace)
 	if got := r.metrics.turnsLateReport.Load(); got != 1 {
 		t.Fatalf("turnsLateReport = %d, want 1", got)
@@ -82,7 +81,7 @@ func TestHandleOutcomeAcceptsLateReportFinalText(t *testing.T) {
 	s.handleOutcome(turnOutcome{
 		attempt: 1,
 		token:   token,
-		result:  hostapi.PromptResult{Text: finalText(token, lateStage)},
+		result:  promptResult{Text: finalText(token, lateStage)},
 	})
 	if got := r.metrics.protocolErrors.Load(); got != 0 {
 		t.Fatalf("protocolErrors = %d, want 0 for a late-report final answer", got)
@@ -178,7 +177,7 @@ func TestFinishTraceAcceptsMultipleLateReportStages(t *testing.T) {
 
 	// Ending after either extra stage is a verified turn.
 	for _, extra := range []int{1, 2} {
-		s.trace = &turnTrace{token: token, stage: planStages + extra, pending: map[string]plannedCall{}, results: map[string]hostapi.SessionEvent{}, active: true}
+		s.trace = &turnTrace{token: token, stage: planStages + extra, pending: map[string]plannedCall{}, results: map[string]toolResult{}, active: true}
 		s.finishTrace(s.trace)
 	}
 	if got := r.metrics.turnsVerified.Load(); got != 2 {
@@ -195,7 +194,7 @@ func TestFinishTraceAcceptsMultipleLateReportStages(t *testing.T) {
 	}
 
 	// Past the allowance the turn is still unexplained.
-	s.trace = &turnTrace{token: token, stage: planStages + 3, pending: map[string]plannedCall{}, results: map[string]hostapi.SessionEvent{}, active: true}
+	s.trace = &turnTrace{token: token, stage: planStages + 3, pending: map[string]plannedCall{}, results: map[string]toolResult{}, active: true}
 	s.finishTrace(s.trace)
 	if got := r.metrics.turnsUnverified.Load(); got != 1 {
 		t.Fatalf("turnsUnverified past the allowance = %d, want 1", got)
@@ -226,7 +225,7 @@ func TestHandleOutcomeAcceptsEveryLateReportFinalText(t *testing.T) {
 		s.handleOutcome(turnOutcome{
 			attempt: 1,
 			token:   token,
-			result:  hostapi.PromptResult{Text: finalText(token, rounds+extra)},
+			result:  promptResult{Text: finalText(token, rounds+extra)},
 		})
 		if got := r.metrics.protocolErrors.Load(); got != 0 {
 			t.Fatalf("extra stage %d: protocolErrors = %d, want 0", extra, got)
@@ -238,7 +237,7 @@ func TestHandleOutcomeAcceptsEveryLateReportFinalText(t *testing.T) {
 	s.handleOutcome(turnOutcome{
 		attempt: 1,
 		token:   token,
-		result:  hostapi.PromptResult{Text: finalText(token, rounds+3)},
+		result:  promptResult{Text: finalText(token, rounds+3)},
 	})
 	if got := r.metrics.protocolErrors.Load(); got != 1 {
 		t.Fatalf("protocolErrors past the allowance = %d, want 1", got)

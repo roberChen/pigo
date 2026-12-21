@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/roberChen/pigo/internal/agentcore"
-	"github.com/roberChen/pigo/internal/hostapi/legacy"
+	"github.com/roberChen/pigo/internal/hostapi"
 	"github.com/roberChen/pigo/internal/hostclient"
 )
 
@@ -29,8 +29,10 @@ type turnOutcome struct {
 	// launched. The mock reports which id actually answered, so comparing the two
 	// proves an in-session switch reached the wire instead of only changing the
 	// host's header.
-	model  string
-	result hostapi.PromptResult
+	model string
+	// result is the settled run outcome, reconstructed from the stream (see
+	// v2client.go): the v2 prompt RPC only accepts the prompt.
+	result promptResult
 	err    error
 }
 
@@ -47,9 +49,10 @@ type turnTrace struct {
 	token string
 	// stage is how many assistant messages matched their planned shape, in order.
 	stage int
-	// turnID/maxSeq dedupe replay: a reconnect re-delivers events this trace has
+	// runID/maxSeq dedupe replay: a reconnect re-delivers events this trace has
 	// already counted, and counting them twice would look like an extra stage.
-	turnID string
+	// v2 has no turn id on the wire; a run id identifies one prompt's run.
+	runID  string
 	maxSeq uint64
 	// pending maps a tool call id of the current stage to the call it must be.
 	pending map[string]plannedCall
@@ -57,7 +60,10 @@ type turnTrace struct {
 	// their calls: the executor emits each tool's result as it completes, which
 	// is one event ahead of the TurnEndEvent carrying the assistant message, so
 	// a result can never be matched to a plan at the moment it arrives.
-	results map[string]hostapi.SessionEvent
+	results map[string]toolResult
+	// toolNames maps a tool call id to its name, learned from tool.start: the
+	// v2 tool.end payload carries the id only.
+	toolNames map[string]string
 	// dynamicIDs binds placeholders to ids produced earlier in this same turn.
 	dynamicIDs map[string]string
 	// active is false once the run settled (agent_end) or the client exited.
@@ -105,6 +111,9 @@ type clientState struct {
 	// trace is the in-flight attempt's verification state, or nil when this
 	// client is only observing a turn it did not start.
 	trace *turnTrace
+	// inflight is the settled-waiter of the prompt this client submitted, or nil
+	// when this client is only observing a turn it did not start.
+	inflight *inflightTurn
 
 	// pending holds finished prompts until the loop drains them, and outcomeSignal
 	// wakes it. A prompt goroutine must never block on delivery (the loop may have
@@ -117,6 +126,17 @@ type clientState struct {
 
 	seen    map[string]uint64
 	missing map[string]map[uint64]bool
+	// baselinePending is true while seen cannot be trusted as a continuity
+	// cursor: after a reconnect (until the resume reply names replayTo, the
+	// baseline the host's live stream continues from) and after the ordered
+	// stream was declared broken (a local queue overflow or resync.required).
+	// A live event that beats the resume reply is not a gap against the previous
+	// connection's cursor; applyResumeLocked reconciles the lowest live seq seen
+	// in the window against replayTo instead.
+	baselinePending bool
+	// pendingLive holds, per epoch, the lowest seq of the live events observed
+	// while baselinePending was set.
+	pendingLive map[string]uint64
 }
 
 // newClientState allocates a client slot with an isolated workspace and RNG.
@@ -133,6 +153,7 @@ func newClientState(r *runner, id int) *clientState {
 		outcomeSignal: make(chan struct{}, 1),
 		seen:          make(map[string]uint64),
 		missing:       make(map[string]map[uint64]bool),
+		pendingLive:   make(map[string]uint64),
 	}
 }
 
@@ -210,9 +231,10 @@ func (s *clientState) step() {
 		return
 	}
 	if now.After(s.nextPrompt) {
-		// A switch is attempted between turns, never during one: the host rejects
-		// a mid-turn switch with CodeBusy precisely so a turn's budget cannot
-		// disagree with the model answering it.
+		// A switch is attempted between turns, never during one: a mid-turn switch
+		// is recorded as pending for the next turn (§4.4), and a maintenance
+		// operation answers ERR_BUSY, so this client keeps the switch cleanly
+		// between runs and attributes the next turn to the model it asked for.
 		if s.shouldSwitchModel() {
 			s.switchModel()
 			return
@@ -257,18 +279,18 @@ func (s *clientState) switchModel() {
 		from = baseModel
 	}
 	to := nextLongstayModel(from)
-	res, err := client.SetModel(session, to)
+	res, err := client.SetModel(context.Background(), session, to)
 	if err != nil {
 		// Every one of these is a legitimate race with the lifecycle, not a host
 		// defect: a turn this client is only observing is still running, or the
 		// previous connection's ownership has not been released yet.
 		switch {
-		case isCode(err, hostapi.CodeBusy):
+		case isCode(err, hostapi.ErrCodeBusy):
 			s.nextPrompt = time.Now().Add(50 * time.Millisecond)
-		case isCode(err, hostapi.CodeNotFound):
+		case isCode(err, hostapi.ErrCodeNotFound):
 			// Nothing persisted yet, or the session was closed under us.
 			s.sessionID = ""
-		case isCode(err, hostapi.CodeForbidden):
+		case isCode(err, hostapi.ErrCodeForbidden):
 			s.needsResume = true
 			s.nextPrompt = time.Now().Add(50 * time.Millisecond)
 		default:
@@ -276,22 +298,30 @@ func (s *clientState) switchModel() {
 		}
 		return
 	}
-	if res.Session.ID != session {
-		s.runner.recordProtocol("model_switch_session", fmt.Errorf("client %d switched %s, host answered for %s", s.id, session, res.Session.ID))
+	// v2 answers a switch with the session snapshot: the applied model (still the
+	// one this generation runs on) and, when the host queued the change, the
+	// pending model the next run will resolve. A setModel writes pending by
+	// contract (§4.4 "setModel during a run writes pending; effective next turn"),
+	// so the model that will answer is pending when it is set and model when it
+	// was applied outright.
+	snap := res.Snapshot
+	if snap.Session.ID != session {
+		s.runner.recordProtocol("model_switch_session", fmt.Errorf("client %d switched %s, host answered for %s", s.id, session, snap.Session.ID))
 		return
 	}
-	if err := verifySwitchBudget(res); err != nil {
+	next := nextModel(snap)
+	if next.ID != to {
+		s.runner.recordProtocol("model_switch_identity", fmt.Errorf("client %d asked for %q, host resolved %q", s.id, to, next.ID))
+		return
+	}
+	if err := verifySwitchBudget(next); err != nil {
 		s.runner.recordProtocol("model_switch_budget", fmt.Errorf("client %d %s -> %s: %w", s.id, from, to, err))
 		return
 	}
-	if res.Session.Model != to {
-		s.runner.recordProtocol("model_switch_identity", fmt.Errorf("client %d asked for %q, session reports %q", s.id, to, res.Session.Model))
-		return
+	if next.Provider != providerNameOpenAI {
+		s.runner.recordProtocol("model_switch_provider", fmt.Errorf("client %d switch changed provider to %q", s.id, next.Provider))
 	}
-	if res.Session.Provider != providerNameOpenAI {
-		s.runner.recordProtocol("model_switch_provider", fmt.Errorf("client %d switch changed provider to %q", s.id, res.Session.Provider))
-	}
-	s.model = res.Session.Model
+	s.model = next.ID
 	s.scheduleNextSwitch()
 	s.runner.metrics.modelSwitchVerified.Add(1)
 	// Prompt immediately: the next turn is what proves the new model is the one
@@ -299,9 +329,21 @@ func (s *clientState) switchModel() {
 	s.nextPrompt = time.Now()
 	s.runner.log.write("model_switched", map[string]any{
 		"client": s.id, "session": session, "from": from, "to": s.model,
-		"contextWindow": res.ContextWindow, "inputBudget": res.InputBudget,
-		"triggerPoint": res.TriggerPoint, "triggerSource": res.TriggerSource,
+		"contextWindow": next.Budget.LoopWindow, "inputBudget": next.Budget.InputBudget,
+		"triggerPoint": next.Budget.TriggerPoint, "triggerSource": next.Budget.TriggerSource,
 	})
+}
+
+// nextModel is the model the next run will resolve: the pending generation when
+// the host queued a switch, the applied model otherwise. session.setModel writes
+// pending (§4.4) and the applied generation is only replaced when a run starts,
+// so snapshot.model alone would name the model of the last run rather than the
+// next one — and its budget figure would be the old model's.
+func nextModel(snap hostapi.WireSnapshot) hostapi.WireModelInfo {
+	if snap.Pending != nil && snap.Pending.ID != "" {
+		return *snap.Pending
+	}
+	return snap.Model
 }
 
 // connect establishes a fresh host connection and installs event callbacks
@@ -318,12 +360,32 @@ func (s *clientState) connect() {
 		return
 	}
 	s.client = client
-	s.client.OnEvent("", s.onEvent)
-	s.client.OnEvent(hostapi.EventPermission, s.onPermission)
-	s.client.OnEvent(hostapi.EventQueueOverflow, func(hostapi.Envelope) {
+	// Sequenced events go to onEvent, control notifications to handleControl, and
+	// permission requests are answered through a reverse-request handler: the v2
+	// channels are separate, so nothing here has to demux them.
+	s.client.OnEvent(s.onEvent)
+	s.client.OnControl(s.handleControl)
+	s.client.OnOverflow(func(uint64) {
+		// The local queue overflowed: the ordered stream can no longer be trusted
+		// and the session has to be re-read (resume) instead of patched. The
+		// events dropped locally are not a host gap, so the cursor is
+		// re-baselined from the resume reply rather than counted.
 		s.runner.metrics.queueOverflows.Add(1)
+		s.mu.Lock()
+		s.needsResume = true
+		s.baselinePending = true
+		clear(s.pendingLive)
+		s.mu.Unlock()
 	})
+	s.client.OnRequest(hostapi.MethodPermissionRequest, s.permissionHandler())
+	s.client.OnRequest(hostapi.MethodAskRequest, s.askHandler())
 	s.connected = true
+	// A fresh connection has no continuity cursor yet: the events of the old
+	// connection say nothing about the seq the new subscription starts at, so
+	// the resume reply re-establishes the baseline (or the first event of a new
+	// epoch, which starts at seq 1).
+	s.baselinePending = s.sessionID != ""
+	clear(s.pendingLive)
 	if s.everJoined {
 		s.runner.metrics.reconnects.Add(1)
 	} else {
@@ -351,12 +413,15 @@ func (s *clientState) exit(reason string) {
 	s.running = false
 	s.cancel = nil
 	// The attempt's events can no longer arrive on this connection. Its trace is
-	// dropped rather than merged into whatever the next lifetime observes, and
-	// pending gaps are forgotten: a turn this client walked away from cannot be
-	// repaired by a replay it is not entitled to, so holding the gap against the
-	// host would blame a disconnect on the server.
+	// dropped rather than merged into whatever the next lifetime observes. The
+	// gap ledger is kept: a gap observed on this continuous stream was already
+	// counted in gapsObserved, and a later full rebuild supersedes the outstanding
+	// entries without decrementing it. The continuity cursor itself starts over
+	// with the next connection (connect sets baselinePending).
 	s.trace = nil
-	clear(s.missing)
+	s.inflight = nil
+	s.baselinePending = false
+	clear(s.pendingLive)
 	s.reconnectAt = time.Now().Add(s.delay(s.runner.cfg.MinReconnectDelay, s.runner.cfg.MaxReconnectDelay))
 	s.runner.connectedClients.Add(-1)
 	s.runner.log.write("client_exited", map[string]any{"client": s.id, "session": s.sessionID, "reason": reason})
@@ -364,16 +429,23 @@ func (s *clientState) exit(reason string) {
 
 // createSession starts a conversation in this client's own directory.
 func (s *clientState) createSession() {
-	info, err := s.client.CreateSession(s.cwd, "mock-chat", fmt.Sprintf("longstay-%03d", s.id))
+	res, err := s.client.CreateSession(context.Background(), hostclient.CreateOptions{
+		Cwd:   s.cwd,
+		Model: "mock-chat",
+		Title: fmt.Sprintf("longstay-%03d", s.id),
+	})
 	if err != nil {
 		s.runner.recordProtocol("session_create", err)
 		return
 	}
+	info := res.Session
 	s.sessionID = info.ID
-	s.model = info.Model
+	s.model = nextModel(res.State.Snapshot).ID
 	s.nextSwitchTurn = s.runner.cfg.ModelSwitchEvery
 	s.needsResume = false
 	s.observed = false
+	s.baselinePending = false
+	clear(s.pendingLive)
 	s.turn = 0
 	s.nextPrompt = time.Now()
 	s.runner.log.write("session_created", map[string]any{"client": s.id, "session": info.ID, "cwd": s.cwd})
@@ -382,14 +454,17 @@ func (s *clientState) createSession() {
 // resume inspects an existing session. Running sessions are observed only;
 // idle sessions are adopted and can receive the next prompt.
 func (s *clientState) resume() {
-	rr, err := s.client.Resume(s.sessionID)
+	rr, err := s.client.ResumeSession(context.Background(), s.sessionID)
 	if err != nil {
-		if isCode(err, hostapi.CodeNotFound) {
-			// A session that never persisted a turn has no file to resume.
+		if isCode(err, hostapi.ErrCodeNotFound) {
+			// A session that never persisted a turn has no file to resume: the next
+			// step creates a fresh one, whose stream starts from a new epoch anyway.
 			s.sessionID = ""
+			s.baselinePending = false
+			clear(s.pendingLive)
 			return
 		}
-		if isCode(err, hostapi.CodeBusy) {
+		if isCode(err, hostapi.ErrCodeBusy) {
 			// Final persistence and tombstone removal race with turn_end.
 			s.nextPrompt = time.Now().Add(50 * time.Millisecond)
 			return
@@ -399,7 +474,7 @@ func (s *clientState) resume() {
 		// resume arrives. Rejecting the resume in that window is correct host
 		// behaviour, so it is retried for a bounded stretch and only counted as a
 		// violation if the session stays owned by a connection that never died.
-		if isCode(err, hostapi.CodeForbidden) && strings.Contains(err.Error(), "attached to another client") {
+		if isCode(err, hostapi.ErrCodeForbidden) && strings.Contains(err.Error(), "owned by another client") {
 			if s.resumePendingAt.IsZero() {
 				s.resumePendingAt = time.Now()
 			}
@@ -411,11 +486,16 @@ func (s *clientState) resume() {
 		s.runner.recordProtocol("session_resume", err)
 		return
 	}
-	s.replay(rr.Events)
-	if rr.EventsTruncated {
-		s.runner.metrics.replayTruncated.Add(1)
+	s.applyResumeLocked(rr)
+	snap := rr.State.Snapshot
+	session := snap.Session
+	if session.ID != "" && session.ID != s.sessionID {
+		s.runner.recordProtocol("resume_session", fmt.Errorf("client %d resumed %s, host answered for %s", s.id, s.sessionID, session.ID))
+		return
 	}
-	if rr.Session.Running {
+	if rr.Role == hostapi.RoleObserver || snap.Running {
+		// A running session this lease does not own is observed read-only; the
+		// next lifetime adopts it once the run settles (§6.3).
 		s.observed = true
 		s.nextPrompt = time.Now().Add(50 * time.Millisecond)
 		return
@@ -423,16 +503,21 @@ func (s *clientState) resume() {
 	s.observed = false
 	s.needsResume = false
 	s.resumePendingAt = time.Time{}
-	if rr.Session.Model != "" {
-		// The header is authoritative: a switch made by an earlier lifetime of this
-		// slot (or by anything else) must not leave a stale expectation here.
-		s.model = rr.Session.Model
+	if m := nextModel(snap).ID; m != "" {
+		// The host is authoritative: a switch made by an earlier lifetime of this
+		// slot (or by anything else), applied or still queued, must not leave a
+		// stale expectation here.
+		s.model = m
 	}
 	// A resumed idle session keeps its history; the plan is keyed by the token in
 	// each user prompt, so the next turn verifies exactly like the first one did.
 	s.runner.metrics.adoptions.Add(1)
 	s.nextPrompt = time.Now().Add(s.delay(s.runner.cfg.MinPromptDelay, s.runner.cfg.MaxPromptDelay))
-	s.runner.log.write("session_adopted", map[string]any{"client": s.id, "session": s.sessionID, "messages": len(rr.Messages)})
+	mm := 0
+	if rr.History != nil {
+		mm = len(*rr.History)
+	}
+	s.runner.log.write("session_adopted", map[string]any{"client": s.id, "session": s.sessionID, "messages": mm})
 }
 
 // startPrompt sends one random prompt carrying a marker token and returns
@@ -461,17 +546,23 @@ func (s *clientState) startPrompt() {
 	s.trace = &turnTrace{
 		token:      token,
 		pending:    make(map[string]plannedCall),
-		results:    make(map[string]hostapi.SessionEvent),
+		results:    make(map[string]toolResult),
+		toolNames:  make(map[string]string),
 		dynamicIDs: make(map[string]string),
 		active:     true,
 	}
+	// The settle waiter is registered before the prompt is sent: a done event
+	// that reaches the dispatcher while the submit reply is still in flight must
+	// not be missed (both arrive on the same socket).
+	s.inflight = &inflightTurn{token: token, settle: make(chan turnCompletion, 1)}
 	ctx, cancel := context.WithCancel(context.Background())
 	s.cancel = cancel
 	s.running = true
 	s.runner.metrics.prompts.Add(1)
 	s.runner.log.write("prompt_started", map[string]any{"client": s.id, "session": session, "turn": s.turn, "token": token})
 	go func() {
-		outcome.result, outcome.err = client.Prompt(ctx, session, prompt)
+		outcome.result, outcome.err = s.runPrompt(ctx, client, session, prompt)
+		cancel()
 		s.deliverOutcome(outcome)
 	}()
 }
@@ -532,7 +623,7 @@ func (s *clientState) handleOutcome(outcome turnOutcome) {
 			// Expected when exit() closed the connection during the turn.
 			return
 		}
-		if isCode(outcome.err, hostapi.CodeBusy) || isCode(outcome.err, hostapi.CodeForbidden) {
+		if isCode(outcome.err, hostapi.ErrCodeBusy) || isCode(outcome.err, hostapi.ErrCodeForbidden) {
 			// Observer-to-owner adoption can race with the old turn's final write.
 			s.needsResume = true
 			s.nextPrompt = time.Now().Add(50 * time.Millisecond)
@@ -608,111 +699,249 @@ func (s *clientState) verifyTurnModel(outcome turnOutcome) {
 	}
 }
 
-// onPermission answers a side-effect request only for this client's session.
-func (s *clientState) onPermission(env hostapi.Envelope) {
-	var req hostapi.PermissionRequest
-	if env.DecodeParams(&req) != nil {
-		return
-	}
-	s.mu.Lock()
-	client := s.client
-	s.mu.Unlock()
-	if client != nil {
-		_ = client.Decide(req.SessionID, req.RequestID, true, false)
-	}
-}
-
 // onEvent validates event ownership and sequence continuity, including events
 // recovered by a later replay. Missing sequence numbers are filled out of order.
-func (s *clientState) onEvent(env hostapi.Envelope) {
+func (s *clientState) onEvent(ev hostapi.WireEvent) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.recordEvent(env)
+	s.recordEvent(ev)
 }
 
 // recordEvent is called with s.mu held, by either a live callback or replay.
-func (s *clientState) recordEvent(env hostapi.Envelope) {
-	if env.Event != hostapi.EventSession {
-		return
-	}
-	var ev hostapi.SessionEvent
-	if env.DecodeParams(&ev) != nil {
-		s.runner.recordProtocol("decode_session_event", errors.New("invalid session event"))
-		return
-	}
-	if s.sessionID != "" && ev.SessionID != s.sessionID {
+//
+// v2 sequence rules (§4.4): Seq is per session and per epoch, starts at 1 when
+// an epoch begins and is monotonic across turns, so continuity is keyed by
+// epoch instead of the v1 turn id.
+//
+// Gap accounting: a live event that jumps past the cursor of a continuous
+// stream (ev.Seq > previous+1 with previous > 0) records every skipped seq in
+// missing and raises gapsObserved at that moment, so a later resume or full
+// rebuild cannot launder a gap the client already saw. The only jump that is
+// not a gap is across an interrupted stream boundary (a reconnect awaiting its
+// resume reply, a local queue overflow, a host resync): there the resume reply
+// names replayTo and the live stream starts after it, so the previous cursor
+// says nothing about continuity. A jump from replayTo+1 to the first live event
+// of a resumed stream is still a gap and applyResumeLocked counts it.
+func (s *clientState) recordEvent(ev hostapi.WireEvent) {
+	if s.sessionID != "" && ev.SessionID != "" && ev.SessionID != s.sessionID {
 		s.runner.recordProtocol("cross_session_event", fmt.Errorf("client %d got %s, own %s", s.id, ev.SessionID, s.sessionID))
 		return
 	}
-	if ev.TurnID == "" || ev.Seq == 0 {
+	if ev.Epoch == "" || ev.Seq == 0 {
 		return
 	}
-	previous := s.seen[ev.TurnID]
+	epoch := ev.Epoch
+	previous := s.seen[epoch]
 	if ev.Seq > previous {
-		if previous > 0 && ev.Seq > previous+1 {
-			if s.missing[ev.TurnID] == nil {
-				s.missing[ev.TurnID] = make(map[uint64]bool)
+		suppressGap := false
+		if s.baselinePending {
+			if s.pendingLive == nil {
+				s.pendingLive = make(map[string]uint64)
 			}
-			for seq := previous + 1; seq < ev.Seq; seq++ {
-				s.missing[ev.TurnID][seq] = true
+			if cur, ok := s.pendingLive[epoch]; !ok {
+				// First live event of this epoch on the interrupted stream: it
+				// becomes the provisional base, reconciled against replayTo by
+				// applyResumeLocked.
+				s.pendingLive[epoch] = ev.Seq
+				suppressGap = true
+			} else if ev.Seq < cur {
+				s.pendingLive[epoch] = ev.Seq
 			}
 		}
-		s.seen[ev.TurnID] = ev.Seq
+		if !suppressGap && previous > 0 && ev.Seq > previous+1 {
+			s.observeGapLocked(epoch, previous+1, ev.Seq)
+		}
+		s.seen[epoch] = ev.Seq
 		// Only a newly seen event is verified: a replay re-delivers events this
 		// client already counted.
 		s.verifyEvent(ev)
 	} else {
 		s.runner.metrics.duplicates.Add(1)
 	}
-	if missing := s.missing[ev.TurnID]; missing != nil {
-		delete(missing, ev.Seq)
+	if missing := s.missing[epoch]; missing != nil {
+		if missing[ev.Seq] {
+			delete(missing, ev.Seq)
+			s.runner.metrics.gapsRepaired.Add(1)
+		}
 		if len(missing) == 0 {
-			delete(s.missing, ev.TurnID)
+			delete(s.missing, epoch)
 		}
 	}
-	if ev.Type == hostapi.SessionEventAgentEnd && s.observed {
-		// The run settled. agent_end, not turn_end, is the settle point: turn_end
-		// fires for every assistant message, including the ones inside a tool loop.
-		s.needsResume = true
+	switch ev.Type {
+	case hostapi.EventTypeRunStarted:
+		// run.started is the first frame of one run and the only event that can
+		// bind a queued prompt's run id: a started submit already carries the
+		// runId in its reply, a queued one only learns it here.
+		if t := s.inflight; t != nil && !t.sent {
+			s.inflightRunMatches(ev)
+		}
+	case hostapi.EventTypeTurnEnd:
+		// A turn.end of another run (the stale tail of the previous owner's
+		// prompt, or the run this prompt is queued behind) must not overwrite
+		// this prompt's result.
+		if t := s.inflight; t != nil && !t.sent && s.inflightRunMatches(ev) {
+			var data hostapi.WireTurnEndData
+			if json.Unmarshal(ev.Data, &data) == nil {
+				if msg, err := assistantFromWire(data.Message); err == nil {
+					t.text = agentcore.ContentToText(msg.Content)
+				}
+				t.stopReason = data.Message.StopReason
+			}
+		}
+	case hostapi.EventTypeDone:
+		// done is the per-run settle point (what v1 called agent_end): it is what
+		// completes the in-flight prompt and what wakes an observing client. Only
+		// the done of the run that answers this prompt settles it.
+		var data hostapi.WireDoneData
+		_ = json.Unmarshal(ev.Data, &data)
+		if t := s.inflight; t != nil && !t.sent && s.inflightRunMatches(ev) {
+			t.sent = true
+			t.settle <- turnCompletion{text: t.text, stopReason: t.stopReason, done: &data}
+		}
+		if s.observed {
+			s.needsResume = true
+		}
+	case hostapi.EventTypeSessionClosed:
+		var data hostapi.WireSessionClosedData
+		_ = json.Unmarshal(ev.Data, &data)
+		if t := s.inflight; t != nil && !t.sent {
+			t.sent = true
+			t.settle <- turnCompletion{text: t.text, stopReason: t.stopReason, closed: data.Reason}
+		}
+		if s.observed {
+			s.needsResume = true
+		}
 	}
+}
+
+// observeGapLocked records the missing seqs [from, to) of one epoch. Each seq
+// is counted once (the missing map dedupes) and gapsObserved rises at detection
+// time; a newly detected gap is also a protocol violation, because a healthy
+// host never drops events on a continuous stream. The caller holds s.mu.
+func (s *clientState) observeGapLocked(epoch string, from, to uint64) {
+	if to <= from {
+		return
+	}
+	missing := s.missing[epoch]
+	if missing == nil {
+		missing = make(map[uint64]bool)
+		s.missing[epoch] = missing
+	}
+	added := 0
+	for seq := from; seq < to; seq++ {
+		if missing[seq] {
+			continue
+		}
+		missing[seq] = true
+		s.runner.metrics.gapsObserved.Add(1)
+		added++
+	}
+	if added == 0 {
+		return
+	}
+	s.runner.recordProtocol("event_gap", fmt.Errorf("client %d epoch %s skipped seq %d..%d (%d missing)", s.id, epoch, from, to-1, added))
+}
+
+// inflightRunMatches reports whether a run-scoped event belongs to the run that
+// answers the in-flight prompt. A prompt submitted with state=started knows its
+// runID from the submit reply; one submitted with state=queued has no run yet,
+// so it binds the runID from the first run.started of this attempt. Until the
+// run id is known, any other run-scoped frame (the previous run's turn.end or
+// done, a run this prompt is queued behind) is rejected: accepting it would
+// settle the prompt with another run's result. The caller holds s.mu.
+func (s *clientState) inflightRunMatches(ev hostapi.WireEvent) bool {
+	t := s.inflight
+	if t == nil {
+		return false
+	}
+	runID := ev.RunID
+	if runID == "" && ev.Type == hostapi.EventTypeRunStarted {
+		var data hostapi.WireRunStartedData
+		if json.Unmarshal(ev.Data, &data) == nil {
+			runID = data.RunID
+		}
+	}
+	if runID == "" {
+		// Not run-scoped (or the host omitted the envelope id): nothing can
+		// contradict this prompt's run.
+		return true
+	}
+	if t.runID != "" {
+		return t.runID == runID
+	}
+	if ev.Type == hostapi.EventTypeRunStarted {
+		t.runID = runID
+		return true
+	}
+	return false
 }
 
 // verifyEvent checks one newly seen event against the in-flight attempt's plan.
 // It is called with s.mu held.
-func (s *clientState) verifyEvent(ev hostapi.SessionEvent) {
+func (s *clientState) verifyEvent(ev hostapi.WireEvent) {
 	t := s.trace
 	if t == nil || !t.active {
 		return
 	}
-	if t.turnID == "" {
-		t.turnID = ev.TurnID
-	} else if t.turnID != ev.TurnID {
-		return // a later attempt's events; the trace belongs to an older turn
+	if s.inflight != nil && !s.inflightRunMatches(ev) {
+		// The event belongs to another run (a stale tail while this attempt is
+		// still queued): it must not bind the trace's run id or advance its
+		// stage. inflightRunMatches binds our own run.id from run.started.
+		return
+	}
+	if ev.RunID != "" {
+		if t.runID == "" {
+			t.runID = ev.RunID
+		} else if t.runID != ev.RunID {
+			return // a later attempt's run; the trace belongs to an older turn
+		}
 	}
 	if ev.Seq <= t.maxSeq {
 		return
 	}
 	t.maxSeq = ev.Seq
 	switch ev.Type {
-	case hostapi.SessionEventTurnEnd:
-		if ev.Message != nil {
-			s.verifyStage(t, *ev.Message)
+	case hostapi.EventTypeTurnEnd:
+		var data hostapi.WireTurnEndData
+		if json.Unmarshal(ev.Data, &data) != nil {
+			return
 		}
-	case hostapi.SessionEventToolEnd:
-		s.bufferToolResult(t, ev)
-	case hostapi.SessionEventSubAgent:
-		if ev.ToolCallID == "" || ev.Activity == "" {
+		msg, err := assistantFromWire(data.Message)
+		if err != nil {
+			s.runner.recordProtocol("decode_turn_end", err)
+			return
+		}
+		s.verifyStage(t, msg)
+	case hostapi.EventTypeToolStart:
+		var data hostapi.WireToolStartData
+		if json.Unmarshal(ev.Data, &data) == nil {
+			// tool.end carries the call id only, so the name is remembered here.
+			t.toolNames[data.ID] = data.Name
+		}
+	case hostapi.EventTypeToolEnd:
+		var data hostapi.WireToolEndData
+		if json.Unmarshal(ev.Data, &data) != nil {
+			s.runner.recordProtocol("decode_tool_end", errors.New("invalid tool.end payload"))
+			return
+		}
+		name := t.toolNames[data.ID]
+		delete(t.toolNames, data.ID)
+		s.bufferToolResult(t, toolResult{ID: data.ID, Name: name, OK: data.OK, Result: data.Result})
+	case hostapi.EventTypeSubAgentProgress:
+		var data hostapi.WireSubAgentProgressData
+		if json.Unmarshal(ev.Data, &data) != nil || data.ID == "" || data.Activity == "" {
 			s.runner.recordProtocol("subagent_progress_mismatch", fmt.Errorf("token %s: invalid progress event", t.token))
 			return
 		}
 		s.runner.metrics.subAgentProgress.Add(1)
-	case hostapi.SessionEventSubAgentDone:
-		if ev.ToolCallID == "" {
+	case hostapi.EventTypeSubAgentEnd:
+		var data hostapi.WireSubAgentEndData
+		if json.Unmarshal(ev.Data, &data) != nil || data.ID == "" {
 			s.runner.recordProtocol("subagent_done_mismatch", fmt.Errorf("token %s: missing id", t.token))
 			return
 		}
 		s.runner.metrics.subAgentDone.Add(1)
-	case hostapi.SessionEventAgentEnd:
+	case hostapi.EventTypeDone:
 		s.finishTrace(t)
 	}
 }
@@ -790,12 +1019,12 @@ func (s *clientState) verifyStage(t *turnTrace, msg agentcore.AssistantMessage) 
 // the call arrives; the ordering is fixed by the runtime (see turnTrace.results).
 // A result for a call already planned is verified at once, which keeps verification
 // correct if that ordering ever changes.
-func (s *clientState) bufferToolResult(t *turnTrace, ev hostapi.SessionEvent) {
-	t.results[ev.ToolCallID] = ev
-	if planned, ok := t.pending[ev.ToolCallID]; ok {
-		delete(t.pending, ev.ToolCallID)
-		delete(t.results, ev.ToolCallID)
-		s.checkToolResult(t, ev.ToolCallID, planned, ev)
+func (s *clientState) bufferToolResult(t *turnTrace, ev toolResult) {
+	t.results[ev.ID] = ev
+	if planned, ok := t.pending[ev.ID]; ok {
+		delete(t.pending, ev.ID)
+		delete(t.results, ev.ID)
+		s.checkToolResult(t, ev.ID, planned, ev)
 	}
 }
 
@@ -808,10 +1037,18 @@ func (s *clientState) bufferToolResult(t *turnTrace, ev hostapi.SessionEvent) {
 // with a nonzero -llm-error-rate on purpose), not a defect in the call. The
 // original output is kept ahead of the placeholder, so the marker check still
 // proves the tool ran.
-func (s *clientState) checkToolResult(t *turnTrace, callID string, planned plannedCall, ev hostapi.SessionEvent) {
+func (s *clientState) checkToolResult(t *turnTrace, callID string, planned plannedCall, ev toolResult) {
+	// tool.end carries the call id only. The name comes from the tool.start that
+	// opened the call; when that event was never seen the plan's own name is the
+	// best available label for the diagnostic.
+	toolName := ev.Name
+	if toolName == "" {
+		toolName = planned.Name
+	}
 	degraded := strings.Contains(ev.Result, agentcore.AbnormalToolResultMarker)
-	if ev.IsError && !degraded && !planned.AllowError {
-		s.runner.recordProtocol("tool_call_error", fmt.Errorf("token %s tool %s: %s", t.token, ev.ToolName, strings.TrimSpace(ev.Result)))
+	// v2 reports success as ok=true, so an error is the negation.
+	if !ev.OK && !degraded && !planned.AllowError {
+		s.runner.recordProtocol("tool_call_error", fmt.Errorf("token %s tool %s: %s", t.token, toolName, strings.TrimSpace(ev.Result)))
 		return
 	}
 	matched := false
@@ -822,16 +1059,16 @@ func (s *clientState) checkToolResult(t *turnTrace, callID string, planned plann
 		}
 	}
 	if !matched {
-		s.runner.recordProtocol("tool_result_mismatch", fmt.Errorf("token %s tool %s: result %q lacks any of %v", t.token, ev.ToolName, truncate(ev.Result, 160), planned.ExpectAny))
+		s.runner.recordProtocol("tool_result_mismatch", fmt.Errorf("token %s tool %s: result %q lacks any of %v", t.token, toolName, truncate(ev.Result, 160), planned.ExpectAny))
 		return
 	}
-	recordDynamicID(t.dynamicIDs, ev.ToolName, ev.Result)
+	recordDynamicID(t.dynamicIDs, toolName, ev.Result)
 	if planned.Name == "task" {
 		recordTaskDynamicID(t.dynamicIDs, planned.Arguments, ev.Result)
 	}
 	if planned.CheckResult != nil {
 		if err := planned.CheckResult(ev.Result); err != nil {
-			s.runner.recordProtocol("tool_result_mismatch", fmt.Errorf("token %s tool %s: %w", t.token, ev.ToolName, err))
+			s.runner.recordProtocol("tool_result_mismatch", fmt.Errorf("token %s tool %s: %w", t.token, toolName, err))
 			return
 		}
 	}
@@ -960,9 +1197,10 @@ func (s *clientState) finishTrace(t *turnTrace) {
 }
 
 // replay feeds retained events through the same continuity checks as live ones.
-func (s *clientState) replay(events []hostapi.SessionEvent) {
+// The caller holds s.mu.
+func (s *clientState) replay(events []hostapi.WireEvent) {
 	for _, ev := range events {
-		s.recordEvent(hostapi.Envelope{Event: hostapi.EventSession, Params: mustJSON(ev)})
+		s.recordEvent(ev)
 	}
 }
 
@@ -992,20 +1230,24 @@ func (s *clientState) verifyReconnect() {
 		s.runner.recordProtocol("final_reconnect", errors.New("could not reconnect"))
 		return
 	}
-	rr, err := s.client.Resume(s.sessionID)
+	rr, err := s.client.ResumeSession(context.Background(), s.sessionID)
 	if err != nil {
-		if !isCode(err, hostapi.CodeBusy) {
+		if !isCode(err, hostapi.ErrCodeBusy) {
 			s.runner.recordProtocol("final_resume", err)
 		}
 	} else {
-		s.replay(rr.Events)
-		if rr.EventsTruncated {
-			s.runner.metrics.replayTruncated.Add(1)
-		}
+		s.applyResumeLocked(rr)
 		// The persisted transcript is the authoritative record of the session:
 		// every assistant message in it must still be a planned stage of the
 		// prompt it answers, including the ones from turns this lifetime never saw.
-		s.verifyTranscript(rr.Messages)
+		msgs, herr := s.fetchTranscript(context.Background(), s.client, s.sessionID, rr)
+		if herr != nil {
+			s.runner.recordProtocol("final_history", herr)
+		} else if agentMsgs, cerr := transcriptFromWire(msgs); cerr != nil {
+			s.runner.recordProtocol("final_history_decode", cerr)
+		} else {
+			s.verifyTranscript(agentMsgs)
+		}
 	}
 	missing := 0
 	for _, seqs := range s.missing {
@@ -1132,16 +1374,11 @@ func truncate(s string, max int) string {
 	return string(r[:max]) + "…"
 }
 
-// isCode reports whether err is a protocol error with the given code.
+// isCode reports whether err is a protocol error with the given code. A v2 wire
+// error keeps its code all the way to the caller (§4.5).
 func isCode(err error, code int) bool {
-	var protocolError *hostapi.Error
-	return errors.As(err, &protocolError) && protocolError.Code == code
-}
-
-// mustJSON is used only for locally replayed values known to be serializable.
-func mustJSON(value any) []byte {
-	data, _ := json.Marshal(value)
-	return data
+	var wireError *hostapi.WireError
+	return errors.As(err, &wireError) && wireError.Code == code
 }
 
 // workspaceFor maps a client slot onto a workspace directory. With

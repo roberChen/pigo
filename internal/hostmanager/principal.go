@@ -455,6 +455,12 @@ type methodPolicy struct {
 // methodPolicies is the single source of truth for the rpc gate. Every method
 // the manager dispatches appears here; a method missing from the table is
 // refused with a documented code rather than running unguarded.
+//
+// host.status is lease-free (noLease): the HTTP binding polls it to check the
+// host is alive, so it must neither require nor slide a lease (§5.2). It still
+// resolves the calling lease through Manager.lease, so a socket connection's
+// lease lives as long as the connection and an HTTP lease is not extended by a
+// status poll (§6.2, TC-SESSION-019).
 var methodPolicies = map[string]methodPolicy{
 	hostapi.MethodHostStatus:   {need: needAuth, noLease: true},
 	hostapi.MethodHostShutdown: {need: needAdmin},

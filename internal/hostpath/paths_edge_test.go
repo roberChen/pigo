@@ -501,7 +501,8 @@ func TestTokenMatches(t *testing.T) {
 		t.Fatal("comparison is not case-sensitive")
 	}
 	// Note: two empty strings compare equal by construction. The server guards
-	// this with an explicit "host has no token yet" check before calling here.
+	// this with an explicit "host has no token yet" check before calling here
+	// (hostserver.helloTokenValid fails closed when its token is empty).
 }
 
 func TestProbeMissingSocket(t *testing.T) {
@@ -546,5 +547,42 @@ func TestWriteStateWhenDirIsAFile(t *testing.T) {
 	// The blocker is untouched: a failed write never truncates what is there.
 	if raw, err := os.ReadFile(blocker); err != nil || string(raw) != "not a directory" {
 		t.Fatalf("blocker damaged: %q, %v", raw, err)
+	}
+}
+
+// TestReadyPathIsPartOfTheFootprint pins the daemon readiness file's place in
+// the host's on-disk footprint (F12): a `.daemon-ready` a slow child wrote
+// after its parent stopped waiting is listed by Footprint and removed by
+// RemoveAll, so a stray marker cannot outlive the host that wrote it.
+func TestReadyPathIsPartOfTheFootprint(t *testing.T) {
+	dir := t.TempDir()
+	if got, want := ReadyPath(dir), filepath.Join(dir, ".daemon-ready"); got != want {
+		t.Fatalf("ReadyPath(%q) = %q, want %q", dir, got, want)
+	}
+	listed := false
+	for _, p := range Footprint(dir) {
+		if p == ReadyPath(dir) {
+			listed = true
+		}
+	}
+	if !listed {
+		t.Fatalf("Footprint(%q) = %v, want it to list the readiness file %q", dir, Footprint(dir), ReadyPath(dir))
+	}
+
+	if err := os.WriteFile(ReadyPath(dir), []byte("/tmp/server.sock"), 0o600); err != nil {
+		t.Fatalf("seed ready file: %v", err)
+	}
+	keep := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(keep, []byte("{}"), 0o600); err != nil {
+		t.Fatalf("seed unrelated file: %v", err)
+	}
+
+	RemoveAll(dir)
+
+	if _, err := os.Stat(ReadyPath(dir)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("RemoveAll left the readiness file behind (stat error %v)", err)
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Fatalf("RemoveAll removed an unrelated file: %v", err)
 	}
 }
