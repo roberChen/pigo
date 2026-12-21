@@ -70,6 +70,10 @@ type SessionHub struct {
 	// cancelledFn reports whether the run that is about to report Done was
 	// cancelled by the operator, so the done frame carries ERR_CANCELLED.
 	cancelledFn func(runID string) bool
+	// session is the owning session, set once before the hub starts. It lets
+	// the pump retire the wire attachment of a finished tool call before the
+	// tool.end frame is queued (§4.8: tool.closed precedes tool.end).
+	session *Session
 
 	mu        sync.Mutex
 	seq       uint64
@@ -200,6 +204,12 @@ func (h *SessionHub) consume(ev agenthost.Event) {
 		// cancellation flag from the session to carry ERR_CANCELLED (1015).
 		in.Cancelled = h.cancelledFn(d.RunID)
 	}
+	if te, isToolEnd := ev.(agenthost.ToolEnd); isToolEnd && h.session != nil {
+		// The tool call is over: retire its attachment (and emit tool.closed)
+		// before the tool.end frame is queued, so every subscription receives
+		// tool.closed strictly before tool.end (§4.8, TC-TOOL-008).
+		h.session.closeAttachmentByCall(te.ID, hostapi.ToolCloseEnded)
+	}
 	wire, ok := hostconvert.ToWireEvent(in, ev)
 	if !ok {
 		return
@@ -222,6 +232,9 @@ func (h *SessionHub) publish(origin agenthost.Event, wire *hostapi.WireEvent) {
 	h.mu.Unlock()
 	for _, id := range overflowed {
 		h.failSubRequests(id, "overflow")
+	}
+	if len(overflowed) > 0 && h.session != nil {
+		h.session.closeAttachmentsForSubs(overflowed, hostapi.ToolCloseOverflow)
 	}
 	// A published snapshot accompanies every finished run, so the state.changed
 	// for it arrives promptly rather than only on the next host signal.
@@ -356,6 +369,56 @@ func (h *SessionHub) publishControl(frame *hostapi.WireEvent) {
 	for _, id := range overflowed {
 		h.failSubRequests(id, "overflow")
 	}
+	if len(overflowed) > 0 && h.session != nil {
+		h.session.closeAttachmentsForSubs(overflowed, hostapi.ToolCloseOverflow)
+	}
+}
+
+// enqueueToolFrame queues one control frame on the one subscription an
+// attachment is bound to (§4.8: tool interaction travels on the owner's control
+// stream, never in the sequenced ring). A bound subscription that is gone is a
+// silent no-op; one whose control queue cannot take the frame is removed from
+// the hub and reported as overflow, so the caller can finish the retirement
+// with toolSubOverflow once it holds no other lock. conflate marks a tool.view,
+// which drops any older queued view for the same attachment.
+func (h *SessionHub) enqueueToolFrame(subID string, frame *hostapi.WireEvent, attachmentID string, conflate bool) bool {
+	if subID == "" {
+		return false
+	}
+	h.mu.Lock()
+	sub := h.subs[subID]
+	if sub == nil {
+		h.mu.Unlock()
+		return false
+	}
+	limits := h.m.cfg.Limits
+	var ok bool
+	if conflate {
+		ok = sub.enqueueToolView(OutFrame{Event: frame}, attachmentID,
+			limits.MaxSubscriberBytes, h.m.cfg.ControlQueueItems, h.m.cfg.ControlQueueBytes)
+	} else {
+		ok = sub.enqueue(OutFrame{Event: frame}, limits.MaxSubscriberEvents, limits.MaxSubscriberBytes,
+			h.m.cfg.ControlQueueItems, h.m.cfg.ControlQueueBytes)
+	}
+	if !ok {
+		delete(h.subs, subID)
+		h.m.recordSubscriptionRemoved(subID)
+		sub.fail(hostapi.ResyncOverflow, h.seq, h.sessionID)
+		h.m.stats.overflow.Add(1)
+	}
+	h.mu.Unlock()
+	return !ok
+}
+
+// toolSubOverflow finishes retiring an overflowed subscription: it fails its
+// pending reverse requests and closes every attachment bound to the dead stream
+// so the tool sees Detached() (§4.8, TC-TOOL-016). It is called after the
+// enqueue lock has been released so the attachment broker can take its own.
+func (h *SessionHub) toolSubOverflow(subID string) {
+	h.failSubRequests(subID, "overflow")
+	if h.session != nil {
+		h.session.closeAttachmentsForSubs([]string{subID}, hostapi.ToolCloseOverflow)
+	}
 }
 
 // failSubRequests fails the pending reverse requests bound to one control
@@ -435,6 +498,9 @@ func (h *SessionHub) attach(req attachRequest) (attachResult, error) {
 		// released, mirroring the failSubRequests pattern.
 		h.m.revokeSubscriptionTickets(id)
 		h.failSubRequests(id, "replaced")
+	}
+	if len(replaced) > 0 && h.session != nil {
+		h.session.closeAttachmentsForSubs(replaced, hostapi.ToolCloseDetached)
 	}
 	return res, err
 }
@@ -577,6 +643,9 @@ func (h *SessionHub) expireSub(sub *Subscription, reason string) {
 	// The first-open window or the reconnect grace ran out: no answer can arrive
 	// for this subscription any more (§4.7, TC-ASK-007).
 	h.failSubRequests(sub.id, "expired")
+	if h.session != nil {
+		h.session.closeAttachmentsForSubs([]string{sub.id}, hostapi.ToolCloseDetached)
+	}
 }
 
 // Sub returns a live subscription by id.

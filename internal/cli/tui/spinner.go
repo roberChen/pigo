@@ -90,6 +90,14 @@ func (s *spinner) addTokens(delta string) {
 	s.chars += len([]rune(delta))
 }
 
+// resetTokens restarts the streamed-output estimate for a turn whose text was
+// replaced wholesale (a rebuild's authoritative tail): the tail already holds
+// everything streamed so far, so adding it on top of the previous count would
+// over-report the tokens. The running state, verb, label and start time are the
+// turn's own timing rather than part of the estimate, so they are left alone —
+// this never begins a spinner that is not running.
+func (s *spinner) resetTokens() { s.chars = 0 }
+
 // view renders the spinner line, e.g. "✻ Whirring… (1m 54s · ↓ 242 tokens ·
 // medium effort)". It returns "" when not running or before a width is known.
 // The glyph and verb take the accent color; the parenthetical stats are dim.

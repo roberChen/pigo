@@ -62,6 +62,14 @@ type Principal struct {
 	// server switch (--http-allow-shell) and the `shell` capability, so the switch
 	// alone never makes /sh callable; a local socket principal is always true.
 	AllowShell bool
+
+	// SessionIDs is the optional session scope of a dynamically issued token
+	// (§4.3 host.issueToken): the session ids the request named, none of which
+	// the issuing caller could not already reach. Empty or nil means
+	// unrestricted — every static owner/observer token and every local socket
+	// connection runs with the field unset, so this only narrows an issued
+	// token's principal. The session lookup helpers enforce it.
+	SessionIDs []string
 }
 
 // AllLocalCapabilities is the full capability set of a local socket principal.
@@ -70,6 +78,7 @@ func AllLocalCapabilities() []string {
 		hostapi.CapHistory, hostapi.CapReports, hostapi.CapSkills, hostapi.CapQueue,
 		hostapi.CapObserver, hostapi.CapPermission, hostapi.CapAsk, hostapi.CapInvoke,
 		hostapi.CapShell, hostapi.CapModelsFetch, hostapi.CapClientDetach,
+		hostapi.CapToolsAttach,
 	}
 }
 
@@ -112,6 +121,11 @@ func (m *Manager) NewHTTPPrincipal(id, role string, caps ...string) *Principal {
 	granted := []string{
 		hostapi.CapObserver, hostapi.CapQueue, hostapi.CapPermission, hostapi.CapAsk,
 		hostapi.CapClientDetach,
+	}
+	if role == hostapi.RoleOwner {
+		// Tool interaction is an owner capability (§4.2, P7): an observer token
+		// never drives a tool attachment.
+		granted = append(granted, hostapi.CapToolsAttach)
 	}
 	for _, c := range caps {
 		if !hostapi.HasCapability(granted, c) {
@@ -189,6 +203,9 @@ func (m *Manager) PrincipalCapabilities(p *Principal) []string {
 		}
 		if hostapi.HasCapability(p.Capabilities, hostapi.CapClientDetach) {
 			caps = append(caps, hostapi.CapClientDetach)
+		}
+		if hostapi.HasCapability(p.Capabilities, hostapi.CapToolsAttach) {
+			caps = append(caps, hostapi.CapToolsAttach)
 		}
 	}
 	// history.page is lease-level only and must never appear here (§4.2).
@@ -534,6 +551,12 @@ type methodPolicy struct {
 var methodPolicies = map[string]methodPolicy{
 	hostapi.MethodHostStatus:   {need: needAuth, noLease: true},
 	hostapi.MethodHostShutdown: {need: needAdmin},
+	// host.issueToken is an owner-only call on any transport: an owner HTTP
+	// token or a local socket control connection may mint one (§4.3, §5.4 item
+	// 9, TC-SEC-019). An observer token is refused by the gate with
+	// ERR_FORBIDDEN before the operation runs, which is what makes role
+	// escalation impossible.
+	hostapi.MethodHostIssueToken: {need: needOwner},
 	// host.issueEventTicket needs a lease (the ticket is bound to it) but not
 	// the owner role: an observer holding a subscription must be able to obtain
 	// a ticket for its own stream (§4.3, §5.2, TC-HTTP-009). The operation
@@ -570,6 +593,14 @@ var methodPolicies = map[string]methodPolicy{
 	// capability answers ERR_UNAVAILABLE while a non-whitelisted command answers
 	// ERR_FORBIDDEN (§4.2).
 	hostapi.MethodSessionInvoke: {need: needOwner},
+
+	// Tool interaction (§4.8): owner only. The tools.attach capability itself is
+	// checked inside the operation (it can be absent on a host that does not
+	// announce it), so an observer is refused with ERR_FORBIDDEN before any
+	// session lookup.
+	hostapi.MethodToolAttach: {need: needOwner},
+	hostapi.MethodToolInput:  {need: needOwner},
+	hostapi.MethodToolDetach: {need: needOwner},
 }
 
 // errorForbidden builds the ERR_FORBIDDEN error for a denied need.

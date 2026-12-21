@@ -14,10 +14,11 @@ import (
 // notServedByTheManager lists the table methods the transport serves itself (or
 // a later phase owns) and the manager therefore refuses with ERR_UNSUPPORTED.
 // host.issueEventTicket moved into the dispatch table in P6a (the manager owns
-// the ticket registry and its (lease, session, subscription, role) binding).
-var notServedByTheManager = map[string]bool{
-	hostapi.MethodHostIssueToken: true,
-}
+// the ticket registry and its (lease, session, subscription, role) binding) and
+// host.issueToken moved in with P7 (the manager owns the dynamic token
+// registry), so the set is empty today: every method in the frozen table is
+// answered by the manager itself.
+var notServedByTheManager = map[string]bool{}
 
 // TestMethodTableIsDispatchedOrRefusedWithADocumentedCode walks the frozen
 // method table and proves the dispatch table covers it.
@@ -50,7 +51,7 @@ func TestMethodTableIsDispatchedOrRefusedWithADocumentedCode(t *testing.T) {
 		case spec.Reverse && code != hostapi.ErrCodeUnsupported:
 			t.Fatalf("reverse request %s answered %d, want ERR_UNSUPPORTED (%d)", method, code, hostapi.ErrCodeUnsupported)
 		}
-		if spec.Reverse || len(method) >= 5 && method[:5] == "tool." || notServedByTheManager[method] {
+		if spec.Reverse || notServedByTheManager[method] {
 			if code != hostapi.ErrCodeUnsupported && code != hostapi.ErrCodeUnavailable {
 				t.Fatalf("%s answered %d, want ERR_UNSUPPORTED/ERR_UNAVAILABLE (not served by the manager)", method, code)
 			}
@@ -88,16 +89,18 @@ func TestUnknownAndReverseMethodsAnswerTheirDocumentedCodes(t *testing.T) {
 		}
 	}
 	for _, tool := range []string{hostapi.MethodToolAttach, hostapi.MethodToolInput, hostapi.MethodToolDetach} {
-		if _, err := f.call(lease, tool, struct{}{}); errCodeOf(t, err) != hostapi.ErrCodeUnavailable {
-			t.Fatalf("%s: code = %d, want ERR_UNAVAILABLE (capability tools.attach not announced)", tool, errCodeOf(t, err))
+		// Tool interaction is served since P7 (§4.8): with empty params the
+		// refusal is a parameter decision, never ERR_UNAVAILABLE.
+		if _, err := f.call(lease, tool, struct{}{}); errCodeOf(t, err) != hostapi.CodeInvalidParams {
+			t.Fatalf("%s: code = %d, want INVALID_PARAMS", tool, errCodeOf(t, err))
 		}
 	}
 	// The one host method the transport owns is known but not served here.
-	// host.issueEventTicket is served by the manager since P6a; with empty
-	// params it answers INVALID_PARAMS.
+	// host.issueEventTicket is served by the manager since P6a and
+	// host.issueToken since P7; with empty params both answer INVALID_PARAMS.
 	for _, m := range []string{hostapi.MethodHostIssueToken} {
-		if _, err := f.call(lease, m, struct{}{}); errCodeOf(t, err) != hostapi.ErrCodeUnsupported {
-			t.Fatalf("%s: code = %d, want ERR_UNSUPPORTED", m, errCodeOf(t, err))
+		if _, err := f.call(lease, m, struct{}{}); errCodeOf(t, err) != hostapi.CodeInvalidParams {
+			t.Fatalf("%s: code = %d, want %d", m, errCodeOf(t, err), hostapi.CodeInvalidParams)
 		}
 	}
 	if _, err := f.call(lease, hostapi.MethodHostIssueEventTicket, struct{}{}); errCodeOf(t, err) != hostapi.CodeInvalidParams {

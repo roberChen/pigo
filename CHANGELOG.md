@@ -237,6 +237,82 @@ interactive REPL/TUI.
     method wrappers and v1-host detection. Its production imports stay
     `hostapi`, `hostpath` and the standard library, pinned by a guard test. The
     longstay soak harness now drives the v2 client.
+- **Remote TUI: `pigo attach --tui`.** The full-screen TUI can now drive a session
+  living in a `pigo serve` host instead of a local one. `internal/hostremote.Host`
+  adapts an already-connected `hostclient` (local socket/pipe or HTTP + SSE) to
+  the `agenthost.Host` contract — cached projections, the event pump, reverse
+  requests as `Prompter`/`Approver`, the tool-attachment channel, the
+  authoritative history of a rebuild and the granted role — and `tui.RunWithHost`
+  runs the same model over it as `tui.Run` does locally, sharing one
+  `runWithHost` tail (diag collector, program, `Close` grace, resume hint) and one
+  pair of operator channels (`tui.OperatorChannels`) so `ask.request` and
+  `permission.request` reach the same panels with the same fail-closed rules.
+  `--tui` refuses a non-terminal stdout and cannot be combined with `--list`; the
+  line client is unchanged and `--dir`/`--http`/`--token-file`/`--cwd`/`--model`
+  mean the same thing in both front-ends. Two new optional host capabilities keep
+  the local TUI untouched (neither the local host nor any test host implements
+  them): `Rebuilds() <-chan agenthost.RebuildSnapshot` lets the adapter hand over
+  one authoritative snapshot after a full rebuild (epoch change, ring truncation,
+  overflow — including the adapter's own queue dropping a frame, which the
+  advanced cursor cannot replay back; that drop flag is consumed only when a
+  rebuild actually commits the authoritative history, so a failed rebuild
+  attempt or another drop during the rebuild makes the retry ask for it again;
+  the adapter's delivery gate is owned by one reconciler at a time — attach or
+  a rebuild, whichever path started it — so live frames are buffered rather
+  than overtaking a snapshot or landing before its fence, the buffer is
+  replayed through the normal ordering rules when the gate opens instead of
+  being discarded, a request raised while a rebuild or attach is in flight
+  becomes exactly one queued round, and a pending-buffer overflow both raises
+  the drop flag and queues the forced-history round that recovers the dropped
+  tail; a session switch supersedes an in-flight rebuild by generation and
+  orphans the old resync loop by ownership token, keeping a newer queued round
+  instead of clearing it at a loop's final failure, leaving a spent gate dead
+  until a new trigger revives a fresh loop, and healing a switch's failed
+  attach through the same coordinator) —
+  the committed history plus the
+  unfinished turn's tail (thinking, text, live tool cards) — and an in-band
+  `agenthost.RebuildReady` frame in the event stream orders it, so the TUI replaces its transcript with history + tail
+  atomically and exactly once: the reset cannot race live frames, later deltas
+  continue the same stream cursors, and the adapter adopts the tail so a live
+  delta is emitted exactly once. A snapshot with no live tail (absent, or a tail
+  naming no run) also ends any run state the TUI was still showing — releasing
+  a blocked ask/permission panel, clearing `running` and parking the spinner,
+  with no invented error line — because the host has no run in flight at that
+  point in the stream; a run started later arrives as a post-fence `RunStarted`
+  frame and re-arms it. An incremental rebuild still diffs the partial
+  against what the front-end was given and sends only the unseen frames. And
+  `ReadOnly() bool` gates an observer session: the screen says it is read-only,
+  submits and cancels are refused locally instead of round-tripping to
+  `ERR_FORBIDDEN`, Esc quits
+  rather than cancelling somebody else's run, and quitting detaches instead of
+  closing the owner's session. The adapter also falls back to `mode=observer` when
+  `session.resume` in auto mode is refused, and re-observes for its own rebuilds
+  (an observer lease owns nothing, so the auto path would be refused).
+- **Tool-interaction wire and dynamic tokens (P7).** The v2 protocol now serves
+  the tool-interaction channel and `host.issueToken`:
+  - `tool.attach` / `tool.input` / `tool.detach` are implemented by
+    `hostmanager` behind the `tools.attach` capability, which is granted to
+    owner tokens and local socket connections only (an observer is refused with
+    `ERR_FORBIDDEN` and can never open a tool panel). An attachment is bound to
+    one live call and to the owner lease's control stream; `tool.view` is a
+    conflating, ordered (`viewSeq`) control notification and `tool.closed` is
+    emitted strictly before the sequenced `tool.end` frame (call end, detach,
+    close, lease release, subscription replacement/overflow). `tool.input` is an
+    idempotent, bounded FIFO keyed by `inputSeq` (duplicate payload → `ok` +
+    `duplicate:true`, conflicting payload → `ERR_CONFLICT`, over the per-
+    attachment cap → `ERR_PAYLOAD_TOO_LARGE`). Neither control notification
+    enters the sequenced ring or a replay.
+  - `host.issueToken` mints a dynamic token that is a new principal and lease:
+    owner-only, the requested capabilities are intersected with the caller's
+    granted set and the role cannot escalate, optional `sessionIds` can only
+    name sessions the caller can already reach, and `ttlMs` is clamped to the
+    manager's `IssuedTokenTTL` (default 24h; omitted → 10m). The token value
+    never appears in a log, event, `host.status` or schema, and the HTTP
+    transport resolves an issued Bearer token through the manager's dynamic
+    registry after the static tokens.
+  - `hostclient` gains typed `AttachTool` / `ToolInput` / `DetachTool` /
+    `IssueToken` wrappers, and the remote TUI adapter (`internal/hostremote`)
+    drives tool cards over the attachment channel.
 
 ### Changed
 - **`pigo serve --approve` applies to local socket sessions only, and now says so

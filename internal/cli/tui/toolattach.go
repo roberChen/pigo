@@ -56,6 +56,15 @@ func (m *Model) attachTool(callID string) tea.Cmd {
 	}
 	att, err := m.h.AttachTool(callID)
 	if err != nil {
+		// A rebuild that restates a call this front-end is already attached to
+		// gets ErrAttached: the fresh card still has to look interactive, and the
+		// reader chain already running keeps consuming the same Views.
+		if _, held := m.attachments[callID]; held {
+			if card, ok := m.toolCards[callID]; ok {
+				card.setInteractive(true)
+				card.setKeyboard(false)
+			}
+		}
 		return nil
 	}
 	if m.attachments == nil {

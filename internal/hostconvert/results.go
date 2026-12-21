@@ -138,6 +138,25 @@ func ToWireSubmitResult(r agenthost.SubmitResult) (hostapi.WireSubmitResult, boo
 	}
 }
 
+// FromWireSubmitResult rebuilds a session.prompt result from the wire (§4.3,
+// §4.10). The wire state string is the stable SubmitState name; an unknown or
+// empty value rebuilds as SubmitRefused, which is the internal "nothing
+// happened" state a caller must never mistake for a started run.
+func FromWireSubmitResult(w hostapi.WireSubmitResult) agenthost.SubmitResult {
+	out := agenthost.SubmitResult{RunID: w.RunID, QueueID: w.QueueID}
+	switch w.State {
+	case hostapi.SubmitStateStarted:
+		out.State = agenthost.SubmitStarted
+	case hostapi.SubmitStateQueued:
+		out.State = agenthost.SubmitQueued
+	case hostapi.SubmitStateAwaitingReload:
+		out.State = agenthost.SubmitAwaitingReload
+	default:
+		out.State = agenthost.SubmitRefused
+	}
+	return out
+}
+
 // ToWireCommands projects the slash-command catalog. The result is never nil.
 func ToWireCommands(list []agenthost.CommandInfo) []hostapi.WireCommandInfo {
 	out := make([]hostapi.WireCommandInfo, 0, len(list))
@@ -281,6 +300,19 @@ func fromWireCompactResult(w hostapi.WireCompactResult) (agenthost.CompactResult
 	return out, nil
 }
 
+// FromWireCompactResult rebuilds a session.compact result (§4.3, §4.9.12). It
+// is the exported form of the decoder FromWireOutcome uses, so a remote client
+// adapter (internal/hostremote) rebuilding the same value for its own Compact
+// method produces exactly the outcome a /compact through session.invoke would.
+func FromWireCompactResult(w hostapi.WireCompactResult) (agenthost.CompactResult, error) {
+	return fromWireCompactResult(w)
+}
+
+// FromWireRebuildResult rebuilds a session.rebuild result (§4.3).
+func FromWireRebuildResult(w hostapi.WireRebuildResult) agenthost.RebuildResult {
+	return agenthost.RebuildResult{Summary: w.Summary, Body: w.Body}
+}
+
 // setFromJSON fills *dst with a new value decoded from src. The type argument
 // is inferred from the destination pointer.
 func setFromJSON[T any](dst **T, src any) {
@@ -307,6 +339,14 @@ func fromWireReloadResult(w hostapi.WireReloadResult) (agenthost.ReloadResult, e
 		out.View = dec.View
 	}
 	return out, nil
+}
+
+// FromWireReloadResult rebuilds a session.reload result (§4.3, §4.9.9). A
+// result whose view was omitted (viewOmitted) rebuilds with an empty view, which
+// is the documented signal for the caller to refetch with session.view or
+// session.history.
+func FromWireReloadResult(w hostapi.WireReloadResult) (agenthost.ReloadResult, error) {
+	return fromWireReloadResult(w)
 }
 
 // FromWireCloseResult rebuilds a close outcome from the wire. The wire

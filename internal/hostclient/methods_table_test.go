@@ -512,6 +512,125 @@ func TestTypedWrappersSendTheRightMethodParamsAndDecodeTheResult(t *testing.T) {
 				}
 			},
 		},
+		{
+			name: "AttachTool", method: hostapi.MethodToolAttach,
+			wantParams: map[string]any{"sessionId": "s-1", "callId": "c7"},
+			result:     `{"attachmentId":"a-1","callId":"c7","closed":false}`,
+			call: func(ctx context.Context, c *Client) (any, error) {
+				return c.AttachTool(ctx, "s-1", "c7")
+			},
+			verify: func(t *testing.T, got any) {
+				att := got.(hostapi.WireToolAttachment)
+				if att.AttachmentID != "a-1" || att.CallID != "c7" || att.Closed {
+					t.Fatalf("AttachTool = %+v", att)
+				}
+			},
+		},
+		{
+			name: "ToolInput", method: hostapi.MethodToolInput,
+			wantParams: map[string]any{
+				"sessionId": "s-1", "attachmentId": "a-1", "inputSeq": float64(2),
+				"input": map[string]any{"kind": "key"},
+			},
+			result: `{"ok":true,"duplicate":true}`,
+			call: func(ctx context.Context, c *Client) (any, error) {
+				return c.ToolInput(ctx, hostapi.WireToolInputParams{
+					SessionID: "s-1", AttachmentID: "a-1", InputSeq: 2,
+					Input: json.RawMessage(`{"kind":"key"}`),
+				})
+			},
+			verify: func(t *testing.T, got any) {
+				res := got.(hostapi.WireToolInputResult)
+				if !res.OK || !res.Duplicate {
+					t.Fatalf("ToolInput = %+v, want ok+duplicate", res)
+				}
+			},
+		},
+		{
+			name: "DetachTool", method: hostapi.MethodToolDetach,
+			wantParams: map[string]any{"sessionId": "s-1", "attachmentId": "a-1"},
+			result:     `{"ok":true}`,
+			call: func(ctx context.Context, c *Client) (any, error) {
+				return c.DetachTool(ctx, "s-1", "a-1")
+			},
+			verify: func(t *testing.T, got any) {
+				if res := got.(hostapi.WireToolInputResult); !res.OK {
+					t.Fatalf("DetachTool = %+v", res)
+				}
+			},
+		},
+		{
+			name: "ListSkills", method: hostapi.MethodSessionListSkills,
+			wantParams: map[string]any{"sessionId": "s-1"},
+			result:     `{"skills":[{"name":"sk","description":"d","builtin":true,"hint":"h"}]}`,
+			call:       func(ctx context.Context, c *Client) (any, error) { return c.ListSkills(ctx, "s-1") },
+			verify: func(t *testing.T, got any) {
+				skills := got.([]hostapi.WireSkillRef)
+				if len(skills) != 1 || skills[0].Name != "sk" || !skills[0].Builtin || skills[0].Hint != "h" {
+					t.Fatalf("ListSkills = %+v", skills)
+				}
+			},
+		},
+		{
+			name: "SkillDetail", method: hostapi.MethodSessionSkillDetail,
+			wantParams: map[string]any{"sessionId": "s-1", "name": "sk"},
+			result:     `{"skill":{"name":"sk","body":"body","params":[{"index":1,"rest":true,"default":"d","placeholder":"<x>"}]}}`,
+			call:       func(ctx context.Context, c *Client) (any, error) { return c.SkillDetail(ctx, "s-1", "sk") },
+			verify: func(t *testing.T, got any) {
+				info := got.(hostapi.WireSkillInfo)
+				if info.Name != "sk" || info.Body != "body" || len(info.Params) != 1 || info.Params[0].Placeholder != "<x>" || !info.Params[0].Rest {
+					t.Fatalf("SkillDetail = %+v", info)
+				}
+			},
+		},
+		{
+			name: "ComposePrompt", method: hostapi.MethodSessionComposePrompt,
+			wantParams: map[string]any{
+				"sessionId": "s-1", "prompt": "/sk hi",
+				"skills": []any{map[string]any{"name": "sk", "args": []any{"a"}}},
+			},
+			result: `{"prompt":"rendered","used":["sk"],"missing":["other"]}`,
+			call: func(ctx context.Context, c *Client) (any, error) {
+				return c.ComposePrompt(ctx, hostapi.WireComposePromptParams{
+					SessionID: "s-1", Prompt: "/sk hi",
+					Skills: []hostapi.WireSkillSelection{{Name: "sk", Args: []string{"a"}}},
+				})
+			},
+			verify: func(t *testing.T, got any) {
+				comp := got.(hostapi.WireComposedPrompt)
+				if comp.Prompt != "rendered" || len(comp.Used) != 1 || comp.Used[0] != "sk" || len(comp.Missing) != 1 || comp.Missing[0] != "other" {
+					t.Fatalf("ComposePrompt = %+v", comp)
+				}
+			},
+		},
+		{
+			name: "FetchModels", method: hostapi.MethodSessionFetchModels,
+			wantParams: map[string]any{"sessionId": "s-1"},
+			result:     `{"models":[{"provider":"openai","id":"m1","label":"M1"}],"text":"fetched"}`,
+			call:       func(ctx context.Context, c *Client) (any, error) { return c.FetchModels(ctx, "s-1") },
+			verify: func(t *testing.T, got any) {
+				res := got.(hostapi.WireFetchResult)
+				if res.Text != "fetched" || len(res.Models) != 1 || res.Models[0].ID != "m1" {
+					t.Fatalf("FetchModels = %+v", res)
+				}
+			},
+		},
+		{
+			name: "IssueEventTicket", method: hostapi.MethodHostIssueEventTicket,
+			wantParams: map[string]any{"sessionId": "s-1", "subscriptionId": "sub-1", "ttlMs": float64(60000)},
+			result:     `{"ticket":"tok-1","expiresAt":"2023-11-14T22:13:20Z","sessionId":"s-1","subscriptionId":"sub-1","role":"owner"}`,
+			call: func(ctx context.Context, c *Client) (any, error) {
+				return c.IssueEventTicket(ctx, hostapi.WireEventTicketParams{
+					SessionID: "s-1", SubscriptionID: "sub-1", TTLMs: 60000,
+				})
+			},
+			verify: func(t *testing.T, got any) {
+				tk := got.(hostapi.WireEventTicket)
+				if tk.Ticket != "tok-1" || tk.SessionID != "s-1" || tk.SubscriptionID != "sub-1" || tk.Role != "owner" || tk.ExpiresAt.IsZero() {
+					t.Fatalf("IssueEventTicket = %+v", tk)
+				}
+			},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) { runMethodCase(t, tc) })

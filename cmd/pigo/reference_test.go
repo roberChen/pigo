@@ -1,7 +1,8 @@
 package main
 
 // Tests for the generated configuration reference: every CLI flag this binary
-// registers must appear in the document that ships with the built-in pigorc skill.
+// registers must appear in the document that ships with the built-in pigorc skill
+// (TC-COMPAT-008: README/docs contract stays in sync with the implementation).
 
 import (
 	"strings"

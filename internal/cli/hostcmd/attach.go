@@ -168,6 +168,14 @@ func attachClientOptions(opts AttachOptions) hostclient.Options {
 	return co
 }
 
+// ClientOptions turns AttachOptions into the connection options the line client
+// uses. It is exported for the `pigo attach --tui` entry, which opens the same
+// connection and then hands the client to a remote host adapter instead of
+// running the line protocol: one place decides what --dir, --http and
+// --token-file mean, so both fronts of `pigo attach` reach the host the same
+// way.
+func ClientOptions(opts AttachOptions) hostclient.Options { return attachClientOptions(opts) }
+
 // permissionAsk is one permission reverse request waiting for the operator's
 // answer. The handler goroutine publishes it and waits on reply; the input loop
 // (the only goroutine that reads stdin) answers it.
@@ -1565,7 +1573,7 @@ func (a *attacher) onControl(ev hostapi.WireEvent) {
 	case hostapi.EventTypeStateChanged, hostapi.EventTypeStreamReady,
 		hostapi.EventTypeToolView, hostapi.EventTypeToolClosed:
 		// Ignored: the line client renders events rather than a cached state and
-		// has no tool attachments (tool.* is P7).
+		// has no tool attachments (tool.view/tool.closed drive the TUI's cards).
 	}
 }
 

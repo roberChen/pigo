@@ -81,17 +81,14 @@ func TestObserverRoleMatrixOverHTTP(t *testing.T) {
 	for _, tc := range denied {
 		env.requireErrorCode(t, env.observerToken, obsLease, tc.method, tc.params, hostapi.ErrCodeForbidden)
 	}
-	// tool.attach is a P7 capability this host does not serve yet: it answers
-	// ERR_UNAVAILABLE before any role check, for the owner and the observer alike
-	// (§4.2), so it is not an observer-role refusal.
-	for _, token := range []string{env.ownerToken, env.observerToken} {
-		lease := ownerLease
-		if token == env.observerToken {
-			lease = obsLease
-		}
-		env.requireErrorCode(t, token, lease, hostapi.MethodToolAttach,
-			hostapi.WireToolAttachParams{SessionID: created.Session.ID, CallID: "call-1"}, hostapi.ErrCodeUnavailable)
-	}
+	// tool.attach is an owner capability since P7 (§4.8; TC-TOOL-013): the
+	// observer is refused with ERR_FORBIDDEN by the role gate, while the owner
+	// reaches the operation and gets ERR_NO_SUCH_CALL for a call id that does
+	// not exist.
+	env.requireErrorCode(t, env.observerToken, obsLease, hostapi.MethodToolAttach,
+		hostapi.WireToolAttachParams{SessionID: created.Session.ID, CallID: "call-1"}, hostapi.ErrCodeForbidden)
+	env.requireErrorCode(t, env.ownerToken, ownerLease, hostapi.MethodToolAttach,
+		hostapi.WireToolAttachParams{SessionID: created.Session.ID, CallID: "call-1"}, hostapi.ErrCodeNoSuchCall)
 
 	// The observer cannot become the owner of the session that is already owned…
 	env.requireErrorCode(t, env.observerToken, obsLease, hostapi.MethodSessionResume, hostapi.WireSessionResumeParams{
@@ -391,7 +388,8 @@ func TestHistoryPagingIsBoundedOverHTTP(t *testing.T) {
 		hostapi.WireSessionHistoryParams{SessionID: created.Session.ID, LimitMessages: -1}, hostapi.CodeInvalidParams)
 }
 
-// TestCrossPrincipalAndCrossLeaseIsolation covers TC-SEC-007 over the transport:
+// TestCrossPrincipalAndCrossLeaseIsolation covers TC-SEC-007 (and TC-LIFE-009's
+// cross-principal/lease isolation over the transport):
 // a second lease of the same owner principal sees and controls nothing of the
 // first one's owned session, an id it guesses answers exactly like a missing id,
 // a subscription id it guesses answers 403 exactly like an unknown one, a detach

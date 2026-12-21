@@ -38,11 +38,17 @@ var ErrStreamSuperseded = errors.New("hostmanager: subscription stream supersede
 const eventEnvelopeOverhead = 128
 
 // OutFrame is one message the transport writes to a client: a wire event
-// notification (method:"event") or, from P4 on, a server→client reverse
+// notification (method:"event"), or, from P4 on, a server→client reverse
 // request (ask.request / permission.request).
 type OutFrame struct {
 	Event   *hostapi.WireEvent
 	Request *hostapi.Request
+
+	// toolAttachmentID tags a queued tool.view frame with the attachment it
+	// belongs to, so a newer view for the same attachment conflates it away
+	// instead of piling up in the control queue (§4.8). It is internal
+	// bookkeeping only and never reaches the wire.
+	toolAttachmentID string
 }
 
 // isControl reports whether the frame is unsequenced control traffic: a control
@@ -212,6 +218,48 @@ func (s *Subscription) enqueue(f OutFrame, maxEvents, maxBytes, controlItems, co
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.enqueueLocked(f, maxEvents, maxBytes, controlItems, controlBytes)
+}
+
+// enqueueToolView hands one tool.view control notification to this
+// subscription, conflating it with any older queued view for the same
+// attachment: the slot keeps only the newest frame (§4.8). The caller holds no
+// subscription lock.
+func (s *Subscription) enqueueToolView(f OutFrame, attachmentID string, maxBytes, controlItems, controlBytes int) bool {
+	f.toolAttachmentID = attachmentID
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return true
+	}
+	s.dropToolViewLocked(attachmentID)
+	return s.enqueueLocked(f, 0, maxBytes, controlItems, controlBytes)
+}
+
+// dropToolViewLocked removes every queued tool.view frame of one attachment,
+// adjusting the control and byte accounting. The caller holds s.mu.
+func (s *Subscription) dropToolViewLocked(attachmentID string) {
+	if attachmentID == "" || len(s.queue) == 0 {
+		return
+	}
+	kept := s.queue[:0]
+	for _, f := range s.queue {
+		if f.toolAttachmentID == attachmentID && f.Event != nil && f.Event.Type == hostapi.EventTypeToolView {
+			size := f.size()
+			s.bytes -= size
+			s.controlBytes -= size
+			s.control--
+			continue
+		}
+		kept = append(kept, f)
+	}
+	s.queue = kept
+}
+
+// enqueueLocked is enqueue for a caller that holds s.mu. It appends one frame,
+// applying the sequenced/control budgets and the control-notification eviction
+// rule described on enqueue.
+func (s *Subscription) enqueueLocked(f OutFrame, maxEvents, maxBytes, controlItems, controlBytes int) bool {
 	if s.closed {
 		return true
 	}

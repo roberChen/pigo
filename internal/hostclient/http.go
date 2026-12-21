@@ -697,6 +697,8 @@ func (c *Client) renewInterval() time.Duration {
 // transient and the next tick retries — Close cancels the context, so a wedged
 // host cannot pin this goroutine.
 func (c *Client) renewOnce(ctx context.Context) {
+	c.leaseMu.Lock()
+	defer c.leaseMu.Unlock()
 	helloCtx, cancel := context.WithTimeout(ctx, renewTimeout)
 	defer cancel()
 	err := c.helloRenew(helloCtx, c.LeaseID(), false)

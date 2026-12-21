@@ -22,7 +22,7 @@ var MethodTable = []MethodSpec{
 	{Method: MethodHostStatus, Result: "WireHostStatus", Notes: "read; no capabilities/token/lease details"},
 	{Method: MethodHostShutdown, Result: "WireShutdownResult", Permission: "owner", Notes: "cancel all and exit"},
 	{Method: MethodHostIssueEventTicket, Params: "WireEventTicketParams", Result: "WireEventTicket", Permission: "owner", Notes: "HTTP SSE ticket"},
-	{Method: MethodHostIssueToken, Params: "WireIssueTokenParams", Result: "WireIssueTokenResult", Permission: "owner", Notes: "P7 optional"},
+	{Method: MethodHostIssueToken, Params: "WireIssueTokenParams", Result: "WireIssueTokenResult", Permission: "owner", Notes: "owner or local socket; mints a narrowed principal"},
 
 	{Method: MethodClientDetach, Params: "WireClientDetachParams", Result: "WireDetachResult", Notes: "release this lease's sessions"},
 	{Method: MethodSessionDetach, Params: "WireSessionDetachParams", Result: "WireSessionDetachResult", Notes: "owner or observer"},
@@ -234,9 +234,12 @@ var HostEventTypeMap = map[string]string{
 }
 
 // LocalEventTypes are agenthost.Event types that never produce a wire frame:
-// ViewChanged feeds only the Hub's immutable history shadow.
+// ViewChanged feeds only the Hub's immutable history shadow, and RebuildReady
+// is produced inside a remote front-end's adapter to place its rebuild snapshot
+// in the ordered event stream (it has no wire representation).
 var LocalEventTypes = map[string]bool{
-	"ViewChanged": true,
+	"ViewChanged":  true,
+	"RebuildReady": true,
 }
 
 // LegacyHostHint is the actionable message a v2 client shows when a v1 host

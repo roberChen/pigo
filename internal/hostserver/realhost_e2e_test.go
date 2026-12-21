@@ -445,10 +445,11 @@ func waitHistoryLen(t *testing.T, c *hostclient.Client, sessionID string, n int)
 }
 
 // TestRealHostQueueAndCancel pins the two asynchronous input paths against a
-// real host: prompts submitted while a turn is streaming join the queue and are
-// delivered to that running turn when the model continues (the host's follow-up
-// seam), and a parked model stream can be cancelled with the ERR_CANCELLED done
-// while the session stays usable afterwards.
+// real host (the host half of TC-TUI-005, plus the cancel path of TC-TUI-010's
+// session lifecycle): prompts submitted while a turn is streaming join the queue
+// and are delivered to that running turn when the model continues (the host's
+// follow-up seam), and a parked model stream can be cancelled with the
+// ERR_CANCELLED done while the session stays usable afterwards.
 func TestRealHostQueueAndCancel(t *testing.T) {
 	cwd := t.TempDir()
 	llm := newScriptedLLM(t, realLoopModel)

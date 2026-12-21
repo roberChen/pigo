@@ -25,6 +25,8 @@ func (m *Manager) dispatch(ctx context.Context, lease *Lease, method string, par
 		return res, nil
 	case hostapi.MethodHostIssueEventTicket:
 		return m.opHostIssueEventTicket(lease, params)
+	case hostapi.MethodHostIssueToken:
+		return m.opHostIssueToken(lease, params)
 
 	case hostapi.MethodClientDetach:
 		return m.opClientDetach(lease, params)
@@ -79,6 +81,13 @@ func (m *Manager) dispatch(ctx context.Context, lease *Lease, method string, par
 		return m.opSessionComposePrompt(lease, params)
 	case hostapi.MethodSessionInvoke:
 		return m.opSessionInvoke(ctx, lease, params)
+
+	case hostapi.MethodToolAttach:
+		return m.opToolAttach(lease, params)
+	case hostapi.MethodToolInput:
+		return m.opToolInput(lease, params)
+	case hostapi.MethodToolDetach:
+		return m.opToolDetach(lease, params)
 	default:
 		return nil, m.unknownMethodError(method)
 	}

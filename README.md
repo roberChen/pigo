@@ -518,11 +518,29 @@ pigo serve stop                   # 优雅退出并清理 endpoint/token/state
 pigo attach
 pigo attach 20260720-1530-abcd
 pigo attach --list
+
+# 客户端（整屏 TUI）：同一个 host，远程会话也用完整界面
+pigo attach --tui
+pigo attach --tui 20260720-1530-abcd
 ```
 
-`serve` 与 `attach` 拥有独立的参数面（`pigo serve --help` / `pigo attach --help`）：`serve` 额外接受 `--daemon`、`--dir`、`--permission-timeout`、`--ask-timeout`，并复用普通运行的全部装配参数（`-m` / `--provider` / `--base-url` / `-n` / `--allowed-tools` / `--system-prompt` 等，语义完全一致）；`attach` 接受 `--dir`、`--list`/`-l`、`--cwd`/`-C`、`--model`/`-m`。
+`serve` 与 `attach` 拥有独立的参数面（`pigo serve --help` / `pigo attach --help`）：`serve` 额外接受 `--daemon`、`--dir`、`--permission-timeout`、`--ask-timeout`，并复用普通运行的全部装配参数（`-m` / `--provider` / `--base-url` / `-n` / `--allowed-tools` / `--system-prompt` 等，语义完全一致）；`attach` 接受 `--dir`、`--list`/`-l`、`--tui`、`--cwd`/`-C`、`--model`/`-m`。
 
-`attach` 是行式客户端：输入提问回车即跑一轮，回答流式打印；`/sessions` 列出本连接的会话，`/exit` 或 Ctrl-D 断开（会话历史留在磁盘上，随时可以 `attach <id>` 或 `--resume` 回来），Ctrl-C 取消正在跑的那一轮（空闲时断开连接）。`--cwd`/`--model` 只作用于新建的会话。
+`attach` 默认是行式客户端：输入提问回车即跑一轮，回答流式打印；`/sessions` 列出本连接的会话，`/exit` 或 Ctrl-D 断开（会话历史留在磁盘上，随时可以 `attach <id>` 或 `--resume` 回来），Ctrl-C 取消正在跑的那一轮（空闲时断开连接）。`--cwd`/`--model` 只作用于新建的会话。
+
+**远程 TUI（`pigo attach --tui`）** 把这套连接换成一整屏的 TUI（`internal/cli/tui`），会话仍然在 host 上：`internal/hostremote` 把已连接的 `hostclient` 适配成 `agenthost.Host` 交给 `tui.RunWithHost`，于是同一个界面既能驱动本地会话也能驱动远程会话。
+
+```bash
+pigo attach --tui                 # 在 host 上新建会话并进入 TUI
+pigo attach --tui 20260720-1530-abcd   # 续跑该会话，历史先回放
+pigo attach --tui --http          # 同样可走 HTTP + SSE
+pigo attach --tui --http --token-file ~/.pigo/http.observer.token   # 只读观察
+```
+
+- `--tui` 需要 stdout 是终端（管道会直接拒绝并给出提示，行式客户端才是给管道用的），且不能与 `--list` 同时用：两者一个是「打印列表就退出」，一个是「占着终端直到退出」。行式 `attach` 完全不变，`--http` / `--token-file` / `--dir` / `--cwd` / `--model` 在两种前端下语义相同（`hostcmd.ClientOptions` 是同一个入口）。
+- **一问一答都由界面的面板回答**：`ask.request`（`question` 工具）走 TUI 的选择面板，`permission.request`（工具确认）走 `[y]es / [a]lways / [N]o` 面板且**没有答案就是拒绝**——与本地 TUI 是同一对通道（`tui.OperatorChannels`），远程只是把 Prompter/Approver 换成了 host 的反向请求。
+- **重建后以 host 为准**：远程事件流会用完回放窗口，`resync.required` 或溢出之后 `hostremote` 重建序列；游标作废时它把一份**权威快照**交给界面（`Host.Rebuilds()`：已提交历史 + 正在跑那一轮的完整尾巴），并在事件流里按序插一个 `RebuildReady` 帧来定位这次重置。TUI 在该帧处一次性把对话区替换成「历史 + 尾巴」——已提交的轮次按 host 的记录重画，未完成轮次的思考、正文、工具卡片各出现一次（不重复、不丢失），后续 live delta 继续往同一段流里追加；适配器同时把这份尾巴记为「已经给过前端什么」，所以之后只发增量。
+- **只读观察者**：用 observer token attach 时 host 只授予观察者角色，`pigo attach --tui` 会在对话区顶部写明「read-only」，本地直接拒绝提交（不把注定被 `ERR_FORBIDDEN` 拒绝的提问送去 host，也不会回显一条没人回答的用户消息），Esc 直接退出而不是取消别人正在跑的轮次；退出时只 `session.detach`，不会关闭属主的会话。`--http-observer-history` 打开时观察者同样能看到历史，跟本地 TUI 一样先回放再继续看。
 
 几个契约值得记住：
 
@@ -535,6 +553,8 @@ pigo attach --list
 - **host 拥有 turn**：客户端断开不会中断正在跑的轮次；`session.prompt` 立即返回 `started` 或 `queued`（运行中的第二次 prompt 会排队，而不是报 busy），输出以带 `epoch` + 递增 `seq` 的事件流送达，`done` 结束一轮。运行中可通过 `session.resume` 以只读观察者身份重连并续传事件，轮次结束后再次 resume 接管为属主；回放窗口有界，慢消费者只摘除该会话的订阅并收到 `resync.required`（连接和同连接其它会话不受影响），`eventsTruncated` 在增量回放被淘汰时置位（完整重建返回 history 时仅作诊断）。`attach` 自动完成观察→接管。
 - **断开是一次同步交接，不是和 EOF 赛跑**：`hostclient.Client.Close` 先发 `client.detach` 并等回包（上限 1 秒）再关 socket；服务端在回包前已经释放本连接租约拥有的会话（running 的轮次不取消）、只读观察、未决反向请求与订阅，所以紧接着用另一条连接 `session.resume` 同一个会话不会撞上 `ERR_FORBIDDEN`（旧连接 EOF 还没被读循环处理）。与 v1 不同，v2 里 detach 之后**连接和租约仍然有效**：同一连接可以再次 `session.create`/`session.resume`，重复 detach 是幂等空操作；连接 EOF 也会释放租约并同样不取消运行中的轮次。
 - **取消是一轮正常的结局，不是故障**：`session.cancel`（`attach` 里的 Ctrl-C）返回 `{cancelled, running, operation, runId}`，被取消的 run 以 `done.error = ERR_CANCELLED (1015)` 结束，已经流式输出的文字留在结果里、也写进磁盘上的历史，客户端据此渲染中止提示而不是报错。还没产出任何文字就被取消时，同样补一条 `aborted` 的空轮次，否则 resume 会停在一句没人回答的提问上。取消后会话照常可用。
+- **工具交互走无序号控制通道**：交互式工具（终端 / 表单等）通过 `tool.attach {sessionId, callId}` 附着到活调用，返回 `attachmentId`；之后的 `tool.view` 只保留最新一帧（`viewSeq` 单调、允许跳跃）并走无序号 control 通知，**不进事件序号 / 回放环**；`tool.input` 按 `inputSeq` 幂等并受每附件上限约束（重复同参返回 `duplicate:true`，同序号不同参回 `ERR_CONFLICT`）；`tool.detach` 对未知附件幂等。`tool.closed` 总是在有序的 `tool.end` **之前**发出（调用结束、detach、close、lease 释放、订阅替换/溢出都会触发）。`tools.attach` 能力只授予 owner token 与本地 socket 控制连接，observer token 拿不到（调用返回 `ERR_FORBIDDEN`，所以观察者永远打不开工具面板）。未授予该能力时，TUI 远程模式只渲染 `Text` 与 `tool.end`。
+- **动态签发 token（`host.issueToken`）**：owner token 或本地 socket 控制连接可以调用 `host.issueToken {role, capabilities, sessionIds?, ttlMs?}` 铸出一个**新 principal + 新 lease** 的 Bearer token（返回 `{token, expiresAt}`）。授予能力 = 请求能力 ∩ 调用者已授予能力，角色不得越权（observer 永远拿不到 owner），`sessionIds` 只能覆盖调用者可访问的会话；`ttlMs` 按 manager 上限（默认 24h）夹住，缺省 10m。注册表只存 token 的 SHA-256 摘要，token 值只出现在成功响应里，**不写日志、不进事件、不出现在 `host.status` / `GET /v2/host` / schema 里**；HTTP 传输先用静态 token 鉴权，未命中再问动态注册表。
 - **host 组装真实 run**：`pigo serve` 接受与普通运行相同的 `-m/--provider/--base-url/-n/--allowed-tools/--system-prompt` 等参数，`run.SetupEnvIn` 以会话的 cwd 为根装配工具与系统提示词，因此同一个 host 可以服务不同目录下的会话。hook 也是同一套：host 会话会触发与 REPL / TUI / `-p` 完全相同的 9 个 hook 点（含 `SessionStart`、`UserPromptSubmit`、`SessionEnd`、`PreCompact`），不存在"守护进程里少了几个事件"的情况。
 
 **HTTP + SSE 传输（`--http`，默认关闭）**
@@ -665,9 +685,9 @@ curl -N "http://127.0.0.1:8787/v2/events?subscription=<subscriptionId>&ticket=<t
 - `--sub-ttl`（默认 30s）：订阅创建后必须被 SSE 打开的首开窗口。
 - `--event-ticket-ttl`（默认 10m）：SSE event ticket 的最大寿命。
 
-`attach` 侧只有两个 HTTP 参数：`--http[=URL]`（不带值读 `server.json` 的 `http` 块，`--http http://host:port` 用该地址）与 `--token-file <path>`（Bearer token 文件，默认 `<dir>/http.token`）。客户端内部就是 `POST /v2/rpc` + `GET /v2/events`：`session.create` / `session.resume` 各开一个订阅流（Bearer 流总带 `X-Pigo-Lease`，与 RPC 同一 lease），断流在宽限内带 `Last-Event-ID` 自动重连，后台续租器在 TTL 到期前重新 `hello`，`resync.required` 转成重新 `session.resume`（绝不重发 prompt），`replaced` 通知是本连接自己造成的、直接忽略；行式界面与 socket 完全一致，`--list` 在 HTTP 上同样可用。**远程 TUI（`pigo attach --tui`，`internal/hostremote`）属于 P7，尚未提供。**
+`attach` 侧只有两个 HTTP 参数：`--http[=URL]`（不带值读 `server.json` 的 `http` 块，`--http http://host:port` 用该地址）与 `--token-file <path>`（Bearer token 文件，默认 `<dir>/http.token`）。客户端内部就是 `POST /v2/rpc` + `GET /v2/events`：`session.create` / `session.resume` 各开一个订阅流（Bearer 流总带 `X-Pigo-Lease`，与 RPC 同一 lease），断流在宽限内带 `Last-Event-ID` 自动重连，后台续租器在 TTL 到期前重新 `hello`，`resync.required` 转成重新 `session.resume`（绝不重发 prompt），`replaced` 通知是本连接自己造成的、直接忽略；行式界面与 socket 完全一致，`--list` 在 HTTP 上同样可用。远程 TUI（`pigo attach --tui`）走的是同一条连接与传输，见上一小节。
 
-`serve` / `attach` 仍不取代 TUI：行式 `attach` 是本地与 HTTP 通用的最小客户端，HTTP + SSE 传输已经落地，Web UI / 浏览器客户端可以直接经它驱动 host；远程 TUI（`pigo attach --tui`）、`host.issueToken` 与工具交互 wire（`tool.attach` / `tool.input` / `tool.detach`）属于 P7，`-p --server` 也还没有。
+`serve` / `attach` 仍不取代 TUI：行式 `attach` 是本地与 HTTP 通用的最小客户端，HTTP + SSE 传输已经落地，Web UI / 浏览器客户端可以直接经它驱动 host；远程 TUI（`pigo attach --tui`）与 P7 的工具交互 wire、`host.issueToken` 均已落地，还剩 `-p --server` 没有。
 
 一对多长稳可靠性验证使用 `go tool longstay`（不属于 `go test`）：真实 host 与 Windows 命名管道/Linux unix socket、mock LLM、客户端随时加入/退出/恢复、事件连续性校验和 JSONL 结果报告；可配置调用强度，覆盖真实 shell/后台任务、文件写入与编辑、图片、回环 webfetch、memory、todo、schedule 生命周期，以及 `task` 同步/异步子 Agent、批量结果回收、自动 follow-up、失败传播和独立 transcript；`-model-switch-every` 还会在 turn 之间反复切换会话模型，并用 mock 实际收到的请求证明新模型真的在作答、压缩计划也跟着换了窗口。用法见 [`e2e/longstay/README.md`](e2e/longstay/README.md)。
 

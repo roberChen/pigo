@@ -68,6 +68,11 @@ type Manager struct {
 	// subscription tombstone table (§5.2). Its mutex is a leaf.
 	tickets eventTicketStore
 
+	// issued is the dynamic token registry host.issueToken mints into (§4.3,
+	// §5.4). Only token digests are kept; its mutex is a leaf, so the HTTP
+	// transport can resolve a Bearer token from any goroutine.
+	issued issuedTokenStore
+
 	// httpInfo is the effective HTTP listener metadata (Config.HTTP resolved by
 	// the transport after listening, via SetHTTP). It is an atomic pointer so
 	// opHostStatus, hello, GET /v2/host and Config can read it without taking a
@@ -458,6 +463,9 @@ func (m *Manager) newLeaseLocked(p *Principal, now time.Time) *Lease {
 	if cp.Capabilities != nil {
 		cp.Capabilities = cloneStrings(cp.Capabilities)
 	}
+	if cp.SessionIDs != nil {
+		cp.SessionIDs = cloneStrings(cp.SessionIDs)
+	}
 	lease := &Lease{ID: id, p: &cp, createdAt: now, lastActivity: now}
 	m.leases[id] = lease
 	return lease
@@ -495,6 +503,9 @@ func (m *Manager) leaseCapabilities(p *Principal) []string {
 	}
 	if hostapi.HasCapability(p.Capabilities, hostapi.CapClientDetach) {
 		caps = append(caps, hostapi.CapClientDetach)
+	}
+	if hostapi.HasCapability(p.Capabilities, hostapi.CapToolsAttach) {
+		caps = append(caps, hostapi.CapToolsAttach)
 	}
 	return caps
 }
@@ -761,10 +772,6 @@ func (m *Manager) unknownMethodError(method string) error {
 	switch {
 	case spec.Reverse:
 		return hostapi.NewError(hostapi.ErrCodeUnsupported, method+" is a reverse request, not a client method")
-	case len(method) >= 5 && method[:5] == "tool.":
-		// tools.attach is a P7 capability and is not announced in hello before
-		// then (§4.2), so the method answers ERR_UNAVAILABLE.
-		return hostapi.NewError(hostapi.ErrCodeUnavailable, "capability not granted: "+hostapi.CapToolsAttach)
 	default:
 		return hostapi.NewError(hostapi.ErrCodeUnsupported, method+" is not available on this host")
 	}
@@ -798,6 +805,8 @@ func (m *Manager) sweep() {
 
 	// Expired SSE tickets and stale tombstones (§5.2).
 	m.sweepEventTickets()
+	// Expired dynamic tokens (host.issueToken, §4.3).
+	m.sweepIssuedTokens()
 
 	// Expired leases. A connection-scoped lease (local socket) lives as long as
 	// its connection and is never swept by the idle TTL (leaseTTLApplies).

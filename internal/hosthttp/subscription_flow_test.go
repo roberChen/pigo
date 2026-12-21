@@ -385,8 +385,10 @@ func TestTicketIsNotAnRPCCredential(t *testing.T) {
 	}
 }
 
-// TestTicketExpiryAndEventSourceReconnect covers TC-HTTP-026 the way a browser
-// EventSource behaves: the established stream survives the ticket's expiry, the
+// TestTicketExpiryAndEventSourceReconnect covers TC-HTTP-026 and automates
+// TC-MANUAL-002's browser EventSource flow (ticket issuance, reconnect on a fresh
+// ticket, never a long-term token in the URL) the way a browser EventSource
+// behaves: the established stream survives the ticket's expiry, the
 // old URL cannot open a new one (401), a fresh ticket on the same subscription
 // reconnects inside the grace without losing an event, and once the grace ran out
 // the old URL is a 410 and the client rebuilds with session.resume — history

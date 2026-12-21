@@ -97,7 +97,8 @@ func TestPromptQueuesWhileRunningAndCarriesQueueID(t *testing.T) {
 	}
 }
 
-// TestQueuedPromptsRunInOrderAndQueueShrinks is TC-CONC-002: two queued prompts
+// TestQueuedPromptsRunInOrderAndQueueShrinks is TC-CONC-002 (and the host half
+// of TC-TUI-005's "完成后自动执行"): two queued prompts
 // start in queue order, each queue.update names the items still waiting, and the
 // drained queue serializes as an empty array rather than null.
 func TestQueuedPromptsRunInOrderAndQueueShrinks(t *testing.T) {
@@ -883,8 +884,10 @@ func TestParallelCloseFinalizesOnceAndAnswersIdentically(t *testing.T) {
 	}
 }
 
-// TestGoroutinesReturnToBaselineAcrossSessionRounds is TC-CONC-015: creating,
-// running, streaming and closing sessions in a loop leaves no goroutine behind.
+// TestGoroutinesReturnToBaselineAcrossSessionRounds is TC-CONC-015 and TC-LIFE-007
+// (concurrency cleanup: no leaked goroutine/channel across session rounds):
+// creating, running, streaming and closing sessions in a loop leaves no goroutine
+// behind.
 func TestGoroutinesReturnToBaselineAcrossSessionRounds(t *testing.T) {
 	f := newFixture(t)
 	lease := f.localLease()
@@ -1070,7 +1073,8 @@ func TestLeaseExpiryDuringARunKeepsTheTurn(t *testing.T) {
 	}
 }
 
-// TestConcurrentPromptCancelResumeHistoryCloseRace is TC-CONC-017: many
+// TestConcurrentPromptCancelResumeHistoryCloseRace is TC-CONC-017 (and TC-LIFE-007's
+// concurrent cancel/close cleanup): many
 // goroutines hit prompt/cancel/resume/history/state while events stream and the
 // session is closed; the state machine stays consistent, no call hangs, and the
 // close result keeps its saveWarning.

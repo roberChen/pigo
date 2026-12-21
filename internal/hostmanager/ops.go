@@ -38,7 +38,17 @@ func (m *Manager) session(id string) *Session {
 // sessionForRead resolves a session for a read/observe call. A session owned or
 // observed by another lease, or one that was already finalized, is reported as
 // not found so its existence does not leak (§4.5).
+//
+// A session-scoped principal (a token minted by host.issueToken with
+// `sessionIds`) is refused with ERR_FORBIDDEN for any id outside its scope
+// BEFORE the lookup, so an out-of-scope id answers the same whether or not the
+// session exists — the scope cannot be used to probe for other clients'
+// sessions (§4.3).
 func (m *Manager) sessionForRead(lease *Lease, id string) (*Session, error) {
+	if !principalAllowsSession(lease.p, id) {
+		return nil, hostapi.NewError(hostapi.ErrCodeForbidden,
+			"session is outside this token's session scope")
+	}
 	s := m.session(id)
 	if s == nil {
 		return nil, hostapi.NewError(hostapi.ErrCodeNotFound, "session not found")
@@ -50,8 +60,13 @@ func (m *Manager) sessionForRead(lease *Lease, id string) (*Session, error) {
 }
 
 // sessionForControl resolves a session for a mutating or owner-only call: it
-// must be owned by this lease, and it must not be closing.
+// must be owned by this lease, and it must not be closing. The session-scope
+// check of sessionForRead applies here too and runs first.
 func (m *Manager) sessionForControl(lease *Lease, id string) (*Session, error) {
+	if !principalAllowsSession(lease.p, id) {
+		return nil, hostapi.NewError(hostapi.ErrCodeForbidden,
+			"session is outside this token's session scope")
+	}
 	s := m.session(id)
 	if s == nil {
 		return nil, hostapi.NewError(hostapi.ErrCodeNotFound, "session not found")
@@ -78,6 +93,14 @@ func (m *Manager) opSessionCreate(ctx context.Context, lease *Lease, params json
 	var p hostapi.WireSessionCreateParams
 	if err := decodeParams(params, &p); err != nil {
 		return nil, err
+	}
+	// A session-scoped token (host.issueToken with `sessionIds`) may only reach
+	// the sessions it was scoped to. A brand-new session id is outside that
+	// scope by construction, so the create is refused rather than minting a
+	// session the caller could never touch again (§4.3).
+	if len(lease.p.SessionIDs) > 0 {
+		return nil, hostapi.NewError(hostapi.ErrCodeForbidden,
+			"a session-scoped token cannot create sessions")
 	}
 	cwd, err := m.validateCreateCwd(lease, p.Cwd)
 	if err != nil {
@@ -285,6 +308,13 @@ func (m *Manager) opSessionResume(ctx context.Context, lease *Lease, params json
 	if lease.p.Role != hostapi.RoleOwner && mode == hostapi.ResumeModeOwner {
 		// An observer token can never become an owner (§5.4.4).
 		return nil, hostapi.NewError(hostapi.ErrCodeForbidden, "an observer token cannot take ownership of a session")
+	}
+	// A session-scoped token may only resume the sessions it was scoped to
+	// (§4.3). The check runs before the resume matrix touches the session, so a
+	// refused resume leaves no observer relation and no ownership change behind.
+	if !principalAllowsSession(lease.p, p.SessionID) {
+		return nil, hostapi.NewError(hostapi.ErrCodeForbidden,
+			"session is outside this token's session scope")
 	}
 	afterSeq := uint64(0)
 	if p.AfterSeq != nil {
@@ -535,6 +565,12 @@ func (m *Manager) opSessionList(lease *Lease, params json.RawMessage) (any, erro
 		if !s.visibleTo(lease.ID) {
 			continue
 		}
+		// A session-scoped token only lists the sessions it was scoped to
+		// (§4.3): the scope is a hard filter, exactly as it is for
+		// session.state/history/resume.
+		if !principalAllowsSession(lease.p, s.ID()) {
+			continue
+		}
 		if !m.cwdAllowed(lease, s) {
 			continue
 		}
@@ -553,6 +589,9 @@ func (m *Manager) opSessionList(lease *Lease, params json.RawMessage) (any, erro
 		if summaries, err := m.store.Summaries(0); err == nil {
 			for _, sum := range summaries {
 				if seen[sum.Header.ID] {
+					continue
+				}
+				if !principalAllowsSession(lease.p, sum.Header.ID) {
 					continue
 				}
 				cwd := sum.Header.Cwd
@@ -1332,6 +1371,14 @@ func (m *Manager) opSessionClose(ctx context.Context, lease *Lease, params json.
 	id, err := decodeSessionID(params)
 	if err != nil {
 		return nil, err
+	}
+	// A session-scoped token closes only the sessions it was issued for
+	// (§4.3, §5.4 item 9). The check runs before the registry lookup and before
+	// the cached-close shortcut, so neither a live id nor a recently finalized
+	// one tells a scoped token that a session outside its scope ever existed.
+	if !principalAllowsSession(lease.p, id) {
+		return nil, hostapi.NewError(hostapi.ErrCodeForbidden,
+			"session is outside this token's session scope")
 	}
 	s := m.session(id)
 	if s == nil {

@@ -1,10 +1,10 @@
 package tui
 
 // Tests for the front-end half of the tool-interaction surface (spec §4.9, §9
-// G22②): a view whose Kind this front-end does not know must still be rendered
-// through ToolView.Text. Dropping it would silently blank the panel exactly when
-// a tool speaks a dialect the UI was never taught — and the framework promise is
-// that an unknown Kind degrades, never disappears.
+// G22②; TC-TOOL-009, TC-TUI-009): a view whose Kind this front-end does not
+// know must still be rendered through ToolView.Text. Dropping it would silently
+// blank the panel exactly when a tool speaks a dialect the UI was never taught —
+// and the framework promise is that an unknown Kind degrades, never disappears.
 //
 // The host here is a fake consumer: it hands the model one scripted attachment
 // and records what the model did with it (attached, sent, detached).

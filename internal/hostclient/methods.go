@@ -308,3 +308,89 @@ func (c *Client) SessionView(ctx context.Context, sessionID string) (hostapi.Wir
 	err := c.CallInto(ctx, hostapi.MethodSessionView, hostapi.WireSessionIDParams{SessionID: sessionID}, &out)
 	return out, err
 }
+
+// AttachTool attaches this lease's control stream to one live tool call
+// (tool.attach). The result names the attachment the host minted.
+func (c *Client) AttachTool(ctx context.Context, sessionID, callID string) (hostapi.WireToolAttachment, error) {
+	var out hostapi.WireToolAttachment
+	err := c.CallInto(ctx, hostapi.MethodToolAttach, hostapi.WireToolAttachParams{
+		SessionID: sessionID,
+		CallID:    callID,
+	}, &out)
+	return out, err
+}
+
+// ToolInput delivers one opaque input value to a tool attachment
+// (tool.input). A repeat of inputSeq with the same payload answers
+// Duplicate=true.
+func (c *Client) ToolInput(ctx context.Context, params hostapi.WireToolInputParams) (hostapi.WireToolInputResult, error) {
+	var out hostapi.WireToolInputResult
+	err := c.CallInto(ctx, hostapi.MethodToolInput, params, &out)
+	return out, err
+}
+
+// DetachTool detaches this lease from a tool attachment (tool.detach). An
+// unknown attachment is answered idempotently with ok=true.
+func (c *Client) DetachTool(ctx context.Context, sessionID, attachmentID string) (hostapi.WireToolInputResult, error) {
+	var out hostapi.WireToolInputResult
+	err := c.CallInto(ctx, hostapi.MethodToolDetach, hostapi.WireToolDetachParams{
+		SessionID:    sessionID,
+		AttachmentID: attachmentID,
+	}, &out)
+	return out, err
+}
+
+// ListSkills lists the session's skill projections (session.listSkills).
+func (c *Client) ListSkills(ctx context.Context, sessionID string) ([]hostapi.WireSkillRef, error) {
+	var out hostapi.WireListSkillsResult
+	err := c.CallInto(ctx, hostapi.MethodSessionListSkills, hostapi.WireSessionIDParams{SessionID: sessionID}, &out)
+	return out.Skills, err
+}
+
+// SkillDetail fetches one skill's body and argument slots (session.skillDetail).
+func (c *Client) SkillDetail(ctx context.Context, sessionID, name string) (hostapi.WireSkillInfo, error) {
+	var out hostapi.WireSkillDetailResult
+	err := c.CallInto(ctx, hostapi.MethodSessionSkillDetail, hostapi.WireSkillDetailParams{
+		SessionID: sessionID,
+		Name:      name,
+	}, &out)
+	return out.Skill, err
+}
+
+// ComposePrompt renders a prompt with skill selections expanded
+// (session.composePrompt). It is a pure computation on the host; no image path
+// is read.
+func (c *Client) ComposePrompt(ctx context.Context, params hostapi.WireComposePromptParams) (hostapi.WireComposedPrompt, error) {
+	var out hostapi.WireComposedPrompt
+	err := c.CallInto(ctx, hostapi.MethodSessionComposePrompt, params, &out)
+	return out, err
+}
+
+// FetchModels refreshes the session's selectable model catalog
+// (session.fetchModels).
+func (c *Client) FetchModels(ctx context.Context, sessionID string) (hostapi.WireFetchResult, error) {
+	var out hostapi.WireFetchResult
+	err := c.CallInto(ctx, hostapi.MethodSessionFetchModels, hostapi.WireSessionIDParams{SessionID: sessionID}, &out)
+	return out, err
+}
+
+// IssueEventTicket mints a short-lived event ticket for one subscription
+// (host.issueEventTicket). The ticket is a bearer credential and is never
+// logged by the client.
+func (c *Client) IssueEventTicket(ctx context.Context, params hostapi.WireEventTicketParams) (hostapi.WireEventTicket, error) {
+	var out hostapi.WireEventTicket
+	err := c.CallInto(ctx, hostapi.MethodHostIssueEventTicket, params, &out)
+	return out, err
+}
+
+// IssueToken mints a dynamic capability token (host.issueToken, §4.3, §5.4).
+// The host grants the intersection of the requested capabilities with the
+// caller's own, refuses role escalation, and scopes `sessionIds` to sessions
+// the caller can already reach; the result carries the token value and its
+// expiry. The value is a bearer credential: the client never logs it, and the
+// caller is responsible for handing it to whatever needs it.
+func (c *Client) IssueToken(ctx context.Context, params hostapi.WireIssueTokenParams) (hostapi.WireIssueTokenResult, error) {
+	var out hostapi.WireIssueTokenResult
+	err := c.CallInto(ctx, hostapi.MethodHostIssueToken, params, &out)
+	return out, err
+}

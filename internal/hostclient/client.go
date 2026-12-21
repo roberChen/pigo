@@ -193,6 +193,14 @@ type Client struct {
 	// subs holds the live SSE subscriptions (HTTP only) so Close can end them.
 	subs map[*Subscription]struct{}
 
+	// leaseMu serializes hello renewals. Two concurrent renewals of the same
+	// lapsed lease would each present the old id and each mint a fresh lease;
+	// the second would then own the session while the first still thought it
+	// did. Holding this lock across the renewal makes the second caller present
+	// the lease the first just adopted, so a lapse produces exactly one new
+	// identity.
+	leaseMu sync.Mutex
+
 	// writeMu serializes whole lines: one JSON message per line (§5.1).
 	writeMu sync.Mutex
 
@@ -404,6 +412,12 @@ func (c *Client) LeaseID() string {
 // fresh one: LeaseID changes and the caller must session.resume to become owner
 // again, exactly as after a reconnect.
 func (c *Client) Rehello(ctx context.Context) (hostapi.WireHelloResult, error) {
+	// Serialize with the background renewer and any concurrent caller: reading
+	// LeaseID and storing the new one must be atomic with respect to other
+	// renewals, or two callers present the same lapsed id and the host mints
+	// two leases.
+	c.leaseMu.Lock()
+	defer c.leaseMu.Unlock()
 	var res hostapi.WireHelloResult
 	raw, err := c.Call(ctx, hostapi.MethodHello, hostapi.WireHelloParams{
 		Version: hostapi.Version,

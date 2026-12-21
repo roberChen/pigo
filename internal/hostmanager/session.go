@@ -59,6 +59,23 @@ type Session struct {
 	// appending the user message twice (§4.6). A leaf lock: no other lock is
 	// held while a Submit runs under it.
 	promptGate keyedGate
+
+	// attachMu guards the wire-level tool attachments of §4.8: the table keyed
+	// by attachmentId, the per-call index, the in-flight close announcements,
+	// and every attachment's idempotency and view sequence fields. Lock order is
+	// hub.mu → attachMu is never taken (nothing holding attachMu acquires
+	// another lock except non-blocking channel operations inside the host's
+	// AttachTool), so close paths release it before touching the hub or the host.
+	attachMu        sync.Mutex
+	attachments     map[string]*wireAttachment
+	callAttachments map[string]*wireAttachment
+	// announcing maps a callId to the announcement channel of the attachment
+	// being retired for it right now. The entry is published in the same
+	// critical section that removes the attachment from callAttachments, so a
+	// ToolEnd that finds the call already retired can wait for the tool.closed
+	// frame that retirement is queueing before it publishes tool.end (§4.4 rule
+	// 7, TC-TOOL-008).
+	announcing map[string]chan struct{}
 }
 
 // cancelMark names one cancelled run.
@@ -67,20 +84,24 @@ type cancelMark struct{ runID string }
 // newSession builds a session around an assembled host.
 func newSession(m *Manager, id, epoch string, host agenthost.Host, hub *SessionHub, now time.Time) *Session {
 	s := &Session{
-		m:            m,
-		id:           id,
-		epoch:        epoch,
-		host:         host,
-		hub:          hub,
-		observers:    make(map[string]bool),
-		closeDone:    make(chan struct{}),
-		lastActivity: now,
-		createdAt:    now,
-		promptIdem:   make(map[string]promptIdemEntry),
-		promptSeq:    &idCounter{},
+		m:               m,
+		id:              id,
+		epoch:           epoch,
+		host:            host,
+		hub:             hub,
+		observers:       make(map[string]bool),
+		closeDone:       make(chan struct{}),
+		lastActivity:    now,
+		createdAt:       now,
+		promptIdem:      make(map[string]promptIdemEntry),
+		promptSeq:       &idCounter{},
+		attachments:     make(map[string]*wireAttachment),
+		callAttachments: make(map[string]*wireAttachment),
+		announcing:      make(map[string]chan struct{}),
 	}
 	hub.stateFn = s.wireState
 	hub.cancelledFn = s.wasCancelled
+	hub.session = s
 	return s
 }
 
@@ -314,6 +335,9 @@ func (s *Session) onLeaseReleased(leaseID string) {
 	// Subscriptions of a released lease get a resync reason so the client knows
 	// to re-resume on its next lease.
 	s.hub.removeLeaseSubs(leaseID, hostapi.ResyncLeaseReleased)
+	// Attachments bound to the released lease's control stream end too: the
+	// tool sees Detached() and the panel closes (§4.8, TC-TOOL-016).
+	s.closeAttachmentsForLease(leaseID, hostapi.ToolCloseLeaseReleased)
 	if wasOwner {
 		s.touch(s.m.cfg.Clock.Now())
 	}
@@ -375,6 +399,10 @@ func (s *Session) startClose(reason string) {
 	s.closing = true
 	s.closingReason = reason
 	s.mu.Unlock()
+	// Attachments end before the close sequence runs: the tool parked in Recv
+	// sees Detached() at once, and a reachable control stream gets tool.closed
+	// before session.closed (§4.8, §6.4 step 2).
+	s.closeAllAttachments(hostapi.ToolCloseClosed)
 	// A session that started closing can no longer answer a reverse request:
 	// failing them here (not only in the finalizer) means no permission/ask
 	// waiter outlives the close request and none of them can hold the close

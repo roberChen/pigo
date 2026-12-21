@@ -53,6 +53,12 @@ type Config struct {
 	// omitted/zero ttlMs resolves to the protocol default (10m) clamped to this
 	// maximum. Default 10m.
 	EventTicketTTL time.Duration
+	// IssuedTokenTTL is the configured MAXIMUM lifetime of a dynamically issued
+	// token (§4.3 host.issueToken). A request's ttlMs is clamped to it, and an
+	// omitted/zero ttlMs resolves to the protocol default (10m) clamped to this
+	// maximum. Default 24h: an issued token is a long-lived identity, not a
+	// one-shot credential like a ticket.
+	IssuedTokenTTL time.Duration
 	// StateDebounce is the state.changed debounce window (§4.4). Default 50ms.
 	StateDebounce time.Duration
 	// ControlQueueItems / ControlQueueBytes bound a subscription's control
@@ -142,10 +148,17 @@ type Config struct {
 // Non-wire knobs with their documented protocol defaults. The wire-visible
 // graces come from hostapi so hello and the manager agree by construction.
 const (
-	defaultReconnectGrace      = hostapi.DefaultReconnectGraceMs * time.Millisecond
-	defaultSessionCloseGrace   = hostapi.DefaultSessionCloseGraceMs * time.Millisecond
-	defaultHistorySnapshotTTL  = hostapi.DefaultHistorySnapshotTTLMs * time.Millisecond
-	defaultEventTicketTTL      = hostapi.DefaultEventTicketTTLMs * time.Millisecond
+	defaultReconnectGrace     = hostapi.DefaultReconnectGraceMs * time.Millisecond
+	defaultSessionCloseGrace  = hostapi.DefaultSessionCloseGraceMs * time.Millisecond
+	defaultHistorySnapshotTTL = hostapi.DefaultHistorySnapshotTTLMs * time.Millisecond
+	defaultEventTicketTTL     = hostapi.DefaultEventTicketTTLMs * time.Millisecond
+	// defaultIssuedTokenTTL is the default MAXIMUM lifetime of a dynamic token
+	// (§4.3 host.issueToken). An issued token is an identity a client keeps
+	// across connections, so the ceiling is a day rather than a ticket's ten
+	// minutes; the protocol default request (no ttlMs) is still ten minutes.
+	defaultIssuedTokenTTL = 24 * time.Hour
+	// defaultIssuedTokenLifetime is what an omitted/zero ttlMs resolves to.
+	defaultIssuedTokenLifetime = 10 * time.Minute
 	defaultStateDebounce       = 50 * time.Millisecond
 	defaultSweepInterval       = time.Second
 	defaultCloseResultTTL      = time.Hour
@@ -176,6 +189,9 @@ func (c Config) normalize() Config {
 	}
 	if c.EventTicketTTL <= 0 {
 		c.EventTicketTTL = defaultEventTicketTTL
+	}
+	if c.IssuedTokenTTL <= 0 {
+		c.IssuedTokenTTL = defaultIssuedTokenTTL
 	}
 	if c.StateDebounce <= 0 {
 		c.StateDebounce = defaultStateDebounce

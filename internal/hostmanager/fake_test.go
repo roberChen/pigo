@@ -73,6 +73,22 @@ type fakeHost struct {
 	// pendingSet makes SetModel/SetThinking write a pending generation instead
 	// of applying it, which is what a running host does (§4.3).
 	pendingSet bool
+
+	// toolCall attachments (P7): keyed by call id, live while registered.
+	toolCalls   map[string]*fakeToolCall
+	toolAttachN int
+}
+
+// fakeToolCall is one live tool call the manager can attach to. Views is the
+// channel the test publishes tool views on; Inputs records what tool.input
+// delivered; detached is closed by AttachTool's Detach.
+type fakeToolCall struct {
+	views    chan agenthost.ToolViewFrame
+	inputs   chan agentcore.ToolInput
+	detached chan struct{}
+	sendErr  error
+	attached bool
+	viewSeq  uint64
 }
 
 func newFakeHost(cwd string) *fakeHost {
@@ -402,7 +418,70 @@ func (h *fakeHost) CancelDetailed() agenthost.CancelResult {
 }
 
 func (h *fakeHost) AttachTool(callID string) (agenthost.ToolAttachment, error) {
-	return agenthost.ToolAttachment{}, agenthost.ErrNoSuchCall
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	call := h.toolCalls[callID]
+	if call == nil {
+		return agenthost.ToolAttachment{}, agenthost.ErrNoSuchCall
+	}
+	if call.attached {
+		return agenthost.ToolAttachment{}, agenthost.ErrAttached
+	}
+	call.attached = true
+	h.toolAttachN++
+	det := call.detached
+	return agenthost.ToolAttachment{
+		Views: call.views,
+		Send: func(in agentcore.ToolInput) error {
+			if call.sendErr != nil {
+				return call.sendErr
+			}
+			select {
+			case <-det:
+				return agentcore.ErrDetached
+			default:
+			}
+			call.inputs <- in
+			return nil
+		},
+		Detach: func() {
+			select {
+			case <-det:
+			default:
+				close(det)
+			}
+		},
+	}, nil
+}
+
+// addToolCall registers a live tool call the manager can attach to. The test
+// publishes views through the returned call's views channel.
+func (h *fakeHost) addToolCall(callID string) *fakeToolCall {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.toolCalls == nil {
+		h.toolCalls = make(map[string]*fakeToolCall)
+	}
+	call := &fakeToolCall{
+		views:    make(chan agenthost.ToolViewFrame, 4),
+		inputs:   make(chan agentcore.ToolInput, 16),
+		detached: make(chan struct{}),
+	}
+	h.toolCalls[callID] = call
+	return call
+}
+
+// endToolCall retires a call as ToolEnd would: it removes it from the fake's
+// table and closes the views stream (the host treats Views-close as end of
+// life). A subsequent AttachTool answers ErrNoSuchCall.
+func (h *fakeHost) endToolCall(callID string) {
+	h.mu.Lock()
+	call := h.toolCalls[callID]
+	delete(h.toolCalls, callID)
+	h.mu.Unlock()
+	if call != nil {
+		close(call.views)
+	}
 }
 
 func (h *fakeHost) Events() <-chan agenthost.Event { return h.events }

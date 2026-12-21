@@ -92,6 +92,42 @@ results are appended and the inner loop repeats until no tool calls, then
   (`compactQueueUpdates`), since a front-end only needs the current queue. The
   256 bound is soft — `ReloadNotice` and `Notice` frames are never merged or
   dropped — which is why the publisher still never blocks on the queue.
+- **One TUI, two hosts.** `pigo attach --tui` runs the same `internal/cli/tui`
+  model over a remote session: `internal/hostremote.Host` adapts a connected
+  `hostclient` (socket or HTTP + SSE) to the `agenthost.Host` contract, and
+  `tui.RunWithHost` owns the run with the same tail `tui.Run` uses locally
+  (`runWithHost`: diag collector, program, `Close` grace, resume hint) and the
+  same `tui.OperatorChannels` pair the host answers `ask.request` /
+  `permission.request` through. Two behaviours are *optional capabilities* on the
+  host, not part of `agenthost.Host`: `Rebuilds() <-chan agenthost.RebuildSnapshot`
+  (a remote full rebuild — epoch change, ring truncation, or the adapter's own
+  queue dropping a frame — hands over one authoritative snapshot: the committed
+  history plus the unfinished turn's tail; an in-band `RebuildReady` frame
+  in the event stream says where it belongs; the model replaces the transcript
+  with it atomically, so the reset cannot race live frames and nothing is
+  duplicated or lost; a snapshot with no live tail (nil, or a tail whose
+  `RunID` is empty) also says the host has no run in flight, so a model still
+  showing one ends it the way a clean `Done` does — blocked operator panels
+  released, `running` cleared, spinner parked, no invented error line — and a
+  later `RunStarted` frame after the fence re-arms it; the drop flag is consumed
+  only when a rebuild actually
+  commits that history, so a failed attempt or another drop during the rebuild
+  makes the retry ask for history again; the delivery gate has one owner at a
+  time — attach/switch or a rebuild (which closes it itself, loop-driven or
+  direct lease recovery) — every frame buffered while it is closed is replayed
+  through the normal ordering rules when it opens, a pending-buffer overflow
+  both raises the drop flag and queues the next round, and a request made while
+  a rebuild or attach is in flight becomes exactly one queued round rather than
+  being dropped; a session switch supersedes an in-flight rebuild and orphans
+  the old resync loop by generation/ownership token, a switch's failed attach
+  heals through the same coordinator, and a loop that spends its retry budget
+  leaves the gate dead until a new trigger revives a fresh loop) and
+  `ReadOnly() bool` (an observer
+  session says so,
+  refuses submits/cancels locally, quits on Esc and detaches instead of
+  closing). The local host and every test host deliberately implement neither,
+  and never emit `RebuildReady` — do not add them there, or the local TUI starts
+  resetting transcripts it built from events.
 - **Never write diagnostics to `os.Stderr` directly — use `diag.Diagf`**
   (`internal/diag`). Non-fatal messages (bad config layer, plugin/MCP failure,
   disabled hooks, checkpoint write error) are silent by default and only emitted

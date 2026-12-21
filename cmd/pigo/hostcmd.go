@@ -217,10 +217,15 @@ func isHTTPURL(arg string) bool {
 
 func runAttach(args []string, out, errOut io.Writer) int {
 	var opts hostcmd.AttachOptions
+	// tuiMode selects the full-screen front-end (internal/cli/tui over
+	// internal/hostremote) instead of the line client. It stays a flag-local
+	// because hostcmd.Attach owns the line protocol and nothing about it changes.
+	var tuiMode bool
 	fs := flag.NewFlagSet("attach", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	fs.StringVar(&opts.Dir, "dir", "", "host state directory; default $PIGO_HOME")
 	fs.BoolVarP(&opts.List, "list", "l", false, "list this connection's sessions and exit")
+	fs.BoolVar(&tuiMode, "tui", false, "run the full-screen TUI against the host instead of the line client")
 	fs.StringVarP(&opts.Cwd, "cwd", "C", "", "root a new session in this directory (default: the host's directory)")
 	fs.StringVarP(&opts.Model, "model", "m", "", "override the model for a new session")
 	// --http switches the client to the host's HTTP + SSE transport (§7.3). It
@@ -249,12 +254,22 @@ func runAttach(args []string, out, errOut io.Writer) int {
 	case 1:
 		opts.SessionID = rest[0]
 	default:
-		fmt.Fprintln(errOut, "usage: pigo attach [session-id] [--list] [--dir DIR] [--http [URL]] [--token-file FILE]")
+		fmt.Fprintln(errOut, "usage: pigo attach [session-id] [--list] [--tui] [--dir DIR] [--http [URL]] [--token-file FILE]")
 		return 2
 	}
 	if opts.List && opts.SessionID != "" {
 		fmt.Fprintln(errOut, "pigo attach: --list does not take a session id")
 		return 2
+	}
+	if opts.List && tuiMode {
+		// --list prints a session table and exits; --tui owns the terminal until
+		// the operator quits. Asking for both is a usage error rather than a
+		// silent pick.
+		fmt.Fprintln(errOut, "pigo attach: --tui cannot be combined with --list")
+		return 2
+	}
+	if tuiMode {
+		return runAttachTUI(opts, errOut)
 	}
 	return hostcmd.Attach(opts, os.Stdin, out, errOut)
 }

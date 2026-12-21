@@ -1,10 +1,10 @@
 package config
 
-// Tests for the generated configuration reference: the document must cover every
-// configurable item the code exposes — config.toml fields, provider and agent
-// definition fields, hook events, environment variables — so the built-in pigorc
-// skill cannot go stale. The CLI flag half of that contract is tested in
-// cmd/pigo, where the flag set lives.
+// Tests for the generated configuration reference (TC-COMPAT-008): the document
+// must cover every configurable item the code exposes — config.toml fields,
+// provider and agent definition fields, hook events, environment variables — so
+// the built-in pigorc skill cannot go stale. The CLI flag half of that contract
+// is tested in cmd/pigo, where the flag set lives.
 
 import (
 	"errors"

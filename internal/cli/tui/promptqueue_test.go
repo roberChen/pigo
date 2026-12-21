@@ -1,7 +1,8 @@
 // Tests for the pending-input preview: the queue itself lives in the host
 // (spec-tui-host-split §4.4), so what is left for the UI is that a prompt sent
 // during a run reaches the host, stays out of the composer, and that the queue it
-// publishes is what the preview draws.
+// publishes is what the preview draws (spec-host-standard-interface §7.2,
+// TC-TUI-005).
 package tui
 
 import (

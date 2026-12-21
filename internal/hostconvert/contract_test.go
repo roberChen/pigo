@@ -279,10 +279,11 @@ type cyclicDetails struct {
 	Self any
 }
 
-// TestDetailsDegradeWithoutPanic pins §4.9.13: an unencodable, cyclic or
-// over-budget details payload never panics and never leaks type names or
-// values. It becomes a short JSON note with detailsOmitted=true, and the
-// decoder does not mistake that note for the original payload.
+// TestDetailsDegradeWithoutPanic pins §4.9.13 (TC-TUI-012's Details tolerance):
+// an unencodable, cyclic or over-budget details payload never panics and never
+// leaks type names or values. It becomes a short JSON note with
+// detailsOmitted=true, and the decoder does not mistake that note for the
+// original payload.
 func TestDetailsDegradeWithoutPanic(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -662,11 +663,11 @@ func TestEncoderEventMapIsTotal(t *testing.T) {
 	}
 }
 
-// TestDecoderIgnoresUnknownAndControlTypes pins §4.4 rule 6 on the decode side:
-// a wire type with no agenthost counterpart (the control notifications, the
-// manager's session.closed, and any future type) is ignored without an error,
-// while a known type with a missing or malformed payload is an
-// INVALID_PARAMS error rather than a half-filled frame.
+// TestDecoderIgnoresUnknownAndControlTypes pins §4.4 rule 6 on the decode side
+// (TC-TUI-012, TC-SEQ-010): a wire type with no agenthost counterpart (the
+// control notifications, the manager's session.closed, and any future type) is
+// ignored without an error, while a known type with a missing or malformed
+// payload is an INVALID_PARAMS error rather than a half-filled frame.
 func TestDecoderIgnoresUnknownAndControlTypes(t *testing.T) {
 	ignored := []string{hostapi.EventTypeSessionClosed, "future.event.type", "", "run.started.v2"}
 	for typ := range hostapi.ControlEventTypes {

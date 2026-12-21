@@ -371,6 +371,40 @@ func FromWireAskResponse(resp hostapi.WireAskResponse) agentcore.AskResponse {
 	return agentcore.AskResponse{Answers: answers}
 }
 
+// FromWireAskRequest converts a wire ask.request back into the agentcore batch
+// a front-end's Prompter answers (§4.7). It is the decode side of the pair the
+// remote TUI adapter (internal/hostremote) uses: the host encodes with
+// ToWireAskRequest, the client decodes here. The identity fields
+// (SessionID/RequestID/TimeoutMs) stay on the wire event and are not part of
+// agentcore.AskRequest. Options are copied, never aliased, and stay non-nil so a
+// re-encode produces the same JSON.
+func FromWireAskRequest(req hostapi.WireAskRequest) agentcore.AskRequest {
+	questions := make([]agentcore.AskQuestion, 0, len(req.Questions))
+	for _, q := range req.Questions {
+		opts := make([]string, 0, len(q.Options))
+		opts = append(opts, q.Options...)
+		questions = append(questions, agentcore.AskQuestion{
+			Question: q.Question,
+			Options:  opts,
+			Multi:    q.Multi,
+		})
+	}
+	return agentcore.AskRequest{Questions: questions}
+}
+
+// ToWireAskResponse converts the operator's answers into the wire reply for an
+// ask.request (§4.7). Answers stay aligned by index and the list is always
+// non-nil, so an empty batch serializes as [] rather than null.
+func ToWireAskResponse(resp agentcore.AskResponse) hostapi.WireAskResponse {
+	answers := make([]hostapi.WireAskAnswer, 0, len(resp.Answers))
+	for _, a := range resp.Answers {
+		sel := make([]string, 0, len(a.Selected))
+		sel = append(sel, a.Selected...)
+		answers = append(answers, hostapi.WireAskAnswer{Selected: sel, Text: a.Text})
+	}
+	return hostapi.WireAskResponse{Answers: answers}
+}
+
 // ToWireTrustDecision maps the stdlib trustdecision enum onto the wire string
 // enum (§4.9.6). Unknown input normalizes to "undecided".
 func ToWireTrustDecision(d trustdecision.Decision) hostapi.WireTrustDecision {

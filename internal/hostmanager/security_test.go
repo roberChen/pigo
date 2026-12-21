@@ -480,10 +480,6 @@ func TestObserverCapabilityMatrixAndHelloCaps(t *testing.T) {
 	for _, c := range forbidden {
 		_, err := f.call(plain, c.method, c.params)
 		want := hostapi.ErrCodeForbidden
-		if c.method == hostapi.MethodToolAttach {
-			// tool.attach is a P7 capability: not granted answers ERR_UNAVAILABLE.
-			want = hostapi.ErrCodeUnavailable
-		}
 		if got := errCodeOf(t, err); got != want {
 			t.Fatalf("observer %s: code = %d, want %d", c.method, got, want)
 		}
@@ -1083,7 +1079,8 @@ func TestInlineImageMimeAndPathForms(t *testing.T) {
 	}
 }
 
-// TestCrossPrincipalIsolation is TC-SEC-007: two owner tokens are two
+// TestCrossPrincipalIsolation is TC-SEC-007 and TC-LIFE-009 (cross-principal /
+// cross-lease isolation at the manager): two owner tokens are two
 // principals. Each owns its own sessions, cannot see or control the other's,
 // neither's detach disturbs the other, and an ownerless or persisted session is
 // visible and claimable by either (which is what makes hand-over possible).

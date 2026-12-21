@@ -452,6 +452,7 @@ func (s *Session) detachLease(leaseID string) (owned, observed bool) {
 		observed = true
 	}
 	s.hub.removeLeaseSubs(leaseID, hostapi.ResyncDetached)
+	s.closeAttachmentsForLease(leaseID, hostapi.ToolCloseDetached)
 	return owned, observed
 }
 

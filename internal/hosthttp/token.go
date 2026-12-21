@@ -65,19 +65,27 @@ func bearerToken(header string) (string, bool) {
 	return fields[1], true
 }
 
-// authenticate resolves the request's Bearer token into its principal. The
-// principal is always derived from the configured token role and the host
-// switches; client input never influences the role or the capability set.
+// authenticate resolves the request's Bearer token into its principal. A
+// configured static token is matched first (both digests compared in constant
+// time, exactly as before), so the static path — the one every deployment
+// starts with — is unchanged in behavior and timing. A token that is not one of
+// the configured ones is then offered to the manager's dynamic registry
+// (host.issueToken, §4.3, §5.4 item 9) and, when it resolves, becomes the
+// principal the issuing caller minted: its own role, its own granted
+// capabilities and its own session scope. Client input never influences the role
+// or the capability set of either path.
 func (s *Server) authenticate(r *http.Request) (*hostmanager.Principal, string, bool) {
 	token, ok := bearerToken(r.Header.Get("Authorization"))
 	if !ok {
 		return nil, "", false
 	}
-	role, identity, ok := s.matchToken(token)
-	if !ok {
-		return nil, "", false
+	if role, identity, ok := s.matchToken(token); ok {
+		return s.newPrincipal(role, identity), token, true
 	}
-	return s.newPrincipal(role, identity), token, true
+	if p, ok := s.mgr.ResolveIssuedToken(token); ok {
+		return p, token, true
+	}
+	return nil, "", false
 }
 
 // newPrincipal builds the HTTP principal of one token-derived role/identity.

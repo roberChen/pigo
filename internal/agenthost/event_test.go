@@ -1,7 +1,7 @@
 package agenthost
 
 // Tests for the sealed event face (event.go): every frame satisfies Event, the
-// interface cannot be implemented outside this package, all sixteen frames
+// interface cannot be implemented outside this package, all seventeen frames
 // exist, and the fields the translation and the front-ends depend on are
 // present with the right types.
 
@@ -14,8 +14,8 @@ import (
 )
 
 // Compile-time proof that each of the twelve run-scoped, three session-scoped
-// and one internal (ViewChanged) frame satisfies Event. A frame that loses its
-// isHostEvent marker stops compiling here.
+// and two internal / adapter-only (ViewChanged, RebuildReady) frames satisfies
+// Event. A frame that loses its isHostEvent marker stops compiling here.
 var (
 	_ Event = RunStarted{}
 	_ Event = TextDelta{}
@@ -33,6 +33,7 @@ var (
 	_ Event = QueueUpdate{}
 	_ Event = ReloadNotice{}
 	_ Event = ViewChanged{}
+	_ Event = RebuildReady{}
 )
 
 // TestP1_EventSealed proves the event face is sealed and complete. Note that a
@@ -63,22 +64,24 @@ func TestP1_EventSealed(t *testing.T) {
 		}
 	})
 
-	t.Run("sixteen frames", func(t *testing.T) {
+	t.Run("seventeen frames", func(t *testing.T) {
 		runScoped := []Event{
 			RunStarted{}, TextDelta{}, ThinkingDelta{}, TurnEnd{},
 			ToolStart{}, ToolEnd{}, SubAgentProgress{}, SubAgentEnd{},
 			CompactionStart{}, Compaction{}, Telemetry{}, Done{},
 		}
 		sessionScoped := []Event{Notice{}, QueueUpdate{}, ReloadNotice{}}
-		internal := []Event{ViewChanged{}}
+		// ViewChanged is the host's internal history projection; RebuildReady is
+		// the remote adapter's in-band rebuild fence (rebuild.go).
+		internal := []Event{ViewChanged{}, RebuildReady{}}
 		if len(runScoped) != 12 {
 			t.Fatalf("run-scoped frames = %d, want 12", len(runScoped))
 		}
 		if len(sessionScoped) != 3 {
 			t.Fatalf("session-scoped frames = %d, want 3", len(sessionScoped))
 		}
-		if len(internal) != 1 {
-			t.Fatalf("internal frames = %d, want 1", len(internal))
+		if len(internal) != 2 {
+			t.Fatalf("internal frames = %d, want 2", len(internal))
 		}
 		seen := map[string]bool{}
 		all := append(append(append([]Event{}, runScoped...), sessionScoped...), internal...)
@@ -92,8 +95,8 @@ func TestP1_EventSealed(t *testing.T) {
 				t.Fatalf("frame %s does not implement Event", name)
 			}
 		}
-		if len(seen) != 16 {
-			t.Fatalf("distinct frames = %d, want 16", len(seen))
+		if len(seen) != 17 {
+			t.Fatalf("distinct frames = %d, want 17", len(seen))
 		}
 	})
 

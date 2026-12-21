@@ -48,26 +48,21 @@ func Run(uiOpts Options, spec agenthost.Spec) error {
 	diag.Install(collector)
 	defer diag.Install(nil)
 
-	askCh := make(chan agenthost.AskMsg, askChanCap)
-	permCh := make(chan agenthost.PermissionMsg, permissionChanCap)
+	channels := NewOperatorChannels()
 	// The local Approver is the host's permission gate's human-in-the-loop seam
 	// (spec-host-standard-interface §8 P2): when a previous caller did not supply
 	// one, install the TUI's confirmation panel. An explicitly supplied Approver
-	// wins so an embedding caller (or a future remote mode) can keep its own.
+	// wins so an embedding caller (or a remote mode) can keep its own.
 	if spec.Approver == nil {
-		spec.Approver = channelApprover{ch: permCh}
+		spec.Approver = channels.Approver()
 	}
-	h, err := agenthost.New(spec, channelPrompter{ch: askCh})
+	h, err := agenthost.New(spec, channels.Prompter())
 	if err != nil {
 		// No program was started, so nothing will drain the collector. With
 		// PIGO_DEBUG on, the user asked for diagnostics: hand them to stderr, where
 		// the exit error is about to be printed anyway (the terminal is in cooked
 		// mode and no frame has been painted).
-		if lines := collector.Drain(); len(lines) > 0 {
-			for _, line := range lines {
-				fmt.Fprintln(os.Stderr, line)
-			}
-		}
+		drainCollector(collector)
 		return err
 	}
 
@@ -79,14 +74,45 @@ func Run(uiOpts Options, spec agenthost.Spec) error {
 		view, err := h.SessionView()
 		if err != nil {
 			_ = h.Close(context.Background())
-			if lines := collector.Drain(); len(lines) > 0 {
-				for _, line := range lines {
-					fmt.Fprintln(os.Stderr, line)
-				}
-			}
+			drainCollector(collector)
 			return err
 		}
 		history = view.History
+	}
+	return runWithHost(uiOpts, h, history, channels, collector)
+}
+
+// RunWithHost runs the full-screen TUI over an externally assembled host. It is
+// the remote counterpart to Run (`pigo attach --tui`, spec-host-standard-interface
+// §7.2): the caller owns everything that happens before the first frame — the
+// client connection, the host adapter (internal/hostremote), the resumed
+// history and the operator channels whose Prompter/Approver the adapter answers
+// reverse requests with — and hands them here. RunWithHost then owns the run:
+// the diag collector, the Bubble Tea program, Close within closeGrace, the
+// ErrCloseTimeout warning and the resume hint, exactly as Run does for a local
+// host.
+//
+// history is the conversation to replay before the first prompt (nil for a
+// fresh session), and channels must be the same OperatorChannels whose
+// Prompter/Approver the host was built with, so an ask or permission request
+// reaches the panel the operator sees. A nil channels runs the model with no
+// operator reader, which is only useful for tests.
+func RunWithHost(uiOpts Options, h agenthost.Host, history agentcore.MessageList, channels *OperatorChannels) error {
+	collector := diag.Collect(diag.DebugEnabled())
+	diag.Install(collector)
+	defer diag.Install(nil)
+	return runWithHost(uiOpts, h, history, channels, collector)
+}
+
+// runWithHost is the shared tail of Run and RunWithHost: build the model over h
+// and the operator channels, run the program, close the host within the grace
+// and print the resume hint once the alt screen is gone. The caller has already
+// installed collector.
+func runWithHost(uiOpts Options, h agenthost.Host, history agentcore.MessageList, channels *OperatorChannels, collector *diag.Collector) error {
+	var askCh <-chan agenthost.AskMsg
+	var permCh <-chan agenthost.PermissionMsg
+	if channels != nil {
+		askCh, permCh = channels.ask, channels.perm
 	}
 	m := NewModel(uiOpts, h, history, askCh).withPermissionChannel(permCh)
 
@@ -115,6 +141,17 @@ func Run(uiOpts Options, spec agenthost.Spec) error {
 		m.printResumeHint(os.Stdout)
 	}
 	return err
+}
+
+// drainCollector hands the buffered diagnostics to stderr. It is the pre-launch
+// failure path: no program was started, so nothing will render them into a
+// transcript, and with PIGO_DEBUG on the user asked for them.
+func drainCollector(collector *diag.Collector) {
+	if lines := collector.Drain(); len(lines) > 0 {
+		for _, line := range lines {
+			fmt.Fprintln(os.Stderr, line)
+		}
+	}
 }
 
 // closeGrace is the front-end's budget for the host's shutdown: the two bounded

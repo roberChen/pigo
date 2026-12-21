@@ -1,6 +1,6 @@
 # Client ↔ Host 标准接口设计（socket / HTTP）
 
-> 状态：定稿（P0 契约冻结；Kimi K3.1 与 MiniMax-M4 独立对抗性评审均 PASS，见 §12）
+> 状态：已实现（P0–P7 全部落地；P0 契约冻结，Kimi K3.1 与 MiniMax-M4 独立对抗性评审均 PASS，见 §12）
 > 依据：`tasks/spec-tui-host-split.md`（已落地的单进程 TUI/host 拆分）、`tasks/spec-tui-core-split.md`（已 superseded 的跨进程设计，其 §4/§6 仍是参考）、`docs/architecture.md §6`（现有 `hostserver` / `hostapi` / `hostclient` 守护进程）。
 >
 > **术语澄清**：本文中的 “socks” 按 **OS socket** 理解，即 Unix domain socket / Windows named pipe（已有 `internal/hostpath`）与 loopback TCP。字面意义的 **SOCKS5 是明确的 non-goal**：它是字节流代理协议，不携带帧、会话、权限或反向请求语义，不是 client↔host 的接口形状。需要远程穿透时使用 `ssh -L`、反向代理或 TLS 直连，不在 pigo 内实现 SOCKS5。
@@ -154,7 +154,7 @@
 | `internal/hosthttp` | 新增 | HTTP 服务器：JSON-RPC over POST `/v2/rpc`、SSE `/v2/events`、`/v2/host`、`/v2/schema`、`/healthz`、鉴权/ticket/lease/TLS/Origin/Host/限流、SSE 保活与 subscription 重连；只做传输与安全，不含业务语义 |
 | `internal/hostclient` | 改造 | 轻量客户端（仅依赖 `hostapi` + `hostpath` + stdlib）：socket 与 HTTP 两种 Dial、**lease 管理**、请求关联、通知/反向请求分发、事件队列与 `FlushEvents`、HTTP SSE 订阅/重连；不 import `agenthost` |
 | `internal/hostremote` | 新增 | 把 `hostclient` 适配成 `agenthost.Host`：State 缓存（按 `Rev`）、事件泵、历史分页/重建、工具附件、Ask/Permission 回调；供 TUI 远程模式使用。依赖 `hostclient`+`hostapi`+`hostwire`+`hostconvert`+`agenthost` DTO；不进入 `hostclient` |
-| `internal/hosttest` | 新增（仅测试） | conformance/cross-transport 共享测试套件与脚本化 Provider；只被 `*_test.go` 导入，不进入二进制 |
+| ~~`internal/hosttest`~~ | 未创建（实现偏差） | 计划中的 conformance/cross-transport 共享测试包没有单独落地：三路径跨传输等价与 socket/HTTP 契约对等直接落在 `internal/hostserver/equivalence_test.go`、`equivalence_http_test.go`、`contract_parity_test.go`，TUI 本地/远程等价在 `internal/cli/tui/remote_equivalence_test.go`（见 §9.1、§9.4；验收项 TC-TUI-011 已覆盖） |
 | `internal/cli/hostcmd` | 改造 | `pigo serve --http`、`pigo attach` v2、token/lease/状态文件、HTTP 启停与状态展示、cwd/命令白名单 flags |
 | `internal/hostpath` | 保留 + 扩展 | 现有 socket/pipe 端点、状态/token 文件原子性；新增 HTTP 状态/token 文件辅助（不改变现有 API） |
 | `internal/cli/tui` | 改造（P2/P7） | 本地 `agenthost.Host` 路径不变；**P2 增加本地 permission 确认弹层/Approver**；P7 增加远程模式（仅 `pigo attach --tui`）走 `hostremote`；工具附件与权限 UI 适配协议 |
@@ -985,6 +985,7 @@ create/resume ──► live(owned by lease) ──lease 过期 / detach / socke
   - `done.error` 还原为 Go error；`tool.end.details` 还原为 `any`（JSON 值；TUI 渲染容错）；`thinking.delta` 保持累计语义；控制通知不进该 channel，分别处理。
   - 收到 `epoch` 变化或 `eventsTruncated`：丢弃重复状态，按 §6.3 执行完整重建（`session.history` 分页 + `partial`）或增量 replay，再重新绑定事件。
   - 完整重建时忽略 `seq <= replayTo` 的 replay；增量重建时应用 `replay`；未知事件忽略。
+  - **P7 实现记录（重建交接，`internal/hostremote/events.go`、`internal/agenthost/rebuild.go`、`internal/cli/tui/resync.go`）**：完整重建走可选能力 `Rebuilds() <-chan agenthost.RebuildSnapshot`（不属于 `agenthost.Host`；本地 host 与测试 host 均不实现、也从不发 `RebuildReady`）。适配器把一次权威快照（`History` 已提交历史 + `Tail` 未完成那一轮的思考/正文/工具当前状态）原子地交给前端，并在有序事件流里插入 `agenthost.RebuildReady{Generation}` 作为带内栅栏——它只是适配器内部帧，永不上线（不在 wire DTO 中）；前端在事件流走到该帧时按 `Generation` 取出对应快照，一次性把 transcript 重置为「历史 + 尾巴」（思考块排在正文块之前，与 live 流的块序一致）。快照同样是运行状态的权威：`Tail` 缺失（或 `RunID` 为空，不是在飞 run）表示宿主在该点没有在飞 run，前端若还在显示一轮运行就必须像正常 `Done` 那样结束它——释放卡住的 ask/permission 面板、清 `running`、停 spinner，但不编造错误/「Run ended」行（快照不携带错误）；快照之后才开始的 run 作为栅栏后的 `RunStarted` 帧重新武装运行态。闸门归属规则（P7 复核修复）：投递闸门在同一时刻只有一个拥有者——attach/会话切换，或一次重建（`rebuild()` 在拿到 `rebuildMu` 后、任何网络调用之前自行关闸，因此后台 resync 循环与前台 lease 恢复直接调用都成立）；闸门关闭期间的 live 帧全部进 `pending` 缓冲，开闸时（重建提交后 / `applyAttach` 落定游标后）按与 live 帧相同的排序规则重放（重复丢弃、连续投递、缺口或换 epoch 再次 resync，绝不静默丢缓冲）。重建单飞：重建或 attach 期间到来的请求记为 `resyncAgain` 恰好一轮后续——resync 循环在成功轮后立即执行（不占三次失败重试预算、成功后不退避），直接重建在收尾时提升为新的循环，attach 由 `applyAttach` 开闸后调度；直接重建失败时恢复原闸门状态并重放缓冲，仍置位的 `forceHistory` 交给正常协调器（提升一轮循环），不会把流永久关死。`pending` 缓冲溢出丢帧同时置 `forceHistory` 与 `resyncAgain`，保证被丢的尾部帧（`Done` 亦然）由下一轮强制历史重建补回。`forceHistory` 规则：适配器自己的队列（`eventQueueCap`）或闸门关闭期间的 pending 缓冲（`pendingCap`）丢帧后，游标已越过该帧、增量 replay 补不回来，下一次重建必须请求权威历史（`includeHistory:true`）；该标记**只在权威历史真正取到并提交（历史页取完、快照发布）时消费**——重建中途失败（resume / subscribe / history 分页出错）保持置位，重试仍请求历史；重建期间的新丢帧使代数（`forceHistoryGen`）递增，旧快照的清零被跳过、留到下一轮重建再请求历史；无 `history` 能力的 observer 不消费它（保持置位，仍走增量路径）。增量重建（游标有效、回放覆盖）不产生快照，仍按 diff 合成 `partial`。会话与循环的所有权（P7 复核修复二）：`sessionGen` 在建立会话时递增（Open 的 attach 与每次 `switchTo`），重建在取闸时捕获它与会话 id，之后每一处写入（订阅安装、缓存、游标、快照/栅栏、闸门、租约记录、缓冲重放）都在 `seqMu` 下复核；被切换取代的重建以 `errRebuildSuperseded` 干净退出，不写新会话状态、不发旧会话语义的快照/栅栏/失败通知。循环所有权令牌 `loopGen` 由 `beginLoopLocked` 递增（切换时无条件递增以孤立旧循环），只有令牌匹配的循环才能清理 `resyncBusy`/`resyncAgain` 或上报最终失败；`failResyncLoop` 用 `resyncReqGen` 区分「本轮之前就有的请求」与「本轮之后新到的请求」——后者不被清掉而是提升为一轮全新预算的循环。闸门拥有者用显式枚举区分：attach、重建（循环或直接）、以及循环耗尽三次预算后的 `gateOwnerDead`——死闸门保留关闭与 `forceHistory` 并只上报一次 `could not resynchronize`，新的触发（`resync.required`、`stream.ready`、出站或 pending 溢出）会原子地（`beginLoopLocked` 在同一 `seqMu` 持有内关闸并夺取所有权）复活一轮新循环；`maybePromoteLocked` 的交接同样关闸，不存在开闸到新循环首轮之间的窗口。重试预算只计失败轮：成功轮后的排队轮立即执行、不占预算也不退避。`applyAttach` 订阅失败时（切换路径 `heal=true`）交出闸门并把恢复交给同一协调器（正常三次预算与失败通知）；`Open` 的 attach 失败不治愈（Open 随后关闭半连接适配器）。`subscribeWithGen` 在建立 SSE 订阅后复核会话代际，防止切换中途装上旧订阅；`switchTo` 清除旧会话的 `forceHistory`/`resyncAgain`/`pending`/游标并把 `sessionGen`/`loopGen` 递增，使旧会话的未决请求不会被误用到新会话。
 - **`AttachTool`**：发送 `tool.attach`；返回本地 `ToolAttachment`（`Views` 由 control `tool.view` 通知喂入，conflating，按 `viewSeq` 丢弃旧帧；`Send`→`tool.input`，`Detach`→`tool.detach`）；`tool.closed` 关闭 `Views`。未授予 capability/无控制流 → 返回 `ErrUnsupported`（TUI 降级为文本卡片）。
 - **Ask/Permission**：注册 `hostclient` 反向请求处理器；`ask.request` → TUI 现有 ask 通道；`permission.request` → TUI 确认 UI（P2 本地已新增弹层，P7 复用）；超时/关闭时回复错误/拒绝。`always` 只影响当前会话 UI 状态与 host 会话内存态。
 - **模式切换**：`NewSession`/`Resume` 远程实现调用 `session.create`/`session.resume` 创建/切换会话与新订阅；旧会话 `session.detach`（或按语义 close）后再绑定新订阅；`Close` 发送 `session.close` 并等待其完成（读取 `CloseResult`），再 `client.Close`（`client.detach` + 关闭 SSE）。
@@ -1008,7 +1009,7 @@ create/resume ──► live(owned by lease) ──lease 过期 / detach / socke
   - `--approve` 作用域：仅作用于本地 socket 会话（`Spec.Approve=true` → 构造期初值 `sessionTrusted`）；HTTP 会话恒 `Spec.Approve=false`，被 HTTP owner 接管的本地会话在 owner 变更时清空 `sessionTrusted` 且不复原；`--approve` 与 `--http` 同时配置时启动不失败，但必须输出明确告警（`diag`/启动日志）。
   - 启动时生成/校验 token 文件权限（POSIX 0600 / Windows 当前用户 DACL）；空闲端口写入 `server.json`。
 - `pigo attach`（含 `--tui` 远程 TUI 入口）：升级到 v2；`--http http://...` 或自动读取 `server.json` 的 http 地址；`--token-file`；保持行式 UI、`--list`、`--resume`；新增 `--tui`（通过 `hostremote` 启动 TUI，复用现有入口）。**定稿（P7）：远程 TUI 的用户入口唯一为 `pigo attach --tui`，不新增 `pigo tui` 子命令、不新增主命令 `--connect` flag**；默认本地交互模式不改变。
-- 文档：`README.md`（所有 flag/env）、`docs/architecture.md §6` 重写为 v2 架构、`CHANGELOG.md`、`config.toml.example`（如新增配置项）；HTTP 安全提示单列（默认 loopback、owner=控制权、cwd/命令 allowlist、不要暴露 `/trust`/`/sh`）。
+- 文档：`README.md`（所有 flag/env）、`docs/architecture.md §6` 重写为 v2 架构、`CHANGELOG.md`、`config.toml.example`（如新增配置项）；HTTP 安全提示单列（默认 loopback、owner=控制权、cwd/命令 allowlist、不要暴露 `/trust`/`/sh`）。**P7 核对（TC-COMPAT-008）**：P7 未新增任何 `config.toml` 键（`--tui`/`--http*`/lease/issued-token 均为 CLI flag 或程序化 `hostmanager.Config`），`config.toml.example` 无需改动。
 
 ---
 
@@ -1183,12 +1184,12 @@ create/resume ──► live(owned by lease) ──lease 过期 / detach / socke
 |---|---|---|
 | 协议单元 | DTO JSON round-trip、golden、错误码映射、能力/版本、schema 校验、反射/AST 禁止类型、映射表完整性 | `internal/hostapi/*_test.go` |
 | 内核单元 | faux/scripted `Provider` 驱动一次完整 run；`agenthost` 状态矩阵/队列/门禁/压缩/权限/HistorySnapshot/CloseResult/CancelDetailed；`hostmanager` lease/subscription/hub/seq/回放/历史分页/所有权/TTL | `internal/agenthost/*_test.go`、`internal/hostmanager/*_test.go` |
-| 传输契约 | 同一套 conformance suite 参数化跑 socket、HTTP（以及内存 transport 若可）；同一脚本对比进程内/远程规范化输出 | `internal/hosttest`（共享 suite）、`internal/hostserver`、`internal/hosthttp` |
+| 传输契约 | 同一套 conformance suite 参数化跑 socket、HTTP（以及内存 transport 若可）；同一脚本对比进程内/远程规范化输出 | `internal/hostserver/contract_parity_test.go`、`equivalence_test.go`、`equivalence_http_test.go`（原计划 `internal/hosttest` 未单独成包，见 §9.3 注）、`internal/hosthttp` |
 | 端到端 | 真实二进制/daemon：`pigo serve --daemon` + `pigo attach`/HTTP 客户端；`curl` 示例转成测试（httptest 或进程内） | `internal/cli/hostcmd/*_test.go`、`cmd/pigo/*_test.go` |
 | 故障注入 | 可控写阻塞/断连/panic/超时/慢订阅者；subscription 队列溢出；回放环淘汰；lease 过期；权限超时/断线/无控制流；持久化失败 | 各包测试用 fake conn/httptest/脚本化 store |
 | 安全 | token/lease/ticket/权限/Origin/Host/CSRF/TLS/loopback/角色矩阵/`/sh`/`/trust`/命令白名单/cwd allowlist/图片路径/大小上限/信息泄漏 | `internal/hosthttp/security_test.go`、`hostserver/security_test.go` |
 | 并发/泄漏 | `go test -race`；并发 prompt/cancel/attach/resume/close；goroutine 泄漏检测（现有模式）；连接/订阅/lease 清理 | 各包 |
-| 跨传输等价 | 同一脚本在 in-process agenthost、socket、HTTP 上运行，规范化事件序列与关键 RPC 结果；忽略 `seq`/`epoch`/时间/ID 等易变字段；白名单 lease 生命周期/事件通道差异 | `internal/hosttest/cross_transport_test.go` |
+| 跨传输等价 | 同一脚本在 in-process agenthost、socket、HTTP 上运行，规范化事件序列与关键 RPC 结果；忽略 `seq`/`epoch`/时间/ID 等易变字段；白名单 lease 生命周期/事件通道差异 | `internal/hostserver/equivalence_test.go`（直调 vs socket）、`equivalence_http_test.go`（第三条路径 HTTP+SSE，`TestHTTPWireStreamMatchesDirectAndSocketStreams`）、`contract_parity_test.go`；TUI 侧 `internal/cli/tui/remote_equivalence_test.go` |
 | 手工/文档 | `curl -N` SSE、`EventSource` ticket 流程、TLS 自签/反代、`pigo serve status/stop` | `docs`/README 附例，不依赖 CI |
 
 ### 9.2 测试约定（沿用仓库）
@@ -1204,6 +1205,7 @@ create/resume ──► live(owned by lease) ──lease 过期 / detach / socke
 ### 9.3 关键测试装置
 
 1. **`internal/hosttest` conformance harness**：
+   > 实现说明（偏差）：该包最终**未单独创建**。下面所述的 `TransportFactory`/`Script`/`Normalize` 职责由 `internal/hostserver` 内的 `equivSocketFactory`（`equivalence_test.go`）、`runHTTPPath`（`equivalence_http_test.go`）、`parityTransport`（`contract_parity_test.go`）承担，TUI 层由 `internal/cli/tui/remote_harness_test.go` 提供本地/远程双宿主夹具；跨传输等价（TC-TUI-011/§9.4）与 socket/HTTP 契约对等均由这些测试直接断言，行为无缺口。
    - `TransportFactory` 接口：启动一个 host 进程内实例（真实 `hostmanager` + `agenthost` + 脚本化 provider/factory），返回客户端（socket/HTTP）；HTTP 返回 `subscription` 级 SSE 客户端；socket 直接使用连接订阅。
    - `Script`：预定义操作序列（hello/lease、create、resume（完整/增量）、history 分页、prompt、cancel、report、compact、reload、close、detach、observer/adopt、permission/ask 应答、tool attach/input）；输出录制的 RPC 结果 + 事件流 + 订阅 `stream.ready`。
    - `Normalize`：去掉 `seq`/`epoch`/`runId`/`toolCallId`/时间/耗时；对控制通知按 rev/viewSeq 归并；比较事件类型序列、key payload 与最终历史。

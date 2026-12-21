@@ -72,6 +72,14 @@ type Model struct {
 	// (waitAsk), because the UI has one modal operator slot. nil when no local
 	// Approver is installed.
 	permCh <-chan agenthost.PermissionMsg
+	// rebuildCh is the authoritative-snapshot channel of a remote host adapter
+	// (historyRebuildHost.Rebuilds, spec-host-standard-interface §7.2). nil for a
+	// local host and for every test host, which is what keeps the rebuild path
+	// remote-only; see resync.go. pendingRebuild holds a snapshot that arrived
+	// ahead of its RebuildReady frame (a newer rebuild superseded the frame's
+	// own), waiting for that frame to place it in the event stream.
+	rebuildCh      <-chan agenthost.RebuildSnapshot
+	pendingRebuild *agenthost.RebuildSnapshot
 	// commands is the host's slash-command catalog, read once at construction and
 	// refreshed after a session switch or a reload. Completion and /help read it;
 	// execution goes through Host.Invoke.
@@ -286,6 +294,12 @@ func NewModel(opts Options, h agenthost.Host, history agentcore.MessageList, ask
 	}
 	if h != nil {
 		m.commands = h.Commands()
+		// A remote adapter publishes an authoritative snapshot when it rebuilt
+		// its event sequence; a local host (and every test host) does not, so
+		// the rebuild path of resync.go never runs for them.
+		if rb, ok := h.(historyRebuildHost); ok {
+			m.rebuildCh = rb.Rebuilds()
+		}
 	}
 	// --image seeds the composer with the references (not a submitted prompt) so
 	// the user writes the question around them, matching the REPL's prefill.
@@ -293,6 +307,12 @@ func NewModel(opts Options, h agenthost.Host, history agentcore.MessageList, ask
 		m.input.SetValue(opts.InitialInput)
 	}
 	m.transcript.addBanner(renderBanner(m.theme, m.opts.Version, m.snapshot(), m.cwd))
+	if m.readOnly() {
+		// An observer session is watch-only: the host refuses every write, so the
+		// screen says so from the first frame instead of surfacing a refusal per
+		// key press (spec-host-standard-interface §5.4, TC-TUI-015).
+		m.transcript.addSystem(readOnlyNotice)
+	}
 	m.syncFromSnapshot()
 	// The host may already be doing something: attaching to it mid-flight is rare
 	// but real (a session swapped in while its predecessor's compaction was
@@ -561,9 +581,11 @@ func (m *Model) refreshStatusCounts() {
 // It also arms the diagnostic drain, so a message queued during assembly (before
 // the first frame) is rendered instead of lost.
 //
-// It also arms the two host-side readers: waitHostEvent pulls the next frame
-// from the host's event channel, and waitAsk the next question batch. Both
-// re-arm themselves from Update, so this is the only place either chain starts.
+// It also arms the host-side readers: waitHostEvent pulls the next frame from
+// the host's event channel and waitAsk the next question batch. Both re-arm
+// themselves from Update, so this is the only place either chain starts. A
+// remote adapter's rebuild snapshot needs no reader of its own: its in-band
+// RebuildReady frame arrives through waitHostEvent (see resync.go).
 func (m Model) Init() tea.Cmd {
 	return tea.Batch(fetchGitCmd(m.cwd), m.input.Focus(), waitDiag(m.diags), m.waitHostEvent(), m.waitAsk(), func() tea.Msg {
 		return tea.RequestBackgroundColor()
@@ -885,16 +907,11 @@ func (m Model) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 		// Reasoning streams as a dim, capped block above the answer. It is not
 		// echoed to a remote viewer: the client shows the answer, not the model's
 		// internal deliberation.
-		m.transcript.setThinking(msg.text)
+		m.applyThinkingDelta(msg.text)
 		return m, m.waitHostEvent()
 
 	case textDeltaMsg:
-		m.spinner.addTokens(msg.delta)
-		m.transcript.appendDelta(msg.delta)
-		// Grow the context readout as the answer streams, so the status bar moves
-		// during a long turn rather than only when it ends.
-		m.ctxMeter.addStream(msg.delta)
-		m.statusBar.SetContext(m.contextView())
+		m.applyTextDelta(msg.delta)
 		return m, m.waitHostEvent()
 
 	case turnEndMsg:
@@ -933,25 +950,7 @@ func (m Model) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 		return m, m.waitHostEvent()
 
 	case toolStartMsg:
-		// Create a rich tool-call card, index it by id for the later end event, and
-		// append it as an ordered transcript block so it renders inline (#389).
-		card := &toolCard{id: msg.id, name: msg.name, input: msg.input, rawArgs: msg.rawArgs, state: cardRunning, bodyChanged: true}
-		m.toolCards[msg.id] = card
-		m.lastToolCard = card
-		m.transcript.addToolCard(card)
-		// Attach at once and start consuming Views: the front-end's default is to
-		// be there, so a tool that waits for one (WaitAttached) finds it instead of
-		// degrading because nobody clicked. A failure is silent — the call may have
-		// ended already — and the card simply stays a plain record.
-		attach := m.attachTool(msg.id)
-		// A `task` tool call dispatches a sub-agent: open a status-panel row keyed by
-		// the tool-call id (matching the later progress/end events) and record its
-		// start so elapsed can be shown live (SPEC 4.4).
-		if msg.name == "task" {
-			m.subagents.add(msg.id, taskDescription(msg.input), time.Now())
-		}
-		m.relayout() // the new panel/card changes the transcript's available rows
-		return m, tea.Batch(m.waitHostEvent(), attach)
+		return m, tea.Batch(m.waitHostEvent(), m.applyToolStart(msg.id, msg.name, msg.input, msg.rawArgs))
 
 	case subagentProgressMsg:
 		// Activity-boundary snapshots keep the wire cheap; per-token detail comes
@@ -977,44 +976,7 @@ func (m Model) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 		return m, m.waitHostEvent()
 
 	case toolEndMsg:
-		// The call is over: drop the attachment through the one cleanup point, so
-		// the attachment map, the sequence map, the focus stack and the focus itself
-		// move together. This runs whether or not a view stream close arrived: the
-		// host does not order the two faces, so a front-end that only saw the end
-		// frame must still clean up.
-		m.dropAttachment(msg.id)
-		// Flip the card's state and attach the parsed response tree. The card is
-		// held by pointer in the transcript, so a reflow re-renders it in place.
-		if card, ok := m.toolCards[msg.id]; ok {
-			state := cardWarn
-			if msg.ok {
-				state = cardSuccess
-			}
-			// A tool that reported a diff (edit) gets a colored Diff section; the
-			// diff is also embedded in the result text, so strip it there to keep
-			// the card from showing the change twice (#560).
-			result := msg.result
-			diff := ""
-			if d, ok := ui.DiffFromDetails(msg.details); ok {
-				diff = d
-				result = stripDiffTail(result)
-			}
-			// A sub-agent's report is authored Markdown, so the card keeps the
-			// verbatim text and renders it (see completeText); every other tool's
-			// result is plain output and keeps the flattened nodes.
-			if card.markdownBody() {
-				card.completeText(state, result, diff)
-			} else {
-				card.complete(state, parseToolResult(result), diff)
-			}
-			m.transcript.reflow()
-		}
-		// Retire the sub-agent's status-panel row (a no-op for non-task tools whose id
-		// was never added), reclaiming its reserved height. remove tombstones the id,
-		// so progress still in flight cannot resurrect the row.
-		if m.subagents.remove(msg.id) {
-			m.relayout()
-		}
+		m.applyToolEnd(msg.id, msg.ok, msg.result, msg.details)
 		return m, m.waitHostEvent()
 
 	case telemetryMsg:
@@ -1280,34 +1242,11 @@ func (m Model) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 		return m, nil
 
 	case runEndMsg:
-		ask := m.ask
-		hadAsk := ask != nil
-		hadPermission := m.permission != nil
-		if ask != nil && ask.reply != nil {
-			// Release a blocked asker instead of dropping its panel silently: the
-			// run is over, so the empty answer is the honest close. The buffered
-			// send never blocks the UI goroutine.
-			select {
-			case ask.reply <- agentcore.AskResponse{Answers: ask.answers}:
-			default:
-			}
-		}
-		if m.permission != nil {
-			// The run is over, so no tool call is waiting on this panel any more.
-			// Deny (the zero decision) instead of releasing an allow, and close the
-			// panel so it cannot linger over the composer.
-			if m.permission.reply != nil {
-				select {
-				case m.permission.reply <- agenthost.PermissionDecision{}:
-				default:
-				}
-			}
-			m.permission = nil
-		}
-		m.running = false
-		m.ask = nil
-		m.spinner.unpin()
-		m.spinner.stop()
+		// End the run state the shared way: release a blocked asker with the
+		// answers its panel holds, deny and close a permission panel, drop the
+		// running flag and park the spinner. The transcript lines below are the
+		// only part a rebuild must not copy — a snapshot carries no error.
+		hadPanel := m.endRunState()
 		// Rows are keyed by the id the child's registry entry uses. Anything the
 		// live registry no longer reports is settled and must be dropped; a
 		// background child that outlives this run stays.
@@ -1346,14 +1285,7 @@ func (m Model) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 		// open, its reader was paused, so re-arm it for the next question and give
 		// the composer the keyboard back.
 		cmds := []tea.Cmd{fetchGitCmd(m.cwd), m.waitHostEvent()}
-		if hadAsk || hadPermission {
-			if c := m.waitAsk(); c != nil {
-				cmds = append(cmds, c)
-			}
-			if f := m.input.Focus(); f != nil {
-				cmds = append(cmds, f)
-			}
-		}
+		cmds = append(cmds, m.resumeOperatorInput(hadPanel)...)
 		return m, tea.Batch(cmds...)
 
 	}
@@ -1893,6 +1825,15 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 	if snap := m.snapshot(); !snap.InputQueueable || snap.ShellBusy {
 		m.transcript.addSystem("(" + m.commandUnavailable() + ")")
 		m.relayout()
+		return m, nil
+	}
+	// An observer session takes no prompts at all: the host refuses Submit with
+	// ERR_FORBIDDEN, so say so once and drop the draft locally instead of
+	// round-tripping — and instead of echoing a user turn the agent will never
+	// answer. Slash commands were routed above, so /quit and the read-only
+	// queries still work. See readonly.go.
+	if m.readOnly() {
+		m.noteReadOnlyRefusal()
 		return m, nil
 	}
 	// Submitting anything dismisses an open status-bar drawer: what the user wants
@@ -2441,6 +2382,13 @@ func (m Model) startPromptWith(prompt string, skills []agenthost.SkillSelection,
 		m.relayout()
 		return m, nil
 	}
+	// The last gate before the host: an observer cannot start a run, and this is
+	// the one funnel every prompt — typed, recalled or slash-command-expanded —
+	// goes through (see readonly.go).
+	if m.readOnly() {
+		m.noteReadOnlyRefusal()
+		return m, nil
+	}
 	// Count the prompt as it enters the conversation so the readout moves on
 	// submit, before the first turn has been generated.
 	m.ctxMeter.addUserPrompt(prompt)
@@ -2534,6 +2482,15 @@ func (m *Model) ensureFrameClock() tea.Cmd {
 // claiming to interrupt a reload would be a lie the operator cannot see through
 // until it finishes anyway.
 func (m Model) interruptOrQuit() (tea.Model, tea.Cmd) {
+	// An observer cannot cancel anything the host runs: the prompt/cancel gate
+	// leaves only "leave", so Esc quits here exactly as it does locally when
+	// nothing is running. Without this a watch-only front-end would trap the
+	// operator behind somebody else's run, because Ctrl+D stays disabled mid-run
+	// (see readonly.go).
+	if m.readOnly() {
+		m.quitting = true
+		return m, tea.Quit
+	}
 	if m.running {
 		if m.cancelRun() || m.h == nil {
 			m.transcript.addSystem("(interrupting the current run…)")
@@ -3072,29 +3029,15 @@ func transcriptHeight(total int) int {
 func (m Model) handleHostEvent(ev agenthost.Event) (tea.Model, tea.Cmd) {
 	switch e := ev.(type) {
 	case agenthost.RunStarted:
-		// A run is live. The spinner may already be turning (a prompt submitted
-		// while a config reload was pending set it up), so only the label is
-		// cleared here. When the run begins from the host instead of a
-		// front-end Submit — a queued prompt popped after Done, a compaction
-		// continuation — the tick chain may already have lapsed, so arm it when
-		// this frame is what moved running from false to true.
-		wasRunning := m.running
-		m.running = true
-		// A run owns the Cancel key and the write guards (spec §4.3), while the
-		// pickers only handle keys under !running. An overlay left painted under
-		// a host-started run (a queued prompt popped after Done, a compaction
-		// continuation) would be a dead layer whose Esc falls through to
-		// interruptOrQuit and cancels the run, so dismiss them with the guard.
-		m.closeModalOverlays()
-		m.spinner.unpin()
-		if !wasRunning {
-			m.spinner.begin(time.Now(), m.thinkingLabel())
-		}
-		m.relayout()
-		if wasRunning {
-			return m, m.waitHostEvent()
-		}
+		m.applyRunStarted()
 		return m, m.waitHostEvent()
+	case agenthost.RebuildReady:
+		// A remote host rebuilt its sequence from history (epoch change, ring
+		// truncation, overflow). The frame sits at the rebuild's position in the
+		// ordered stream, so everything delivered before it is behind the reset
+		// and everything delivered after it is applied to the rebuilt transcript
+		// (resync.go).
+		return m.applyRebuildReady(e.Generation)
 	case agenthost.TextDelta:
 		return m.Update(textDeltaMsg{delta: e.Delta})
 	case agenthost.ThinkingDelta:
@@ -3170,6 +3113,177 @@ func (m Model) handleHostEvent(ev agenthost.Event) (tea.Model, tea.Cmd) {
 		return m, m.waitHostEvent()
 	default:
 		return m, m.waitHostEvent()
+	}
+}
+
+// applyRunStarted marks the run live and arms the spinner. It is the shared
+// body of a host RunStarted frame and of a rebuilt snapshot whose tail is one
+// live run.
+func (m *Model) applyRunStarted() {
+	// A run is live. The spinner may already be turning (a prompt submitted
+	// while a config reload was pending set it up), so only the label is
+	// cleared here. When the run begins from the host instead of a
+	// front-end Submit — a queued prompt popped after Done, a compaction
+	// continuation — the tick chain may already have lapsed, so arm it when
+	// this frame is what moved running from false to true.
+	wasRunning := m.running
+	m.running = true
+	// A run owns the Cancel key and the write guards (spec §4.3), while the
+	// pickers only handle keys under !running. An overlay left painted under
+	// a host-started run (a queued prompt popped after Done, a compaction
+	// continuation) would be a dead layer whose Esc falls through to
+	// interruptOrQuit and cancels the run, so dismiss them with the guard.
+	m.closeModalOverlays()
+	m.spinner.unpin()
+	if !wasRunning {
+		m.spinner.begin(time.Now(), m.thinkingLabel())
+	}
+	m.relayout()
+}
+
+// endRunState ends the model's live run state the way a clean Done does: it
+// releases any operator panel the run was blocked on, drops the running flag
+// and parks the spinner. An open ask panel is answered with the answers it holds
+// (releasing the blocked asker instead of dropping its panel silently: the run
+// is over, so that answer is the honest close, and the buffered send never
+// blocks the UI goroutine); an open permission panel is denied with the zero
+// decision and closed, so it cannot linger over the composer or release an
+// allow for a run that is over.
+//
+// It reports whether an operator panel was released, so the caller can re-arm
+// the ask reader and give the composer the keyboard back (resumeOperatorInput).
+// It never writes to the transcript: runEndMsg reports the error and save
+// warning it was handed, and a rebuild snapshot carries no error to report.
+//
+// Both callers must end the run the same way, because a Done frame that was
+// dropped from the stream and a rebuild snapshot that says no run is in flight
+// describe the same fact (model.go runEndMsg, resync.go applyRebuildSnapshot).
+func (m *Model) endRunState() (hadPanel bool) {
+	if ask := m.ask; ask != nil {
+		hadPanel = true
+		if ask.reply != nil {
+			select {
+			case ask.reply <- agentcore.AskResponse{Answers: ask.answers}:
+			default:
+			}
+		}
+		m.ask = nil
+	}
+	if m.permission != nil {
+		hadPanel = true
+		if m.permission.reply != nil {
+			select {
+			case m.permission.reply <- agenthost.PermissionDecision{}:
+			default:
+			}
+		}
+		m.permission = nil
+	}
+	m.running = false
+	m.spinner.unpin()
+	m.spinner.stop()
+	return hadPanel
+}
+
+// resumeOperatorInput returns the commands an ended run owes the operator after
+// endRunState released a blocking panel: the ask/permission reader was paused
+// while the panel was open, so re-arm it for the next request, and give the
+// composer the keyboard back. It returns nothing when no panel was released, so
+// an ordinary run end (or an idle rebuild) schedules no extra command.
+func (m Model) resumeOperatorInput(hadPanel bool) []tea.Cmd {
+	if !hadPanel {
+		return nil
+	}
+	var cmds []tea.Cmd
+	if c := m.waitAsk(); c != nil {
+		cmds = append(cmds, c)
+	}
+	if f := m.input.Focus(); f != nil {
+		cmds = append(cmds, f)
+	}
+	return cmds
+}
+
+// applyThinkingDelta folds one cumulative reasoning update into the streaming
+// thinking block.
+func (m *Model) applyThinkingDelta(text string) {
+	m.transcript.setThinking(text)
+}
+
+// applyTextDelta folds one text increment into the streaming assistant block and
+// moves the live readouts with it.
+func (m *Model) applyTextDelta(delta string) {
+	m.spinner.addTokens(delta)
+	m.transcript.appendDelta(delta)
+	// Grow the context readout as the answer streams, so the status bar moves
+	// during a long turn rather than only when it ends.
+	m.ctxMeter.addStream(delta)
+	m.statusBar.SetContext(m.contextView())
+}
+
+// applyToolStart creates a rich tool-call card, indexes it by id for the later
+// end event, appends it as an ordered transcript block (#389) and attaches to
+// the call so its live views have somewhere to go. It returns the attachment's
+// reader command (nil when there is no panel to read).
+func (m *Model) applyToolStart(id, name string, input map[string]any, rawArgs string) tea.Cmd {
+	card := &toolCard{id: id, name: name, input: input, rawArgs: rawArgs, state: cardRunning, bodyChanged: true}
+	m.toolCards[id] = card
+	m.lastToolCard = card
+	m.transcript.addToolCard(card)
+	// Attach at once and start consuming Views: the front-end's default is to
+	// be there, so a tool that waits for one (WaitAttached) finds it instead of
+	// degrading because nobody clicked. A failure is silent — the call may have
+	// ended already — and the card simply stays a plain record.
+	attach := m.attachTool(id)
+	// A `task` tool call dispatches a sub-agent: open a status-panel row keyed by
+	// the tool-call id (matching the later progress/end events) and record its
+	// start so elapsed can be shown live (SPEC 4.4).
+	if name == "task" {
+		m.subagents.add(id, taskDescription(input), time.Now())
+	}
+	m.relayout() // the new panel/card changes the transcript's available rows
+	return attach
+}
+
+// applyToolEnd closes one tool call's card and retires its attachment and
+// sub-agent row.
+func (m *Model) applyToolEnd(id string, ok bool, result string, details any) {
+	// The call is over: drop the attachment through the one cleanup point, so
+	// the attachment map, the sequence map, the focus stack and the focus itself
+	// move together. This runs whether or not a view stream close arrived: the
+	// host does not order the two faces, so a front-end that only saw the end
+	// frame must still clean up.
+	m.dropAttachment(id)
+	// Flip the card's state and attach the parsed response tree. The card is
+	// held by pointer in the transcript, so a reflow re-renders it in place.
+	if card, exists := m.toolCards[id]; exists {
+		state := cardWarn
+		if ok {
+			state = cardSuccess
+		}
+		// A tool that reported a diff (edit) gets a colored Diff section; the
+		// diff is also embedded in the result text, so strip it there to keep
+		// the card from showing the change twice (#560).
+		diff := ""
+		if d, hasDiff := ui.DiffFromDetails(details); hasDiff {
+			diff = d
+			result = stripDiffTail(result)
+		}
+		// A sub-agent's report is authored Markdown, so the card keeps the
+		// verbatim text and renders it (see completeText); every other tool's
+		// result is plain output and keeps the flattened nodes.
+		if card.markdownBody() {
+			card.completeText(state, result, diff)
+		} else {
+			card.complete(state, parseToolResult(result), diff)
+		}
+		m.transcript.reflow()
+	}
+	// Retire the sub-agent's status-panel row (a no-op for non-task tools whose id
+	// was never added), reclaiming its reserved height. remove tombstones the id,
+	// so progress still in flight cannot resurrect the row.
+	if m.subagents.remove(id) {
+		m.relayout()
 	}
 }
 
