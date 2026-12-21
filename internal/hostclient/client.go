@@ -3,6 +3,12 @@
 // local endpoint, the hello handshake with v1-host detection, request/response
 // correlation by id, reverse-request dispatch, the read loop and Close's
 // client.detach handshake.
+//
+// The same Client also rides the HTTP transport (P6, §5.2): POST /v2/rpc for
+// every request and GET /v2/events (SSE) for the event stream, in http.go and
+// http_sse.go. Everything above the wire — Call, CallBatch, the typed methods,
+// the reverse-request handlers and the event pipeline — is shared, so a
+// transport change is invisible to a caller (§9.4).
 package hostclient
 
 import (
@@ -10,12 +16,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"strconv"
 	"sync"
@@ -54,9 +62,23 @@ const (
 // Connect forever. It is a variable only so a test can shorten the wait.
 var helloTimeout = 30 * time.Second
 
-// Options configures Connect. The HTTP transport (P6) extends this with the
-// URL, ticket and lease-renewal fields; the socket fields below stay as they
-// are.
+// Transport names the wire a Client rides (spec-host-standard-interface §7.1:
+// `Options.Transport` = socket / http). Both transports speak the same
+// JSON-RPC 2.0 profile; only the framing, the lease lifetime and the event
+// channel differ (§5.2 table).
+type Transport string
+
+const (
+	// TransportSocket is the local endpoint: a unix socket or a named pipe
+	// carrying NDJSON. It is the default (the zero value of Options.Transport).
+	TransportSocket Transport = "socket"
+	// TransportHTTP is POST /v2/rpc + GET /v2/events (SSE) with Bearer auth and
+	// an X-Pigo-Lease header.
+	TransportHTTP Transport = "http"
+)
+
+// Options configures Connect. The socket fields are the default transport's;
+// the HTTP fields below only apply when Transport is TransportHTTP.
 type Options struct {
 	// Dir is the host state directory. Defaults to hostpath.DefaultDir().
 	Dir string
@@ -72,6 +94,37 @@ type Options struct {
 	// to 30s. A prompt is asynchronous in v2 (session.prompt returns as soon as
 	// the host accepted it), so this bound never cuts a running turn short.
 	CallTimeout time.Duration
+
+	// Transport selects the wire: "" or TransportSocket dials the local socket
+	// or pipe; TransportHTTP drives the HTTP binding.
+	Transport Transport
+	// URL is the HTTP base URL (scheme://host:port, an optional trailing slash
+	// is ignored), e.g. "http://127.0.0.1:5432". When empty and
+	// Transport==TransportHTTP the address is read from the http block of the
+	// host's state file (server.json) in Dir.
+	URL string
+	// TokenFile is a file holding the HTTP bearer token. When empty the token
+	// comes from Token and, when that is empty too, from <Dir>/http.token (the
+	// owner token hosthttp writes). The file's content is trimmed; its value
+	// never appears in an error or a log line.
+	TokenFile string
+	// HTTPClient overrides the HTTP client used for /v2/rpc and /v2/events.
+	// When nil one is built from DialTimeout and TLSConfig. Redirects are never
+	// followed (a copied client with a nil CheckRedirect gets the refusal too),
+	// so the bearer token cannot be replayed against another location.
+	HTTPClient *http.Client
+	// TLSConfig configures TLS for HTTPS endpoints when HTTPClient is nil. Nil
+	// uses the system roots.
+	TLSConfig *tls.Config
+	// RenewLead is how early before the lease TTL the background renewer sends
+	// its hello. Zero uses min(10s, leaseTtlMs/3). It only runs on HTTP, where
+	// the lease is TTL-bound rather than connection-bound (§5.2).
+	RenewLead time.Duration
+	// ReconnectGrace is how long a dropped SSE stream is retried before the
+	// subscription fails. Zero uses 30s (the host's own reconnect grace,
+	// hostapi.DefaultReconnectGraceMs). SubscribeOptions.ReconnectGrace wins
+	// over it.
+	ReconnectGrace time.Duration
 }
 
 // ErrNotRunning reports that no host answered on the socket.
@@ -125,11 +178,20 @@ type callResult struct {
 	err    error
 }
 
-// Client is one connection to a host.
+// Client is one connection to a host. Over the socket it owns a live
+// connection; over HTTP it owns an endpoint, a lease and (per subscribed
+// session) an SSE stream.
 type Client struct {
 	nc     net.Conn
 	opt    Options
 	socket string
+
+	// hx is the HTTP transport state; nil while this client rides the socket.
+	hx *httpTransport
+	// renew keeps the HTTP lease alive while the client is idle; nil on socket.
+	renew *leaseRenewer
+	// subs holds the live SSE subscriptions (HTTP only) so Close can end them.
+	subs map[*Subscription]struct{}
 
 	// writeMu serializes whole lines: one JSON message per line (§5.1).
 	writeMu sync.Mutex
@@ -196,13 +258,23 @@ type inbound struct {
 
 // Connect dials the host, sends the v2 hello as the connection's first request
 // and returns a ready client. The token comes from Options.Token or the host's
-// token file.
+// token file. With Options.Transport==TransportHTTP the same handshake runs
+// over POST /v2/rpc with the HTTP bearer token and the client keeps the lease
+// alive in the background.
 func Connect(opts Options) (*Client, error) {
 	if opts.Dir == "" {
 		opts.Dir = hostpath.DefaultDir()
 	}
 	if opts.Dir == "" {
 		return nil, errors.New("hostclient: cannot determine the host state directory (set PIGO_HOME)")
+	}
+	switch opts.Transport {
+	case TransportHTTP:
+		return connectHTTP(opts)
+	case "", TransportSocket:
+	default:
+		return nil, fmt.Errorf("hostclient: unknown transport %q (want %q or %q)",
+			opts.Transport, TransportSocket, TransportHTTP)
 	}
 	socket := opts.Socket
 	if socket == "" {
@@ -368,8 +440,20 @@ func (c *Client) HasCapability(capability string) bool {
 	return hostapi.HasCapability(c.ServerInfo().Capabilities, capability)
 }
 
-// Socket is the endpoint this client is connected to.
+// Socket is the endpoint this client is connected to: the socket path for the
+// socket transport, the base URL for HTTP (which never contains a credential).
 func (c *Client) Socket() string { return c.socket }
+
+// Endpoint is Socket under the transport-neutral name.
+func (c *Client) Endpoint() string { return c.socket }
+
+// Transport reports which wire this client rides.
+func (c *Client) Transport() Transport {
+	if c.hx != nil {
+		return TransportHTTP
+	}
+	return TransportSocket
+}
 
 // NewClientID returns a fresh random id for the protocol's idempotency keys
 // (clientPromptID, clientRequestID): 16 bytes of crypto/rand, hex encoded.
@@ -390,6 +474,15 @@ func NewClientID() string {
 // Cancelling ctx stops the wait and forgets the waiter; the id is never reused,
 // so a late answer cannot be mistaken for a later request.
 func (c *Client) Call(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	return c.call(ctx, method, params, nil)
+}
+
+// call is Call with an optional X-Pigo-Lease override. leaseOverride is nil for
+// every ordinary request (send then uses the current lease) and non-nil only
+// for the renewer's fresh-lease retry after ERR_LEASE_EXPIRED, which must omit
+// the header entirely (§6.3). The socket transport ignores it: a lease there is
+// bound to the connection, not to a header.
+func (c *Client) call(ctx context.Context, method string, params any, leaseOverride *string) (json.RawMessage, error) {
 	if _, ok := ctx.Deadline(); !ok {
 		timeout := c.opt.CallTimeout
 		if timeout <= 0 {
@@ -407,7 +500,7 @@ func (c *Client) Call(ctx context.Context, method string, params any) (json.RawM
 		}
 		raw = b
 	}
-	id, ch, err := c.send(method, raw)
+	id, ch, err := c.send(method, raw, leaseOverride)
 	if err != nil {
 		return nil, err
 	}
@@ -446,9 +539,15 @@ func (c *Client) CallInto(ctx context.Context, method string, params any, out an
 	return nil
 }
 
-// send registers a waiter and writes the request line. The returned channel
-// receives exactly one outcome.
-func (c *Client) send(method string, params json.RawMessage) (string, chan callResult, error) {
+// send registers a waiter and writes the request: one NDJSON line on the
+// socket, or one POST /v2/rpc launched on its own goroutine for HTTP. The
+// returned channel receives exactly one outcome.
+//
+// The HTTP POST cannot run inline: Call's context select only starts once send
+// returns, so blocking here would ignore the caller's deadline. Running it off
+// the caller's goroutine also keeps the host's work uncancelled when the caller
+// gives up (§4.6) and lets a late answer be dropped on the floor.
+func (c *Client) send(method string, params json.RawMessage, leaseOverride *string) (string, chan callResult, error) {
 	ch := make(chan callResult, 1)
 	c.mu.Lock()
 	if c.closed {
@@ -462,9 +561,28 @@ func (c *Client) send(method string, params json.RawMessage) (string, chan callR
 	c.nextID++
 	id := "c-" + strconv.FormatUint(c.nextID, 10)
 	c.pending[id] = ch
+	leaseID := c.hello.LeaseID
 	c.mu.Unlock()
+	if leaseOverride != nil {
+		leaseID = *leaseOverride
+	}
 
-	line, err := marshalLine(hostapi.NewRequest(id, method, params))
+	req := hostapi.NewRequest(id, method, params)
+	if c.hx != nil {
+		body, err := json.Marshal(req)
+		if err != nil {
+			c.forget(id)
+			return "", nil, fmt.Errorf("hostclient: encode %s request: %w", method, err)
+		}
+		if err := c.checkFrameSize(method, body); err != nil {
+			c.forget(id)
+			return "", nil, err
+		}
+		go c.postRPCRequest(id, method, body, leaseID)
+		return id, ch, nil
+	}
+
+	line, err := marshalLine(req)
 	if err != nil {
 		c.forget(id)
 		return "", nil, fmt.Errorf("hostclient: encode %s request: %w", method, err)
@@ -651,13 +769,31 @@ func (c *Client) handleResponse(msg inbound) {
 
 // handleNotification routes a server notification into the event pipeline.
 func (c *Client) handleNotification(msg inbound) {
+	if ev, ok := decodeEventNotification(msg); ok {
+		c.enqueueNotificationEvent(ev)
+	}
+}
+
+// decodeEventNotification extracts the WireEvent carried by a `method:"event"`
+// notification. Any other method, malformed params or an empty type is not an
+// event and is ignored (forward compatibility, §4.4 rule 6). Both transports
+// classify a notification through this one function, so an event delivered over
+// SSE reaches the callbacks in exactly the shape the socket produced.
+func decodeEventNotification(msg inbound) (hostapi.WireEvent, bool) {
 	if msg.Method != hostapi.MethodEvent {
-		return
+		return hostapi.WireEvent{}, false
 	}
 	var ev hostapi.WireEvent
 	if err := json.Unmarshal(msg.Params, &ev); err != nil || ev.Type == "" {
-		return
+		return hostapi.WireEvent{}, false
 	}
+	return ev, true
+}
+
+// enqueueNotificationEvent sends one event notification down its channel: a
+// sequenced event (epoch + seq) enters the ordered event queue, an unsequenced
+// control notification the control queue (§4.4).
+func (c *Client) enqueueNotificationEvent(ev hostapi.WireEvent) {
 	if ev.IsControl() {
 		c.enqueueControl(ev)
 		return
@@ -713,8 +849,10 @@ func failClosedResponse(method string) (any, *hostapi.WireError) {
 	}
 }
 
-// replyToServerRequest writes the response line echoing the server's raw id.
-// A closed connection drops the answer; the host fails the request on EOF.
+// replyToServerRequest answers a reverse request: one NDJSON response line on
+// the socket, a standalone POST /v2/rpc (expecting 204) over HTTP (§5.2). A
+// closed connection or a failed POST drops the answer; the host fails the
+// request on its own timeout either way.
 func (c *Client) replyToServerRequest(id json.RawMessage, res any, werr *hostapi.WireError) {
 	resp := hostapi.ErrorResponse(id, werr)
 	if werr == nil {
@@ -724,6 +862,10 @@ func (c *Client) replyToServerRequest(id json.RawMessage, res any, werr *hostapi
 		} else {
 			resp = hostapi.SuccessResponse(id, raw)
 		}
+	}
+	if c.hx != nil {
+		c.postRPCResponse(resp)
+		return
 	}
 	line, err := marshalLine(resp)
 	if err != nil {
@@ -836,21 +978,36 @@ func (c *Client) detach() {
 }
 
 // Close releases this connection's sessions on the host (client.detach), then
-// tears the socket down and stops the client's goroutines. It is idempotent and
-// never deletes a session: disk history survives and `attach <id>` picks it up.
+// tears the transport down and stops the client's goroutines. On HTTP it also
+// ends every SSE stream and stops the lease renewer. It is idempotent and never
+// deletes a session: disk history survives and `attach <id>` picks it up.
 func (c *Client) Close() error {
 	var err error
 	c.closeOnce.Do(func() {
+		// The renewer stops before detach: a renewal that landed afterwards
+		// would re-touch a lease this client is releasing (harmless on the real
+		// host, but it would race the detach in a short-TTL deployment).
+		c.stopRenewer()
 		c.detach()
 		err = c.shutdown()
 	})
 	return err
 }
 
-// shutdown tears the socket down and waits (bounded) for the client's
+// shutdown tears the transport down and waits (bounded) for the client's
 // goroutines to exit. It is the shared path of Close and a failed Connect.
 func (c *Client) shutdown() error {
 	c.fail(errors.New("hostclient: closed by client"))
+	if c.hx != nil {
+		// There is no socket to close: end the SSE streams and let the event
+		// dispatcher drain what is already queued.
+		c.failPendingSubscriptions()
+		select {
+		case <-c.dispDone:
+		case <-time.After(2 * time.Second):
+		}
+		return nil
+	}
 	// Close the socket before waiting for the reader: it is parked in Read, so
 	// waiting first would burn the whole grace period on a healthy peer.
 	err := c.nc.Close()
@@ -863,4 +1020,17 @@ func (c *Client) shutdown() error {
 	case <-time.After(2 * time.Second):
 	}
 	return err
+}
+
+// failPendingSubscriptions ends every live SSE subscription (HTTP only).
+func (c *Client) failPendingSubscriptions() {
+	c.mu.Lock()
+	subs := make([]*Subscription, 0, len(c.subs))
+	for s := range c.subs {
+		subs = append(subs, s)
+	}
+	c.mu.Unlock()
+	for _, s := range subs {
+		_ = s.Close()
+	}
 }

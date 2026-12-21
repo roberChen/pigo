@@ -63,6 +63,21 @@ type Manager struct {
 	idGen   idCounter
 	stats   stats
 	started time.Time
+
+	// tickets is the bounded SSE event-ticket table and the removed-
+	// subscription tombstone table (§5.2). Its mutex is a leaf.
+	tickets eventTicketStore
+
+	// httpInfo is the effective HTTP listener metadata (Config.HTTP resolved by
+	// the transport after listening, via SetHTTP). It is an atomic pointer so
+	// opHostStatus, hello, GET /v2/host and Config can read it without taking a
+	// lock that Hello already holds.
+	httpInfo atomic.Pointer[hostapi.WireHTTPInfo]
+
+	// shutdownHooks run once during Shutdown, in registration order, right after
+	// cfg.OnServerShutdown (§6.4 step 1). hooksMu is a leaf.
+	hooksMu       sync.Mutex
+	shutdownHooks []func(reason string)
 }
 
 // sessionEntry is a registered live session.
@@ -127,7 +142,12 @@ func New(cfg Config) (*Manager, error) {
 		closeCache:   make(map[string]closeCacheEntry),
 		shutdownCh:   make(chan struct{}),
 		shutdownDone: make(chan struct{}),
+		tickets:      newEventTicketStore(cfg.EventTicketTTL),
 		started:      cfg.Clock.Now(),
+	}
+	if cfg.HTTP != nil {
+		info := *cfg.HTTP
+		m.httpInfo.Store(&info)
 	}
 	if m.factory == nil {
 		m.factory = NewProdFactory(ProdConfig{})
@@ -156,8 +176,70 @@ func New(cfg Config) (*Manager, error) {
 
 // Config returns the normalized configuration the manager runs with. The
 // transports read the limits and the host metadata from here for hello and
+// host.status. The HTTP block is the effective one (SetHTTP), so a transport
+// that resolved a port-0 address sees it reflected here as well as in
 // host.status.
-func (m *Manager) Config() Config { return m.cfg }
+func (m *Manager) Config() Config {
+	cfg := m.cfg
+	cfg.HTTP = m.httpInfoSnapshot()
+	return cfg
+}
+
+// SetHTTP replaces the effective HTTP listener metadata visible through
+// host.status, GET /v2/host, hello capabilities and Config. A nil info clears
+// it. The value is cloned and stored atomically, so it can be updated after the
+// listener bound a port-0 address without racing any reader.
+func (m *Manager) SetHTTP(info *hostapi.WireHTTPInfo) {
+	if info == nil {
+		m.httpInfo.Store(nil)
+		return
+	}
+	cp := *info
+	m.httpInfo.Store(&cp)
+}
+
+// httpInfoSnapshot returns a copy of the effective HTTP metadata, or nil when
+// the host serves no HTTP listener.
+func (m *Manager) httpInfoSnapshot() *hostapi.WireHTTPInfo {
+	info := m.httpInfo.Load()
+	if info == nil {
+		return nil
+	}
+	cp := *info
+	return &cp
+}
+
+// httpTLS reports whether the effective HTTP listener serves TLS: the `tls`
+// capability is announced exactly when it does (§4.2).
+func (m *Manager) httpTLS() bool {
+	info := m.httpInfo.Load()
+	return info != nil && info.TLS
+}
+
+// AddShutdownHook registers fn to run once during Shutdown, in registration
+// order, immediately after Config.OnServerShutdown (after the server.shutdown
+// control frames are published and before any session is cancelled, §6.4 step
+// 1). A nil fn is ignored. It is safe to call concurrently with Hello/Call;
+// hooks registered after a shutdown already started never run.
+func (m *Manager) AddShutdownHook(fn func(reason string)) {
+	if fn == nil {
+		return
+	}
+	m.hooksMu.Lock()
+	m.shutdownHooks = append(m.shutdownHooks, fn)
+	m.hooksMu.Unlock()
+}
+
+// runShutdownHooks runs the added hooks in registration order. A panicking hook
+// is recovered and logged so it cannot skip the rest of the shutdown sequence.
+func (m *Manager) runShutdownHooks(reason string) {
+	m.hooksMu.Lock()
+	hooks := append([]func(string){}, m.shutdownHooks...)
+	m.hooksMu.Unlock()
+	for _, fn := range hooks {
+		isolate("shutdown-hook", "", func() { fn(reason) })
+	}
+}
 
 // Limits returns the hello.limits object.
 func (m *Manager) Limits() hostapi.Limits { return m.cfg.Limits }
@@ -383,9 +465,11 @@ func (m *Manager) newLeaseLocked(p *Principal, now time.Time) *Lease {
 
 // leaseCapabilities computes the lease-level capability set announced by hello
 // (§4.2): capability strings, not principal policy. history.page is present
-// only when this lease may actually read history.
+// only when this lease may actually read history; batch is granted always, tls
+// when the effective HTTP listener serves TLS, http/events.sse on the HTTP
+// transport and client.detach when the principal was granted it.
 func (m *Manager) leaseCapabilities(p *Principal) []string {
-	caps := make([]string, 0, len(hostapi.FixedCapabilities)+4)
+	caps := make([]string, 0, len(hostapi.FixedCapabilities)+8)
 	caps = append(caps, hostapi.FixedCapabilities...)
 	if p.CanReadHistory() {
 		caps = append(caps, hostapi.CapHistoryPage)
@@ -402,6 +486,10 @@ func (m *Manager) leaseCapabilities(p *Principal) []string {
 	if p.Transport == transportHTTP {
 		caps = append(caps, hostapi.CapHTTP, hostapi.CapEventsSSE)
 	}
+	if m.httpTLS() {
+		caps = append(caps, hostapi.CapTLS)
+	}
+	caps = append(caps, hostapi.CapBatch)
 	if hostapi.HasCapability(p.Capabilities, hostapi.CapHistory) {
 		caps = append(caps, hostapi.CapHistory)
 	}
@@ -461,6 +549,11 @@ func (m *Manager) releaseLease(id, reason string) {
 	l.mu.Unlock()
 	m.stats.leaseGone.Add(1)
 
+	// Every SSE ticket bound to this lease becomes invalid at once (§5.2:
+	// lease release). The ticket store's mutex is a leaf, so this is safe from
+	// any path.
+	m.revokeLeaseTickets(id)
+
 	// Pending reverse requests of this lease fail immediately (P4 fills the
 	// delivery side; the table exists from P3).
 	m.router.FailLease(id, reason)
@@ -514,6 +607,137 @@ func (m *Manager) Call(ctx context.Context, leaseID, method string, params json.
 	}
 	return res, nil
 }
+
+// CallFor is the rpc entry point of the HTTP binding (§5.2): the transport
+// authenticates the Bearer token into p, reads X-Pigo-Lease into leaseID, and
+// the manager resolves the lease itself instead of trusting a transport-supplied
+// id.
+//
+// The guard order mirrors Call: hello is refused with -32600 before the method
+// table, an unknown method is -32601, and a shut-down manager answers
+// ERR_CLOSED. Then the policy is applied:
+//
+//   - a lease-free method (only host.status) requires an authenticated
+//     principal (ERR_UNAUTHORIZED when p is nil) but NEVER resolves or touches
+//     any lease: status polling must not slide a lease, and an unknown or
+//     expired lease id must still answer (§5.2);
+//   - every other method needs a lease that is live and belongs to this
+//     principal: a missing, unknown, lapsed or foreign-principal lease is
+//     ERR_LEASE_EXPIRED (1018) — a JSON-RPC application error, not HTTP 401
+//     (§5.2). The capability gate reads the lease's principal, the call
+//     dispatches, and a successful non-lease-free call slides the lease's
+//     lastActivity.
+//
+// Errors are always *hostapi.WireError (§4.5, §4.9.14).
+func (m *Manager) CallFor(ctx context.Context, p *Principal, leaseID, method string, params json.RawMessage) (any, error) {
+	// Same shape guards as Call: hello is not a Call method and an unknown name
+	// is -32601, both decided before the host's state.
+	if method == hostapi.MethodHello {
+		return nil, hostapi.NewError(hostapi.CodeInvalidRequest, "hello is dispatched through Hello, not Call")
+	}
+	pol, ok := methodPolicies[method]
+	if !ok {
+		return nil, m.unknownMethodError(method)
+	}
+	if m.isClosed() {
+		return nil, hostapi.NewError(hostapi.ErrCodeClosed, "host is shutting down")
+	}
+	if pol.noLease {
+		// host.status: no lease is resolved, created or slid (§5.2).
+		if p == nil {
+			return nil, hostapi.NewError(hostapi.ErrCodeUnauthorized, "authentication is required")
+		}
+		if !pol.need.allow(p) {
+			return nil, errorForbidden(pol.need)
+		}
+		res, err := m.dispatch(ctx, nil, method, params)
+		if err != nil {
+			return nil, wireErrorOf(err)
+		}
+		return res, nil
+	}
+	if leaseID == "" {
+		return nil, hostapi.NewError(hostapi.ErrCodeLeaseExpired,
+			"lease is missing or expired; call hello again")
+	}
+	lease, ok := m.lease(leaseID)
+	if !ok {
+		return nil, hostapi.NewError(hostapi.ErrCodeLeaseExpired,
+			"lease is missing or expired; call hello again")
+	}
+	// A lease belonging to another principal is indistinguishable from an
+	// expired one (§5.2: 1018, not 401) and must never be used or slid.
+	if p == nil || !p.sameIdentity(lease.p) {
+		return nil, hostapi.NewError(hostapi.ErrCodeLeaseExpired,
+			"lease is missing or expired; call hello again")
+	}
+	if !pol.need.allow(lease.p) {
+		return nil, errorForbidden(pol.need)
+	}
+	res, err := m.dispatch(ctx, lease, method, params)
+	if err != nil {
+		return nil, wireErrorOf(err)
+	}
+	lease.touch(m.cfg.Clock.Now())
+	return res, nil
+}
+
+// TouchLease slides a live lease's sliding TTL (§5.2). The HTTP transport calls
+// it when an SSE stream opens and after every successfully written heartbeat or
+// event: only a successful write renews the lease, a failed or timed-out write
+// is a broken stream and renews nothing. It returns false — and changes nothing
+// — when the lease is unknown, closed or already lapsed, so a lapsed lease is
+// never resurrected.
+func (m *Manager) TouchLease(id string) bool {
+	if id == "" {
+		return false
+	}
+	now := m.cfg.Clock.Now()
+	m.mu.Lock()
+	l, ok := m.leases[id]
+	m.mu.Unlock()
+	if !ok {
+		return false
+	}
+	if l.lapsed(now, m.cfg.leaseTTL(), leaseTTLApplies(l.p)) {
+		return false
+	}
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return false
+	}
+	l.lastActivity = now
+	l.mu.Unlock()
+	return true
+}
+
+// LeaseIdentity returns the stable principal identity and role of a live lease
+// (§5.2), so a transport can compare the Bearer principal with the lease it
+// presents. A missing, released or lapsed lease reports ok=false — a lapsed
+// lease is treated as gone, never renewed.
+func (m *Manager) LeaseIdentity(id string) (identity, role string, ok bool) {
+	if id == "" {
+		return "", "", false
+	}
+	now := m.cfg.Clock.Now()
+	m.mu.Lock()
+	l, found := m.leases[id]
+	m.mu.Unlock()
+	if !found {
+		return "", "", false
+	}
+	if l.lapsed(now, m.cfg.leaseTTL(), leaseTTLApplies(l.p)) {
+		return "", "", false
+	}
+	return l.p.IdentityKey(), l.p.Role, true
+}
+
+// HostStatus returns the host.status payload for the lease-free GET /v2/host
+// endpoint (§5.2), including the effective HTTP metadata set with SetHTTP. The
+// principal-level capabilities are added by PrincipalCapabilities, never here:
+// WireHostStatus is frozen and carries no capabilities (§4.2).
+func (m *Manager) HostStatus() hostapi.WireHostStatus { return m.opHostStatus() }
 
 // isClosed reports whether the manager started shutting down.
 func (m *Manager) isClosed() bool {
@@ -571,6 +795,9 @@ func (m *Manager) sweep() {
 		return
 	}
 	now := m.cfg.Clock.Now()
+
+	// Expired SSE tickets and stale tombstones (§5.2).
+	m.sweepEventTickets()
 
 	// Expired leases. A connection-scoped lease (local socket) lives as long as
 	// its connection and is never swept by the idle TTL (leaseTTLApplies).
@@ -634,6 +861,7 @@ func (m *Manager) Shutdown(ctx context.Context, reason string) hostapi.WireShutd
 	if m.cfg.OnServerShutdown != nil {
 		m.cfg.OnServerShutdown(reason)
 	}
+	m.runShutdownHooks(reason)
 
 	// Step 2: cancel and finalize every session in parallel, bounded by the
 	// close grace. Sessions always close with CloseReasonShutdown: `reason`
@@ -693,6 +921,9 @@ func (m *Manager) Shutdown(ctx context.Context, reason string) hostapi.WireShutd
 	for _, id := range leaseIDs {
 		m.releaseLease(id, "shutdown")
 	}
+	// Host shutdown invalidates every SSE ticket and clears the tombstone
+	// table (§5.2).
+	m.clearEventTickets()
 
 	res := hostapi.WireShutdownResult{OK: true}
 	if timedOut.Load() {

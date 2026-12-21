@@ -13,6 +13,7 @@ package hostpath
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"time"
 )
 
@@ -41,20 +42,47 @@ func Probe(endpoint string, timeout time.Duration) bool {
 // file; on Windows the pipe is not a file, so the endpoint does not appear. The
 // single-instance lock file and the daemon readiness file are listed on both:
 // the next start treats a leftover lock file as harmless, and a clean shutdown
-// still removes either.
+// still removes either. The two HTTP token files are part of the footprint even
+// when HTTP is disabled: an older host may have left one behind, and removing a
+// file that does not exist is not an error (§5.2, §5.4).
 func Footprint(dir string) []string {
-	return append(socketArtifact(dir), StatePath(dir), TokenPath(dir), LockPath(dir), ReadyPath(dir))
+	return append(socketArtifact(dir), StatePath(dir), TokenPath(dir),
+		HTTPTokenPath(dir), ObserverTokenPath(dir), LockPath(dir), ReadyPath(dir))
 }
 
-// RemoveAll removes the host's endpoint, state and token. Missing entries are
+// RemoveAll removes the host's endpoint, state and token files (the two HTTP
+// token files included). Missing entries are
 // not an error: shutdown after a crash still tidies what is left. An empty dir
 // is ignored rather than resolved against the working directory, which would
 // delete files the host never owned.
-func RemoveAll(dir string) {
+func RemoveAll(dir string) { RemoveAllExcept(dir) }
+
+// RemoveAllExcept is RemoveAll while leaving the files named in keep
+// untouched. The hostserver passes the configured --http-token-file and
+// --http-observer-token-file paths: a token file supplied by the operator stays
+// theirs even when it happens to live at the default <dir>/http.token path
+// (§5.2, §5.4). Missing entries and an empty dir are ignored like RemoveAll.
+func RemoveAllExcept(dir string, keep ...string) {
 	if dir == "" {
 		return
 	}
+	skip := make(map[string]bool, len(keep))
+	for _, path := range keep {
+		if path == "" {
+			continue
+		}
+		skip[filepath.Clean(path)] = true
+		if abs, err := filepath.Abs(path); err == nil {
+			skip[abs] = true
+		}
+	}
 	for _, path := range Footprint(dir) {
+		if skip[filepath.Clean(path)] {
+			continue
+		}
+		if abs, err := filepath.Abs(path); err == nil && skip[abs] {
+			continue
+		}
 		if err := removeFile(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			// Best effort: a leftover file must not turn a clean shutdown into a
 			// failure (the next start replaces it).

@@ -88,6 +88,13 @@ type AttachOptions struct {
 	Model string
 	// List prints the visible sessions and exits.
 	List bool
+	// HTTPURL selects the HTTP transport (§7.3): empty uses the local socket or
+	// pipe, "auto" reads the http block of the host's server.json, and anything
+	// else is a base URL such as "http://127.0.0.1:5432".
+	HTTPURL string
+	// TokenFile is the HTTP bearer token file. Empty uses <Dir>/http.token, the
+	// owner token a host started with --http generates.
+	TokenFile string
 }
 
 // The two stop reasons this file has to tell apart, spelled out so its only
@@ -113,7 +120,7 @@ const (
 
 // Attach runs the line client against a running host until the user detaches.
 func Attach(opts AttachOptions, in io.Reader, out, errOut io.Writer) int {
-	c, err := hostclient.Connect(hostclient.Options{Dir: opts.Dir, Client: "attach"})
+	c, err := hostclient.Connect(attachClientOptions(opts))
 	if err != nil {
 		fmt.Fprintf(errOut, "pigo attach: %v\n", err)
 		return 1
@@ -143,6 +150,22 @@ func Attach(opts AttachOptions, in io.Reader, out, errOut io.Writer) int {
 
 	a := newAttacher(c, out, errOut)
 	return a.run(opts, in)
+}
+
+// attachClientOptions maps the CLI options onto a hostclient connection.
+//
+// The socket is the default transport. --http (or an explicit URL) switches to
+// POST /v2/rpc + SSE; "auto" leaves Options.URL empty so the client reads the
+// http block of the host's server.json itself (§5.2, §7.3).
+func attachClientOptions(opts AttachOptions) hostclient.Options {
+	co := hostclient.Options{Dir: opts.Dir, Client: "attach", TokenFile: opts.TokenFile}
+	if url := strings.TrimSpace(opts.HTTPURL); url != "" {
+		co.Transport = hostclient.TransportHTTP
+		if !strings.EqualFold(url, "auto") {
+			co.URL = url
+		}
+	}
+	return co
 }
 
 // permissionAsk is one permission reverse request waiting for the operator's
@@ -366,6 +389,12 @@ type attacher struct {
 	// buffered, so a settle that happens on the client's dispatcher goroutine
 	// never blocks it.
 	turnCh chan turnResult
+	// sub is the live SSE subscription on the HTTP transport (§5.2). The socket
+	// connection is its own event channel, so this stays nil there. subFailures
+	// counts consecutive fatal stream failures that triggered a resync, so a
+	// host that keeps refusing the stream cannot spin the loop.
+	sub         *hostclient.Subscription
+	subFailures int
 }
 
 func newAttacher(c *hostclient.Client, out, errOut io.Writer) *attacher {
@@ -409,6 +438,104 @@ type input struct {
 	err  error
 }
 
+// maxSubFatalResyncs bounds how many consecutive fatal SSE stream failures ask
+// for a resync. A stream that cannot be opened at all would otherwise make the
+// loop resume forever.
+const maxSubFatalResyncs = 3
+
+// bindSubscription opens the SSE stream of the subscription a session.create or
+// session.resume reply minted (§5.2, §7.3).
+//
+// On the socket the connection itself is the event channel, so this is a no-op.
+// On HTTP every session reply carries a subscriptionId and the events flow only
+// once GET /v2/events is open: the host buffers from the moment the subscription
+// exists, so opening it after the reply loses nothing, and the replay the reply
+// already delivered is never repeated on the stream.
+func (a *attacher) bindSubscription(sessionID, subID string) bool {
+	if a.client.Transport() != hostclient.TransportHTTP {
+		return true
+	}
+	if subID == "" {
+		// The host answered a create/resume without a subscription: the command
+		// still succeeded, but no event can reach this client.
+		a.printErr("pigo attach: the host returned no subscription for %s; no events will arrive\n", sessionID)
+		return true
+	}
+	// Close the stream this one replaces first: a resume always replaces the
+	// lease's subscription for the session, and an old stream left open would
+	// reconnect into a subscription that no longer exists.
+	a.closeSubscription()
+	sub, err := a.client.Subscribe(context.Background(), hostclient.SubscribeOptions{
+		SubscriptionID: subID,
+		SessionID:      sessionID,
+		OnResync: func(data hostapi.WireResyncRequiredData) {
+			// The host dropped this stream and the client must re-subscribe; a
+			// prompt is never resent (§7.1). The signal coalesces with the one
+			// onControl raises for the same notice.
+			//
+			// "replaced" is the one reason this client caused itself: every
+			// resume replaces the lease's subscription for the session, so the
+			// stream a resume just superseded is told it was replaced. The
+			// replacement is already live in the reply this client is awaiting,
+			// and resyncing on that notice would replace it again and loop
+			// forever (§4.4: only a *removed* subscription needs a re-resume).
+			if data.Reason == hostapi.ResyncReplaced {
+				return
+			}
+			a.requestResync()
+		},
+	})
+	if err != nil {
+		a.printErr("pigo attach: subscribe %s: %v\n", sessionID, err)
+		return false
+	}
+	a.mu.Lock()
+	a.sub = sub
+	a.mu.Unlock()
+	a.watchSubscription(sub)
+	return true
+}
+
+// closeSubscription ends the current SSE stream, if any. It is idempotent and
+// safe to call from any goroutine.
+func (a *attacher) closeSubscription() {
+	a.mu.Lock()
+	sub := a.sub
+	a.sub = nil
+	a.mu.Unlock()
+	if sub != nil {
+		_ = sub.Close()
+	}
+}
+
+// watchSubscription reports the one stream failure the client cannot repair
+// itself: the subscription ended for good with an error (a refused stream, or a
+// reconnect grace that ran out). A stream that ended because the host said
+// resync.required, because the host is shutting down, or because the attacher
+// closed it carries no error and is handled elsewhere.
+func (a *attacher) watchSubscription(sub *hostclient.Subscription) {
+	go func() {
+		<-sub.Done()
+		err := sub.Err()
+		if err == nil {
+			return
+		}
+		a.mu.Lock()
+		current := a.sub == sub
+		a.subFailures++
+		failures := a.subFailures
+		stop := a.shutDown || a.sessionClosedReason != ""
+		a.mu.Unlock()
+		if !current || stop {
+			return // replaced or closed by us, or the session is already over
+		}
+		a.printErr("\npigo attach: event stream failed: %v\n", err)
+		if failures <= maxSubFatalResyncs {
+			a.requestResync()
+		}
+	}()
+}
+
 // run wires the renderer and drives the loop until the user detaches.
 func (a *attacher) run(opts AttachOptions, in io.Reader) int {
 	// Subscribe before the first request. The host starts fanning events out the
@@ -423,6 +550,9 @@ func (a *attacher) run(opts AttachOptions, in io.Reader) int {
 	gen := a.overflowGen
 	a.mu.Unlock()
 	a.installHandlers()
+	// Every event stream opened below belongs to this run: leaving closes it, so
+	// a detached client never keeps an SSE stream (and its lease renewal) alive.
+	defer a.closeSubscription()
 
 	ctx, cancel := context.WithTimeout(context.Background(), attachCallTimeout)
 	sessionID := opts.SessionID
@@ -434,6 +564,10 @@ func (a *attacher) run(opts AttachOptions, in io.Reader) int {
 			a.printErr("pigo attach: resume %s: %v\n", sessionID, err)
 			return 1
 		}
+		// On HTTP the reply carries the subscription the events will arrive on
+		// (§5.2): open its SSE stream before anything is rendered, so the live
+		// events buffered by the host start draining into pendingLive.
+		a.bindSubscription(sessionID, rr.SubscriptionID)
 		// session.resume with a fresh cursor (afterSeq 0) answers a full rebuild:
 		// the history page is authoritative, the partial carries the unfinished
 		// turn's streamed state, and replay is empty (§4.4). Both are rendered
@@ -460,6 +594,7 @@ func (a *attacher) run(opts AttachOptions, in io.Reader) int {
 		}
 		sessionID = res.Session.ID
 		a.printOut("session %s in %s\n", sessionID, res.Session.Cwd)
+		a.bindSubscription(sessionID, res.SubscriptionID)
 		floor = a.applyCreate(sessionID, res)
 	}
 	if !a.settleReconstruction(floor, gen) {
@@ -736,6 +871,7 @@ func (a *attacher) adoptObserved(sessionID string) bool {
 		cancel()
 		if err == nil {
 			msgs := a.transcript(sessionID, rr)
+			a.bindSubscription(sessionID, rr.SubscriptionID)
 			a.applyResume(sessionID, rr, msgs)
 			if rr.Role == hostapi.RoleOwner && !snapshotRunning(rr.State) {
 				return true
@@ -805,6 +941,9 @@ func (a *attacher) resync(sessionID string) bool {
 	if rr.History != nil {
 		history = a.transcript(sessionID, rr)
 	}
+	// The resume replaced the lease's subscription (§5.2): drain the new one's
+	// stream before the reconstruction re-enables live rendering.
+	a.bindSubscription(sessionID, rr.SubscriptionID)
 	floor := a.applyResume(sessionID, rr, history)
 	a.mu.Lock()
 	if a.turn == nil && observingRole(rr) {
@@ -1024,6 +1163,9 @@ func (a *attacher) submitPrompt(sessionID, text string) (hostapi.WireSubmitResul
 	if rerr != nil {
 		return res, fmt.Errorf("%w (resuming the session failed: %v)", err, rerr)
 	}
+	// The recovery resume minted a fresh subscription: without opening its stream
+	// the reply to this prompt would have no way to reach the transcript.
+	a.bindSubscription(sessionID, rr.SubscriptionID)
 	if observingRole(rr) {
 		a.mu.Lock()
 		a.observed = true
@@ -1047,6 +1189,11 @@ func (a *attacher) noteSubmit(t *turnState, res hostapi.WireSubmitResult, err er
 	t.submitted = true
 	t.submitErr = err
 	t.state = res.State
+	if err == nil {
+		// A prompt that went through proves the connection works: the next fatal
+		// stream failure starts counting from zero again.
+		a.subFailures = 0
+	}
 	if err == nil && res.State == hostapi.SubmitStateStarted {
 		// The reply names the run, so a late done from an earlier run can be
 		// told apart from this turn's own settle point. A host that omits the

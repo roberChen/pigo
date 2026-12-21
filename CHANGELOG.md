@@ -12,6 +12,80 @@ interactive REPL/TUI.
 ## [Unreleased]
 
 ### Added
+- **HTTP + SSE host transport (`pigo serve --http`).** The v2 host protocol is no
+  longer socket-only: `pigo serve --http 127.0.0.1:0` (or an explicit `host:port`)
+  binds an opt-in HTTP endpoint on top of the same `hostmanager`. The startup line
+  prints `pigo HTTP endpoint: <scheme>://<addr> (owner token file: …; observer
+  token file: …)`, `pigo serve status` appends `, http <scheme>://<addr>`, and
+  `server.json` gains an `http:{addr,scheme,tls}` block carrying the address the
+  kernel actually bound. `POST /v2/rpc` speaks the same JSON-RPC 2.0 as the socket
+  (single request, batch ≤64, or a pure response to a reverse request that always
+  answers `204`) behind `Authorization: Bearer` plus `X-Pigo-Lease`;
+  `GET /v2/events?subscription=<id>` is the SSE event channel (Bearer **with
+  `X-Pigo-Lease` matching the subscription's owner lease** — another lease of the
+  same token is a different client and gets `403` — or a short-lived
+  `host.issueEventTicket` ticket, `Last-Event-ID: <epoch>:<seq>` reconnect inside
+  the grace window, a refused reconnect that gets `resync.required` also enters
+  that grace, `id:` only on sequenced events, `: ping` keepalive); `GET /v2/host` returns `host.status` plus the principal-level
+  capability set (never the lease-level `history.page`), `GET /v2/schema` the frozen
+  schema, and `GET /healthz` an unauthenticated `ok`. Unknown paths and every
+  `/v1/*` path answer `404`; JSON-RPC application errors stay HTTP 200 with an error
+  object (a missing lease is `ERR_LEASE_EXPIRED (1018)`, not `401`), while
+  HTTP-level refusals use `401/403/404/405/413/415/429/503`. HTTP is loopback-only
+  by default; a non-loopback address requires both `--http-allow-remote` and TLS
+  (`--http-tls-cert`/`--http-tls-key`), and a plaintext remote start is refused
+  naming the missing piece. Credentials are the owner token (`http.token`,
+  `0600`/per-user DACL, generated on start; `--http-token-file` to use an existing
+  owner-only file, `--http-token-role owner|observer` to make the main token
+  read-only) and the observer token (`http.observer.token` or
+  `--http-observer-token-file`; `--http-observer-history` grants `session.history`
+  only, `session.view` stays owner-only). A token is a principal: a different token
+  is a different principal, and the same token with different leases is different
+  clients. Startup output and `serve status` print token file paths, never values,
+  and a token file that is not owner-only fails the start. The lease is TTL-bound
+  here (sliding `--lease-ttl`, default 60s) instead of connection-bound: `hello`
+  creates or renews it, every valid RPC, ticket issue, SSE open and successfully
+  written heartbeat or event renews it, a blocked or failed SSE write is a broken
+  stream (no renewal, reconnect grace), and expiry releases the owner, pending
+  reverse requests and subscriptions without cancelling a running turn.
+  Subscriptions still deliver replay→live atomically inside the first-open window
+  (`--sub-ttl`), survive a dropped stream for `--reconnect-grace`, are taken over by
+  a newer connection, and resync a slow consumer; tickets are bound to
+  `(lease, session, subscription, role)`, reusable until expiry (default 10m, capped
+  by `--event-ticket-ttl`) or subscription removal, never valid on `/v2/rpc`, and a
+  ticket-only stream settles reverse requests fail-closed. Browser safety gates run
+  before authentication (`Host` must match the bound listener — a wildcard listener
+  accepts any host name on the listener's port — `Origin: null` is refused,
+  cross-origin only when exactly listed in `--http-cors-origins`, no CORS headers by
+  default, and an `OPTIONS` preflight carries CORS capability headers only for an
+  allowlisted cross-origin), and the remote-exposure policy lives in the manager:
+  `--http-invoke-allow` first-token command allowlist (empty grants no invoke),
+  `/sh` behind `/sh` in that list **and** `--http-allow-shell`, `/trust` never
+  reachable, `--http-allowed-cwds` (default: the host startup directory, symlinks
+  resolved, enforced on create/resume/list), and `--http-deny-side-effects` for
+  read-only deployments. Limits: 32 MiB body/frame, batch 64, ≤4 SSE streams per
+  lease and ≤16 per principal, ≤64 concurrent RPCs per principal, 100 RPC/s with a
+  burst of 200 (`429` + `Retry-After`), a 15s per-frame SSE write deadline and a 15s
+  heartbeat. `internal/hosthttp` is the new package; `hostserver` wires it in when
+  `--http` is set, HTTP shuts down last (after the manager released every lease),
+  and the token files the host generated belong to the footprint removed on a clean
+  stop while operator-supplied `--http-token-file` / `--http-observer-token-file`
+  files are never deleted, even when they sit inside the state directory. Client:
+  `hostclient` gained `TransportHTTP` behind the same API (POST `/v2/rpc`, SSE
+  `Subscribe` sending `X-Pigo-Lease` with `Last-Event-ID` reconnect, reverse-request
+  replies as a POST that answers `204`, a background lease renewer for idle clients,
+  and a wildcard `http.addr` (`0.0.0.0` / `::`) normalized to loopback before
+  dialing), and
+  `pigo attach --http [URL]` / `--token-file` attaches over HTTP (`--http` alone
+  reads the `http` block from `server.json`; `--list` works too). New `serve` flags:
+  `--http`, `--http-allow-remote`, `--http-tls-cert`, `--http-tls-key`,
+  `--http-invoke-allow`, `--http-allow-shell`, `--http-allowed-cwds`,
+  `--http-deny-side-effects`, `--http-cors-origins`, `--http-token-file`,
+  `--http-token-role`, `--http-observer-token-file`, `--http-observer-history`,
+  `--lease-ttl`, `--reconnect-grace`, `--session-idle-ttl`, `--session-close-grace`,
+  `--sub-ttl` and `--event-ticket-ttl`. Cross-transport conformance tests drive the
+  same script in-process, over the socket and over HTTP, and compare the event
+  stream, the RPC answers and the model requests.
 - **`/models fetch` asks the running provider what it actually serves.** The preset
   catalog is static, so an id a gateway added yesterday could not be selected, and
   the alternative — a pigorc that curls `/v1/models` on every launch — bakes
@@ -165,6 +239,27 @@ interactive REPL/TUI.
     longstay soak harness now drives the v2 client.
 
 ### Changed
+- **`pigo serve --approve` applies to local socket sessions only, and now says so
+  when combined with `--http`.** HTTP sessions are never pre-approved
+  (`Spec.Approve` stays false) and lose any session grants when the owner changes,
+  while `--http-deny-side-effects` rejects every non-read-only tool for HTTP and
+  ownerless sessions even with the owner's approval (observers are unaffected).
+  `--http-allow-remote` prints a warning on start: a non-loopback endpoint belongs
+  behind TLS and an SSH tunnel or reverse proxy.
+- **`pigo serve stop` and a clean shutdown now also remove the HTTP token files.**
+  `http.token` and `http.observer.token` are part of the host footprint, so shutdown
+  deletes them along with the socket, `server.token` and `server.json`, and
+  `serve stop` waits for them to disappear before reporting success. A token file
+  supplied with `--http-token-file` / `--http-observer-token-file` lives outside the
+  state directory and is left alone.
+- **`hostserver.Config` and `hostcmd.ServeOptions` gained the HTTP fields**
+  (`HTTPAddr`, `HTTPAllowRemote`, `HTTPTLSCertFile`/`HTTPTLSKeyFile`,
+  `HTTPAllowedOrigins`, `HTTPInvokeAllow`, `HTTPAllowShell`, `HTTPDenySideEffects`,
+  `HTTPTokenFile`, `HTTPTokenRole`, `HTTPObserverTokenFile`, `HTTPObserverHistory`,
+  `EventTicketTTL`, plus `AllowedCwds` in `hostserver.Config` /
+  `HTTPAllowedCwds` in `hostcmd.ServeOptions`). This is an internal API, and every
+  field defaults to the safe value: HTTP disabled, loopback only, no invoke, no
+  shell, host startup directory only.
 - **`--permission-timeout` no longer treats `0` as "wait forever", and
   `--ask-timeout` is new.** Under the v2 permission gate, `--permission-timeout 0`
   selects the protocol default (60s); a negative value waits until the client

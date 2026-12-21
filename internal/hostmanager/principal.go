@@ -106,7 +106,13 @@ func (m *Manager) NewHTTPPrincipal(id, role string, caps ...string) *Principal {
 	if role != hostapi.RoleObserver {
 		role = hostapi.RoleOwner
 	}
-	granted := []string{hostapi.CapObserver, hostapi.CapQueue, hostapi.CapPermission, hostapi.CapAsk}
+	// The HTTP transport is long-lived across requests (a lease outlives a
+	// dropped SSE stream), so client.detach is part of the baseline grant
+	// (§4.2, §4.3): every HTTP lease announces and may call it.
+	granted := []string{
+		hostapi.CapObserver, hostapi.CapQueue, hostapi.CapPermission, hostapi.CapAsk,
+		hostapi.CapClientDetach,
+	}
 	for _, c := range caps {
 		if !hostapi.HasCapability(granted, c) {
 			granted = append(granted, c)
@@ -136,6 +142,70 @@ func removeCap(caps []string, capability string) []string {
 		if c != capability {
 			out = append(out, c)
 		}
+	}
+	return out
+}
+
+// PrincipalCapabilities returns the PRINCIPAL-level capability set reported by
+// GET /v2/host (§4.2, §5.2, §5.4, TC-SEC-013). It is scoped to the token role
+// and the host switches, never to one lease: history.page is lease-level only
+// and is deliberately absent here (it appears in hello when the lease may read
+// history). The list starts from hostapi.FixedPrincipalCapabilities and adds, in
+// a stable order:
+//
+//   - http, events.sse when p is an HTTP principal;
+//   - tls when the effective HTTP listener serves TLS;
+//   - batch (a configuration capability, always granted);
+//   - history when the principal holds the history capability;
+//   - invoke when p.CanInvoke();
+//   - shell when p is local or the shell switch AND the capability allow it;
+//   - models.fetch when the host advertises it and p.CanModelFetch();
+//   - client.detach when the principal was granted it.
+//
+// The result is deduplicated. A nil principal yields the host-wide subset (the
+// fixed set plus the transport-independent switches).
+func (m *Manager) PrincipalCapabilities(p *Principal) []string {
+	caps := make([]string, 0, len(hostapi.FixedPrincipalCapabilities)+8)
+	caps = append(caps, hostapi.FixedPrincipalCapabilities...)
+	if p != nil && p.Transport == transportHTTP {
+		caps = append(caps, hostapi.CapHTTP, hostapi.CapEventsSSE)
+	}
+	if m.httpTLS() {
+		caps = append(caps, hostapi.CapTLS)
+	}
+	caps = append(caps, hostapi.CapBatch)
+	if p != nil {
+		if hostapi.HasCapability(p.Capabilities, hostapi.CapHistory) {
+			caps = append(caps, hostapi.CapHistory)
+		}
+		if p.CanInvoke() {
+			caps = append(caps, hostapi.CapInvoke)
+		}
+		if p.Local || p.AllowShell {
+			caps = append(caps, hostapi.CapShell)
+		}
+		if m.cfg.ModelFetch && p.CanModelFetch() {
+			caps = append(caps, hostapi.CapModelsFetch)
+		}
+		if hostapi.HasCapability(p.Capabilities, hostapi.CapClientDetach) {
+			caps = append(caps, hostapi.CapClientDetach)
+		}
+	}
+	// history.page is lease-level only and must never appear here (§4.2).
+	return dedupeStrings(removeCap(caps, hostapi.CapHistoryPage))
+}
+
+// dedupeStrings returns list without duplicates, preserving the first occurrence
+// order.
+func dedupeStrings(list []string) []string {
+	out := make([]string, 0, len(list))
+	seen := make(map[string]bool, len(list))
+	for _, s := range list {
+		if seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
 	}
 	return out
 }
@@ -464,6 +534,11 @@ type methodPolicy struct {
 var methodPolicies = map[string]methodPolicy{
 	hostapi.MethodHostStatus:   {need: needAuth, noLease: true},
 	hostapi.MethodHostShutdown: {need: needAdmin},
+	// host.issueEventTicket needs a lease (the ticket is bound to it) but not
+	// the owner role: an observer holding a subscription must be able to obtain
+	// a ticket for its own stream (§4.3, §5.2, TC-HTTP-009). The operation
+	// itself requires the HTTP transport and a live subscription of this lease.
+	hostapi.MethodHostIssueEventTicket: {need: needObserve},
 
 	hostapi.MethodClientDetach:  {need: needObserve},
 	hostapi.MethodSessionDetach: {need: needObserve},

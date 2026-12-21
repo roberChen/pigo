@@ -21,6 +21,7 @@ import (
 
 	"github.com/roberChen/pigo/internal/diag"
 	"github.com/roberChen/pigo/internal/hostapi"
+	"github.com/roberChen/pigo/internal/hosthttp"
 	"github.com/roberChen/pigo/internal/hostmanager"
 	"github.com/roberChen/pigo/internal/hostpath"
 )
@@ -108,6 +109,47 @@ type Config struct {
 	WriteQueueItems int
 	// Diagf receives diagnostics. Nil uses diag.Diagf (silent unless PIGO_DEBUG).
 	Diagf func(format string, args ...any)
+
+	// HTTPAddr is --http: the address the HTTP + SSE transport listens on
+	// (§5.2). Empty (the default) leaves HTTP disabled and the host serves only
+	// the local endpoint. A port of 0 lets the kernel pick a free port, which is
+	// published in the state file's http block. A non-loopback address needs
+	// both HTTPAllowRemote and TLS, otherwise Listen fails.
+	HTTPAddr string
+	// HTTPAllowRemote is --http-allow-remote: it permits binding a non-loopback
+	// address, and only together with TLS (§5.4 item 1).
+	HTTPAllowRemote bool
+	// HTTPTLSCertFile / HTTPTLSKeyFile are --http-tls-cert / --http-tls-key.
+	// Both must be set together; either one absent means plaintext.
+	HTTPTLSCertFile string
+	HTTPTLSKeyFile  string
+	// HTTPAllowedOrigins is --http-cors-origins: the exact cross-origin
+	// allowlist. Empty means no cross-origin request is accepted.
+	HTTPAllowedOrigins []string
+	// HTTPInvokeAllow is --http-invoke-allow: the command allowlist for
+	// session.invoke on HTTP (§5.4 item 4). Empty grants no invoke.
+	HTTPInvokeAllow []string
+	// HTTPAllowShell is --http-allow-shell: the second switch /sh needs. A shell
+	// command also has to be in HTTPInvokeAllow, and /trust is never invokable.
+	HTTPAllowShell bool
+	// HTTPDenySideEffects is --http-deny-side-effects: HTTP sessions may only
+	// run read_only tools, even with an owner's approval (§5.4 item 4).
+	HTTPDenySideEffects bool
+	// HTTPTokenFile is --http-token-file: an existing owner token file to read
+	// and permission-check instead of generating <Dir>/http.token.
+	HTTPTokenFile string
+	// HTTPTokenRole is --http-token-role: "owner" (default) or "observer" for
+	// the main token, for a single-token read-only deployment.
+	HTTPTokenRole string
+	// HTTPObserverTokenFile is --http-observer-token-file: an existing observer
+	// token file; when empty the host generates <Dir>/http.observer.token.
+	HTTPObserverTokenFile string
+	// HTTPObserverHistory is --http-observer-history: it grants the observer
+	// role the history capability (session.history only).
+	HTTPObserverHistory bool
+	// EventTicketTTL caps the lifetime of an SSE event ticket (§5.2
+	// host.issueEventTicket). Zero uses the protocol default (10m).
+	EventTicketTTL time.Duration
 }
 
 // ErrAlreadyRunning reports that another host owns the endpoint.
@@ -132,6 +174,11 @@ type Server struct {
 
 	ln    net.Listener
 	token string
+	// http is the optional HTTP + SSE listener (§5.2). It is nil unless
+	// Config.HTTPAddr was set, and it is created in Listen after the local
+	// endpoint is bound so a failure there can still clean the whole footprint
+	// up. It owns its own listener; the manager owns every request behind it.
+	http *hosthttp.Server
 	// lock is the state directory's single-instance lock, held from Listen until
 	// cleanup removed the host's files. It serializes concurrent starts and keeps
 	// a dying host's cleanup from unlinking a new host's socket (§5.1).
@@ -221,6 +268,13 @@ func NewServer(cfg Config) (*Server, error) {
 		AllowedCwds:        cfg.AllowedCwds,
 		RestrictLocalCwd:   cfg.RestrictLocalCwd,
 		Approve:            cfg.Approve,
+		// The HTTP capabilities are manager policy, not transport plumbing: the
+		// command allowlist, the shell switch and the deny-side-effects policy
+		// are enforced where the session is created and driven (§5.4 item 4).
+		InvokeAllow:     cfg.HTTPInvokeAllow,
+		AllowShell:      cfg.HTTPAllowShell,
+		DenySideEffects: cfg.HTTPDenySideEffects,
+		EventTicketTTL:  cfg.EventTicketTTL,
 		// A local socket connection is a trusted local client: it may list the
 		// configured provider's models.
 		ModelFetch:        true,
@@ -296,8 +350,45 @@ func (s *Server) Listen() error {
 		_ = ln.Close()
 		return fail(err)
 	}
+	// The HTTP listener starts before the state file is published: the file
+	// carries the address the kernel actually bound, which only the listener
+	// knows (§5.2). A failure here leaves nothing behind — the footprint is
+	// cleaned exactly as it would be after a shutdown.
+	if s.cfg.HTTPAddr != "" {
+		hs, herr := hosthttp.New(hosthttp.Config{
+			Manager:           s.mgr,
+			Addr:              s.cfg.HTTPAddr,
+			Dir:               s.dir,
+			TokenFile:         s.cfg.HTTPTokenFile,
+			TokenRole:         s.cfg.HTTPTokenRole,
+			ObserverTokenFile: s.cfg.HTTPObserverTokenFile,
+			ObserverHistory:   s.cfg.HTTPObserverHistory,
+			AllowRemote:       s.cfg.HTTPAllowRemote,
+			TLSCertFile:       s.cfg.HTTPTLSCertFile,
+			TLSKeyFile:        s.cfg.HTTPTLSKeyFile,
+			AllowedOrigins:    s.cfg.HTTPAllowedOrigins,
+			Diagf:             s.cfg.Diagf,
+		})
+		if herr != nil {
+			_ = ln.Close()
+			s.cleanupFiles()
+			return fail(fmt.Errorf("host: http: %w", herr))
+		}
+		if herr := hs.Start(); herr != nil {
+			_ = hs.Close()
+			_ = ln.Close()
+			s.cleanupFiles()
+			return fail(fmt.Errorf("host: http: %w", herr))
+		}
+		s.http = hs
+	}
 	if err := s.publishState(); err != nil {
+		if s.http != nil {
+			_ = s.http.Close()
+			s.http = nil
+		}
 		_ = ln.Close()
+		s.cleanupFiles()
 		return fail(err)
 	}
 	s.token = token
@@ -319,7 +410,9 @@ func (s *Server) releaseLock() {
 }
 
 // publishState publishes the informational state file ({pid, version, startedAt,
-// socket}) that `serve status` falls back to when no host answers.
+// socket, http?}) that `serve status` falls back to when no host answers. The
+// http block appears only when the HTTP transport is enabled, and it carries the
+// effective listener (never a token or a lease).
 func (s *Server) publishState() error {
 	st := State{
 		PID:       os.Getpid(),
@@ -327,10 +420,56 @@ func (s *Server) publishState() error {
 		StartedAt: s.mgr.Config().StartedAt,
 		Socket:    s.socket,
 	}
+	if s.http != nil {
+		scheme := s.http.Scheme()
+		st.HTTP = &hostpath.HTTPInfo{
+			Addr:   s.http.Addr(),
+			Scheme: scheme,
+			TLS:    scheme == "https",
+		}
+	}
 	if err := writeState(s.dir, st); err != nil {
 		return fmt.Errorf("host: write state: %w", err)
 	}
 	return nil
+}
+
+// HTTPAddr returns the bound HTTP listen address (host:port), or "" when the
+// HTTP transport is disabled. After Listen it is the address the kernel picked,
+// so a configured port of 0 resolves to a real one.
+func (s *Server) HTTPAddr() string {
+	if s.http == nil {
+		return ""
+	}
+	return s.http.Addr()
+}
+
+// HTTPScheme returns "http" or "https" for the HTTP listener, or "" when the
+// HTTP transport is disabled.
+func (s *Server) HTTPScheme() string {
+	if s.http == nil {
+		return ""
+	}
+	return s.http.Scheme()
+}
+
+// OwnerTokenPath returns the HTTP owner token file path: the configured
+// --http-token-file, the generated <Dir>/http.token, or "" when HTTP is disabled
+// or the token was injected. The token value itself is never exposed.
+func (s *Server) OwnerTokenPath() string {
+	if s.http == nil {
+		return ""
+	}
+	return s.http.OwnerTokenPath()
+}
+
+// ObserverTokenPath returns the HTTP observer token file path, or "" when HTTP
+// is disabled or the observer token was injected.
+func (s *Server) ObserverTokenPath() string {
+	if s.http == nil {
+		return ""
+	}
+	return s.http.ObserverTokenPath()
 }
 
 // statePID is the pid another host reported in the state file, or 0.
@@ -466,10 +605,19 @@ func (s *Server) cleanup() {
 	if err := s.tasks.wait(ctx); err != nil {
 		s.cfg.Diagf("host: %d task(s) still running after shutdown grace", s.tasks.count())
 	}
+	// The HTTP listener drains last and must finish before the files go: its
+	// SSE streams are what carry server.shutdown / session.closed to a remote
+	// client, and its own tokens are part of the footprint removed below. The
+	// manager already released every lease and finalized every session (the
+	// wait above), so this only bounds the HTTP server's graceful shutdown
+	// (§5.2, §6.4).
+	if s.http != nil {
+		s.http.Wait()
+	}
 	// Remove the host's files first, then release the single-instance lock: a new
 	// host may only claim the directory once this host's footprint is gone, and a
 	// dying host can then no longer unlink the new host's socket (§5.1).
-	cleanup(s.dir)
+	s.cleanupFiles()
 	s.releaseLock()
 	close(s.done)
 }

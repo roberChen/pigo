@@ -99,6 +99,16 @@ func startDaemon(opts ServeOptions, dir string, out, errOut io.Writer) int {
 			if data, err := os.ReadFile(ready); err == nil && len(data) > 0 {
 				_ = os.Remove(ready)
 				fmt.Fprintf(out, "pigo host listening on %s (pid %d, log %s)\n", string(data), cmd.Process.Pid, logPath(dir))
+				// The child announced the HTTP listener in its own log; repeat the
+				// effective address here so a detached start is as informative as a
+				// foreground one (§5.2). Token values never appear, only the address.
+				if st, serr := hostpath.ReadState(dir); serr == nil && st.HTTP != nil && st.HTTP.Addr != "" {
+					scheme := st.HTTP.Scheme
+					if scheme == "" {
+						scheme = "http"
+					}
+					fmt.Fprintf(out, "pigo HTTP endpoint: %s://%s\n", scheme, st.HTTP.Addr)
+				}
 				return 0
 			}
 		case err := <-exited:

@@ -10,12 +10,22 @@
 // permission.request/ask.request frames on the owner lease's control stream
 // (§4.7), and the close and shutdown sequences.
 //
-// The transports (a local NDJSON socket, HTTP+SSE) call exactly two entry
-// points: Hello to create or renew a lease, and Call for every other rpc method.
-// They drain the Subscriptions the manager hands them; they never touch a
-// session, a host or a snapshot directly. That is what keeps the same manager
-// behind both transports and lets the contract tests run with no transport at
-// all.
+// The transports (a local NDJSON socket, HTTP+SSE) call two rpc entry points:
+// Hello to create or renew a lease, and Call (socket) or CallFor (HTTP, which
+// resolves X-Pigo-Lease against the authenticated Bearer principal) for every
+// other rpc method. They drain the Subscriptions the manager hands them; they
+// never touch a session, a host or a snapshot directly. That is what keeps the
+// same manager behind both transports and lets the contract tests run with no
+// transport at all.
+//
+// The HTTP binding (§5.2) adds the pieces a streams transport needs: the SSE
+// event tickets and their (lease, session, subscription, role) binding
+// (host.issueEventTicket, ValidateEventTicket, AuthorizeStream, with the 401/403/
+// 410 sentinels), the Lease helpers (TouchLease, LeaseIdentity), the effective
+// HTTP metadata (SetHTTP, HostStatus, PrincipalCapabilities for GET /v2/host) and
+// the Subscription stream APIs (AcquireStream/PeekStream/CommitStream, ResumeFrom,
+// LastSeq, Opened) that make a failed write lossless, let a new connection take a
+// subscription over and resume from Last-Event-ID inside the replay window.
 //
 // The package deliberately does not import hostserver, hosthttp or the TUI. Its
 // production SpecFactory lives in prod_factory.go and reuses run.SetupEnvIn, the

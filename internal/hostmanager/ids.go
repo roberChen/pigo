@@ -59,6 +59,10 @@ func (m *Manager) deleteSession(id string, result hostapi.WireCloseResult, reaso
 	m.pruneCloseCacheLocked(now)
 	m.mu.Unlock()
 	m.router.FailSession(id, reason)
+	// session.close invalidates every SSE ticket bound to the session (§5.2).
+	// publishSessionClosed already revoked them; this is the deletion-path
+	// backstop.
+	m.revokeSessionTickets(id)
 }
 
 // pruneCloseCacheLocked drops expired entries and trims the cache to its bound.

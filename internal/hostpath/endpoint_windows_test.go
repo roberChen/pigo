@@ -200,7 +200,7 @@ func TestCleanEndpointAndFootprint(t *testing.T) {
 			t.Fatalf("Footprint contains the pipe name %q", p)
 		}
 	}
-	want := []string{StatePath(dir), TokenPath(dir), LockPath(dir), ReadyPath(dir)}
+	want := []string{StatePath(dir), TokenPath(dir), HTTPTokenPath(dir), ObserverTokenPath(dir), LockPath(dir), ReadyPath(dir)}
 	if got := Footprint(dir); len(got) != len(want) {
 		t.Fatalf("Footprint = %v, want %v", got, want)
 	}

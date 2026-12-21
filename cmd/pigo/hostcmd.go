@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"time"
 
 	flag "github.com/spf13/pflag"
@@ -43,13 +44,52 @@ func runHostSubcommand(args []string, version string, out, errOut io.Writer) int
 
 // serveFlags is the `pigo serve` surface. It embeds cliOptions so the agent
 // flags that affect assembly (model, provider, tools, prompt) mean exactly what
-// they mean in a normal run, and adds the host-only ones.
+// they mean in a normal run, and adds the host-only ones plus the HTTP
+// transport flags of §7.3.
 type serveFlags struct {
 	cliOptions
 	daemon            bool
 	dir               string
 	permissionTimeout time.Duration
 	askTimeout        time.Duration
+
+	httpAddr              string
+	httpAllowRemote       bool
+	httpTLSCert           string
+	httpTLSKey            string
+	httpInvokeAllow       []string
+	httpAllowShell        bool
+	httpAllowedCwds       []string
+	httpDenySideEffects   bool
+	httpCORSOrigins       []string
+	httpTokenFile         string
+	httpTokenRole         string
+	httpObserverTokenFile string
+	httpObserverHistory   bool
+	leaseTTL              time.Duration
+	reconnectGrace        time.Duration
+	sessionIdleTTL        time.Duration
+	sessionCloseGrace     time.Duration
+	subTTL                time.Duration
+	eventTicketTTL        time.Duration
+}
+
+// splitFlagList flattens repeatable, comma-separated flag values into one list:
+// every entry is trimmed and empty entries are dropped, so `--http-invoke-allow
+// "/status, /sh"` and two separate flags mean the same thing.
+func splitFlagList(values []string) []string {
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		for _, part := range strings.Split(value, ",") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func runServe(args []string, version string, out, errOut io.Writer) int {
@@ -63,6 +103,27 @@ func runServe(args []string, version string, out, errOut io.Writer) int {
 	fs.StringVar(&sf.dir, "dir", "", "host state directory (socket, token, log); default $PIGO_HOME")
 	fs.DurationVar(&sf.permissionTimeout, "permission-timeout", 0, "how long a tool permission request waits for its client before denial: 0 uses the protocol default (60s), a negative value waits until the client answers or the turn is cancelled")
 	fs.DurationVar(&sf.askTimeout, "ask-timeout", 0, "how long an ask.request waits for its client before failing: 0 uses the protocol default (300s), a negative value waits until the client answers or the turn is cancelled")
+	// The HTTP + SSE transport (§5.2, §5.4, §7.3). It is off unless --http is
+	// given; every flag below is a policy knob whose default is the safe value.
+	fs.StringVar(&sf.httpAddr, "http", "", "also serve the HTTP + SSE transport on this address (e.g. 127.0.0.1:8787, or 127.0.0.1:0 for a free port); empty serves the local socket only")
+	fs.BoolVar(&sf.httpAllowRemote, "http-allow-remote", false, "allow binding a non-loopback --http address; requires --http-tls-cert and --http-tls-key too (the endpoint is then reachable from other hosts)")
+	fs.StringVar(&sf.httpTLSCert, "http-tls-cert", "", "TLS certificate file for --http; must be set together with --http-tls-key")
+	fs.StringVar(&sf.httpTLSKey, "http-tls-key", "", "TLS private key file for --http; must be set together with --http-tls-cert")
+	fs.StringArrayVar(&sf.httpInvokeAllow, "http-invoke-allow", nil, "commands session.invoke may run over HTTP (repeatable, comma-separated); empty grants no invoke, /trust is never reachable and /sh also needs --http-allow-shell")
+	fs.BoolVar(&sf.httpAllowShell, "http-allow-shell", false, "allow /sh over HTTP; only effective together with /sh in --http-invoke-allow")
+	fs.StringArrayVar(&sf.httpAllowedCwds, "http-allowed-cwds", nil, "directories HTTP sessions may work in (repeatable, comma-separated); empty allows the host's startup directory only")
+	fs.BoolVar(&sf.httpDenySideEffects, "http-deny-side-effects", false, "make HTTP sessions read-only: any tool beyond read_only is refused even with the owner's approval")
+	fs.StringArrayVar(&sf.httpCORSOrigins, "http-cors-origins", nil, "exact origins allowed to call the HTTP endpoint cross-origin (repeatable, comma-separated); empty allows none")
+	fs.StringVar(&sf.httpTokenFile, "http-token-file", "", "existing owner token file for --http (must be owner-only); empty generates <dir>/http.token")
+	fs.StringVar(&sf.httpTokenRole, "http-token-role", "owner", "role of the main HTTP token: owner (default) or observer (single-token read-only deployment)")
+	fs.StringVar(&sf.httpObserverTokenFile, "http-observer-token-file", "", "existing observer token file for --http; empty generates <dir>/http.observer.token")
+	fs.BoolVar(&sf.httpObserverHistory, "http-observer-history", false, "additionally grant the observer role session.history (session.view stays owner-only)")
+	fs.DurationVar(&sf.leaseTTL, "lease-ttl", 60*time.Second, "sliding TTL of an HTTP lease")
+	fs.DurationVar(&sf.reconnectGrace, "reconnect-grace", 30*time.Second, "how long a dropped SSE stream is kept for a reconnect")
+	fs.DurationVar(&sf.sessionIdleTTL, "session-idle-ttl", 5*time.Minute, "how long a session without an owner is kept before it is reclaimed")
+	fs.DurationVar(&sf.sessionCloseGrace, "session-close-grace", 15*time.Second, "how long one session.close waits for the session to finalize")
+	fs.DurationVar(&sf.subTTL, "sub-ttl", 30*time.Second, "how long a subscription may wait before its SSE stream is opened")
+	fs.DurationVar(&sf.eventTicketTTL, "event-ticket-ttl", 10*time.Minute, "maximum lifetime of an SSE event ticket")
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
 			return 0
@@ -123,7 +184,35 @@ func runServe(args []string, version string, out, errOut io.Writer) int {
 		// relative --cwd would apply it twice (pigo serve -C sub --daemon would
 		// land in sub/sub).
 		ChildArgs: hostcmd.AbsolutizeCwdFlag(args, cwd),
+
+		HTTPAddr:              sf.httpAddr,
+		HTTPAllowRemote:       sf.httpAllowRemote,
+		HTTPTLSCertFile:       sf.httpTLSCert,
+		HTTPTLSKeyFile:        sf.httpTLSKey,
+		HTTPAllowedOrigins:    splitFlagList(sf.httpCORSOrigins),
+		HTTPInvokeAllow:       splitFlagList(sf.httpInvokeAllow),
+		HTTPAllowShell:        sf.httpAllowShell,
+		HTTPAllowedCwds:       splitFlagList(sf.httpAllowedCwds),
+		HTTPDenySideEffects:   sf.httpDenySideEffects,
+		HTTPTokenFile:         sf.httpTokenFile,
+		HTTPTokenRole:         sf.httpTokenRole,
+		HTTPObserverTokenFile: sf.httpObserverTokenFile,
+		HTTPObserverHistory:   sf.httpObserverHistory,
+		LeaseTTL:              sf.leaseTTL,
+		ReconnectGrace:        sf.reconnectGrace,
+		SessionIdleTTL:        sf.sessionIdleTTL,
+		SessionCloseGrace:     sf.sessionCloseGrace,
+		SubTTL:                sf.subTTL,
+		EventTicketTTL:        sf.eventTicketTTL,
 	}, out, errOut)
+}
+
+// isHTTPURL reports whether a positional argument is an HTTP endpoint URL rather
+// than a session id. It exists for the `pigo attach --http http://host:port`
+// spelling: pflag leaves that value as a positional argument.
+func isHTTPURL(arg string) bool {
+	lower := strings.ToLower(arg)
+	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
 }
 
 func runAttach(args []string, out, errOut io.Writer) int {
@@ -134,6 +223,12 @@ func runAttach(args []string, out, errOut io.Writer) int {
 	fs.BoolVarP(&opts.List, "list", "l", false, "list this connection's sessions and exit")
 	fs.StringVarP(&opts.Cwd, "cwd", "C", "", "root a new session in this directory (default: the host's directory)")
 	fs.StringVarP(&opts.Model, "model", "m", "", "override the model for a new session")
+	// --http switches the client to the host's HTTP + SSE transport (§7.3). It
+	// takes an optional value: `--http` alone reads the address from the host's
+	// server.json, `--http http://host:port` uses that endpoint.
+	fs.StringVar(&opts.HTTPURL, "http", "", "talk to the host over HTTP: `--http` reads the address from server.json, `--http http://host:port` uses that URL")
+	fs.Lookup("http").NoOptDefVal = "auto"
+	fs.StringVar(&opts.TokenFile, "token-file", "", "HTTP bearer token file (default <dir>/http.token, the owner token a `pigo serve --http` generates)")
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
 			return 0
@@ -141,12 +236,20 @@ func runAttach(args []string, out, errOut io.Writer) int {
 		return 2
 	}
 	rest := fs.Args()
+	// pflag does not consume a separate value for a flag that has an optional
+	// one, so `--http http://host:port` leaves the URL as a positional
+	// argument. Recognise that spelling: both `--http URL` and `--http=URL` mean
+	// the same endpoint, and only then may a positional be a session id (§7.3).
+	if opts.HTTPURL == "auto" && len(rest) > 0 && isHTTPURL(rest[0]) {
+		opts.HTTPURL = rest[0]
+		rest = rest[1:]
+	}
 	switch len(rest) {
 	case 0:
 	case 1:
 		opts.SessionID = rest[0]
 	default:
-		fmt.Fprintln(errOut, "usage: pigo attach [session-id] [--list] [--dir DIR]")
+		fmt.Fprintln(errOut, "usage: pigo attach [session-id] [--list] [--dir DIR] [--http [URL]] [--token-file FILE]")
 		return 2
 	}
 	if opts.List && opts.SessionID != "" {

@@ -264,6 +264,10 @@ type testFactory struct {
 	// resumeIDs records the session id each host was built for, together with
 	// whether the factory was asked to resume it.
 	resumeIDs []string
+	// cfgs records the SessionConfig of every session the manager assembled, so
+	// a test can assert the server-side construction inputs (Approve,
+	// DenySideEffects) that the flags produced.
+	cfgs []hostmanager.SessionConfig
 }
 
 // latest returns the most recently created host.
@@ -305,11 +309,19 @@ func (f *testFactory) NewSession(_ context.Context, cfg hostmanager.SessionConfi
 	h.history = append(agentcore.MessageList(nil), f.history...)
 	f.mu.Lock()
 	f.hosts = append(f.hosts, h)
+	f.cfgs = append(f.cfgs, cfg)
 	if cfg.Resume {
 		f.resumeIDs = append(f.resumeIDs, cfg.SessionID)
 	}
 	f.mu.Unlock()
 	return h, nil
+}
+
+// configs returns the SessionConfig values the manager handed the factory.
+func (f *testFactory) configs() []hostmanager.SessionConfig {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]hostmanager.SessionConfig(nil), f.cfgs...)
 }
 
 // resumed reports the session ids the factory was asked to resume.
@@ -1150,7 +1162,8 @@ func mustRaw(v any) json.RawMessage {
 
 // TestTransportImportsStayWithinTheLayerMap is the §3.5 guard for this package:
 // the transport may import hostapi (the frozen wire contract), hostmanager (the
-// host's business entry point), hostpath (the on-disk footprint) and diag — and
+// host's business entry point), hosthttp (the HTTP + SSE binding the host wires
+// in when --http is set, §5.2), hostpath (the on-disk footprint) and diag — and
 // nothing from the run assembly. A transport that reached into agenthost, the
 // providers or the tool registry directly would be a second place that knows how
 // a session is built.
@@ -1158,6 +1171,7 @@ func TestTransportImportsStayWithinTheLayerMap(t *testing.T) {
 	allowed := map[string]bool{
 		"github.com/roberChen/pigo/internal/hostapi":     true,
 		"github.com/roberChen/pigo/internal/hostmanager": true,
+		"github.com/roberChen/pigo/internal/hosthttp":    true,
 		"github.com/roberChen/pigo/internal/hostpath":    true,
 		"github.com/roberChen/pigo/internal/diag":        true,
 	}

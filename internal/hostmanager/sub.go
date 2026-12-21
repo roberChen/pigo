@@ -20,10 +20,17 @@ import (
 	"github.com/roberChen/pigo/internal/hostapi"
 )
 
-// ErrSubscriptionEnded is returned by Next once the subscription is closed and
-// its queue has been drained. The transport ends the client's stream; the
-// reason is available through CloseReason.
+// ErrSubscriptionEnded is returned by Next (and PeekStream) once the
+// subscription is closed and its queue has been drained. The transport ends the
+// client's stream; the reason is available through CloseReason.
 var ErrSubscriptionEnded = errors.New("hostmanager: subscription ended")
+
+// ErrStreamSuperseded is returned by PeekStream and CommitStream when a newer
+// AcquireStream took the subscription over (a second SSE connection for the
+// same subscription, §5.2 "新连接接管"). The caller closes its stream; the new
+// connection keeps draining the queue from the head, so nothing peeked but
+// uncommitted is lost.
+var ErrStreamSuperseded = errors.New("hostmanager: subscription stream superseded")
 
 // eventEnvelopeOverhead approximates the per-frame cost outside the event data
 // payload (type, sessionId, epoch, seq, runId and JSON punctuation) so the byte
@@ -99,6 +106,14 @@ type Subscription struct {
 	ttl      time.Duration
 	grace    time.Duration
 	onExpire func(reason string)
+
+	// Stream generation (SSE takeover, §5.2). AcquireStream bumps gen and closes
+	// the previous genWake, which wakes an old stream blocked in PeekStream
+	// (broadcast: closing a channel wakes every waiter). peeked records that the
+	// current generation peeked the queue head and may commit it.
+	gen     uint64
+	genWake chan struct{}
+	peeked  bool
 }
 
 // ID returns the subscription's opaque id.
@@ -149,6 +164,26 @@ func (s *Subscription) Closed() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.closed
+}
+
+// LastSeq returns the highest sequenced seq known to this subscription (0 when
+// none): it starts at replayTo — the seq the attach result already delivered —
+// and follows the hub sequence as events are published to the subscription. It
+// is the `lastSeq` of stream.ready and the upper bound of the Last-Event-ID
+// replay window (§4.4, §5.2).
+func (s *Subscription) LastSeq() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastSeq
+}
+
+// Opened reports whether the first-open window has ended, i.e. the stream was
+// opened (AcquireStream, MarkOpened, a resumed stream or the first dequeued
+// frame).
+func (s *Subscription) Opened() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.opened
 }
 
 // enqueue appends one frame. It returns false when the frame would overflow the
@@ -319,6 +354,12 @@ func (s *Subscription) fail(reason string, lastSeq uint64, sessionID string) {
 	// The terminal frame is placed directly rather than through enqueue: it must
 	// be delivered even when the queue it replaces was over budget (§4.4 rule 5).
 	s.controlBytes = s.bytes
+	// Whatever was peeked is gone with the discarded queue, and the subscription
+	// now knows the hub's latest seq (the resync.required payload's lastSeq).
+	s.peeked = false
+	if lastSeq > s.lastSeq {
+		s.lastSeq = lastSeq
+	}
 	s.closed = true
 	s.reason = reason
 	s.stopTimerLocked()
@@ -375,19 +416,8 @@ func (s *Subscription) Next(ctx context.Context) (OutFrame, error) {
 	for {
 		s.mu.Lock()
 		if len(s.queue) > 0 {
-			f := s.queue[0]
-			s.queue = s.queue[1:]
-			size := f.size()
-			s.bytes -= size
-			if f.isControl() {
-				s.control--
-				s.controlBytes -= size
-				if f.Request != nil {
-					s.requests--
-				}
-			} else {
-				s.pending--
-			}
+			f := s.popHeadLocked()
+			s.peeked = false
 			s.mu.Unlock()
 			// Dequeuing any frame proves the transport is draining the stream,
 			// so the first-open window ends even when the frame is skipped.
@@ -409,6 +439,26 @@ func (s *Subscription) Next(ctx context.Context) (OutFrame, error) {
 			return OutFrame{}, ctx.Err()
 		}
 	}
+}
+
+// popHeadLocked removes the queue head and updates every queue counter the way
+// enqueue maintains them (bytes, control/controlBytes/requests, pending). It
+// returns the popped frame. The caller holds s.mu.
+func (s *Subscription) popHeadLocked() OutFrame {
+	f := s.queue[0]
+	s.queue = s.queue[1:]
+	size := f.size()
+	s.bytes -= size
+	if f.isControl() {
+		s.control--
+		s.controlBytes -= size
+		if f.Request != nil {
+			s.requests--
+		}
+	} else {
+		s.pending--
+	}
+	return f
 }
 
 // requestLive reports whether the pending reverse request behind a queued frame
@@ -433,16 +483,21 @@ func (s *Subscription) requestLive(req *hostapi.Request) bool {
 }
 
 // markOpened records that the transport is draining the stream, ending the
-// first-open window.
+// first-open window and cancelling any pending reconnect grace timer.
 func (s *Subscription) markOpened() {
 	s.mu.Lock()
-	if s.opened {
-		s.mu.Unlock()
-		return
-	}
+	s.markOpenedLocked()
+	s.mu.Unlock()
+}
+
+// markOpenedLocked is markOpened for a caller that already holds s.mu. The
+// timer is stopped unconditionally: once a stream is draining (a frame was
+// dequeued, the transport resumed, or a new connection took over through
+// AcquireStream) neither the first-open window nor a pending reconnect grace
+// may still fire.
+func (s *Subscription) markOpenedLocked() {
 	s.opened = true
 	s.stopTimerLocked()
-	s.mu.Unlock()
 }
 
 // MarkOpened records that the transport opened the stream, ending the first-open
@@ -451,6 +506,182 @@ func (s *Subscription) markOpened() {
 // yet is not expired by the subTtlMs window. Next calls it on the first
 // dequeued frame as well, so both paths are interchangeable and idempotent.
 func (s *Subscription) MarkOpened() { s.markOpened() }
+
+// AcquireStream takes the subscription over for one SSE connection (§5.2: a
+// second connection for the same subscription takes over, the old one is told
+// to resync and closed). It
+//
+//   - bumps the stream generation, so every older generation's PeekStream and
+//     CommitStream answer ErrStreamSuperseded;
+//   - wakes an older generation blocked in PeekStream (its wake channel is
+//     closed, which broadcasts);
+//   - ends the first-open window / cancels a pending reconnect grace timer
+//     (opening the stream is what stops them);
+//   - returns the new generation.
+//
+// A subscription that is already closed with nothing left to deliver answers
+// ErrSubscriptionEnded. A closed subscription that still holds a queued frame
+// (typically the resync.required of a failure) may still be acquired so that
+// terminal frame is delivered before the stream ends.
+func (s *Subscription) AcquireStream() (uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed && len(s.queue) == 0 {
+		return 0, ErrSubscriptionEnded
+	}
+	if s.genWake != nil {
+		// Broadcast to any waiter of the superseded generation.
+		close(s.genWake)
+	}
+	s.gen++
+	s.genWake = make(chan struct{})
+	s.peeked = false
+	s.markOpenedLocked()
+	return s.gen, nil
+}
+
+// PeekStream is the SSE stream's read half: it blocks until the next
+// deliverable frame is available and returns it WITHOUT removing it from the
+// queue, so a failed or timed-out write never loses a frame — the frame stays
+// the queue head for the next PeekStream (same connection retry or a
+// reconnected/taken-over stream) until CommitStream removes it.
+//
+// It returns:
+//
+//   - ErrStreamSuperseded when gen is no longer the current generation (a newer
+//     AcquireStream took over), even if frames are queued;
+//   - ErrSubscriptionEnded once the subscription is closed and its queue is
+//     drained;
+//   - ctx.Err() when ctx is done;
+//   - otherwise the queue head. A queued reverse request whose pending row is
+//     gone is skipped and dropped exactly like Next does, so a stale request
+//     never blocks the head (§4.7).
+//
+// A successful peek marks the stream opened (ending the first-open window).
+func (s *Subscription) PeekStream(ctx context.Context, gen uint64) (OutFrame, error) {
+	for {
+		s.mu.Lock()
+		if gen != s.gen {
+			s.mu.Unlock()
+			return OutFrame{}, ErrStreamSuperseded
+		}
+		if len(s.queue) > 0 {
+			head := s.queue[0]
+			if head.Request == nil {
+				s.peeked = true
+				s.markOpenedLocked()
+				s.mu.Unlock()
+				return head, nil
+			}
+			// The head is a reverse request: deliver it only while its pending
+			// row is live. requestLive runs without s.mu held (router.mu is a
+			// leaf; Next takes the same care).
+			s.mu.Unlock()
+			if !s.requestLive(head.Request) {
+				s.mu.Lock()
+				if gen == s.gen && len(s.queue) > 0 &&
+					s.queue[0].Request == head.Request && s.queue[0].Event == head.Event {
+					s.popHeadLocked()
+				}
+				s.mu.Unlock()
+				continue
+			}
+			s.mu.Lock()
+			if gen != s.gen {
+				s.mu.Unlock()
+				return OutFrame{}, ErrStreamSuperseded
+			}
+			if len(s.queue) == 0 || s.queue[0].Request != head.Request || s.queue[0].Event != head.Event {
+				// The head changed while the liveness check ran: re-evaluate.
+				s.mu.Unlock()
+				continue
+			}
+			s.peeked = true
+			s.markOpenedLocked()
+			s.mu.Unlock()
+			return head, nil
+		}
+		if s.closed {
+			s.mu.Unlock()
+			return OutFrame{}, ErrSubscriptionEnded
+		}
+		wake := s.genWake
+		s.mu.Unlock()
+
+		select {
+		case <-s.notify:
+		case <-wake:
+		case <-ctx.Done():
+			return OutFrame{}, ctx.Err()
+		}
+	}
+}
+
+// CommitStream removes the queue head returned by the last PeekStream of gen and
+// updates the queue accounting (bytes, pending, control, controlBytes,
+// requests) exactly like Next. The transport calls it only after the frame was
+// successfully written.
+//
+// A superseded generation answers ErrStreamSuperseded and removes nothing. When
+// there is nothing peeked (never peeked, or already committed) it is an
+// idempotent no-op returning nil.
+func (s *Subscription) CommitStream(gen uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if gen != s.gen {
+		return ErrStreamSuperseded
+	}
+	if !s.peeked || len(s.queue) == 0 {
+		return nil
+	}
+	s.popHeadLocked()
+	s.peeked = false
+	return nil
+}
+
+// ResumeFrom is the Last-Event-ID reconnect of §5.2: the client already
+// received every sequenced event up to after and reconnected within the grace.
+//
+// The reconnect is accepted only while the subscription is open and after is
+// inside the replay window [replayTo, lastSeq]: the caller then sends
+// stream.ready{epoch, fromSeq: after+1, lastSeq, eventsTruncated:false}, the
+// buffered sequenced frames with Seq <= after are dropped (they were already
+// delivered), fromSeq becomes after+1 and the pending reconnect grace timer is
+// cancelled. An out-of-range after, or a closed subscription, returns ok=false:
+// the caller sends stream.ready{eventsTruncated:true, fromSeq: lastSeq+1} and
+// then a resync.required, closing the stream.
+func (s *Subscription) ResumeFrom(after uint64) (fromSeq, lastSeq uint64, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return 0, 0, false
+	}
+	lastSeq = s.lastSeq
+	if after < s.replayTo || after > lastSeq {
+		return 0, 0, false
+	}
+	kept := s.queue[:0]
+	for _, f := range s.queue {
+		if f.Event != nil && !f.Event.IsControl() && f.Event.Seq <= after {
+			size := f.size()
+			s.bytes -= size
+			s.pending--
+			continue
+		}
+		kept = append(kept, f)
+	}
+	s.queue = kept
+	if len(s.queue) == 0 {
+		s.queue = nil
+	}
+	// The queue changed under any pending peek; the reconnected stream peeks
+	// again for its new generation.
+	s.peeked = false
+	s.fromSeq = after + 1
+	s.opened = true
+	s.stopTimerLocked()
+	return after + 1, lastSeq, true
+}
 
 // Pause records that the transport's stream broke. The subscription keeps
 // buffering live events and gets the reconnect grace before it is removed

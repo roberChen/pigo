@@ -527,7 +527,7 @@ pigo attach --list
 几个契约值得记住：
 
 - **一个 host 一个进程**：endpoint、token、状态文件与单实例锁都由 `--dir`／`$PIGO_HOME` 决定；状态目录是 `0700`，POSIX 上 socket 与 token 是 `0600`，Windows 上管道和 token 文件都只授权当前用户（DACL）。`listen` 前先拿 OS 建议锁（`server.lock`），两个进程同时启动也只会有一个 host；崩溃留下的锁文件不带锁，下一次 `serve` 直接接手。`--dir` 让测试与多实例互不干扰。
-- **传输按平台选择，协议是 v2（JSON-RPC 2.0 NDJSON）**：两端说的都是同一套控制协议，`internal/hostpath` 只负责把它落到具体传输上。`hello` 协商版本 2 并创建/续租一个**连接租约**（lease）：本地 socket 的租约与连接同生命周期，空闲不会过期，连接断开即释放。请求按 `id` 关联，批量请求按序执行并返回一个数组；未知方法回 `-32601` 且不断开连接；每行有 32 MiB 上限。Windows 的管道名是状态目录的哈希（管道命名空间任何本地用户都能枚举，明文路径会泄露目录布局），因此 Windows 上状态目录里只有 `server.token`、`server.json`、`server.lock` 等文件，没有 socket 文件；崩溃也不会留下可清理的残余，下一次 `serve` 直接重新绑定。客户端连接后还会校验管道 owner 必须是当前用户，其他人抢先占用同名管道也拿不到 token。
+- **本地传输按平台选择，协议是 v2（JSON-RPC 2.0 NDJSON）**：两端说的都是同一套控制协议，`internal/hostpath` 只负责把它落到具体传输上。`hello` 协商版本 2 并创建/续租一个**连接租约**（lease）：本地 socket 的租约与连接同生命周期，空闲不会过期，连接断开即释放（HTTP 传输的租约是 TTL 的，见下面的 HTTP + SSE 小节）。请求按 `id` 关联，批量请求按序执行并返回一个数组；未知方法回 `-32601` 且不断开连接；每行有 32 MiB 上限。Windows 的管道名是状态目录的哈希（管道命名空间任何本地用户都能枚举，明文路径会泄露目录布局），因此 Windows 上状态目录里只有 `server.token`、`server.json`、`server.lock` 等文件，没有 socket 文件；崩溃也不会留下可清理的残余，下一次 `serve` 直接重新绑定。客户端连接后还会校验管道 owner 必须是当前用户，其他人抢先占用同名管道也拿不到 token。
 - **协议版本不混跑**：v1 客户端 `hello` 到 v2 服务端会收到 `ERR_VERSION_UNSUPPORTED (1012)` 并被断开；v2 客户端遇到仍在运行的 v1 host 会提示「host speaks protocol v1; restart pigo serve or upgrade pigo」，`pigo serve status` / `stop` 对 v1 host 也给出同一提示而不是误报为陈旧或不存在。**升级后需要重启正在运行的 host 守护进程。**
 - **会话所有权与可见性**：会话属于创建它的**租约**（本地即连接）；`session.list` 只返回本租约可见的会话——自己拥有或正在观察的、无属主的，以及磁盘上可恢复的持久化摘要，别人拥有的会话既不列出也不能驱动，所以两个 UI 同时 attach 不会互相打断。
 - **权限问题由客户端回答**：目录不受信任时，host 通过反向请求 `permission.request` 把工具确认发给会话属主的控制流，`attach` 就地转成 `[y]es / [a]lways / [N]o` 提问（`y` 允许一次，`a` 本会话后续放行，其余一律拒绝）。**没有答案就是拒绝**——客户端断开、超时或输入为空都不会放行副作用工具。`always` 只授权当前会话，不会扩散到其它连接或同目录的其它会话。`--permission-timeout` 控制等待时限：`0` 用协议默认 60s，负数表示等到客户端回答或该轮被取消，正数为显式上限；`--ask-timeout` 控制 `question` 工具的 `ask.request`：`0` 用默认 300s，负数不设超时。`pigo serve --approve` 只对本地 socket 会话生效（经会话的 `Spec.Approve`），**不再**写入共享信任存储，也不影响其它连接或后续 owner。
@@ -537,7 +537,137 @@ pigo attach --list
 - **取消是一轮正常的结局，不是故障**：`session.cancel`（`attach` 里的 Ctrl-C）返回 `{cancelled, running, operation, runId}`，被取消的 run 以 `done.error = ERR_CANCELLED (1015)` 结束，已经流式输出的文字留在结果里、也写进磁盘上的历史，客户端据此渲染中止提示而不是报错。还没产出任何文字就被取消时，同样补一条 `aborted` 的空轮次，否则 resume 会停在一句没人回答的提问上。取消后会话照常可用。
 - **host 组装真实 run**：`pigo serve` 接受与普通运行相同的 `-m/--provider/--base-url/-n/--allowed-tools/--system-prompt` 等参数，`run.SetupEnvIn` 以会话的 cwd 为根装配工具与系统提示词，因此同一个 host 可以服务不同目录下的会话。hook 也是同一套：host 会话会触发与 REPL / TUI / `-p` 完全相同的 9 个 hook 点（含 `SessionStart`、`UserPromptSubmit`、`SessionEnd`、`PreCompact`），不存在"守护进程里少了几个事件"的情况。
 
-`serve`/`attach` 目前都不取代 TUI：它们证明拆分可行，并给 Web UI（HTTP + SSE，规格 P6）与 `-p --server` 留好了接口。
+**HTTP + SSE 传输（`--http`，默认关闭）**
+
+除了本地 socket / 命名管道，host 还可以用一条**显式开启**的 HTTP 端点说话：`POST /v2/rpc` 承载与本地完全相同的 JSON-RPC 2.0 消息，`GET /v2/events` 用 SSE 推送同一份事件流（本机的 `pigo attach` 也能直接走它）。**默认不监听任何端口**——不传 `--http` 就只有本地 endpoint。
+
+```bash
+# 启用 HTTP + SSE：默认只绑 loopback；端口写 0 由内核挑一个空闲端口
+pigo serve --http 127.0.0.1:0        # 启动行: pigo HTTP endpoint: http://127.0.0.1:<port> (owner token file: …; observer token file: …)
+pigo serve --http 127.0.0.1:8787
+pigo serve status                    # pid …, socket /path/server.sock, http http://127.0.0.1:8787
+
+# 客户端走 HTTP：不带值读 server.json 的 http 块，也可直接给 URL
+pigo attach --http
+pigo attach --http http://127.0.0.1:8787
+pigo attach --http --token-file ~/.pigo/http.observer.token   # 只读 observer
+pigo attach --http --list
+```
+
+**启用与绑定**：
+
+- `--http <addr>` 是唯一开关。生效地址（端口写 `0` 时是内核分配的真实端口）写进 `server.json` 的 `http:{addr, scheme, tls}` 块；启动行打印 `pigo HTTP endpoint: <scheme>://<addr> (owner token file: …; observer token file: …)`，`pigo serve status` 在 socket 之后多一段 `, http <scheme>://<addr>`。`--daemon` 的父进程只重复地址（`pigo HTTP endpoint: http://<addr>`），含 token 文件路径的那一行在 `server.log` 里。
+- **默认只绑 loopback**（`127.0.0.0/8`、`::1`、`localhost`；空 host 的 `:8787` 也按 `127.0.0.1:8787` 处理，不会顺手绑全网卡）。非 loopback 地址必须**同时**给 `--http-allow-remote` 与 TLS（`--http-tls-cert` + `--http-tls-key`），少一个就直接启动失败并说明缺什么——**明文远程永远被拒绝**。`--http-tls-cert`/`--http-tls-key` 必须成对出现，证书加载失败同样终止启动。
+
+**token**：
+
+- owner token 写在状态目录 `http.token`（POSIX `0600`，Windows 仅当前用户 DACL；≥256 bit 随机，每次启动生成），默认角色 `owner`。`--http-token-file <path>` 改用你既有的文件（同样必须只对当前用户可读）；`--http-token-role observer` 把**主 token** 降级成只读 observer（单 token 只读部署）。
+- observer token 写在 `http.observer.token`（同样 `0600`，每次启动生成；`--http-observer-token-file` 改用既有文件），角色固定 `observer`。`--http-observer-history` 额外授予它 `session.history`——`session.view` 仍然 owner-only。
+- **token 就是 principal**：不同 token 是不同 principal；同一个 token 下不同 lease 仍是不同客户端（每个浏览器 tab / 进程各自 `hello` 拿自己的 lease）。owner 与 observer 请用不同 token。
+- 启动日志与 `pigo serve status` **只打印 token 文件路径，从不打印 token 值**（也没有任何打印 token 的 flag）；脚本需要 token 就直接读那个 `0600` 文件。**永远不要把长期 token 放进 URL**（浏览器走 SSE 用短时 ticket，见下）。
+- token 文件必须只对当前用户可读（POSIX：普通文件、属主是当前用户、group/other 无任何权限；Windows：owner 是当前用户且 DACL 不授其它用户），否则启动拒绝，错误里只有路径、没有内容。`pigo serve stop` 与干净退出会连同 host 生成的 `http.token`、`http.observer.token` 一起清掉；**`--http-token-file` / `--http-observer-token-file` 指定的既有文件不归 host 管，不会被删——即使它恰好就在状态目录里**（清理只删 host 自己生成的那些文件）。
+
+**lease：HTTP 上是 TTL，不是连接**：
+
+- 本地 socket 的 lease 与连接同生命周期（空闲不过期，断连即释放）。HTTP 没有连接可绑：`hello` **创建或续租**一个 lease（`X-Pigo-Lease` 头优先于 `params.leaseId`；`params.token` 若给了必须等于 Bearer 凭据，否则 `401`），租约是**滑动 TTL**，默认 60s（`--lease-ttl`）。
+- 后续 `session.*` 必须带有效 lease（`X-Pigo-Lease`，或 `params.leaseId`）；缺失/过期/属于别的 principal 时回 **JSON-RPC 应用错误 `ERR_LEASE_EXPIRED (1018)`，HTTP 状态仍是 200**——它不是认证失败，`401` 只表示 token 有问题。`host.status` 与 `GET /v2/host` 不需要 lease；`client.detach` 提前释放（lease 本身仍有效，可以再 create / resume）。
+- 每个合法 RPC、每次签发 ticket、每次打开 SSE 流，以及**服务端成功写出的 SSE 心跳/事件**都会续租；写阻塞或写失败（每帧 15s 写超时）按**断流**处理——不续租，订阅进入重连宽限（`--reconnect-grace`，默认 30s）。所以半开连接最多占用到 lease TTL + 单帧写超时 + 宽限。
+- lease 过期与 `client.detach` 走同一套释放：交出该 lease 名下的会话属主（会话变成无主、**运行中的 turn 不取消**）、移除观察者、清空/失败未决的 permission 与 ask、移除该 lease 的全部订阅；会话本身留着（可被其它 lease `resume` 接管，或在 `--session-idle-ttl`，默认 5m，之后被回收）。
+
+**端点**（`/v1/*` 与任何未知路径一律 `404`，不泄露路由表）：
+
+| 端点 | 认证 | 说明 |
+|------|------|------|
+| `POST /v2/rpc` | Bearer + `Content-Type: application/json`（`application/json-rpc` 也接受） | 与本地完全相同的 JSON-RPC 2.0：单请求、批量（仅请求，≤64）、或对反向请求的**纯响应**（一律 `204`，重复/迟到/未知同样 `204`）。`session.*` 还需 `X-Pigo-Lease`。所有 JSON-RPC 应用错误都是 **HTTP 200 + error 对象**；真正的 HTTP 层拒绝才用状态码：`401` 缺/错 token、`403` Host/Origin 被拒、`404` 未知路径、`405` 方法不对（带 `Allow`）、`413` 请求体超 32 MiB、`415` Content-Type 不对、`429` 触发限流/并发或 SSE 流上限（带 `Retry-After`，body 是 `ERR_BUSY (1003)`）、`503` 正在关停；非法 JSON body → `400` |
+| `GET /v2/events?subscription=<id>` | Bearer **+ `X-Pigo-Lease`**（必须是订阅所属的那个 lease）**或** 短时 `ticket`（两者都有时 Bearer 优先） | SSE 事件流。`subscription` 必填（缺 → `400`）；`afterSeq` 查询参数一律 `400` 拒绝且不建流（回放起点属于 `session.resume`）。重连带 `Last-Event-ID: <epoch>:<seq>`：epoch 相同且 seq 在窗口内 → 从 `seq+1` 续传；否则先发 `stream.ready{eventsTruncated:true}` 再发 `resync.required` 并关闭，客户端应重新 `session.resume`。**只有有序号事件带 `id: <epoch>:<seq>`**；`stream.ready` / `resync.required` / `server.shutdown` 等控制帧与反向请求都没有 `id:`（因此浏览器的 `Last-Event-ID` 永远指向最后一条已交付的有序事件）。不发 `event:` 字段（类型在 `data` 的 JSON 里），流以 `retry: 2000` 开头，每 15s 发一条 `: ping` 保活；响应头带 `text/event-stream`、`Cache-Control: no-cache`、`X-Accel-Buffering: no`。同一订阅只允许一条活跃流：新连接接管，旧流收到 `resync.required` 后关闭 |
+| `GET /v2/host` | Bearer，不需要 lease | 与 `host.status` 同样的字段（`{pid, build, startedAt, sessions, socket?, http?, daemon}`）外加 **principal 级** `capabilities`；lease 级的 `history.page` 绝不出现在这里，也没有 token / lease 明细 |
+| `GET /v2/schema` | Bearer | 冻结的方法表 / JSON schema（可缓存） |
+| `GET /healthz` | 无 | 恒返回 `ok`（纯文本）；不受 Host / Origin / 关停检查影响，也不含任何信息；非 GET → `405` |
+
+**订阅与 ticket**：
+
+- `session.create` / `session.resume`（`subscribe` 默认 true）在响应里给出 `subscriptionId`；订阅从那一刻起就把 `seq > replayTo` 的实时事件排进自己的有界队列，**SSE 打开前不丢**；`replay` 只在 RPC 响应里交付，SSE 不重发。订阅创建后必须在 `--sub-ttl`（默认 30s）内被 SSE 打开，否则移除（之后打开回 `410`）。
+- 浏览器 `EventSource` 不能设请求头，所以要先签发 **event ticket**：`host.issueEventTicket {sessionId, subscriptionId, ttlMs?}`——已认证的 `POST /v2/rpc` + 有效 lease，且订阅必须属于该 lease（observer 也能为自己名下的订阅签发）。返回 `{ticket, expiresAt, sessionId, subscriptionId, role}`。
+- ticket 是**短时**凭据：默认 10 分钟，`ttlMs` 超过 `--event-ticket-ttl`（默认也是 10m）时按上限夹住。它绑定 `(lease, session, subscription, role)`，**在过期或订阅被移除前可重复使用**；**不能**用于 `/v2/rpc`（`401`），不写日志、不出现在 `host.status` / `GET /v2/host` / `hello` 里。已经建立的 SSE 流**不会因为 ticket 过期而断开**。
+- 原生 `EventSource` 只会重连同一个 URL，所以客户端契约是：监听 `onerror`，在 `readyState === CLOSED` 或临近 `expiresAt` 时重新 `host.issueEventTicket` 换新 ticket 并**新建**一个 `EventSource`（同一 `subscription`；若已超出重连宽限则改为重新 `session.resume`）。
+- **只持 ticket 的客户端答不了反向请求**：permission 一律 fail-closed 拒绝、ask 直接报错（不悬挂），直到有能带 Bearer 的客户端（CLI / curl）来回答。想让浏览器驱动带副作用工具的会话，就得给浏览器 Bearer 能力，或用 `--http-deny-side-effects` 做只读部署。
+- 状态码分得很死：ticket / Bearer 无效或过期 → `401`；凭据有效但 scope 不对（session / subscription / lease / role 不匹配，**包括根本不存在的 subscriptionId**，以免被用来探测别人订阅） → `403`；scope 对得上但订阅已经没了（被移除、首开窗口过期、重连宽限耗尽） → `410`。**Bearer 流必须带 `X-Pigo-Lease` 且等于订阅的 owner lease**——同一个 token 下的另一个 lease 也是不同客户端，会被 `403` 拒绝。被拒绝的 `Last-Event-ID` 续传在发完 `resync.required` 后同样进入重连宽限，客户端不回来就按宽限移除订阅。
+
+**安全模型**（不启用 `--http` 时这些都不存在）：
+
+- **Host 头必须匹配实际监听的地址与端口**（loopback 监听时接受 `localhost`、`127.x.x.x`、`[::1]` 别名；端口必须一致；Host 里没写端口时只有监听在默认端口才接受），否则 `403`——这是防 DNS rebinding 的一道闸。绑通配地址（`0.0.0.0` / `::`，只在 `--http-allow-remote` + TLS 下允许）时没有单一主机名可钉，接受**任意 Host 名但端口必须等于监听端口**。**`Origin: null` 一律 `403`**。同源（`scheme://host:port` 完全一致）放行且**不发任何 CORS 头**；跨源只有精确列在 `--http-cors-origins` 里才放行，此时才回 `Access-Control-Allow-Origin: <origin>` 与 `Vary: Origin`；默认配置下 CORS 响应头从不出现。`OPTIONS` 预检同样先过 Host / Origin 闸，回 `204`；**只有命中允许列表的跨源预检才带 CORS 能力头**（`Access-Control-Allow-Methods` / `-Headers`），同源或未配置允许列表时只有 `204`（不带 Origin 的 OPTIONS 不是预检 → `405`）。
+- `--http-allow-remote` 一开就在启动输出里告警：它把端点暴露给其它主机，应当放在 TLS + 隧道或反向代理后面，永远不要明文。
+- **`--approve` 只作用于本地 socket 会话**，和 `--http` 同时给会在启动输出里告警：HTTP 会话的 `Spec.Approve` 恒为 false，**从不预授信副作用工具**，而且 owner 变更（接管）时会话级授权（`always` 等）一律清空。
+- **`--http-deny-side-effects`** 把 HTTP 会话变成只读：任何非 `read_only` 工具（含 `session` 与 `side_effect`）即使 owner 已批准也直接拒绝，`/sh` 一并封掉；无主的会话同样按这个开关判定（不会因为暂时没有 owner 就放宽）。observer 本来就不能调工具，不受影响。
+- **`--http-invoke-allow <cmd,cmd>`** 是 `session.invoke` 的命令首 token 白名单（可重复、可逗号分隔）；**默认空 = 完全不授予 invoke**。`/trust` **永远不能**经 HTTP 调用。**`/sh` 需要两个开关同时满足**：`/sh` 在白名单里 **且** 开了 `--http-allow-shell`（且没有 `--http-deny-side-effects`）——单开 `--http-allow-shell` 不会让 `/sh` 变得可调。
+- **`--http-allowed-cwds <dir,dir>`** 是 cwd 白名单：默认空 = 只允许 host 启动目录（显式给别的目录 → `ERR_FORBIDDEN`）。路径按真实路径判定（`EvalSymlinks` 解析符号链接与 `..`）；`session.create`、`session.resume`（无论 `owner` / `observer` / `auto` 哪种 mode）、`session.list` 全都要过这道校验。
+- **observer token 不能写、不能控制**（prompt / cancel / close / compact / rebuild / reload / set* / invoke / 回答 ask 与 permission 都是 owner 专属），也**不能靠 `session.resume {mode:"owner"|"auto"}` 升级成 owner**（`ERR_FORBIDDEN`）；`session.view` / `session.report` 与默认情况下的 `session.history` 同样 owner-only。
+- **远程 prompt 只接受内联 `content`**（图片 base64，有 MIME / 大小 / 张数上限）；wire 路径上的 `![...](path)` 与 `@image:path` 按**普通文本**处理，**不会去读 host 上的本地文件**；错误信息不回显路径。
+- **限流与上限**：请求体/帧 32 MiB，批量 64；每个 lease 并发 SSE ≤4、每个 principal ≤16；每个 principal 并发 `/v2/rpc` ≤64；每个 principal 100 RPC/s（突发 200）——超限回 `429` + `Retry-After`（body 是 `ERR_BUSY (1003)`）。SSE 单帧写超时 15s，保活心跳 15s。长 RPC（compact / rebuild / reload / invoke）**没有**服务端写超时（读头 10s、读体 60s、空闲 120s），但反向代理可能提前切断。
+
+**curl 走一遍**：
+
+```bash
+pigo serve --http 127.0.0.1:8787
+
+# 存活探针（无需认证）
+curl -s http://127.0.0.1:8787/healthz
+
+# hello：创建/续租一个 lease（token 从 0600 文件读，别写进 URL）
+curl -s -X POST http://127.0.0.1:8787/v2/rpc \
+  -H "Authorization: Bearer $(cat ~/.pigo/http.token)" \
+  -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":"1","method":"hello","params":{"version":2,"client":"curl"}}'
+
+# session.* 必须带 lease；漏带会得到 HTTP 200 + ERR_LEASE_EXPIRED (1018)
+curl -s -X POST http://127.0.0.1:8787/v2/rpc \
+  -H "Authorization: Bearer $(cat ~/.pigo/http.token)" \
+  -H "X-Pigo-Lease: <leaseId>" \
+  -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":"2","method":"session.list","params":{}}'
+
+# SSE 事件流（CLI / curl 可以直接用 Bearer；还必须带订阅所属的 lease）
+curl -N "http://127.0.0.1:8787/v2/events?subscription=<subscriptionId>" \
+  -H "Authorization: Bearer $(cat ~/.pigo/http.token)" \
+  -H "X-Pigo-Lease: <leaseId>"
+
+# 浏览器 / EventSource：先签发短时 ticket（需要 lease），再用 ?ticket= 建流
+#   host.issueEventTicket {"sessionId":"<sid>","subscriptionId":"<subId>"}  → {"ticket":"…","expiresAt":"…"}
+curl -N "http://127.0.0.1:8787/v2/events?subscription=<subscriptionId>&ticket=<ticket>"
+```
+
+**部署注意**：
+
+- HTTP/1.1 浏览器对同一 origin 只有 ~6 条连接，而每条 SSE 流都长期占一条：**每个 `(lease, session)` 只开一条流**；多会话请上 HTTP/2、独立端口，或反向代理（并**关闭响应缓冲**、抬高读超时；至少识别 `X-Accel-Buffering: no`）。
+- SSE 每帧有 15s 写超时、每 15s 一条 `: ping` 保活；中间代理的空闲超时/缓冲若比这更短，流会被切断（客户端会在 `--reconnect-grace` 内带 `Last-Event-ID` 自动重连）。
+- 非 loopback 必须 TLS + `--http-allow-remote`；更推荐 **SSH 隧道 / tailscale**，而不是直接把端口开到网络上。
+- 永远不要暴露 `/trust`（HTTP 根本不可达）与 `/sh`（要两个开关同时满足，默认关）。**owner token 等价于 host 的控制权**：`read` / `webfetch` 这类只读工具能读 host 上的文件、能访问网络，只读浏览请用 observer token，或配 `--http-deny-side-effects` 并叠加 OS 账号/沙箱隔离。
+- `server.json` 的 `http` 块只含地址与 scheme，不含 token 或 lease；`pigo attach --http`（不带 URL）读的就是它。`http.addr` 是内核实际绑定的地址（通配绑定在 Linux 上通常写成 `[::]:<port>`），`hostclient` 会把它归一到 loopback（`0.0.0.0`→`127.0.0.1`、`::`→`::1`）再拨号。
+
+**`serve` 的 HTTP 相关参数**（名称、默认值与 `pigo serve --help` 一致）：
+
+- `--http <addr>`：启用 HTTP + SSE 传输（默认空 = 只服务本地 socket）；`127.0.0.1:0` 由内核选端口。
+- `--http-allow-remote`：允许绑定非 loopback 地址；必须同时给 TLS（默认 false）。
+- `--http-tls-cert` / `--http-tls-key`：TLS 证书 / 私钥文件，必须成对。
+- `--http-invoke-allow <cmd,cmd>`：`session.invoke` 的命令白名单（可重复、可逗号分隔；默认空 = 不授予 invoke）；`/trust` 永不可达，`/sh` 还需 `--http-allow-shell`。
+- `--http-allow-shell`：允许 `/sh`（只在 `/sh` 也在白名单里时有效；默认 false）。
+- `--http-allowed-cwds <dir,dir>`：HTTP 会话可用的目录白名单（可重复、可逗号分隔；默认空 = 只允许 host 启动目录）。
+- `--http-deny-side-effects`：HTTP 会话只读：`read_only` 之外的工具即使 owner 批准也拒绝（默认 false）。
+- `--http-cors-origins <origin,origin>`：允许跨源调用的精确 origin（可重复、可逗号分隔；默认空 = 不允许任何跨源）。
+- `--http-token-file <path>`：使用既有的 owner token 文件（必须 owner-only）；默认空 = 生成 `<dir>/http.token`。
+- `--http-token-role owner|observer`：主 token 的角色，默认 `owner`（`observer` 用于单 token 只读部署）。
+- `--http-observer-token-file <path>`：使用既有的 observer token 文件；默认空 = 生成 `<dir>/http.observer.token`。
+- `--http-observer-history`：额外授予 observer `session.history`（`session.view` 仍 owner-only；默认 false）。
+- `--lease-ttl`（默认 60s）：HTTP lease 的滑动 TTL。
+- `--reconnect-grace`（默认 30s）：SSE 断流后保留多久等重连。
+- `--session-idle-ttl`（默认 5m）：无主会话保留多久后回收。
+- `--session-close-grace`（默认 15s）：一次 `session.close` 等会话收口的上限。
+- `--sub-ttl`（默认 30s）：订阅创建后必须被 SSE 打开的首开窗口。
+- `--event-ticket-ttl`（默认 10m）：SSE event ticket 的最大寿命。
+
+`attach` 侧只有两个 HTTP 参数：`--http[=URL]`（不带值读 `server.json` 的 `http` 块，`--http http://host:port` 用该地址）与 `--token-file <path>`（Bearer token 文件，默认 `<dir>/http.token`）。客户端内部就是 `POST /v2/rpc` + `GET /v2/events`：`session.create` / `session.resume` 各开一个订阅流（Bearer 流总带 `X-Pigo-Lease`，与 RPC 同一 lease），断流在宽限内带 `Last-Event-ID` 自动重连，后台续租器在 TTL 到期前重新 `hello`，`resync.required` 转成重新 `session.resume`（绝不重发 prompt），`replaced` 通知是本连接自己造成的、直接忽略；行式界面与 socket 完全一致，`--list` 在 HTTP 上同样可用。**远程 TUI（`pigo attach --tui`，`internal/hostremote`）属于 P7，尚未提供。**
+
+`serve` / `attach` 仍不取代 TUI：行式 `attach` 是本地与 HTTP 通用的最小客户端，HTTP + SSE 传输已经落地，Web UI / 浏览器客户端可以直接经它驱动 host；远程 TUI（`pigo attach --tui`）、`host.issueToken` 与工具交互 wire（`tool.attach` / `tool.input` / `tool.detach`）属于 P7，`-p --server` 也还没有。
 
 一对多长稳可靠性验证使用 `go tool longstay`（不属于 `go test`）：真实 host 与 Windows 命名管道/Linux unix socket、mock LLM、客户端随时加入/退出/恢复、事件连续性校验和 JSONL 结果报告；可配置调用强度，覆盖真实 shell/后台任务、文件写入与编辑、图片、回环 webfetch、memory、todo、schedule 生命周期，以及 `task` 同步/异步子 Agent、批量结果回收、自动 follow-up、失败传播和独立 transcript；`-model-switch-every` 还会在 turn 之间反复切换会话模型，并用 mock 实际收到的请求证明新模型真的在作答、压缩计划也跟着换了窗口。用法见 [`e2e/longstay/README.md`](e2e/longstay/README.md)。
 
@@ -1491,11 +1621,12 @@ git push origin v0.2.0
 
 | 变量 / 路径 | 用途 |
 |-------------|------|
-| `PIGO_HOME` | 覆盖 `~/.pigo` 基础目录（影响 plugins、commands、prompts） |
+| `PIGO_HOME` | 覆盖 `~/.pigo` 基础目录（影响 plugins、commands、prompts，以及 host 状态目录：`pigo serve` / `pigo attach` 的 socket、token、状态文件） |
 | `PIGO_SKILLS_DIR` | 覆盖技能目录（默认 `~/.agents/skills`） |
 | `PIGO_PERF` / `PIGO_PERF_LOG` | 性能观测：每次 run 结束时打印一行汇总 / 追加一行 JSON 报告（见[性能观测](#性能观测perf)） |
 | `~/.pigo/sessions` | 会话存储（JSONL） |
-| `~/.pigo/server.sock` / `.token` / `.json` | `pigo serve` 的 endpoint（POSIX 上是 unix socket 文件）、bearer token（POSIX 0600，Windows 仅当前用户 DACL）与状态文件；Windows 上 endpoint 是命名管道，不落盘 |
+| `~/.pigo/server.sock` / `.token` / `.json` | `pigo serve` 的 endpoint（POSIX 上是 unix socket 文件）、bearer token（POSIX 0600，Windows 仅当前用户 DACL）与状态文件；Windows 上 endpoint 是命名管道，不落盘。状态文件在启用 `--http` 时还带 `http:{addr, scheme, tls}` 块（内核实际绑定的地址与 scheme，不含 token 或 lease） |
+| `~/.pigo/http.token` / `http.observer.token` | `pigo serve --http` 的 HTTP owner / observer bearer token（POSIX 0600，Windows 仅当前用户 DACL）；启用 `--http` 时启动生成，干净退出 / `pigo serve stop` 时随其它文件一起删除（`--http-token-file` / `--http-observer-token-file` 指定的外部文件不归 host 管，不会被删）。启动日志与 `serve status` 只打印路径，从不打印值 |
 | `~/.pigo/server.lock` | `pigo serve` 的单实例建议锁（进程存活期间持有；残留文件不带锁，不阻塞下一次启动） |
 | `~/.pigo/server.log` | `pigo serve --daemon` 的 stdout/stderr |
 | `~/.pigo/plugins` | 外部插件 |

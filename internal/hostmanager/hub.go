@@ -335,6 +335,10 @@ func (h *SessionHub) broadcastLocked(f OutFrame, lastSeq uint64) []string {
 		if !sub.enqueue(f, limits.MaxSubscriberEvents, limits.MaxSubscriberBytes,
 			h.m.cfg.ControlQueueItems, h.m.cfg.ControlQueueBytes) {
 			delete(h.subs, id)
+			// Tombstone the removed id so a later stream open for it answers
+			// 410 Gone instead of 403 (§5.2). The ticket store's mutex is a
+			// leaf: taking it under hub.mu cannot form a lock-order cycle.
+			h.m.recordSubscriptionRemoved(id)
 			sub.fail(hostapi.ResyncOverflow, lastSeq, h.sessionID)
 			h.m.stats.overflow.Add(1)
 			overflowed = append(overflowed, id)
@@ -426,6 +430,10 @@ func (h *SessionHub) attach(req attachRequest) (attachResult, error) {
 	res, replaced, err := h.attachLocked(req)
 	h.mu.Unlock()
 	for _, id := range replaced {
+		// A replaced subscription invalidates its tickets (§5.2). Both the
+		// router failure and the ticket revocation run after hub.mu is
+		// released, mirroring the failSubRequests pattern.
+		h.m.revokeSubscriptionTickets(id)
 		h.failSubRequests(id, "replaced")
 	}
 	return res, err
@@ -517,6 +525,7 @@ func (h *SessionHub) newSubLocked(req attachRequest, replayTo uint64) (*Subscrip
 		for id, old := range h.subs {
 			if old.ownerLease == req.leaseID {
 				delete(h.subs, id)
+				h.m.recordSubscriptionRemoved(id)
 				// The client asked for this replacement: tell the old stream to
 				// resync and end.
 				old.fail(hostapi.ResyncReplaced, h.seq, h.sessionID)
@@ -562,6 +571,7 @@ func (h *SessionHub) expireSub(sub *Subscription, reason string) {
 	delete(h.subs, sub.id)
 	lastSeq := h.seq
 	h.mu.Unlock()
+	h.m.recordSubscriptionRemoved(sub.id)
 	sub.fail(reason, lastSeq, h.sessionID)
 	h.m.stats.expired.Add(1)
 	// The first-open window or the reconnect grace ran out: no answer can arrive
@@ -591,6 +601,7 @@ func (h *SessionHub) removeLeaseSubs(leaseID, reason string) int {
 	lastSeq := h.seq
 	h.mu.Unlock()
 	for _, sub := range gone {
+		h.m.recordSubscriptionRemoved(sub.id)
 		if isResyncReason(reason) {
 			sub.fail(reason, lastSeq, h.sessionID)
 		} else {
@@ -950,12 +961,16 @@ func (h *SessionHub) publishSessionClosed(reason string) {
 	// Deliver the terminal frame first, then end each stream: the queue is
 	// drained before ErrSubscriptionEnded, so no client misses the frame.
 	for _, sub := range subs {
+		h.m.recordSubscriptionRemoved(sub.id)
 		sub.enqueue(OutFrame{Event: ev}, h.m.cfg.Limits.MaxSubscriberEvents+1,
 			h.m.cfg.Limits.MaxSubscriberBytes+len(ev.Data)+eventEnvelopeOverhead,
 			h.m.cfg.ControlQueueItems, h.m.cfg.ControlQueueBytes)
 		sub.end(reason)
 		h.failSubRequests(sub.id, reason)
 	}
+	// session.close invalidates every SSE ticket bound to this session (§5.2):
+	// a ticket is a 401 after the session closed, never a 410.
+	h.m.revokeSessionTickets(h.sessionID)
 }
 
 // finish stops the hub's timers and drops its snapshot cache. It is idempotent

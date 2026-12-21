@@ -40,12 +40,32 @@ func TokenPath(dir string) string { return filepath.Join(dir, "server.token") }
 // StatePath returns the state-file path for dir.
 func StatePath(dir string) string { return filepath.Join(dir, "server.json") }
 
+// HTTPTokenPath returns the owner HTTP bearer-token file path for dir
+// (§5.2): the token `pigo serve --http` writes when no token file was
+// configured, and the one `pigo attach --http` reads by default.
+func HTTPTokenPath(dir string) string { return filepath.Join(dir, "http.token") }
+
+// ObserverTokenPath returns the observer HTTP bearer-token file path for dir.
+// It is generated when HTTP is enabled and no observer token was injected or
+// configured; the observer role is read-only and never grants control.
+func ObserverTokenPath(dir string) string { return filepath.Join(dir, "http.observer.token") }
+
 // ReadyPath returns the path of the daemon readiness file for dir: the private
 // marker a detached host writes (holding its socket path) once it listens and
 // its parent removes after reading. It is part of the host's footprint so
 // cleanup removes a stray one even when a slow child wrote it after the parent
 // stopped waiting for it.
 func ReadyPath(dir string) string { return filepath.Join(dir, ".daemon-ready") }
+
+// HTTPInfo is the http block of the state file (§5.2): the effective listener
+// — the address the kernel actually bound (a configured port 0 resolves to a
+// real one), its scheme, and whether TLS is on. It never carries a token or a
+// lease, and its absence is what "HTTP is disabled" looks like.
+type HTTPInfo struct {
+	Addr   string `json:"addr"`
+	Scheme string `json:"scheme"`
+	TLS    bool   `json:"tls"`
+}
 
 // State is the content of the state file. It is informational only: every
 // mutating request still requires a live connection and the token, so a stale
@@ -55,6 +75,11 @@ type State struct {
 	Version   int       `json:"version"`
 	StartedAt time.Time `json:"startedAt"`
 	Socket    string    `json:"socket"`
+	// HTTP is the effective HTTP listener, or nil when the host serves the local
+	// endpoint only (the default). It is omitempty so a server.json written by a
+	// host without HTTP — including every file an older pigo wrote — parses
+	// unchanged (§5.5).
+	HTTP *HTTPInfo `json:"http,omitempty"`
 }
 
 // ReadState loads the state file, returning os.ErrNotExist when no host has

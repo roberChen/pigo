@@ -48,6 +48,11 @@ type Config struct {
 	SessionCloseGrace time.Duration
 	// HistorySnapshotTTL bounds a pinned history snapshot. Default 5m.
 	HistorySnapshotTTL time.Duration
+	// EventTicketTTL is the configured MAXIMUM lifetime of an SSE event ticket
+	// (§5.2, host.issueEventTicket). A request's ttlMs is clamped to it, and an
+	// omitted/zero ttlMs resolves to the protocol default (10m) clamped to this
+	// maximum. Default 10m.
+	EventTicketTTL time.Duration
 	// StateDebounce is the state.changed debounce window (§4.4). Default 50ms.
 	StateDebounce time.Duration
 	// ControlQueueItems / ControlQueueBytes bound a subscription's control
@@ -140,6 +145,7 @@ const (
 	defaultReconnectGrace      = hostapi.DefaultReconnectGraceMs * time.Millisecond
 	defaultSessionCloseGrace   = hostapi.DefaultSessionCloseGraceMs * time.Millisecond
 	defaultHistorySnapshotTTL  = hostapi.DefaultHistorySnapshotTTLMs * time.Millisecond
+	defaultEventTicketTTL      = hostapi.DefaultEventTicketTTLMs * time.Millisecond
 	defaultStateDebounce       = 50 * time.Millisecond
 	defaultSweepInterval       = time.Second
 	defaultCloseResultTTL      = time.Hour
@@ -167,6 +173,9 @@ func (c Config) normalize() Config {
 	}
 	if c.HistorySnapshotTTL <= 0 {
 		c.HistorySnapshotTTL = defaultHistorySnapshotTTL
+	}
+	if c.EventTicketTTL <= 0 {
+		c.EventTicketTTL = defaultEventTicketTTL
 	}
 	if c.StateDebounce <= 0 {
 		c.StateDebounce = defaultStateDebounce

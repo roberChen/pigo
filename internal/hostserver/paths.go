@@ -32,6 +32,12 @@ func TokenPath(dir string) string { return hostpath.TokenPath(dir) }
 // StatePath returns the state-file path for dir.
 func StatePath(dir string) string { return hostpath.StatePath(dir) }
 
+// HTTPTokenPath returns the HTTP owner token file path for dir.
+func HTTPTokenPath(dir string) string { return hostpath.HTTPTokenPath(dir) }
+
+// ObserverTokenPath returns the HTTP observer token file path for dir.
+func ObserverTokenPath(dir string) string { return hostpath.ObserverTokenPath(dir) }
+
 // State is the content of the state file.
 type State = hostpath.State
 
@@ -84,8 +90,12 @@ func cleanEndpoint(endpoint string) { hostpath.CleanEndpoint(endpoint) }
 // canCleanEndpoint reports whether the platform can prove endpoint is stale.
 func canCleanEndpoint(endpoint string) bool { return hostpath.CanCleanEndpoint(endpoint) }
 
-// cleanup removes the host's endpoint, state and token files.
-func cleanup(dir string) { hostpath.RemoveAll(dir) }
+// cleanup removes the host's endpoint, state and token files, leaving a token
+// file the operator supplied through --http-token-file /
+// --http-observer-token-file alone even when it sits at the default path.
+func (s *Server) cleanupFiles() {
+	hostpath.RemoveAllExcept(s.dir, s.cfg.HTTPTokenFile, s.cfg.HTTPObserverTokenFile)
+}
 
 // endpointInUse reports whether err is the platform's "someone else owns this
 // endpoint" error.

@@ -23,6 +23,8 @@ func (m *Manager) dispatch(ctx context.Context, lease *Lease, method string, par
 	case hostapi.MethodHostShutdown:
 		res := m.Shutdown(ctx, hostapi.ShutdownReasonShutdown)
 		return res, nil
+	case hostapi.MethodHostIssueEventTicket:
+		return m.opHostIssueEventTicket(lease, params)
 
 	case hostapi.MethodClientDetach:
 		return m.opClientDetach(lease, params)
@@ -129,7 +131,7 @@ func (m *Manager) opHostStatus() hostapi.WireHostStatus {
 		StartedAt: m.cfg.StartedAt.UTC(),
 		Sessions:  n,
 		Socket:    m.cfg.Socket,
-		HTTP:      m.cfg.HTTP,
+		HTTP:      m.httpInfoSnapshot(),
 		Daemon:    m.cfg.Daemon,
 	}
 }
