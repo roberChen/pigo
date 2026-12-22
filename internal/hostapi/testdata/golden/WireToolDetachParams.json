@@ -1,0 +1,4 @@
+{
+  "type": "WireToolDetachParams",
+  "body": {"sessionId":"s1","attachmentId":"a1"}
+}

@@ -375,7 +375,7 @@ func startRealHostServer(t *testing.T, llm *scriptedLLM, factory hostmanager.Spe
 	dir := t.TempDir()
 	cfg := Config{
 		Dir:               dir,
-		Factory:           factory,
+		SpecFactory:       factory,
 		StartupCwd:        cwd,
 		Approve:           true,
 		SessionCloseGrace: 15 * time.Second,

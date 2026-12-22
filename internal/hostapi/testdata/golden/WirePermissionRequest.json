@@ -1,0 +1,4 @@
+{
+  "type": "WirePermissionRequest",
+  "body": {"sessionId":"s1","requestId":"req-2","callId":"c1","toolName":"bash","summary":"run ls","cwd":"/tmp","timeoutMs":60000}
+}

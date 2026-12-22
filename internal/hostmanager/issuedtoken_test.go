@@ -147,7 +147,9 @@ func TestIssueTokenCapabilityIntersection(t *testing.T) {
 	t.Run("narrow HTTP caller cannot widen", func(t *testing.T) {
 		// An HTTP owner with no optional capability grants holds only the
 		// baseline set (observer/queue/permission/ask/client.detach + the owner's
-		// tools.attach).
+		// tools.attach). Its owner role still reads history, so `history` is
+		// delegatable by role; the string-gated optional capabilities it does not
+		// hold are not.
 		narrowP := f.m.NewHTTPPrincipal("narrow-http-owner", hostapi.RoleOwner)
 		narrow := f.hello(narrowP)
 		res := issueTokenReq(t, f, narrow, hostapi.WireIssueTokenParams{
@@ -158,16 +160,16 @@ func TestIssueTokenCapabilityIntersection(t *testing.T) {
 			},
 		})
 		p := resolveIssued(t, f, res.Token)
-		for _, wantAbsent := range []string{hostapi.CapInvoke, hostapi.CapHistory, hostapi.CapShell, hostapi.CapModelsFetch} {
+		for _, wantAbsent := range []string{hostapi.CapInvoke, hostapi.CapShell, hostapi.CapModelsFetch} {
 			if hostapi.HasCapability(p.Capabilities, wantAbsent) {
 				t.Fatalf("narrow caller widened the grant to %s: %v", wantAbsent, p.Capabilities)
 			}
 		}
-		// The two capabilities the narrow caller really holds survive the
-		// intersection.
-		for _, want := range []string{hostapi.CapToolsAttach, hostapi.CapClientDetach} {
+		// The string-gated capabilities the narrow caller really holds survive
+		// the intersection, and the owner's role-derived history is narrowed in.
+		for _, want := range []string{hostapi.CapToolsAttach, hostapi.CapClientDetach, hostapi.CapHistory} {
 			if !hostapi.HasCapability(p.Capabilities, want) {
-				t.Fatalf("capability %s was held by the caller but dropped: %v", want, p.Capabilities)
+				t.Fatalf("capability %s was delegatable by the caller but dropped: %v", want, p.Capabilities)
 			}
 		}
 		// The gate agrees with the resolved principal: invoke is not granted.
@@ -203,6 +205,70 @@ func TestIssueTokenCapabilityIntersection(t *testing.T) {
 			t.Fatalf("invoke appears %d times in %v, want once", n, dp.Capabilities)
 		}
 	})
+}
+
+// TestIssueTokenHTTPOwnerDelegatesHistoryToObserver pins the §5.4 item 9
+// refinement of TC-SEC-019: an HTTP owner principal does not carry the history
+// string (NewHTTPPrincipal adds it only when the token presents it), yet its
+// owner role already reads history through CanReadHistory(). It may therefore
+// narrow that role-derived read into an issued observer token carrying
+// CapHistory; the resolved observer+history principal then passes session.history
+// through the needHistory gate while session.prompt stays forbidden.
+func TestIssueTokenHTTPOwnerDelegatesHistoryToObserver(t *testing.T) {
+	f := newFixture(t)
+
+	httpOwner := f.m.NewHTTPPrincipal("http-owner-no-history-string", hostapi.RoleOwner)
+	if hostapi.HasCapability(httpOwner.Capabilities, hostapi.CapHistory) {
+		t.Fatalf("fixture HTTP owner unexpectedly carries the history string: %v", httpOwner.Capabilities)
+	}
+	ownerLease := f.hello(httpOwner)
+	sessionID := f.create(ownerLease).Session.ID
+
+	// The owner delegates only history, and only as an observer token: the
+	// issued principal must not gain the owner role just because the caller has
+	// it.
+	res := issueTokenReq(t, f, ownerLease, hostapi.WireIssueTokenParams{
+		Role:         hostapi.RoleObserver,
+		Capabilities: []string{hostapi.CapHistory},
+	})
+	obsP := resolveIssued(t, f, res.Token)
+	if obsP.Role != hostapi.RoleObserver {
+		t.Fatalf("issued token role = %q, want observer", obsP.Role)
+	}
+	if !obsP.CanReadHistory() {
+		t.Fatalf("issued observer with history cannot read history: %v", obsP.Capabilities)
+	}
+	if obsP.IsOwner() {
+		t.Fatalf("issued observer token still reports as owner: %+v", obsP)
+	}
+	for _, extra := range []string{hostapi.CapInvoke, hostapi.CapShell, hostapi.CapModelsFetch} {
+		if hostapi.HasCapability(obsP.Capabilities, extra) {
+			t.Fatalf("history-only delegation widened the token to %s: %v", extra, obsP.Capabilities)
+		}
+	}
+
+	obsLease := f.hello(obsP)
+	attached := resumeResult(t, f, obsLease, hostapi.WireSessionResumeParams{
+		SessionID:      sessionID,
+		Mode:           hostapi.ResumeModeObserver,
+		Subscribe:      ptrBool(false),
+		IncludeHistory: ptrBool(false),
+	})
+	if attached.Role != hostapi.RoleObserver {
+		t.Fatalf("observer resume role = %q, want observer", attached.Role)
+	}
+
+	// session.history is gated by needHistory → CanReadHistory: observer +
+	// history is admitted (§5.4.4).
+	historyResult(t, f, obsLease, hostapi.WireSessionHistoryParams{SessionID: sessionID})
+
+	// session.prompt is owner-gated; the observer+history token must stay out.
+	_, promptErr := f.call(obsLease, hostapi.MethodSessionPrompt, hostapi.WirePromptParams{
+		SessionID: sessionID, Text: "hi", ClientPromptID: "p1",
+	})
+	if code := errCodeOf(t, promptErr); code != hostapi.ErrCodeForbidden {
+		t.Fatalf("session.prompt on an observer token: code = %d, want ERR_FORBIDDEN", code)
+	}
 }
 
 // TestIssueTokenSessionScope pins `sessionIds` (§4.3): it may only name
@@ -445,6 +511,189 @@ func TestIssueTokenSessionScope(t *testing.T) {
 		})
 		if p := resolveIssued(t, f, localRes.Token); len(p.SessionIDs) != 1 || p.SessionIDs[0] != outside {
 			t.Fatalf("local persisted scope = %v, want [%s]", p.SessionIDs, outside)
+		}
+	})
+}
+
+// TestIssueTokenSessionScopeCannotWiden pins the fail-closed half of §4.3:
+// a session-scoped caller may only issue a subset of its own scope (possibly
+// the whole scope), an omitted/empty sessionIds request is refused instead of
+// minting an unscoped token, and the newly issued token's scope is enforced
+// like any other.
+func TestIssueTokenSessionScopeCannotWiden(t *testing.T) {
+	t.Run("scoped caller cannot name an out-of-scope ownerless session", func(t *testing.T) {
+		f := newFixture(t)
+		issuer := f.localLease()
+		s1 := f.create(issuer).Session.ID
+		s2 := f.create(issuer).Session.ID
+		res := issueTokenReq(t, f, issuer, hostapi.WireIssueTokenParams{
+			Role: hostapi.RoleOwner, SessionIDs: []string{s1},
+		})
+		scopedP := resolveIssued(t, f, res.Token)
+		// Make S2 ownerless: it is then visibleTo any lease, so without the
+		// principal-scope gate in sessionAccessible it would have been issuable.
+		f.m.ReleaseLease(issuer)
+		scoped := f.hello(scopedP)
+
+		_, err := f.call(scoped, hostapi.MethodHostIssueToken, hostapi.WireIssueTokenParams{
+			Role: hostapi.RoleOwner, SessionIDs: []string{s2},
+		})
+		if code := errCodeOf(t, err); code != hostapi.ErrCodeForbidden {
+			t.Fatalf("scoped caller issuing [s2]: code = %d, want ERR_FORBIDDEN", code)
+		}
+		if err != nil && strings.Contains(err.Error(), s2) {
+			t.Fatalf("out-of-scope issuance leaked the session id %q: %v", s2, err)
+		}
+	})
+
+	t.Run("scoped caller cannot issue an unscoped token", func(t *testing.T) {
+		f := newFixture(t)
+		issuer := f.localLease()
+		s1 := f.create(issuer).Session.ID
+		res := issueTokenReq(t, f, issuer, hostapi.WireIssueTokenParams{
+			Role: hostapi.RoleOwner, SessionIDs: []string{s1},
+		})
+		scoped := f.hello(resolveIssued(t, f, res.Token))
+
+		for _, params := range []hostapi.WireIssueTokenParams{
+			{Role: hostapi.RoleOwner},
+			{Role: hostapi.RoleOwner, SessionIDs: []string{}},
+		} {
+			_, err := f.call(scoped, hostapi.MethodHostIssueToken, params)
+			if code := errCodeOf(t, err); code != hostapi.ErrCodeForbidden {
+				t.Fatalf("scoped caller issuing %+v: code = %d, want ERR_FORBIDDEN", params, code)
+			}
+		}
+	})
+
+	t.Run("scoped caller can issue a subset token", func(t *testing.T) {
+		f := newFixture(t)
+		issuer := f.localLease()
+		s1 := f.create(issuer).Session.ID
+		s2 := f.create(issuer).Session.ID
+		res := issueTokenReq(t, f, issuer, hostapi.WireIssueTokenParams{
+			Role: hostapi.RoleOwner, SessionIDs: []string{s1},
+		})
+		scoped := f.hello(resolveIssued(t, f, res.Token))
+		// Release the issuer so both sessions are ownerless and the newly issued
+		// scoped lease can reach S1 while S2 stays out of scope.
+		f.m.ReleaseLease(issuer)
+
+		sub := issueTokenReq(t, f, scoped, hostapi.WireIssueTokenParams{
+			Role: hostapi.RoleOwner, SessionIDs: []string{s1},
+		})
+		subP := resolveIssued(t, f, sub.Token)
+		if len(subP.SessionIDs) != 1 || subP.SessionIDs[0] != s1 {
+			t.Fatalf("subset token scope = %v, want [%s]", subP.SessionIDs, s1)
+		}
+		subLease := f.hello(subP)
+		stateOf(t, f, subLease, s1)
+		if _, err := f.call(subLease, hostapi.MethodSessionState, hostapi.WireSessionIDParams{SessionID: s2}); errCodeOf(t, err) != hostapi.ErrCodeForbidden {
+			t.Fatalf("subset token reading S2: code = %d, want ERR_FORBIDDEN", errCodeOf(t, err))
+		}
+	})
+
+	t.Run("scoped caller can issue an observer subset token", func(t *testing.T) {
+		f := newFixture(t)
+		issuer := f.localLease()
+		s1 := f.create(issuer).Session.ID
+		res := issueTokenReq(t, f, issuer, hostapi.WireIssueTokenParams{
+			Role: hostapi.RoleOwner, SessionIDs: []string{s1},
+		})
+		scoped := f.hello(resolveIssued(t, f, res.Token))
+		// Release the issuer so S1 is ownerless and the scoped lease can reach
+		// it while it is still inside the caller's scope.
+		f.m.ReleaseLease(issuer)
+
+		sub := issueTokenReq(t, f, scoped, hostapi.WireIssueTokenParams{
+			Role:         hostapi.RoleObserver,
+			SessionIDs:   []string{s1},
+			Capabilities: []string{hostapi.CapHistory},
+		})
+		subP := resolveIssued(t, f, sub.Token)
+		if subP.Role != hostapi.RoleObserver {
+			t.Fatalf("observer subset token role = %q, want observer", subP.Role)
+		}
+		if len(subP.SessionIDs) != 1 || subP.SessionIDs[0] != s1 {
+			t.Fatalf("observer subset token scope = %v, want [%s]", subP.SessionIDs, s1)
+		}
+		subLease := f.hello(subP)
+		historyResult(t, f, subLease, hostapi.WireSessionHistoryParams{SessionID: s1})
+		if _, err := f.call(subLease, hostapi.MethodSessionPrompt, hostapi.WirePromptParams{
+			SessionID: s1, Text: "hi", ClientPromptID: "p1",
+		}); errCodeOf(t, err) != hostapi.ErrCodeForbidden {
+			t.Fatalf("observer subset token prompting S1: code = %d, want ERR_FORBIDDEN", errCodeOf(t, err))
+		}
+	})
+
+	t.Run("scoped caller's duplicate session ids are deduplicated", func(t *testing.T) {
+		f := newFixture(t)
+		issuer := f.localLease()
+		s1 := f.create(issuer).Session.ID
+		res := issueTokenReq(t, f, issuer, hostapi.WireIssueTokenParams{
+			Role: hostapi.RoleOwner, SessionIDs: []string{s1},
+		})
+		scoped := f.hello(resolveIssued(t, f, res.Token))
+		f.m.ReleaseLease(issuer)
+
+		sub := issueTokenReq(t, f, scoped, hostapi.WireIssueTokenParams{
+			Role: hostapi.RoleOwner, SessionIDs: []string{s1, s1},
+		})
+		subP := resolveIssued(t, f, sub.Token)
+		if len(subP.SessionIDs) != 1 || subP.SessionIDs[0] != s1 {
+			t.Fatalf("duplicate sessionIds scope = %v, want [%s]", subP.SessionIDs, s1)
+		}
+	})
+
+	t.Run("scoped caller's malformed ids are INVALID_PARAMS", func(t *testing.T) {
+		f := newFixture(t)
+		issuer := f.localLease()
+		s1 := f.create(issuer).Session.ID
+		res := issueTokenReq(t, f, issuer, hostapi.WireIssueTokenParams{
+			Role: hostapi.RoleOwner, SessionIDs: []string{s1},
+		})
+		scoped := f.hello(resolveIssued(t, f, res.Token))
+
+		_, err := f.call(scoped, hostapi.MethodHostIssueToken, hostapi.WireIssueTokenParams{
+			Role: hostapi.RoleOwner, SessionIDs: []string{"../bad"},
+		})
+		if code := errCodeOf(t, err); code != hostapi.CodeInvalidParams {
+			t.Fatalf("scoped caller with malformed session id: code = %d, want INVALID_PARAMS", code)
+		}
+		if strings.Contains(err.Error(), "../bad") {
+			t.Fatalf("malformed id refusal echoed the value: %v", err)
+		}
+	})
+
+	t.Run("scoped caller cannot issue an in-scope but unreachable id", func(t *testing.T) {
+		f := newFixture(t)
+		issuer := f.localLease()
+		s1 := f.create(issuer).Session.ID
+		res := issueTokenReq(t, f, issuer, hostapi.WireIssueTokenParams{
+			Role: hostapi.RoleOwner, SessionIDs: []string{s1},
+		})
+		scoped := f.hello(resolveIssued(t, f, res.Token))
+		// Keep S1 owned by the issuer: it is inside the caller's principal scope
+		// but not visible to the caller's lease, so issuance must refuse it
+		// exactly like an unreachable session.
+		_, err := f.call(scoped, hostapi.MethodHostIssueToken, hostapi.WireIssueTokenParams{
+			Role: hostapi.RoleOwner, SessionIDs: []string{s1},
+		})
+		if code := errCodeOf(t, err); code != hostapi.ErrCodeForbidden {
+			t.Fatalf("scoped caller issuing [s1] while it is owned elsewhere: code = %d, want ERR_FORBIDDEN", code)
+		}
+		if err != nil && strings.Contains(err.Error(), s1) {
+			t.Fatalf("in-scope but unreachable issuance leaked the session id %q: %v", s1, err)
+		}
+	})
+
+	t.Run("unscoped local caller can still issue an unscoped token", func(t *testing.T) {
+		f := newFixture(t)
+		local := f.localLease()
+		res := issueTokenReq(t, f, local, hostapi.WireIssueTokenParams{Role: hostapi.RoleOwner})
+		p := resolveIssued(t, f, res.Token)
+		if len(p.SessionIDs) != 0 {
+			t.Fatalf("unscoped caller's omitted sessionIds became a scope: %v", p.SessionIDs)
 		}
 	})
 }

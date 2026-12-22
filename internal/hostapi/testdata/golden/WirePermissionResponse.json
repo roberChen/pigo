@@ -1,0 +1,4 @@
+{
+  "type": "WirePermissionResponse",
+  "body": {"allow":true,"always":false}
+}

@@ -1,0 +1,4 @@
+{
+  "type": "WireSessionSetMCPParams",
+  "body": {"sessionId":"s1","name":"mcp1","on":true}
+}

@@ -41,7 +41,7 @@ func httpBaseConfig(t *testing.T) Config {
 	t.Setenv("PIGO_HOME", t.TempDir())
 	return Config{
 		Dir:         t.TempDir(),
-		Factory:     &testFactory{},
+		SpecFactory: &testFactory{},
 		SessionsDir: t.TempDir(),
 		StartupCwd:  t.TempDir(),
 		Build:       "test",
@@ -586,7 +586,7 @@ func TestHTTPInvokeShellAndDenyFlagsReachManager(t *testing.T) {
 	t.Run("invoke-and-shell-granted", func(t *testing.T) {
 		factory := &testFactory{}
 		cfg := httpBaseConfig(t)
-		cfg.Factory = factory
+		cfg.SpecFactory = factory
 		cfg.Approve = true
 		cfg.HTTPAddr = "127.0.0.1:0"
 		cfg.HTTPInvokeAllow = []string{"/status", "/sh"}
@@ -653,7 +653,7 @@ func TestHTTPInvokeShellAndDenyFlagsReachManager(t *testing.T) {
 	t.Run("deny-side-effects-reaches-session-and-sh", func(t *testing.T) {
 		factory := &testFactory{}
 		cfg := httpBaseConfig(t)
-		cfg.Factory = factory
+		cfg.SpecFactory = factory
 		cfg.HTTPAddr = "127.0.0.1:0"
 		cfg.HTTPInvokeAllow = []string{"/status", "/sh"}
 		cfg.HTTPAllowShell = true

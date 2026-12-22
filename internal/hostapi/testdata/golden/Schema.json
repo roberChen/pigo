@@ -1,0 +1,4 @@
+{
+  "type": "Schema",
+  "body": {"version":2,"minVersion":2,"methods":[],"events":[],"controlEvents":[],"errorCodes":[],"capabilities":[],"limits":{"maxFrameBytes":33554432}}
+}

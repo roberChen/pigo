@@ -1,0 +1,4 @@
+{
+  "type": "WireServerShutdownData",
+  "body": {"reason":"shutdown"}
+}

@@ -1,0 +1,4 @@
+{
+  "type": "WireListSkillsResult",
+  "body": {"skills":[{"name":"weather","description":"forecast"}]}
+}

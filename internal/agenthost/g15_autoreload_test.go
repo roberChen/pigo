@@ -53,8 +53,9 @@ func TestG15_P3_AutoReload(t *testing.T) {
 				res.RunID, res.QueueID)
 		}
 
-		waitFor(t, "the pending prompt to start after the reload", func() bool {
-			return runStartedMatches(log.snapshot(), "hello") == 1
+		waitFor(t, "the pending prompt and its reload notice", func() bool {
+			return runStartedMatches(log.snapshot(), "hello") == 1 &&
+				len(reloadNotices(log.snapshot())) == 1
 		})
 		// The reload happened exactly once and the assembly was replaced.
 		if got := r.reloadCount(); got != 1 {
@@ -112,8 +113,9 @@ func TestG15_P3_AutoReload(t *testing.T) {
 		if res.State != SubmitAwaitingReload {
 			t.Fatalf("Submit state = %v, want SubmitAwaitingReload", res.State)
 		}
-		waitFor(t, "the pending prompt to start after the failed reload", func() bool {
-			return runStartedMatches(log.snapshot(), "hello") == 1
+		waitFor(t, "the pending prompt and its reload notice after the failed reload", func() bool {
+			return runStartedMatches(log.snapshot(), "hello") == 1 &&
+				len(reloadNotices(log.snapshot())) == 1
 		})
 		// The failure is reported, the assembly is untouched, and the failed
 		// reload did not register another one: the file is still "changed" (the

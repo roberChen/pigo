@@ -1,0 +1,4 @@
+{
+  "type": "WireClientDetachParams",
+  "body": {"reason":"bye"}
+}

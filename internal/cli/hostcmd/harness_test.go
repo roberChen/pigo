@@ -689,10 +689,10 @@ func baseHostConfig(t *testing.T, factory hostmanager.SpecFactory) hostserver.Co
 	t.Helper()
 	t.Setenv("PIGO_HOME", t.TempDir())
 	return hostserver.Config{
-		Dir:        t.TempDir(),
-		Factory:    factory,
-		StartupCwd: t.TempDir(),
-		Build:      "test",
+		Dir:         t.TempDir(),
+		SpecFactory: factory,
+		StartupCwd:  t.TempDir(),
+		Build:       "test",
 	}
 }
 

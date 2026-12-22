@@ -29,7 +29,7 @@ func TestSignalShutdownWaitsForSessionFinalization(t *testing.T) {
 	dir := t.TempDir()
 	srv, err := NewServer(Config{
 		Dir:         dir,
-		Factory:     factory,
+		SpecFactory: factory,
 		SessionsDir: t.TempDir(),
 		StartupCwd:  t.TempDir(),
 		Build:       "test",
@@ -116,7 +116,7 @@ func TestSignalShutdownAlsoAnswersHostShutdownRPC(t *testing.T) {
 	entered := make(chan struct{}, 1)
 	factory := &testFactory{closeGate: gate, closeEntered: entered}
 	dir := t.TempDir()
-	srv, err := NewServer(Config{Dir: dir, Factory: factory, SessionsDir: t.TempDir(), StartupCwd: t.TempDir(), Build: "test"})
+	srv, err := NewServer(Config{Dir: dir, SpecFactory: factory, SessionsDir: t.TempDir(), StartupCwd: t.TempDir(), Build: "test"})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}

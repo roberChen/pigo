@@ -1,0 +1,4 @@
+{
+  "type": "MethodSpec",
+  "body": {"method":"hello","params":"WireHelloParams","result":"WireHelloResult"}
+}

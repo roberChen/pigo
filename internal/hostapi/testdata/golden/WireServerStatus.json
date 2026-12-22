@@ -1,0 +1,4 @@
+{
+  "type": "WireServerStatus",
+  "body": {"name":"mcp1","active":true,"tools":3}
+}

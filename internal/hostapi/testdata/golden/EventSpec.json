@@ -1,0 +1,4 @@
+{
+  "type": "EventSpec",
+  "body": {"type":"text.delta","data":"WireTextDeltaData"}
+}

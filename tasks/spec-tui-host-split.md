@@ -57,7 +57,9 @@
 - **任何具体工具的实现**（terminal / 编辑器 / 看板…）：§4.9 只提供通道，不提供工具；
   也不提供 PTY 仿真、前端组件 DSL、多附件仲裁。
 - **修复既有缺陷**：jobs 注册表跨会话共享导致的报告串话（§4.2）、TUI 无交互式 trust 确认。
-  两者记录在案，本次不改行为。**唯一豁免**：`applyReload` 后补 `AttachImageCapability`
+  两者在本文成稿时记录在案，本次不改行为；其中「TUI 无交互式 trust 确认」**已在 host 标准接口 P2 修复**
+  （`tasks/spec-host-standard-interface.md` P2 / `internal/cli/tui/permission.go` 的 `channelApprover`（实现 `agenthost.Approver`）
+  交互式权限确认弹层），jobs 串话仍按本文记录。**唯一豁免**：`applyReload` 后补 `AttachImageCapability`
   （§9.10 第 3 条）——它不修就会出现"新工具假定支持图片"的真回归，且改动只有一行。
 
 ## 3. 目标架构
@@ -1019,6 +1021,9 @@ type Prompter interface {
 
 只有一个方法：host 需问人的场景只有 `question` 工具。**准确表述**：TUI 缺的是*交互式 trust 确认*，
 不是"没有 `BeforeToolCall` 安装点"——`run.InstallSeams` 经 PreToolUse hook 安装（`hooks_install.go:91`（`InstallSeams`）、`:100-112`（`InstallToolSeams`））。
+**已修复（host 标准接口 P2）**：该「TUI 缺交互式 trust 确认」的缺口已由
+`tasks/spec-host-standard-interface.md` P2 落地为 `internal/cli/tui/permission.go` 的
+`channelApprover`（实现 `agenthost.Approver`）交互式权限确认弹层；此处保留的是本文成稿时的历史描述。
 
 ### 4.6 关停协议 `Close(ctx)`
 
@@ -3582,6 +3587,9 @@ assistant 必须**严格大于** `KeepRecentTokens=20000`，否则估算略低�
 - `docs/harness-capability-matrix.md`（标明 REPL 未迁移）、`AGENTS.md` layout 表。
 - 为既有缺陷各开 issue：jobs 跨会话串话、TUI 无交互式 trust 确认、`contextWindowKnown` 的 fallback 失真
   （该谓词仍被 `statuspanel.go:305` 调用（`:536-541` 定义）；P4 把它改读 `Snapshot.Model.Budget` 后即可删除，issue 需注明"仅对 REPL/未迁移路径成立"）。
+  其中「TUI 无交互式 trust 确认」**已修复（host 标准接口 P2）**，见
+  `tasks/spec-host-standard-interface.md` P2 / `internal/cli/tui/permission.go` 的
+  `channelApprover`（实现 `agenthost.Approver`）交互式权限确认弹层，不再需要开 issue；jobs 串话与 `contextWindowKnown` 两项仍按本文开 issue。
 - README **需要更新**：P5 改变 TUI 的命令可见面——`/help` 与补全不再列出
   `/fork /clone /tree /rewind /export /import /copy /dream /goal /btw`，输入它们报
   `"unsupported in the TUI"`。这是用户可见变化（无新增功能）。注意 `README.md:551` 附近是**一段散文**

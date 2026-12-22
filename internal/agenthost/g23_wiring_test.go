@@ -134,8 +134,9 @@ func TestG23_Wiring(t *testing.T) {
 		if _, err := h.Submit(context.Background(), SubmitRequest{Raw: "blocked prompt"}); err != nil {
 			t.Fatalf("Submit: %v", err)
 		}
-		waitFor(t, "the blocked run to end", func() bool {
-			return log.count(func(ev Event) bool { _, ok := ev.(Done); return ok }) == 1
+		waitFor(t, "the blocked run's done and notice frames", func() bool {
+			return log.count(func(ev Event) bool { _, ok := ev.(Done); return ok }) == 1 &&
+				len(notices(log.snapshot())) == 1
 		})
 
 		frames := log.snapshot()

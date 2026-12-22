@@ -1,0 +1,4 @@
+{
+  "type": "WireStreamReadyData",
+  "body": {"epoch":"e1","fromSeq":1,"lastSeq":10,"eventsTruncated":false,"subscriptionId":"sub-1"}
+}

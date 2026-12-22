@@ -1,0 +1,4 @@
+{
+  "type": "WireEventTicketParams",
+  "body": {"sessionId":"s1","subscriptionId":"sub-1","ttlMs":600000}
+}

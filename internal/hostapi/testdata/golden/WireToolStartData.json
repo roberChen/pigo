@@ -1,0 +1,4 @@
+{
+  "type": "WireToolStartData",
+  "body": {"id":"c1","name":"bash","input":{"command":"ls"},"rawArgs":"{\"command\":\"ls\"}"}
+}

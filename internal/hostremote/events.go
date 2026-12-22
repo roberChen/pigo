@@ -609,8 +609,11 @@ func (h *Host) onStreamReady(d hostapi.WireStreamReadyData) {
 // would trigger one more rebuild, and a rebuild that reopens the gate fast
 // enough would trigger the next one — a resync that feeds itself. attach.go
 // ignores `replaced` unconditionally (§4.4); a bounded window keeps that
-// behaviour for our own doing while still noticing a takeover that happens
-// later, which the next write would report as ERR_FORBIDDEN anyway.
+// behaviour for our own doing. The trade-off is that a real takeover inside
+// the window is not resynchronised automatically: the worst case is that it
+// surfaces as ERR_FORBIDDEN on the next session-addressed write or re-attach.
+// hello/renew only refreshes the lease and never re-checks session ownership,
+// so it will not report ERR_FORBIDDEN here, and there is no silent data loss.
 const selfResyncWindow = 2 * time.Second
 
 // onResyncRequired reacts to the host's resync.required (§4.4).

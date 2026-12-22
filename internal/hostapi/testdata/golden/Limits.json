@@ -1,0 +1,4 @@
+{
+  "type": "Limits",
+  "body": {"maxFrameBytes":33554432,"maxReplayEvents":4096,"maxReplayBytes":8388608,"maxSubscriberEvents":4096,"maxSubscriberBytes":8388608,"maxHistoryPageBytes":4194304,"maxInlineImageBytes":8388608,"maxInlineImages":4,"maxHistorySnapshots":32,"maxDetailsBytes":262144,"permissionTimeoutMs":60000,"askTimeoutMs":300000,"batch":64,"leaseTtlMs":60000,"sessionIdleTtlMs":300000,"subTtlMs":30000}
+}

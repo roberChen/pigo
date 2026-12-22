@@ -1,0 +1,4 @@
+{
+  "type": "WireAssistantMessage",
+  "body": {"role":"assistant","content":[{"type":"text","text":"hi"}],"timestamp":1700000000000}
+}

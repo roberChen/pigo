@@ -1,0 +1,4 @@
+{
+  "type": "WireSessionReportParams",
+  "body": {"sessionId":"s1","kind":"status","reset":false}
+}

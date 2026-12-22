@@ -1,0 +1,4 @@
+{
+  "type": "WireHelloResult",
+  "body": {"version":2,"minVersion":2,"pid":123,"startedAt":"2026-01-02T03:04:05Z","leaseId":"l1","leaseTtlMs":60000,"capabilities":["events.seq"],"limits":{"maxFrameBytes":33554432},"transport":"socket"}
+}

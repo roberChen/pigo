@@ -61,7 +61,7 @@ func TestSubscriptionOverflowRemovesOnlyThatSubscription(t *testing.T) {
 	factory := &testFactory{}
 	srv := serveHost(t, Config{
 		Dir:             t.TempDir(),
-		Factory:         factory,
+		SpecFactory:     factory,
 		SessionsDir:     t.TempDir(),
 		StartupCwd:      t.TempDir(),
 		Build:           "test",
@@ -180,7 +180,7 @@ func TestBlockedWriteClosesTheConnectionAndReleasesTheLease(t *testing.T) {
 	factory := &testFactory{askPermission: true}
 	srv := serveHost(t, Config{
 		Dir:             t.TempDir(),
-		Factory:         factory,
+		SpecFactory:     factory,
 		SessionsDir:     t.TempDir(),
 		StartupCwd:      t.TempDir(),
 		Build:           "test",
@@ -257,7 +257,7 @@ func TestConnectionEOFReleasesEveryOwnedSessionWithoutCancellingTheRun(t *testin
 	factory := &testFactory{submitGate: gate, submitEntered: entered}
 	srv := serveHost(t, Config{
 		Dir:         t.TempDir(),
-		Factory:     factory,
+		SpecFactory: factory,
 		SessionsDir: t.TempDir(),
 		StartupCwd:  t.TempDir(),
 		Build:       "test",
@@ -372,7 +372,7 @@ func TestIdleSocketConnectionKeepsItsLease(t *testing.T) {
 	factory := &testFactory{}
 	srv := serveHost(t, Config{
 		Dir:         t.TempDir(),
-		Factory:     factory,
+		SpecFactory: factory,
 		SessionsDir: t.TempDir(),
 		StartupCwd:  t.TempDir(),
 		Build:       "test",

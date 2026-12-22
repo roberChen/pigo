@@ -1,0 +1,4 @@
+{
+  "type": "WireQueuedPrompt",
+  "body": {"id":1,"text":"next","display":"next","content":[{"type":"text","text":"next"}]}
+}

@@ -1,0 +1,4 @@
+{
+  "type": "WireSubAgentSnapshot",
+  "body": {"id":"sa1","desc":"scan","tokens":10,"blocks":[],"startedAt":"2026-01-02T03:04:05Z"}
+}

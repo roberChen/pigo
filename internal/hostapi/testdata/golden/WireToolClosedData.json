@@ -1,0 +1,4 @@
+{
+  "type": "WireToolClosedData",
+  "body": {"attachmentId":"a1","callId":"c1","reason":"ended"}
+}

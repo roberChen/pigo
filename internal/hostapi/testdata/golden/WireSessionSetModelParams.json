@@ -1,0 +1,4 @@
+{
+  "type": "WireSessionSetModelParams",
+  "body": {"sessionId":"s1","model":"gpt-4o"}
+}

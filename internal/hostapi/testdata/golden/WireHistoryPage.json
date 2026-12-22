@@ -1,0 +1,4 @@
+{
+  "type": "WireHistoryPage",
+  "body": {"messages":[{"role":"user","content":[{"type":"text","text":"hi"}],"timestamp":1700000000000}],"nextOffset":1,"complete":true,"snapshotId":"snap-1"}
+}

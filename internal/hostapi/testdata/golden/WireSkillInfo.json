@@ -1,0 +1,4 @@
+{
+  "type": "WireSkillInfo",
+  "body": {"name":"weather","params":[{"index":0,"placeholder":"city"}]}
+}

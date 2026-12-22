@@ -1,0 +1,4 @@
+{
+  "type": "WireTelemetryEvent",
+  "body": {"turns":2,"toolDurationsMs":{"bash":{"count":1,"totalMs":12}},"truncationCount":0,"compactionCount":1,"contextUtilization":0.5,"contextTokens":1000,"contextWindow":2000}
+}

@@ -1,0 +1,4 @@
+{
+  "type": "WireOutcome",
+  "body": {"text":"status text","action":true}
+}

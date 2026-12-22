@@ -1,0 +1,4 @@
+{
+  "type": "WireCancelResult",
+  "body": {"cancelled":true,"running":false,"operation":"run","runId":"r1"}
+}

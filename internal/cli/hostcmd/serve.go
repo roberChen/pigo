@@ -40,7 +40,7 @@ import (
 func serveHostConfig(opts ServeOptions, dir string) hostserver.Config {
 	cfg := hostserver.Config{
 		Dir:                   dir,
-		Factory:               opts.Factory,
+		SpecFactory:           opts.Factory,
 		Approve:               opts.Approve,
 		PermissionTimeout:     opts.PermissionTimeout,
 		AskTimeout:            opts.AskTimeout,

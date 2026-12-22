@@ -29,7 +29,7 @@ func TestLongRunningRequestDoesNotBlockOtherRequestsOnTheConnection(t *testing.T
 	factory := &testFactory{compactGate: gate, compactEntered: entered}
 	srv := serveHost(t, Config{
 		Dir:         t.TempDir(),
-		Factory:     factory,
+		SpecFactory: factory,
 		SessionsDir: t.TempDir(),
 		StartupCwd:  t.TempDir(),
 		Build:       "test",
@@ -106,7 +106,7 @@ func TestReverseRequestAnswerDoesNotWaitForOtherRequests(t *testing.T) {
 	factory := &testFactory{askPermission: true}
 	srv := serveHost(t, Config{
 		Dir:         t.TempDir(),
-		Factory:     factory,
+		SpecFactory: factory,
 		SessionsDir: t.TempDir(),
 		StartupCwd:  t.TempDir(),
 		Build:       "test",
@@ -276,7 +276,7 @@ func TestRequestDuringShutdownIsRefused(t *testing.T) {
 	factory := &testFactory{}
 	srv := serveHost(t, Config{
 		Dir:         t.TempDir(),
-		Factory:     factory,
+		SpecFactory: factory,
 		SessionsDir: t.TempDir(),
 		StartupCwd:  t.TempDir(),
 		Build:       "test",
@@ -320,7 +320,7 @@ func TestPanickingHandlerAnswersInternalErrorAndKeepsTheHostAlive(t *testing.T) 
 	factory := &testFactory{panicMethod: "compact"}
 	srv := serveHost(t, Config{
 		Dir:         t.TempDir(),
-		Factory:     factory,
+		SpecFactory: factory,
 		SessionsDir: t.TempDir(),
 		StartupCwd:  t.TempDir(),
 		Build:       "test",
@@ -361,7 +361,7 @@ func TestPanickingSubmitIsRecoveredToo(t *testing.T) {
 	factory := &testFactory{panicMethod: "submit"}
 	srv := serveHost(t, Config{
 		Dir:         t.TempDir(),
-		Factory:     factory,
+		SpecFactory: factory,
 		SessionsDir: t.TempDir(),
 		StartupCwd:  t.TempDir(),
 		Build:       "test",
@@ -401,7 +401,7 @@ func TestBatchIsolatesPanickingItemAndKeepsTheRest(t *testing.T) {
 	factory := &testFactory{panicMethod: "compact"}
 	srv := serveHost(t, Config{
 		Dir:         t.TempDir(),
-		Factory:     factory,
+		SpecFactory: factory,
 		SessionsDir: t.TempDir(),
 		StartupCwd:  t.TempDir(),
 		Build:       "test",

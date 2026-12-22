@@ -1,0 +1,4 @@
+{
+  "type": "WireToolAttachParams",
+  "body": {"sessionId":"s1","callId":"c1"}
+}

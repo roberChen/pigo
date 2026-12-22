@@ -1,0 +1,4 @@
+{
+  "type": "WireSubAgentProgressData",
+  "body": {"id":"sa1","desc":"scan","activity":"reading","tokens":10,"blocks":[{"seq":1,"kind":"text","detail":"..."}]}
+}

@@ -1,0 +1,4 @@
+{
+  "type": "WireHostStatus",
+  "body": {"pid":1,"build":"dev","startedAt":"2026-01-02T03:04:05Z","sessions":2,"socket":"/tmp/h.sock","daemon":true}
+}

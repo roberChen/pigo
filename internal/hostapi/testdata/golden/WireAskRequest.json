@@ -1,0 +1,4 @@
+{
+  "type": "WireAskRequest",
+  "body": {"sessionId":"s1","requestId":"req-1","questions":[{"question":"Q?","options":["a"],"multi":false}],"timeoutMs":300000}
+}

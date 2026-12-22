@@ -1,10 +1,18 @@
 // This file tests the client's event pipeline
-// (spec-host-standard-interface §4.4, §7.1; TC-EVT-001, TC-EVT-004,
-// TC-EVT-011, TC-EVT-014): sequenced events reach OnEvent/OnSessionEvent in
-// arrival order, control notifications reach OnControl and never the ordered
-// stream, an unknown type is still delivered with its Type preserved, a callback
-// may call back into the client without deadlocking, and a panicking callback is
-// contained and counted.
+// (spec-host-standard-interface §4.4, §7.1): sequenced events reach
+// OnEvent/OnSessionEvent in arrival order, control notifications reach
+// OnControl and never the ordered stream (the client-side half of TC-SEQ-013),
+// an unknown type is still delivered with its Type preserved (TC-SEQ-010), a
+// callback may call back into the client without deadlocking, and a panicking
+// callback is contained and counted.
+//
+// Except for the two cases labelled TC-SEQ-010/TC-SEQ-013 above, the tests in
+// this file are hostclient-internal supplementary cases, not §10 spec TCs; their
+// contract lives in §4.4/§7.1. For TC-SEQ-013 this file covers only the
+// client-side channel separation (control enters OnControl and never the ordered
+// stream); the server-side half — seq continuity, replay excluding control and
+// control being repeatable/not guaranteed to replay — is pinned by
+// internal/hostmanager/seq_replay_test.go.
 package hostclient
 
 import (
@@ -149,9 +157,12 @@ func TestSequencedEventsReachOnEventFilteredBySession(t *testing.T) {
 	}
 }
 
-// TestControlNotificationsReachOnlyOnControl pins §4.4's unsequenced channel:
-// every control type reaches OnControl in arrival order and none of them enters
-// the ordered stream; a sequenced event never reaches OnControl either.
+// TestControlNotificationsReachOnlyOnControl pins §4.4's unsequenced channel
+// (the client-side half of TC-SEQ-013): every control type reaches OnControl in
+// arrival order and none of them enters the ordered stream; a sequenced event
+// never reaches OnControl either. The server-side half of TC-SEQ-013 (seq
+// continuity, replay excluding control, control repeatable) is pinned by
+// internal/hostmanager/seq_replay_test.go.
 func TestControlNotificationsReachOnlyOnControl(t *testing.T) {
 	h, dir := newScriptedHost(t)
 	c := connectScripted(t, dir)
@@ -200,8 +211,8 @@ func TestControlNotificationsReachOnlyOnControl(t *testing.T) {
 }
 
 // TestUnknownEventTypeIsDeliveredWithTypePreserved pins forward compatibility
-// (§4.4): a type this client does not know is delivered as-is, never an error
-// and never a stream reset.
+// (TC-SEQ-010, §4.4): a type this client does not know is delivered as-is,
+// never an error and never a stream reset.
 func TestUnknownEventTypeIsDeliveredWithTypePreserved(t *testing.T) {
 	h, dir := newScriptedHost(t)
 	c := connectScripted(t, dir)

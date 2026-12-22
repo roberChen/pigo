@@ -225,7 +225,7 @@ func TestHostRestartResumesPersistedSessionUnderNewEpochAndSeq(t *testing.T) {
 
 	first := serveHost(t, Config{
 		Dir:         stateDir,
-		Factory:     &testFactory{},
+		SpecFactory: &testFactory{},
 		SessionsDir: sessionsDir,
 		StartupCwd:  startup,
 		Build:       "test",
@@ -274,7 +274,7 @@ func TestHostRestartResumesPersistedSessionUnderNewEpochAndSeq(t *testing.T) {
 	factory2 := &testFactory{history: msgs}
 	second := serveHost(t, Config{
 		Dir:         stateDir,
-		Factory:     factory2,
+		SpecFactory: factory2,
 		SessionsDir: sessionsDir,
 		StartupCwd:  startup,
 		Build:       "test",
@@ -369,7 +369,7 @@ func TestConnectionEOFDoesNotCancelInFlightRequest(t *testing.T) {
 	factory := &testFactory{compactGate: make(chan struct{})}
 	srv := serveHost(t, Config{
 		Dir:         t.TempDir(),
-		Factory:     factory,
+		SpecFactory: factory,
 		SessionsDir: t.TempDir(),
 		StartupCwd:  t.TempDir(),
 		Build:       "test",

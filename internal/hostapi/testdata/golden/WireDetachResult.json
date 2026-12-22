@@ -1,0 +1,4 @@
+{
+  "type": "WireDetachResult",
+  "body": {"ok":true,"detached":1,"watching":0}
+}

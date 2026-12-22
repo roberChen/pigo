@@ -1,0 +1,4 @@
+{
+  "type": "WireContent",
+  "body": {"type":"toolCall","toolCallId":"c1","name":"bash","arguments":{"command":"ls"}}
+}

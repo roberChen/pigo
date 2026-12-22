@@ -1,0 +1,4 @@
+{
+  "type": "WireShutdownResult",
+  "body": {"ok":true,"timedOut":false}
+}

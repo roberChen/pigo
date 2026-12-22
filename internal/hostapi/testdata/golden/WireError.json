@@ -1,0 +1,4 @@
+{
+  "type": "WireError",
+  "body": {"code":1003,"message":"busy"}
+}

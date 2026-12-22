@@ -1,0 +1,4 @@
+{
+  "type": "Request",
+  "body": {"jsonrpc":"2.0","id":"1","method":"session.state","params":{"sessionId":"s1"}}
+}

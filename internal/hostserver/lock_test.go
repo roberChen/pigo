@@ -21,7 +21,7 @@ func newTestServer(t *testing.T, dir string, mutate ...func(*Config)) *Server {
 	t.Helper()
 	cfg := Config{
 		Dir:         dir,
-		Factory:     &testFactory{},
+		SpecFactory: &testFactory{},
 		SessionsDir: t.TempDir(),
 		StartupCwd:  t.TempDir(),
 		Build:       "test",

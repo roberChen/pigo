@@ -1,0 +1,4 @@
+{
+  "type": "WireTrustInfo",
+  "body": {"enabled":true,"found":true,"decision":"trusted","sessionTrusted":false,"alwaysApproved":false}
+}

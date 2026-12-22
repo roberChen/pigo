@@ -5,12 +5,27 @@
 package hostapi
 
 import (
+	"bytes"
 	"encoding/json"
+	"flag"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+// updateGoldenFiles rewrites testdata/golden/*.json from goldenExamples() when
+// TestGoldenFilesOnDisk runs with -update. It is the canonical regeneration
+// path documented in spec §9.2/§9.3:
+//
+//	go test ./internal/hostapi -run TestGoldenFilesOnDisk -update
+//
+// The flag only takes effect inside this test: because it is a test-local flag,
+// it must be combined with `-run TestGoldenFilesOnDisk` (other tests do not read
+// it and do not rewrite the directory). The generated files are deterministic:
+// each file is the exact byte string in writeGoldenFiles, so running -update
+// twice produces no diff.
+var updateGoldenFiles = flag.Bool("update", false, "rewrite testdata/golden/*.json from goldenExamples()")
 
 // goldenExample pairs a schema type name with a JSON example.
 type goldenExample struct {
@@ -201,24 +216,76 @@ func TestGoldenExamplesMatchSchema(t *testing.T) {
 	}
 }
 
+// writeGoldenFiles deterministically regenerates testdata/golden/<Type>.json
+// from goldenExamples(). It is the only writer of the golden directory:
+// `-update` produces exactly the generated set and drops stale files, so a
+// second run has no diff.
+func writeGoldenFiles(t *testing.T) {
+	t.Helper()
+	dir := filepath.Join("testdata", "golden")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("create golden dir: %v", err)
+	}
+	examples := goldenExamples()
+	generated := make(map[string]bool, len(examples))
+	for _, ex := range examples {
+		name := ex.Type + ".json"
+		generated[name] = true
+		typeName, err := json.Marshal(ex.Type)
+		if err != nil {
+			t.Fatalf("marshal golden type %q: %v", ex.Type, err)
+		}
+		content := "{\n  \"type\": " + string(typeName) + ",\n  \"body\": " + ex.JSON + "\n}\n"
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatalf("write golden %s: %v", name, err)
+		}
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read golden dir after write: %v", err)
+	}
+	for _, e := range entries {
+		if generated[e.Name()] {
+			continue
+		}
+		// Anything not produced by this regeneration is stale: an old golden
+		// JSON, a stray non-.json file or a subdirectory. RemoveAll is scoped to
+		// testdata/golden only (the joined path never leaves it), so -update
+		// cannot reach any other part of the repository.
+		if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil {
+			t.Fatalf("remove stale golden entry %s: %v", e.Name(), err)
+		}
+	}
+}
+
 // TestGoldenFilesOnDisk loads testdata/golden/*.json and validates them the
-// same way, so external golden files stay in lockstep with the schema.
+// same way as the source goldenExamples(), so external golden files stay in
+// lockstep with the schema. The directory is regenerated with
+// `go test ./internal/hostapi -run TestGoldenFilesOnDisk -update`.
 func TestGoldenFilesOnDisk(t *testing.T) {
+	if *updateGoldenFiles {
+		writeGoldenFiles(t)
+	}
+	examples := goldenExamples()
+	byName := make(map[string]goldenExample, len(examples))
+	for _, ex := range examples {
+		byName[ex.Type+".json"] = ex
+	}
+
 	dir := filepath.Join("testdata", "golden")
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		if os.IsNotExist(err) {
-			t.Skip("no testdata/golden directory")
-		}
-		t.Fatalf("read golden dir: %v", err)
+		t.Fatalf("read golden dir: %v (run `go test ./internal/hostapi -run TestGoldenFilesOnDisk -update` to regenerate)", err)
 	}
 	if len(entries) == 0 {
 		t.Fatal("testdata/golden exists but is empty")
 	}
+	seen := make(map[string]bool, len(entries))
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
 			continue
 		}
+		seen[e.Name()] = true
 		raw, err := os.ReadFile(filepath.Join(dir, e.Name()))
 		if err != nil {
 			t.Fatalf("read golden %s: %v", e.Name(), err)
@@ -227,8 +294,10 @@ func TestGoldenFilesOnDisk(t *testing.T) {
 			Type string          `json:"type"`
 			Body json.RawMessage `json:"body"`
 		}
-		if err := json.Unmarshal(raw, &doc); err != nil {
-			t.Errorf("golden %s is not a {type, body} envelope: %v", e.Name(), err)
+		envDec := json.NewDecoder(bytes.NewReader(raw))
+		envDec.DisallowUnknownFields()
+		if err := envDec.Decode(&doc); err != nil {
+			t.Errorf("golden %s is not a clean {type, body} envelope: %v", e.Name(), err)
 			continue
 		}
 		if _, ok := wireDTORegistry()[doc.Type]; !ok {
@@ -240,6 +309,38 @@ func TestGoldenFilesOnDisk(t *testing.T) {
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(ptr.Interface()); err != nil {
 			t.Errorf("golden %s (%s) failed schema decode: %v", e.Name(), doc.Type, err)
+		}
+		// The generated file must stay byte-identical to the string
+		// writeGoldenFiles produces (envelope and body); otherwise -update
+		// regenerates it.
+		if want, ok := byName[e.Name()]; ok {
+			if want.Type != doc.Type {
+				t.Errorf("golden %s type = %q, want %q (run -update)", e.Name(), doc.Type, want.Type)
+			}
+			if want.JSON != string(doc.Body) {
+				t.Errorf("golden %s body drifted from goldenExamples() (run -update)", e.Name())
+			}
+			typeName, err := json.Marshal(want.Type)
+			if err != nil {
+				t.Fatalf("marshal golden type %q: %v", want.Type, err)
+			}
+			wantRaw := "{\n  \"type\": " + string(typeName) + ",\n  \"body\": " + want.JSON + "\n}\n"
+			if string(raw) != wantRaw {
+				t.Errorf("golden %s is not byte-identical to goldenExamples() (run -update)", e.Name())
+			}
+		}
+	}
+	// The directory holds exactly the generated set: a missing file is a
+	// regenerate signal, and an extra file would never be exercised by
+	// goldenExamples().
+	for name := range byName {
+		if !seen[name] {
+			t.Errorf("golden file %s is missing (run -update)", name)
+		}
+	}
+	for name := range seen {
+		if _, ok := byName[name]; !ok {
+			t.Errorf("golden file %s is not generated by goldenExamples() (run -update)", name)
 		}
 	}
 }

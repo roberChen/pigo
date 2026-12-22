@@ -1,0 +1,4 @@
+{
+  "type": "WireToolResult",
+  "body": {"role":"toolResult","toolCallId":"c1","toolName":"bash","content":[{"type":"text","text":"ok"}],"isError":false,"timestamp":1700000000000}
+}

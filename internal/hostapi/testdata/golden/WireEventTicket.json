@@ -1,0 +1,4 @@
+{
+  "type": "WireEventTicket",
+  "body": {"ticket":"tk","expiresAt":"2026-01-02T03:04:05Z","sessionId":"s1","subscriptionId":"sub-1","role":"owner"}
+}

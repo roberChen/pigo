@@ -1,0 +1,4 @@
+{
+  "type": "WirePartialTool",
+  "body": {"id":"c1","name":"bash","status":"running","input":{"command":"ls"},"rawArgs":"{}"}
+}

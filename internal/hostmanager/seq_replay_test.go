@@ -3,17 +3,17 @@
 // single event outlet, the state.changed control channel, subscription
 // replacement, partial immutability and the ViewChanged-driven history shadow.
 //
-// Two tests in this file pin production bugs and are expected to fail until the
-// server is fixed; both are named after the contract they defend:
-//   - TestReplayRingStaysWithinItsEventBudget: appendRingLocked stops evicting
-//     for good once a run.started reaches the head of the ring, so a session's
-//     ring grows without bound (§3.4/§4.4 byte and count double bound).
-//   - TestResumeHistoryFirstPageUsesTheConfiguredPageBudget: hub.attach passes
-//     the raw maxBytes (0 when the client omits it) to historyPageFrom, so every
-//     resume{includeHistory:true} without maxBytes returns a single-message page
-//     with historyComplete=false. The other history assertions here therefore go
-//     through resumeHistory, which pages the pinned snapshot to completion the
-//     way a client must.
+// TestReplayRingStaysWithinItsEventBudget and
+// TestResumeHistoryFirstPageUsesTheConfiguredPageBudget are P3 regression tests.
+// They pin the contracts the P3 fixes landed for and must keep passing:
+//   - TestReplayRingStaysWithinItsEventBudget: the replay ring honours the byte
+//     and count double bound, evicting old turns while keeping the current one
+//     (§3.4/§4.4).
+//   - TestResumeHistoryFirstPageUsesTheConfiguredPageBudget: a resume with
+//     includeHistory:true and no maxBytes returns a first history page sized by
+//     the configured page budget, not a single-message page (§4.4/§4.3). The
+//     other history assertions here go through resumeHistory, which pages the
+//     pinned snapshot to completion the way a client must.
 package hostmanager
 
 import (
@@ -271,7 +271,7 @@ func TestResumeAfterSeqAndSeamlessLive(t *testing.T) {
 }
 
 // TestReplayTruncationBothPaths is TC-SEQ-005/017 (it drives eviction with
-// Notice frames, which the ring does evict correctly — see the two bug-pinning
+// Notice frames, which the ring does evict correctly — see the two regression
 // tests at the end of this file for run-bearing streams): once the ring dropped
 // events, the full-rebuild path reports eventsTruncated, an empty replay and
 // replayFrom=replayTo=lastSeq together with the history page, snapshot id and

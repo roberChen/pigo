@@ -259,10 +259,10 @@ func (f *tuiHostFactory) NewSession(_ context.Context, cfg hostmanager.SessionCo
 func startTUIHost(t *testing.T, factory hostmanager.SpecFactory, cwd, home string, httpEnabled bool, mutate ...func(*hostserver.Config)) *tuiHostFixture {
 	t.Helper()
 	cfg := hostserver.Config{
-		Dir:        t.TempDir(),
-		Factory:    factory,
-		StartupCwd: cwd,
-		Build:      "test",
+		Dir:         t.TempDir(),
+		SpecFactory: factory,
+		StartupCwd:  cwd,
+		Build:       "test",
 		// A real host finalizes its runs before closing; the grace is generous so
 		// a slow machine cannot turn that into a deadline error.
 		SessionCloseGrace: 15 * time.Second,

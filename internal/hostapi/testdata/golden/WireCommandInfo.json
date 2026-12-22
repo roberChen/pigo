@@ -1,0 +1,4 @@
+{
+  "type": "WireCommandInfo",
+  "body": {"name":"status","description":"show status"}
+}

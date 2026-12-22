@@ -1,0 +1,4 @@
+{
+  "type": "WireSessionSetThinkingParams",
+  "body": {"sessionId":"s1","thinking":"high"}
+}

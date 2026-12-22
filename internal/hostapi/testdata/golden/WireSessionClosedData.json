@@ -1,0 +1,4 @@
+{
+  "type": "WireSessionClosedData",
+  "body": {"reason":"closed","sessionId":"s1"}
+}

@@ -1,0 +1,4 @@
+{
+  "type": "WireHelloParams",
+  "body": {"version":2,"token":"t","client":"attach","leaseId":"l1"}
+}

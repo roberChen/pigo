@@ -1,0 +1,4 @@
+{
+  "type": "WireToolInputParams",
+  "body": {"sessionId":"s1","attachmentId":"a1","inputSeq":1,"input":{"k":true}}
+}

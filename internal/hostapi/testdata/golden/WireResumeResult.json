@@ -1,0 +1,4 @@
+{
+  "type": "WireResumeResult",
+  "body": {"role":"owner","state":{"snapshot":{"rev":1,"session":{"id":"s1","createdAt":"2026-01-02T03:04:05Z","updatedAt":"2026-01-02T03:04:05Z"},"model":{"id":"m","thinking":"off","budget":{}},"usage":{},"tools":[],"skills":[],"mcp":[],"trust":{"enabled":true,"found":false,"decision":"undecided","sessionTrusted":false,"alwaysApproved":false},"busy":false,"running":false,"inputQueueable":true,"compactOwnsKeyboard":false,"shellBusy":false,"operation":"","gate":{},"reload":{"inProgress":false,"summary":[],"at":"2026-01-02T03:04:05Z"}},"subAgents":[],"subAgentsVersion":0,"rev":1,"resumeHint":""},"epoch":"e1","history":[],"historyNextOffset":0,"historyComplete":true,"historySnapshotId":"snap-1","replay":[],"replayFrom":0,"replayTo":0,"eventsTruncated":false}
+}

@@ -1,0 +1,4 @@
+{
+  "type": "WireRunStartedData",
+  "body": {"prompt":"hi","runId":"r1"}
+}

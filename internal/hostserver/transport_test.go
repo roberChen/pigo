@@ -538,7 +538,7 @@ func startHost(t *testing.T, o testHostOpts) (*Server, string, string) {
 	t.Setenv("PIGO_HOME", t.TempDir())
 	cfg := Config{
 		Dir:         t.TempDir(),
-		Factory:     &testFactory{},
+		SpecFactory: &testFactory{},
 		SessionsDir: t.TempDir(),
 		StartupCwd:  t.TempDir(),
 		Build:       "test",
@@ -1087,7 +1087,7 @@ func TestContextCancellationShutsDownWithSignalReason(t *testing.T) {
 	dir := t.TempDir()
 	srv, err := NewServer(Config{
 		Dir:         dir,
-		Factory:     &testFactory{},
+		SpecFactory: &testFactory{},
 		SessionsDir: t.TempDir(),
 		StartupCwd:  t.TempDir(),
 	})
@@ -1204,7 +1204,7 @@ func TestReversePermissionRequestRoundTrip(t *testing.T) {
 	factory := &testFactory{askPermission: true}
 	srv, err := NewServer(Config{
 		Dir:         dir,
-		Factory:     factory,
+		SpecFactory: factory,
 		SessionsDir: t.TempDir(),
 		StartupCwd:  t.TempDir(),
 	})

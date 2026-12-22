@@ -1,0 +1,4 @@
+{
+  "type": "WireCloseResult",
+  "body": {"ok":true,"resumeHint":"pigo -c s1"}
+}

@@ -1,0 +1,4 @@
+{
+  "type": "WireUsageInfo",
+  "body": {"known":true,"measured":true,"used":100,"provider":100,"appended":0,"compactions":0}
+}

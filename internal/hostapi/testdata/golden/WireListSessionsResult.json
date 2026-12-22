@@ -1,0 +1,4 @@
+{
+  "type": "WireListSessionsResult",
+  "body": {"sessions":[{"id":"s1","cwd":"/tmp","model":"m","preview":"hi","updatedAt":"2026-01-02T03:04:05Z"}]}
+}

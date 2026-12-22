@@ -49,7 +49,8 @@ type issuedTokenRecord struct {
 	// role is hostapi.RoleOwner or hostapi.RoleObserver: the role the caller
 	// minted, never wider than the caller's own.
 	role string
-	// capabilities is the granted set: requested ∩ caller's granted set (§4.3).
+	// capabilities is the granted set: requested ∩ caller's delegatable set
+	// (§4.3, §5.4 item 9).
 	capabilities []string
 	// sessionIDs is the session scope. Empty/nil means unrestricted.
 	sessionIDs []string
@@ -202,15 +203,37 @@ func (m *Manager) resolveIssuedTokenTTL(ttlMs int) time.Duration {
 // Callable only by an owner token or a local socket control connection; the
 // method table already refuses an observer with ERR_FORBIDDEN, and the check is
 // repeated here so the operation is safe even if a future policy table widens
-// the gate. The granted capability set is requested ∩ caller's granted set:
+// the gate. The granted capability set is requested ∩ caller's delegatable set:
 // issuance can narrow authority, never widen it. The role may not escalate —
 // only an owner can mint an owner, and an observer never reaches this code.
+//
+// The delegatable set is the caller's Capabilities strings plus one role-derived
+// capability that is both actually held and expressed as a capability string:
+// an owner's CanReadHistory() is true by role, so an owner may delegate
+// CapHistory to an issued observer token even when the HTTP owner principal
+// does not carry the history string (NewHTTPPrincipal only adds it when the
+// token presents it). At this point CanReadHistory() is equivalent to owner:
+// the !IsOwner() gate above has already hard-refused every non-owner, so
+// adding CapHistory can only narrow the history read the owner already holds,
+// never widen it. The observer token reads exactly that history, and
+// ResolveIssuedToken rebuilds the principal as observer+history, which
+// CanReadHistory() admits. The reports/skills capability strings exist, but the
+// role-derived permissions they resemble (CanReport/CanView/CanControl) consult
+// only IsOwner(), never those strings — so they grant no role-derived
+// permission and take no part in role-derived delegation; only history is
+// delegatable because CanReadHistory() admits both the owner role and the
+// history string. Issuance never widens.
 //
 // `sessionIds` may only name sessions the calling lease can already reach (a
 // live session it owns or observes, or a persisted transcript inside its cwd
 // allowlist); anything else answers ERR_FORBIDDEN without saying which part
 // failed. Every id is checked, so the answer cannot be used to probe for
-// another client's live session.
+// another client's live session. A caller whose own principal carries a
+// non-empty SessionIDs scope may only issue a subset of that scope (possibly
+// the whole scope): an omitted or empty request is ERR_FORBIDDEN, never an
+// unscoped token, and an out-of-scope id is refused like any inaccessible one
+// — issuance must fail closed and can never enlarge the caller's session
+// scope.
 //
 // The token value never appears in a log line, an error message or an event.
 func (m *Manager) opHostIssueToken(lease *Lease, params json.RawMessage) (any, error) {
@@ -232,12 +255,19 @@ func (m *Manager) opHostIssueToken(lease *Lease, params json.RawMessage) (any, e
 		return nil, hostapi.NewError(hostapi.ErrCodeForbidden, "host.issueToken requires an owner token")
 	}
 
-	// Capability intersection: only what the caller already holds can be
-	// granted (§4.3). hostapi's vocabulary is the shared one, so a capability
-	// the caller never had is dropped rather than escalated.
+	// Capability intersection: only what the caller can already delegate may be
+	// granted (§4.3, §5.4 item 9). Start from the caller's capability strings
+	// and add CapHistory when the caller's role already reads history — an owner
+	// always does, so an HTTP owner without the history string can still narrow
+	// it into an issued observer token. hostapi's vocabulary is the shared one,
+	// so a capability the caller never held is dropped rather than escalated.
+	delegatable := cloneStrings(lease.p.Capabilities)
+	if lease.p.CanReadHistory() && !hostapi.HasCapability(delegatable, hostapi.CapHistory) {
+		delegatable = append(delegatable, hostapi.CapHistory)
+	}
 	granted := make([]string, 0, len(p.Capabilities))
 	for _, c := range p.Capabilities {
-		if !hostapi.HasCapability(lease.p.Capabilities, c) {
+		if !hostapi.HasCapability(delegatable, c) {
 			continue
 		}
 		if !hostapi.HasCapability(granted, c) {
@@ -246,7 +276,8 @@ func (m *Manager) opHostIssueToken(lease *Lease, params json.RawMessage) (any, e
 	}
 
 	// Session scope: every named session must already be reachable by the
-	// caller. A malformed id is a parameter error (it can never name a session);
+	// caller, and a session-scoped caller may only issue a subset of its own
+	// scope. A malformed id is a parameter error (it can never name a session);
 	// an id outside the caller's reach is ERR_FORBIDDEN and reveals nothing.
 	scope := make([]string, 0, len(p.SessionIDs))
 	seenSession := make(map[string]bool, len(p.SessionIDs))
@@ -264,7 +295,14 @@ func (m *Manager) opHostIssueToken(lease *Lease, params json.RawMessage) (any, e
 		}
 	}
 	if len(scope) == 0 {
-		// An explicit empty list is the same as an omitted one: no scope.
+		// A session-scoped caller cannot mint an unscoped token: an omitted or
+		// empty request must fail closed instead of escaping the caller's own
+		// scope. Unscoped callers (local socket owner, static HTTP owner) keep
+		// the existing behaviour and get an unrestricted token.
+		if len(lease.p.SessionIDs) > 0 {
+			return nil, hostapi.NewError(hostapi.ErrCodeForbidden,
+				"a session-scoped token cannot issue an unscoped token")
+		}
 		scope = nil
 	}
 
@@ -294,8 +332,15 @@ func issuedTokenIdentity(key issuedTokenKey) string {
 // sessionAccessible reports whether the calling lease can already reach id: a
 // live session it owns or observes (inside its cwd allowlist), or a persisted
 // transcript whose cwd its principal may use. It is the §4.3 "sessionIds 只能
-// 覆盖调用者可访问会话" check.
+// 覆盖调用者可访问会话" check. The first gate is the caller's own principal
+// scope: a session-scoped caller may only issue tokens for sessions inside that
+// scope, so issuance can never escape it. Its only call site is
+// opHostIssueToken, and the check lives here so every path (live and persisted)
+// shares the same fail-closed scope check.
 func (m *Manager) sessionAccessible(lease *Lease, id string) bool {
+	if !principalAllowsSession(lease.p, id) {
+		return false
+	}
 	if s := m.session(id); s != nil {
 		if !s.visibleTo(lease.ID) {
 			return false

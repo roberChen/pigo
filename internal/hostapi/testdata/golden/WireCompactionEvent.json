@@ -1,0 +1,4 @@
+{
+  "type": "WireCompactionEvent",
+  "body": {"reason":"manual","tokensBefore":100,"tokensAfter":40,"summarizedCount":5,"keptCount":2,"attempt":1,"retrying":false}
+}

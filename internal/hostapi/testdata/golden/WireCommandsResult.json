@@ -1,0 +1,4 @@
+{
+  "type": "WireCommandsResult",
+  "body": {"commands":[{"name":"status","description":"show status"}]}
+}

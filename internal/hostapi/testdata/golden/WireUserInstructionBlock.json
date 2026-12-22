@@ -1,0 +1,4 @@
+{
+  "type": "WireUserInstructionBlock",
+  "body": {"summary":"asked for tests","verbatim":["run tests"]}
+}

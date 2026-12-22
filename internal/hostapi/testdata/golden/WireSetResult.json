@@ -1,0 +1,4 @@
+{
+  "type": "WireSetResult",
+  "body": {"snapshot":{"rev":2,"session":{"id":"s1","createdAt":"2026-01-02T03:04:05Z","updatedAt":"2026-01-02T03:04:05Z"},"model":{"id":"m","thinking":"high","budget":{}},"usage":{},"tools":[],"skills":[],"mcp":[],"trust":{"enabled":true,"found":false,"decision":"undecided","sessionTrusted":false,"alwaysApproved":false},"busy":false,"running":false,"inputQueueable":true,"compactOwnsKeyboard":false,"shellBusy":false,"operation":"","gate":{},"reload":{"inProgress":false,"summary":[],"at":"2026-01-02T03:04:05Z"}},"text":"thinking: high"}
+}

@@ -1,0 +1,4 @@
+{
+  "type": "WireBudgetInfo",
+  "body": {"loopWindow":128000,"inputBudget":100000,"triggerPoint":90000,"reserve":10000,"fraction":0.8}
+}

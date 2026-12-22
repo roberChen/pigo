@@ -1,0 +1,4 @@
+{
+  "type": "WireEvent",
+  "body": {"type":"text.delta","sessionId":"s1","epoch":"e1","seq":1,"runId":"r1","data":{"delta":"hi"}}
+}

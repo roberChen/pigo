@@ -1,0 +1,4 @@
+{
+  "type": "WireSessionCreateParams",
+  "body": {"cwd":"/tmp","model":"m","title":"t","clientRequestID":"cid-1","subscribe":true}
+}

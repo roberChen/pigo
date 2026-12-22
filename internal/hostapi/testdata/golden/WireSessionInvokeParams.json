@@ -1,0 +1,4 @@
+{
+  "type": "WireSessionInvokeParams",
+  "body": {"sessionId":"s1","line":"/status"}
+}

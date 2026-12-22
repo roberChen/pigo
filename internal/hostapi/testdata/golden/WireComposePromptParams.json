@@ -1,0 +1,4 @@
+{
+  "type": "WireComposePromptParams",
+  "body": {"sessionId":"s1","prompt":"$SKILL","skills":[{"name":"weather","args":[]}]}
+}

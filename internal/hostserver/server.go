@@ -59,9 +59,11 @@ type Config struct {
 	Dir string
 	// Socket overrides the endpoint; empty derives it from Dir.
 	Socket string
-	// Factory builds the runtime behind each session. Required: the transport
-	// never assembles a provider or a tool registry itself.
-	Factory hostmanager.SpecFactory
+	// SpecFactory builds the runtime behind each session. Required: the
+	// transport never assembles a provider or a tool registry itself. The name
+	// mirrors the manager's SpecFactory seam; it is not the retired
+	// hostserver.Factory type.
+	SpecFactory hostmanager.SpecFactory
 
 	// SessionsDir is the session store directory. Empty uses the default store.
 	SessionsDir string
@@ -214,8 +216,8 @@ type Server struct {
 // NewServer validates cfg and builds the host and its manager. Listen must be
 // called before Serve.
 func NewServer(cfg Config) (*Server, error) {
-	if cfg.Factory == nil {
-		return nil, errors.New("host: Config.Factory is required")
+	if cfg.SpecFactory == nil {
+		return nil, errors.New("host: Config.SpecFactory is required")
 	}
 	dir := cfg.Dir
 	if dir == "" {
@@ -251,7 +253,7 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 	mgr, err := hostmanager.New(hostmanager.Config{
 		SessionsDir:        cfg.SessionsDir,
-		Factory:            cfg.Factory,
+		Factory:            cfg.SpecFactory,
 		Limits:             cfg.Limits,
 		ReconnectGrace:     cfg.ReconnectGrace,
 		SessionCloseGrace:  cfg.SessionCloseGrace,

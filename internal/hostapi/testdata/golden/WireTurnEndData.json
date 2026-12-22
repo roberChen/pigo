@@ -1,0 +1,4 @@
+{
+  "type": "WireTurnEndData",
+  "body": {"message":{"role":"assistant","content":[],"timestamp":1700000000000},"results":[]}
+}

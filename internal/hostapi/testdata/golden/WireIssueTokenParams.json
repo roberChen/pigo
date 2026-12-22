@@ -1,0 +1,4 @@
+{
+  "type": "WireIssueTokenParams",
+  "body": {"role":"observer","capabilities":["events.seq"],"sessionIds":["s1"],"ttlMs":60000}
+}

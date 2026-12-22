@@ -1,0 +1,4 @@
+{
+  "type": "WireSkillParam",
+  "body": {"index":0,"rest":false,"default":"","placeholder":"city"}
+}

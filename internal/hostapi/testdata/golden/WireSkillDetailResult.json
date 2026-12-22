@@ -1,0 +1,4 @@
+{
+  "type": "WireSkillDetailResult",
+  "body": {"skill":{"name":"weather","body":"# weather","params":[{"index":0,"rest":false,"default":"","placeholder":"city"}]}}
+}

@@ -1,0 +1,4 @@
+{
+  "type": "WirePartial",
+  "body": {"runId":"r1","userPrompt":"hi","text":"ans","thinking":"","tools":[{"id":"c1","name":"bash","status":"running","input":{"command":"ls"},"rawArgs":"{}"}]}
+}

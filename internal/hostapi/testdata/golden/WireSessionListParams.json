@@ -1,0 +1,4 @@
+{
+  "type": "WireSessionListParams",
+  "body": {"limit":50}
+}

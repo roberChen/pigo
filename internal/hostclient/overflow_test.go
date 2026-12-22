@@ -1,10 +1,12 @@
 // This file tests the client's bounded event queue and the FlushEvents ordering
-// barrier (spec-host-standard-interface §4.4, §7.1; TC-EVT-008, TC-EVT-009):
-// a consumer that falls behind never grows the queue without bound and never
-// blocks the socket reader — the oldest streaming increments are evicted first,
-// the events that settle a turn survive, the caller is told how many were lost,
-// and FlushEvents returns only after the callbacks ran (or the connection/context
-// ended).
+// barrier (spec-host-standard-interface §4.4, §7.1): a consumer that falls
+// behind never grows the queue without bound and never blocks the socket reader
+// — the oldest streaming increments are evicted first, the events that settle a
+// turn survive, the caller is told how many were lost, and FlushEvents returns
+// only after the callbacks ran (or the connection/context ended).
+//
+// These are hostclient-internal supplementary cases, not §10 spec TCs; the
+// queue/FlushEvents contract lives in §7.1.
 package hostclient
 
 import (
@@ -54,11 +56,12 @@ func (b *blockingSubscriber) delivered() []hostapi.WireEvent {
 	return append([]hostapi.WireEvent(nil), b.seen...)
 }
 
-// TestLocalQueueOverflowEvictsOldestStreamingIncrements pins TC-EVT-008: with
-// the dispatcher parked, the queue is bounded, the oldest text.deltas are the
-// ones evicted, the authoritative run.started and the terminal done survive,
-// OnOverflow reports the exact count, and FlushEvents releases only after the
-// queue drained.
+// TestLocalQueueOverflowEvictsOldestStreamingIncrements pins the §7.1
+// bounded-queue eviction policy (hostclient internal supplementary case, not a
+// §10 spec TC): with the dispatcher parked, the queue is bounded, the oldest
+// text.deltas are the ones evicted, the authoritative run.started and the
+// terminal done survive, OnOverflow reports the exact count, and FlushEvents
+// releases only after the queue drained.
 func TestLocalQueueOverflowEvictsOldestStreamingIncrements(t *testing.T) {
 	h, dir := newScriptedHost(t)
 	c := connectScripted(t, dir)
@@ -182,9 +185,10 @@ func TestLocalQueueOverflowEvictsOldestStreamingIncrements(t *testing.T) {
 	}
 }
 
-// TestOverflowKeepsTerminalEventsWhenNothingCanBeEvicted pins TC-EVT-008's
-// terminal rule: a full queue of done/session.closed events is never evicted —
-// the incoming event is dropped instead and the loss is reported, so a consumer
+// TestOverflowKeepsTerminalEventsWhenNothingCanBeEvicted pins the §7.1
+// terminal-eviction rule (hostclient internal supplementary case, not a §10
+// spec TC): a full queue of done/session.closed events is never evicted — the
+// incoming event is dropped instead and the loss is reported, so a consumer
 // cannot be left waiting for a turn that already settled.
 func TestOverflowKeepsTerminalEventsWhenNothingCanBeEvicted(t *testing.T) {
 	h, dir := newScriptedHost(t)

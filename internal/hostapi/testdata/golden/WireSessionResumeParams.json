@@ -1,0 +1,4 @@
+{
+  "type": "WireSessionResumeParams",
+  "body": {"sessionId":"s1","mode":"owner","afterSeq":0,"includeHistory":true,"maxBytes":8192,"subscribe":true}
+}

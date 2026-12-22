@@ -1,0 +1,4 @@
+{
+  "type": "WireCompactionStartData",
+  "body": {"attempt":1,"reason":"auto","tokensBefore":100}
+}
