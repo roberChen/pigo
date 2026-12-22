@@ -1714,10 +1714,10 @@ git push origin v0.2.0
 
 | 工作流 | 触发 | 内容 | 耗时 |
 |---|---|---|---|
-| `.github/workflows/ci.yml` | 每次 commit（所有分支）、所有 PR | 辅助脚本自测 → `gofmt` 检查 → `go build` → `go vet` → `go test -race` → **10 分钟长稳**（`-race` 版 pigo）→ 进程内 host/TUI 长稳 → ubuntu/windows 各一轮短时 longstay 冒烟 | 约 15 分钟 |
+| `.github/workflows/ci.yml` | 每次 commit（所有分支）、所有 PR | 辅助脚本自测 → `gofmt` 检查 → `go build` → `go vet` → `go test -race` → **10 分钟长稳**（`-race` 版 pigo）→ 进程内长稳（4 包：`agenthost` / 本地 TUI / `hostremote` / `hostserver`）→ ubuntu/windows 各一轮短时 longstay 冒烟 | 约 15 分钟 |
 | `.github/workflows/soak.yml` | 每天北京时间 09:30（UTC 01:30），也可手动触发或由 `ci.yml` 调用 | 同样是先构建、vet、全量测试，再跑长稳；**定时那一轮跑满 2 小时**，手动可指定 10m～5h | 2 小时（定时） |
 
-长稳分两层：`longstay` 在真实 `pigo serve` 守护进程、socket/命名管道和多客户端抖动上跑满请求时长；进程内长稳（`PIGO_SOAK=1 go test -race -run '^TestSoak_' ./internal/agenthost/ ./internal/cli/tui/`）在同一个 `-race` 进程里反复驱动 `agenthost` 状态机与 Bubble Tea 事件循环，覆盖 longstay 触达不到的帧桥、ask 面板、工具视图键盘交接、斜杠命令、维护操作和 Close 路径，上限 2 分钟，避免把 CI 的 soak job 明显拉长。进程内长稳固定种子（`PIGO_SOAK_SEED`，默认 1），同一颗种子跑出同一串动作，失败后原样重跑即可复现；longstay 只有在显式传 `-seed` 时才确定（CI 的 `seed` 输入会传下去），不传就按时间取种子——那一轮真正用的种子记在 `summary.json` 的 `seed` 字段里，失败 issue 的复现命令会带上 `-seed <该值>`，所以 nightly 的失败一样能原样重跑。
+长稳分两层：`longstay` 在真实 `pigo serve` 守护进程、socket/命名管道和多客户端抖动上跑满请求时长；进程内长稳（`PIGO_SOAK=1 go test -race -run '^TestSoak_' ./internal/agenthost/ ./internal/cli/tui/ ./internal/hostremote/ ./internal/hostserver/`）在同一个 `-race` 进程里并行驱动四个包，覆盖 longstay 触达不到的路径：`agenthost` 状态机与生命周期、本地 Bubble Tea 事件循环（帧桥、ask 面板、工具视图键盘交接、斜杠命令、维护操作与 Close）、`internal/hostremote` 适配器（真实 `hostmanager` + `hosthttp` + `hostclient` 之上）、`internal/hostserver` 的 socket 与 HTTP/SSE 传输，以及 `internal/cli/tui` 里走完整远程栈的远程 TUI（`pigo attach --tui` 路径）。上限 2 分钟，避免把 CI 的 soak job 明显拉长。进程内长稳固定种子（`PIGO_SOAK_SEED`，默认 1）：`agenthost`、`hostremote`、`hostserver` 按种子确定场景顺序，本地与远程 TUI 按种子确定变体与动作选择（其每轮动作数依赖实际帧流，故不是逐字节可重放），失败后以同一颗种子加长时长重跑即可复现问题路径；longstay 只有在显式传 `-seed` 时才确定（CI 的 `seed` 输入会传下去），不传就按时间取种子——那一轮真正用的种子记在 `summary.json` 的 `seed` 字段里，失败 issue 的复现命令会带上 `-seed <该值>`，所以 nightly 的失败一样能原样重跑。
 
 ### 为什么每次提交都要跑长稳
 
@@ -1732,7 +1732,7 @@ git push origin v0.2.0
 3. **构建受测二进制**：默认 `go build -race -o pigo-soak ./cmd/pigo`，让数据竞争从「偶发线上问题」变成当场失败；长稳进程另设 `GORACE=halt_on_error=1`，一旦检测到竞争立即退出并留下完整竞争栈。
 4. **跑 longstay**：`./longstay -duration … -pigo ./pigo-soak`。外层 `timeout --signal=INT` 只是安全网：harness 自己按 `-duration` 停止并做优雅关闭，只有卡死时才在 120s 后强杀。
 5. **提前退出判定**：longstay 把 SIGINT 视为正常停止（交互使用时这是对的），因此工作流按**墙钟时长**兜底——跑不满请求时长就判失败，即使 `summary.json` 写着 `pass: true`。
-6. **跑进程内长稳**：`PIGO_SOAK=1 PIGO_SOAK_DURATION=… go test -race -v -run '^TestSoak_' ./internal/agenthost/ ./internal/cli/tui/`，两个包并行，最长 2 分钟；`-v` 让每个包末尾那行计数（`agenthost soak: rounds=…` / `tui soak: cycles=…`）进日志，日志里两行都在才算这一步真跑过（`-run` 匹配不到测试时 `go test` 也会退出 0）；真正的时长轴由 longstay 负责。`TestSoak_HostLifecycle` 循环覆盖提交/排队/取消、compact/rebuild/reload、会话切换、配置代际与报告窗口、`/sh`、MCP/技能、交互工具附着与 detach、question 工具、自动压缩、保存失败警告、子 Agent 关停与多种 Close 路径；`TestSoak_TUIEventLoop` 用真实 host + 环回网关 + tea 命令泵随机发送 prompt、斜杠命令、ask 回答/取消、工具视图按键、中断与 resize，并覆盖模型/技能/MCP/resume 选择器、工具视图键盘交接、reload 与芯片裁剪、粘性压缩重试、保存失败警告、状态栏抽屉点击与全量斜杠投影，同时持续校验 Snapshot 不变量与帧高度——帧高度不只看 `View()` 的总行数（`clipFrameToHeight` 会把超高的装配从顶部裁掉，只看它等于什么都没校验），而是把各部件各自渲染的行数重新加起来，只要 `relayout` 给正文区留了行，装配就必须自己就放得下，不许靠裁剪。
+6. **跑进程内长稳**：`PIGO_SOAK=1 PIGO_SOAK_DURATION=… go test -race -v -run '^TestSoak_' ./internal/agenthost/ ./internal/cli/tui/ ./internal/hostremote/ ./internal/hostserver/`，四个包并行，最长 2 分钟；`-v` 让每个包末尾那行计数（`agenthost soak: rounds=…` / `tui soak: cycles=…` / `hostremote soak: rounds=…` / `hostserver soak: rounds=…` / `tui remote soak: cycles=…`）进日志，日志里五行都在才算这一步真跑过（`-run` 匹配不到测试时 `go test` 也会退出 0）；真正的时长轴由 longstay 负责。`TestSoak_HostLifecycle` 循环覆盖提交/排队/取消、compact/rebuild/reload、会话切换、配置代际与报告窗口、`/sh`、MCP/技能、交互工具附着与 detach、question 工具、自动压缩、保存失败警告、子 Agent 关停与多种 Close 路径；`TestSoak_TUIEventLoop` 用真实 host + 环回网关 + tea 命令泵随机发送 prompt、斜杠命令、ask 回答/取消、工具视图按键、中断与 resize，并覆盖模型/技能/MCP/resume 选择器、工具视图键盘交接、reload 与芯片裁剪、粘性压缩重试、保存失败警告、状态栏抽屉点击与全量斜杠投影，同时持续校验 Snapshot 不变量与帧高度——帧高度不只看 `View()` 的总行数（`clipFrameToHeight` 会把超高的装配从顶部裁掉，只看它等于什么都没校验），而是把各部件各自渲染的行数重新加起来，只要 `relayout` 给正文区留了行，装配就必须自己就放得下，不许靠裁剪；`TestSoak_RemoteHost`（`internal/hostremote`）在真实 `hostmanager` + `hosthttp` + `hostclient` 之上循环驱动远程适配器的附加/重建/租约与反向请求路径；`TestSoak_HostStack`（`internal/hostserver`）循环跑真实 host 的 socket 与 HTTP+SSE 传输（握手、租约、订阅、反向请求、关闭）；`TestSoak_TUIRemote`（`internal/cli/tui`）走完整远程 TUI 栈：一个真实 host 同时开 socket 与 HTTP+SSE，每轮新建连接与会话，经 `hostremote` 适配器驱动 TUI 的 read / question（ask 面板）/ write（权限面板允许或拒绝）/ 流式进行中中断四类流程，并插入随机 resize（校验帧高）、`/new` 与会话切换，每轮校验快照与附着不变量、有界关闭与事件通道关闭。
 
 `race` 输入在可复用工作流里是字符串（`"true"`／`"false"`）而不是 boolean：GitHub 表达式在类型不同时按数字比较，`inputs.race == false` 在 `inputs` 整个为 null（定时触发）时也为真，会让定时任务悄悄关掉 `-race`。
 
@@ -1773,9 +1773,13 @@ go tool longstay -duration 20s -seed 42 -initial-clients 2 -max-clients 4 \
 go build -race -o pigo-soak ./cmd/pigo
 GORACE=halt_on_error=1 go tool longstay -duration 10m -pigo ./pigo-soak -output e2e-results/soak
 
-# 进程内 host/TUI 长稳（本地冒烟 30s；CI 取请求时长与 2 分钟的较小值）
+# 进程内长稳（4 包；本地冒烟 30s；CI 取请求时长与 2 分钟的较小值）
 PIGO_SOAK=1 PIGO_SOAK_DURATION=30s PIGO_SOAK_SEED=1 \
-  go test -race -run '^TestSoak_' -count=1 ./internal/agenthost/ ./internal/cli/tui/
+  go test -race -run '^TestSoak_' -count=1 ./internal/agenthost/ ./internal/cli/tui/ ./internal/hostremote/ ./internal/hostserver/
+
+# 单跑远程 TUI 长稳（例如只改了 hostremote / hostserver / 远程 TUI 时）
+PIGO_SOAK=1 PIGO_SOAK_DURATION=30s PIGO_SOAK_SEED=1 \
+  go test -race -v -run '^TestSoak_TUIRemote$' ./internal/cli/tui/
 ```
 
 ---

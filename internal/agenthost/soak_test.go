@@ -116,6 +116,7 @@ func TestSoak_HostLifecycle(t *testing.T) {
 		{"subagent_close", run.subagentClose},
 		{"report_window", run.reportWindow},
 		{"close_variants", run.closeVariants},
+		{"permission_denied", run.permissionDenied},
 	}
 
 	deadline := time.Now().Add(duration)
@@ -156,6 +157,15 @@ func soakNewHostOnly(t *testing.T, prov provider.Provider, prompter Prompter, ex
 		ProviderName: "soak-provider",
 		Provider:     prov,
 		Reloader:     newFakeReloader(),
+		// The soak stands in for a trusted local session started with
+		// --approve: the permission gate (authorizeToolCall) classifies every
+		// test-local tool such as probeTool as side_effect, so without this
+		// seed every tool call in a temp PIGO_HOME would be blocked as
+		// untrusted and the interactive/degrade scenarios would never reach a
+		// ToolStart. The untrusted denial path itself is covered by the
+		// permissionDenied scenario below, which sets Approve back to false and
+		// installs a denying Approver.
+		Approve: true,
 	}
 	if extra != nil {
 		extra(&spec)
@@ -1995,5 +2005,72 @@ func (r *soakRun) closeWithShellInFlight() {
 	}
 	if _, err := h.Invoke(r.ctx, "/help"); !errors.Is(err, ErrClosed) {
 		r.t.Fatalf("Invoke after Close = %v, want ErrClosed", err)
+	}
+}
+
+// permissionDenied covers the untrusted half of the permission gate that the
+// Approve seed otherwise hides: an untrusted session with a denying Approver
+// must not start the side-effect tool, must hand the model the operator's
+// denial text, and must still end the run cleanly.
+func (r *soakRun) permissionDenied() {
+	tool := &probeTool{name: "soak_denied"}
+	tool.body = func(context.Context, string, agentcore.ToolUpdateFunc) (agentcore.AgentToolResult, error) {
+		return textResult("the denied tool ran"), nil
+	}
+	approver := &recordingApprover{decide: func(context.Context, PermissionRequest) (PermissionDecision, error) {
+		return PermissionDecision{Allow: false}, nil
+	}}
+	cwd := r.t.TempDir()
+	var mu sync.Mutex
+	var secondRequest agentcore.MessageList
+	prov := &recordingTurnProvider{
+		onTurn: func(n int, req provider.CompletionRequest) agentcore.AssistantMessage {
+			if n == 0 {
+				return toolCallAssistant("soak-denied-call", tool.name, `{"description":"soak denied call"}`)
+			}
+			mu.Lock()
+			secondRequest = append(agentcore.MessageList(nil), req.Context.Messages...)
+			mu.Unlock()
+			return textAssistant("denied answer")
+		},
+	}
+	h, log := soakNewHost(r.t, prov, nil, func(spec *Spec) {
+		spec.Approve = false
+		spec.Cwd = cwd
+		spec.Tools = []agentcore.AgentTool{tool}
+		spec.Approver = approver
+	})
+	defer soakCloseHost(r.t, h, log)
+
+	startPrompt(r.t, h, "go")
+	waitFor(r.t, "the denied run to end", func() bool { return log.count(isDoneFrame) == 1 })
+	soakAssertIdle(r.t, h, "after permission_denied")
+
+	if n := tool.calls.Load(); n != 0 {
+		r.t.Fatalf("denied tool executed %d time(s), want 0", n)
+	}
+	if n := log.count(func(ev Event) bool { _, ok := ev.(ToolStart); return ok }); n != 0 {
+		r.t.Fatalf("denied call emitted %d ToolStart frame(s), want 0", n)
+	}
+	if n := log.count(func(ev Event) bool { _, ok := ev.(ToolEnd); return ok }); n != 0 {
+		r.t.Fatalf("denied call emitted %d ToolEnd frame(s), want 0", n)
+	}
+	if n := len(approver.recorded()); n != 1 {
+		r.t.Fatalf("Approver was consulted %d time(s), want 1", n)
+	}
+	mu.Lock()
+	msgs := append(agentcore.MessageList(nil), secondRequest...)
+	mu.Unlock()
+	found := ""
+	for _, m := range msgs {
+		if tr, ok := m.(agentcore.ToolResultMessage); ok && tr.ToolCallID == "soak-denied-call" {
+			found = agentcore.ContentToText(tr.Content)
+		}
+	}
+	if !strings.Contains(found, "blocked") || !strings.Contains(found, "permission denied") {
+		r.t.Fatalf("tool result seen by the model = %q, want the operator denial text", found)
+	}
+	if done := doneFrames(log.snapshot()); len(done) != 1 || done[0].Err != nil {
+		r.t.Fatalf("Done frames after a denial = %+v, want one clean Done", done)
 	}
 }

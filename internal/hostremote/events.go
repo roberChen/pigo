@@ -515,7 +515,7 @@ func (h *Host) onControl(ev hostapi.WireEvent) {
 		if json.Unmarshal(ev.Data, &d) != nil {
 			return
 		}
-		h.onStateChanged(d)
+		h.onStateChanged(ev.SessionID, d)
 
 	case hostapi.EventTypeResyncRequired:
 		var d hostapi.WireResyncRequiredData
@@ -555,9 +555,27 @@ func (h *Host) onControl(ev hostapi.WireEvent) {
 
 // onStateChanged installs a pushed state, or fetches it when the payload was too
 // large to inline. An older rev is dropped (§4.4).
-func (h *Host) onStateChanged(d hostapi.WireStateChangedData) {
+//
+// The notification is scoped to the session named by the framing event
+// (sessionID): a connection can observe more than one session, so a
+// state.changed produced for the session a /new or /resume just left must not
+// replace the attached session's cache. Snapshot revisions are counted per
+// session, so the rev filter alone cannot tell the two apart. The session
+// check and the inline apply share one seqMu hold (seqMu → mu), so a switch
+// cannot interleave between them.
+func (h *Host) onStateChanged(sessionID string, d hostapi.WireStateChangedData) {
 	if d.State != nil {
-		h.applyState(*d.State, false)
+		h.seqMu.Lock()
+		if sessionID == "" || h.currentSessionID() == sessionID {
+			h.applyState(*d.State, false)
+		}
+		h.seqMu.Unlock()
+		return
+	}
+	// Fetch branch: the check mirrors the inline branch above and refreshState
+	// no-ops when no session is attached yet (an empty current id matches the
+	// inline rule: nothing is attributed to this adapter, so nothing is applied).
+	if sessionID != "" && h.currentSessionID() != sessionID {
 		return
 	}
 	h.mu.Lock()

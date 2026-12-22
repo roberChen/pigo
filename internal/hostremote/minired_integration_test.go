@@ -16,6 +16,8 @@ package hostremote
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -48,10 +50,21 @@ type scriptHost struct {
 	// toolCalls holds the live tool calls an attachment can target (P7). It is
 	// empty unless a test registers one with addToolCall.
 	toolCalls map[string]*scriptToolCall
+	// prompter and approver are the manager's own reverse-request seams
+	// (cfg.Prompter / cfg.Approver), captured at construction so a test can
+	// drive permission.request and ask.request through the manager the way
+	// agenthost's permission gate and question tool do.
+	prompter agenthost.Prompter
+	approver agenthost.Approver
 }
 
 func newScriptHost(cfg hostmanager.SessionConfig) *scriptHost {
-	h := &scriptHost{events: make(chan agenthost.Event, 64), cwd: cfg.Cwd}
+	h := &scriptHost{
+		events:   make(chan agenthost.Event, 64),
+		cwd:      cfg.Cwd,
+		prompter: cfg.Prompter,
+		approver: cfg.Approver,
+	}
 	h.snap = agenthost.Snapshot{
 		Rev:            1,
 		Session:        agenthost.SessionInfo{ID: "script", Cwd: cfg.Cwd, CreatedAt: time.Unix(1700000000, 0).UTC(), UpdatedAt: time.Unix(1700000001, 0).UTC()},
@@ -86,6 +99,14 @@ func (h *scriptHost) lastPrompt() string {
 	defer h.lastRawMu.Unlock()
 	return h.lastRaw
 }
+
+// sessionPrompter returns the manager's Prompter seam for this session: the
+// question tool is handed this exact value as agenthost's asker.
+func (h *scriptHost) sessionPrompter() agenthost.Prompter { return h.prompter }
+
+// sessionApprover returns the manager's Approver seam for this session: the
+// permission gate consults this exact value for a side-effect tool call.
+func (h *scriptHost) sessionApprover() agenthost.Approver { return h.approver }
 
 func (h *scriptHost) Snapshot() agenthost.Snapshot {
 	h.mu.Lock()
@@ -277,20 +298,47 @@ type minired struct {
 	ownerTok string
 	obsTok   string
 	baseURL  string
+	// clientDir is the state directory connect hands hostclient.Connect.
+	// newMiniredCycle points it at a directory under the fixture root; empty
+	// falls back to a fresh t.TempDir() per connection.
+	clientDir string
 }
 
+// newMinired builds the fixture on a private PIGO_HOME and registers its
+// teardown with t.Cleanup, which is what the single-shot integration tests
+// want.
 func newMinired(t *testing.T, mutate ...func(*hostmanager.Config)) *minired {
 	t.Helper()
 	t.Setenv("PIGO_HOME", t.TempDir())
-	cwd := t.TempDir()
+	m, teardown := newMiniredCycle(t, t.TempDir(), mutate...)
+	t.Cleanup(teardown)
+	return m
+}
 
-	trustMgr, err := trust.NewManager(t.TempDir() + "/trust.json")
+// newMiniredCycle builds one manager + hosthttp server + scripted session-host
+// factory under root and returns the fixture with the teardown that shuts it
+// down. Nothing is registered with t.Cleanup: the soak's per-cycle fixture owns
+// the teardown so a long run does not keep every manager, listener and
+// goroutine alive until the test returns.
+func newMiniredCycle(t *testing.T, root string, mutate ...func(*hostmanager.Config)) (*minired, func()) {
+	t.Helper()
+	cwd := filepath.Join(root, "cwd")
+	sessionsDir := filepath.Join(root, "sessions")
+	httpDir := filepath.Join(root, "http")
+	clientDir := filepath.Join(root, "client")
+	for _, dir := range []string{cwd, sessionsDir, httpDir, clientDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatalf("newMiniredCycle: mkdir %s: %v", dir, err)
+		}
+	}
+
+	trustMgr, err := trust.NewManager(filepath.Join(root, "trust.json"))
 	if err != nil {
 		t.Fatalf("trust.NewManager: %v", err)
 	}
 	factory := &scriptFactory{}
 	cfg := hostmanager.Config{
-		SessionsDir:   t.TempDir(),
+		SessionsDir:   sessionsDir,
 		Trust:         trustMgr,
 		Factory:       factory,
 		StartupCwd:    cwd,
@@ -317,7 +365,7 @@ func newMinired(t *testing.T, mutate ...func(*hostmanager.Config)) *minired {
 	}
 	srv, err := hosthttp.New(hosthttp.Config{
 		Manager:       mgr,
-		Dir:           t.TempDir(),
+		Dir:           httpDir,
 		OwnerToken:    ownerTok,
 		ObserverToken: obsTok,
 		Diagf:         func(string, ...any) {},
@@ -328,30 +376,35 @@ func newMinired(t *testing.T, mutate ...func(*hostmanager.Config)) *minired {
 	if err := srv.Start(); err != nil {
 		t.Fatalf("hosthttp.Start: %v", err)
 	}
-	t.Cleanup(func() {
+	teardown := func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		mgr.Shutdown(ctx, hostapi.ShutdownReasonShutdown)
 		srv.Wait()
 		_ = srv.Close()
-	})
-	return &minired{
-		t:        t,
-		mgr:      mgr,
-		srv:      srv,
-		factory:  factory,
-		cwd:      cwd,
-		ownerTok: ownerTok,
-		obsTok:   obsTok,
-		baseURL:  srv.Scheme() + "://" + srv.Addr(),
 	}
+	return &minired{
+		t:         t,
+		mgr:       mgr,
+		srv:       srv,
+		factory:   factory,
+		cwd:       cwd,
+		ownerTok:  ownerTok,
+		obsTok:    obsTok,
+		baseURL:   srv.Scheme() + "://" + srv.Addr(),
+		clientDir: clientDir,
+	}, teardown
 }
 
 // connect opens one HTTP transport connection presenting token.
 func (m *minired) connect(token string) *hostclient.Client {
 	m.t.Helper()
+	dir := m.clientDir
+	if dir == "" {
+		dir = m.t.TempDir()
+	}
 	c, err := hostclient.Connect(hostclient.Options{
-		Dir:         m.t.TempDir(),
+		Dir:         dir,
 		Transport:   hostclient.TransportHTTP,
 		URL:         m.baseURL,
 		Token:       token,

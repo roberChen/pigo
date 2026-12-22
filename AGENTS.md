@@ -151,10 +151,18 @@ results are appended and the inner loop repeats until no tool calls, then
   `internal/trust/manager_test.go`).
 - Long-stability is two layers: `go tool longstay` (real `pigo serve` over
   socket/pipe) and env-gated in-process soaks
-  (`PIGO_SOAK=1 go test -race -run '^TestSoak_' ./internal/agenthost/ ./internal/cli/tui/`).
-  When a change touches host/TUI state-machine or event flows, add it to the
-  scenario lists in `internal/agenthost/soak_test.go` / `internal/cli/tui/soak_test.go`;
-  both run from `.github/workflows/soak.yml`.
+  (`PIGO_SOAK=1 go test -race -run '^TestSoak_' ./internal/agenthost/ ./internal/cli/tui/ ./internal/hostremote/ ./internal/hostserver/`).
+  When a change touches host/TUI state-machine, transport or event flows, add
+  it to the matching scenario list: `internal/agenthost/soak_test.go`
+  (`TestSoak_HostLifecycle`), `internal/cli/tui/soak_test.go`
+  (`TestSoak_TUIEventLoop`, local TUI), `internal/cli/tui/soak_remote_test.go`
+  (`TestSoak_TUIRemote`, the real remote stack over socket and HTTP+SSE),
+  `internal/hostremote/soak_test.go` (`TestSoak_RemoteHost`) and
+  `internal/hostserver/soak_test.go` (`TestSoak_HostStack`). All four packages
+  run from `.github/workflows/soak.yml`, whose grep guard requires every marker
+  line to appear in `inproc-soak.log`: `agenthost soak: rounds=`,
+  `tui soak: cycles=`, `hostremote soak: rounds=`, `hostserver soak: rounds=`
+  and `tui remote soak: cycles=`. Keep `-v` and those exact prefixes.
 - External-tool tests (`internal/pihost/host_e2e_test.go`, requires `node` and
   the pi SDK) skip cleanly instead of failing; keep that pattern for anything
   needing network, credentials or an optional binary. The only `//go:build`

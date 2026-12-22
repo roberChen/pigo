@@ -103,7 +103,7 @@ go tool longstay -duration 30m -pigo ./pigo.exe
 |---|---|---|
 | `.github/workflows/ci.yml` 的 `soak` job | **每次 commit 与 PR**，10 分钟，默认 `-race` 版 pigo | 多客户端抖动、重连、接管、压缩与 task 子 Agent 的完整生命周期 |
 | `.github/workflows/ci.yml` 的 `longstay` job | 20s / 10s / 8s 三段冒烟，`ubuntu-latest` 与 `windows-latest` 各一轮 | 完整工具 smoke、强制 task 矩阵、自动 task follow-up；Windows 命名管道只有这里跑得到 |
-| `.github/workflows/soak.yml` | **每天北京时间 09:30，跑满 2 小时**（手动可到 5h），默认 `-race` 版 pigo | 代码没变也能暴露偶发问题；定义在 `soak.yml`，CI 通过 `workflow_call` 复用它，不复制步骤 |
+| `.github/workflows/soak.yml` | **每天北京时间 09:30，跑满 2 小时**（手动可到 5h），默认 `-race` 版 pigo | 代码没变也能暴露偶发问题；定义在 `soak.yml`，CI 通过 `workflow_call` 复用它，不复制步骤。longstay 之后还跑一轮 **4 包进程内长稳**（`./internal/agenthost/ ./internal/cli/tui/ ./internal/hostremote/ ./internal/hostserver/`，最长 2 分钟）：`agenthost` 状态机、本地 TUI 事件循环、`hostremote` 远程适配器（真实 `hostmanager` + `hosthttp` + `hostclient`）、`hostserver` 的 socket 与 HTTP+SSE 传输，以及 `internal/cli/tui` 的远程 TUI `TestSoak_TUIRemote`（`pigo attach --tui` 路径，socket 与 HTTP+SSE 交替）。四个包共 5 个可 grep 的计数标记（`agenthost soak: rounds=`、`tui soak: cycles=`、`hostremote soak: rounds=`、`hostserver soak: rounds=`、`tui remote soak: cycles=`），日志里缺任何一个都判这一步失败 |
 
 20 秒的冒烟只能证明链路没断，问题常常要跑上几分钟才现形，所以每次提交都要真跑一轮十分钟的；每天那一轮则跑满 2 小时，抓「今天什么都没改却挂了」的偶发问题，也抓十分钟走不到的长尾——长会话压缩、反复重连接管、慢泄漏。定时下限是硬性的：把时长改小，工作流会在第一步失败，不会把 2 小时悄悄降级成冒烟。
 
@@ -117,6 +117,14 @@ GORACE=halt_on_error=1 go tool longstay -duration 10m -pigo ./pigo-soak -output 
 ```
 
 默认会构建当前源码中的 `./cmd/pigo`，并将它放入本次产物目录。Ctrl-C / SIGTERM 会先停止客户端，执行最终重连验证，再优雅关闭 host；不会把正常停止计为故障。
+
+本地复现同一轮里的进程内长稳（4 包并行、5 个计数标记；CI 取请求时长与 2 分钟的较小值）：
+
+```bash
+PIGO_SOAK=1 PIGO_SOAK_DURATION=30s PIGO_SOAK_SEED=1 \
+  go test -race -v -run '^TestSoak_' -count=1 \
+  ./internal/agenthost/ ./internal/cli/tui/ ./internal/hostremote/ ./internal/hostserver/
+```
 
 ## 主要参数
 

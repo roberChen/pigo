@@ -332,9 +332,11 @@ func awaitTUIHTTPAddr(t *testing.T, dir string) string {
 	}
 }
 
-// connect dials the host over transport as an owner client. Cleanup closes the
-// client, so a failing assertion cannot leave a live lease behind.
-func (f *tuiHostFixture) connect(t *testing.T, transport tuiTransport) *hostclient.Client {
+// dial connects to f over transport as an owner client without registering a
+// cleanup, so the caller owns Close. It is what the soak uses: a long run must
+// not retain one cleanup closure (and one client) per cycle until the test
+// returns.
+func (f *tuiHostFixture) dial(t *testing.T, transport tuiTransport) *hostclient.Client {
 	t.Helper()
 	opts := hostclient.Options{Dir: f.Dir, Client: "tui-remote-test"}
 	if transport == tuiHTTPTransport {
@@ -345,6 +347,14 @@ func (f *tuiHostFixture) connect(t *testing.T, transport tuiTransport) *hostclie
 	if err != nil {
 		t.Fatalf("hostclient.Connect (%s): %v", transport, err)
 	}
+	return c
+}
+
+// connect dials the host over transport as an owner client. Cleanup closes the
+// client, so a failing assertion cannot leave a live lease behind.
+func (f *tuiHostFixture) connect(t *testing.T, transport tuiTransport) *hostclient.Client {
+	t.Helper()
+	c := f.dial(t, transport)
 	t.Cleanup(func() { _ = c.Close() })
 	return c
 }
@@ -353,8 +363,18 @@ func (f *tuiHostFixture) connect(t *testing.T, transport tuiTransport) *hostclie
 
 // newRemoteTUIModel binds a TUI model to h the way RunWithHost does (§7.2): the
 // operator channels are the ones the adapter's Prompter/Approver feed, the size
-// is fixed and the startup splash is stripped so both paths render alike.
+// is fixed and the startup splash is stripped so both paths render alike. It
+// uses a fresh temp dir for the fake git probe, which registers a t.Cleanup.
 func newRemoteTUIModel(t *testing.T, h agenthost.Host, ch *OperatorChannels) Model {
+	t.Helper()
+	return newRemoteTUIModelAt(t, h, ch, filepath.Join(t.TempDir(), "no-such-repo"))
+}
+
+// newRemoteTUIModelAt is newRemoteTUIModel with the fake git-probe cwd supplied
+// by the caller: no t.TempDir and no cleanup are registered. The soak uses it
+// with one shared non-existent path so a long run does not keep every cycle's
+// temp dir and cleanup closure alive until the test returns.
+func newRemoteTUIModelAt(t *testing.T, h agenthost.Host, ch *OperatorChannels, cwd string) Model {
 	t.Helper()
 	var askCh <-chan agenthost.AskMsg
 	var permCh <-chan agenthost.PermissionMsg
@@ -364,7 +384,7 @@ func newRemoteTUIModel(t *testing.T, h agenthost.Host, ch *OperatorChannels) Mod
 	m := NewModel(Options{}, h, nil, askCh).withPermissionChannel(permCh)
 	// The git probe shells out to git; point it at a path that does not exist so
 	// it fails fast instead of running git against the repo the test lives in.
-	m.cwd = filepath.Join(t.TempDir(), "no-such-repo")
+	m.cwd = cwd
 	stripBanner(&m)
 	return apply(t, m, tea.WindowSizeMsg{Width: 100, Height: 30})
 }

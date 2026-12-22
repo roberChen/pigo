@@ -113,7 +113,12 @@ type Host struct {
 	//
 	// Session generation: sessionGen numbers the session installation. It is
 	// bumped under seqMu whenever a session is established — at Open's attach and
-	// at every switchTo. A rebuild captures the generation and the session id
+	// at every switchTo — and applyAttachWith publishes the new session id under
+	// seqMu before its authoritative state install (also under seqMu). A state
+	// fetch or push that captured the new generation with the old session id
+	// therefore either applies before the publish and is overwritten by the
+	// authoritative install, or fails its scope check after it.
+	// A rebuild captures the generation and the session id
 	// when it takes the gate; before it writes any cache, installs its
 	// subscription, commits its cursor or snapshot, opens the gate, records the
 	// lease or replays its buffer, it verifies under seqMu that both are still
@@ -547,6 +552,12 @@ func (h *Host) applyAttachWith(ctx context.Context, res attachResult, heal bool)
 	// A session switch starts from the new session's own run state; anything the
 	// previous session had live belongs to a session this front-end left.
 	h.resetRunTracking()
+	// Publish the new session id under seqMu (seqMu → mu). A state reply or
+	// state.changed that captured the switch's new generation but the old
+	// session id either runs before this hold (and is overwritten by the
+	// authoritative state installed below) or after it (and is dropped because
+	// the session id no longer matches).
+	h.seqMu.Lock()
 	h.mu.Lock()
 	h.sessionID = res.sessionID
 	h.role = res.role
@@ -556,6 +567,7 @@ func (h *Host) applyAttachWith(ctx context.Context, res attachResult, heal bool)
 		h.history = agentcore.MessageList{}
 	}
 	h.mu.Unlock()
+	h.seqMu.Unlock()
 
 	// HTTP transport: the events arrive over a separate SSE stream that has to
 	// be opened for the subscription the host minted. A socket connection has
@@ -566,8 +578,12 @@ func (h *Host) applyAttachWith(ctx context.Context, res attachResult, heal bool)
 
 	// force: an attach reply is authoritative for the session just attached to,
 	// and a switch moves to another session's revision space, so the old rev
-	// filter must not drop it.
+	// filter must not drop it. The apply shares seqMu with the scope checks of
+	// state writers, so no old-session reply can land between its check and this
+	// install.
+	h.seqMu.Lock()
 	h.applyState(res.state, true)
+	h.seqMu.Unlock()
 
 	if cmds, err := h.fetchCommands(ctx, res.sessionID); err == nil {
 		h.mu.Lock()
@@ -687,6 +703,32 @@ func (h *Host) installCallbacks() {
 
 // ---------- state cache ----------
 
+// stateScope identifies the session a state-producing call was started for.
+// A state reply is only allowed to install into the cache for the session that
+// was attached when the call began: snapshot revisions are counted per session,
+// so a late reply for a session the front-end has since switched away from (a
+// TUI /new or /resume) carries a rev that can compare higher than the new
+// session's and would otherwise overwrite it.
+type stateScope struct {
+	gen uint64
+	sid string
+}
+
+// captureStateScope records the attached session under seqMu (seqMu → mu), so
+// the generation and id are one consistent pair under the same lock a switch
+// uses to bump the generation.
+func (h *Host) captureStateScope() stateScope {
+	h.seqMu.Lock()
+	defer h.seqMu.Unlock()
+	return stateScope{gen: h.sessionGen, sid: h.currentSessionID()}
+}
+
+// stateScopeStale reports whether scope is no longer the attached session, or
+// the adapter is stopping. The caller holds seqMu.
+func (h *Host) stateScopeStale(scope stateScope) bool {
+	return h.stopped() || h.sessionGen != scope.gen || h.currentSessionID() != scope.sid
+}
+
 // applyState installs a decoded state unless the cache already holds a newer
 // revision (§4.4: an older rev is dropped, never applied backwards).
 func (h *Host) applyState(w hostapi.WireState, force bool) {
@@ -715,18 +757,35 @@ func (h *Host) applyDecodedState(ds hostconvert.DecodedState, force bool) {
 
 // refreshState refetches session.state and installs it if it is newer than the
 // cache. It runs off the delivery path: a state fetch must never delay an event.
+//
+// The fetch is scoped to the session that was current when it started: the
+// reply is applied only while that session (its generation and id) is still
+// the attached one. Snapshot revisions are counted per session, so a late
+// reply for a session the adapter has since switched away from (a TUI /new or
+// /resume) carries a rev that compares higher than the new session's and must
+// not overwrite its cache. The check and the apply share one seqMu hold
+// (seqMu → mu is the documented lock order), and a switch publishes the new
+// session id and installs its state under the same lock, so a switch cannot
+// interleave between them.
 func (h *Host) refreshState() {
+	scope := h.captureStateScope()
 	h.mu.Lock()
-	sid := h.sessionID
 	closed := h.closed
 	h.mu.Unlock()
-	if closed || sid == "" {
+	if closed || scope.sid == "" {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), quickTimeout)
 	defer cancel()
-	st, err := h.client.SessionState(ctx, sid)
+	st, err := h.client.SessionState(ctx, scope.sid)
 	if err != nil {
+		return
+	}
+	h.seqMu.Lock()
+	defer h.seqMu.Unlock()
+	if h.stateScopeStale(scope) {
+		// The session moved on while the reply was in flight: this state
+		// belongs to the session the adapter left.
 		return
 	}
 	h.applyState(st, false)
@@ -779,9 +838,13 @@ func (h *Host) Commands() []agenthost.CommandInfo {
 // ---------- reports and the replayed view ----------
 
 // SessionView reads session.view from the host. The host answers ERR_BUSY while
-// a turn runs; the error is mapped so the caller can branch on it.
+// a turn runs; the error is mapped so the caller can branch on it. The cached
+// snapshot is only replaced when the reply still belongs to the attached
+// session: a view fetched before a /new or /resume must not overwrite the new
+// session's cache.
 func (h *Host) SessionView() (agenthost.SessionView, error) {
-	sid := h.sessionIDValue()
+	scope := h.captureStateScope()
+	sid := scope.sid
 	w, err := guardLease(h, false, quickCtx, func(ctx context.Context) (hostapi.WireSessionView, error) {
 		return h.client.SessionView(ctx, sid)
 	})
@@ -792,14 +855,18 @@ func (h *Host) SessionView() (agenthost.SessionView, error) {
 	if err != nil {
 		return agenthost.SessionView{}, mapError(err)
 	}
-	h.mu.Lock()
-	h.snapshot = dec.View.Snapshot
-	h.subAgents = dec.SubAgents
-	h.subAgentsVersion = dec.SubAgentsVersion
-	if dec.ResumeHint != "" {
-		h.resumeHint = dec.ResumeHint
+	h.seqMu.Lock()
+	if !h.stateScopeStale(scope) {
+		h.mu.Lock()
+		h.snapshot = dec.View.Snapshot
+		h.subAgents = dec.SubAgents
+		h.subAgentsVersion = dec.SubAgentsVersion
+		if dec.ResumeHint != "" {
+			h.resumeHint = dec.ResumeHint
+		}
+		h.mu.Unlock()
 	}
-	h.mu.Unlock()
+	h.seqMu.Unlock()
 	return dec.View, nil
 }
 
@@ -1101,7 +1168,8 @@ func (h *Host) Rebuild(ctx context.Context) (agenthost.RebuildResult, error) {
 // session.history, exactly as §4.9.9 prescribes. The command catalog is
 // refreshed from the fresh snapshot.
 func (h *Host) Reload(ctx context.Context) (agenthost.ReloadResult, error) {
-	sid := h.sessionIDValue()
+	scope := h.captureStateScope()
+	sid := scope.sid
 	wire, err := guardLease(h, true, callerCtx(ctx), func(c context.Context) (hostapi.WireReloadResult, error) {
 		return h.client.Reload(c, sid)
 	})
@@ -1113,14 +1181,22 @@ func (h *Host) Reload(ctx context.Context) (agenthost.ReloadResult, error) {
 		return agenthost.ReloadResult{}, mapError(derr)
 	}
 	if !wire.ViewOmitted && res.View.Snapshot.Session.ID != "" {
-		h.mu.Lock()
-		h.snapshot = res.View.Snapshot
-		h.mu.Unlock()
+		h.seqMu.Lock()
+		if !h.stateScopeStale(scope) {
+			h.mu.Lock()
+			h.snapshot = res.View.Snapshot
+			h.mu.Unlock()
+		}
+		h.seqMu.Unlock()
 	}
 	if cmds, cerr := h.fetchCommands(ctx, sid); cerr == nil {
-		h.mu.Lock()
-		h.commands = cmds
-		h.mu.Unlock()
+		h.seqMu.Lock()
+		if !h.stateScopeStale(scope) {
+			h.mu.Lock()
+			h.commands = cmds
+			h.mu.Unlock()
+		}
+		h.seqMu.Unlock()
 	}
 	return res, nil
 }
@@ -1129,50 +1205,62 @@ func (h *Host) Reload(ctx context.Context) (agenthost.ReloadResult, error) {
 
 // SetModel switches the model (session.setModel).
 func (h *Host) SetModel(ctx context.Context, id string) (agenthost.SetResult, error) {
-	sid := h.sessionIDValue()
+	scope := h.captureStateScope()
 	wire, err := guardLease(h, true, callerCtx(ctx), func(c context.Context) (hostapi.WireSetResult, error) {
-		return h.client.SetModel(c, sid, id)
+		return h.client.SetModel(c, scope.sid, id)
 	})
 	if err != nil {
 		return agenthost.SetResult{}, mapError(err)
 	}
-	return h.installSetResult(wire), nil
+	return h.installSetResult(scope, wire), nil
 }
 
 // SetThinking sets the thinking level (session.setThinking).
 func (h *Host) SetThinking(ctx context.Context, l agentcore.ThinkingLevel) (agenthost.SetResult, error) {
-	sid := h.sessionIDValue()
+	scope := h.captureStateScope()
 	level := thinkingLevelToWire(l)
 	wire, err := guardLease(h, true, callerCtx(ctx), func(c context.Context) (hostapi.WireSetResult, error) {
-		return h.client.SetThinking(c, sid, level)
+		return h.client.SetThinking(c, scope.sid, level)
 	})
 	if err != nil {
 		return agenthost.SetResult{}, mapError(err)
 	}
-	return h.installSetResult(wire), nil
+	return h.installSetResult(scope, wire), nil
 }
 
 // SetMCP toggles one MCP server (session.setMCP).
 func (h *Host) SetMCP(ctx context.Context, name string, on bool) (agenthost.SetResult, error) {
-	sid := h.sessionIDValue()
+	scope := h.captureStateScope()
 	wire, err := guardLease(h, true, callerCtx(ctx), func(c context.Context) (hostapi.WireSetResult, error) {
-		return h.client.SetMCP(c, sid, name, on)
+		return h.client.SetMCP(c, scope.sid, name, on)
 	})
 	if err != nil {
 		return agenthost.SetResult{}, mapError(err)
 	}
-	return h.installSetResult(wire), nil
+	return h.installSetResult(scope, wire), nil
 }
 
 // installSetResult caches the snapshot a setter published and returns it with
-// the host's display text.
-func (h *Host) installSetResult(w hostapi.WireSetResult) agenthost.SetResult {
+// the host's display text. The cache write is skipped when the adapter has
+// switched sessions since the call began: the returned snapshot still describes
+// the call's own result, but it must not replace the new session's cache.
+func (h *Host) installSetResult(scope stateScope, w hostapi.WireSetResult) agenthost.SetResult {
 	snap := hostconvert.FromWireSnapshot(w.Snapshot)
-	h.applyDecodedState(hostconvert.DecodedState{
-		Snapshot:   snap,
-		Rev:        w.Snapshot.Rev,
-		ResumeHint: h.resumeHint,
-	}, true)
+	h.seqMu.Lock()
+	if !h.stateScopeStale(scope) {
+		// Read the hint inside the same seqMu hold so a concurrent rebuild
+		// commit cannot update it between the read and the install; the closed
+		// check inside applyDecodedState is the remaining guard.
+		h.mu.Lock()
+		resumeHint := h.resumeHint
+		h.mu.Unlock()
+		h.applyDecodedState(hostconvert.DecodedState{
+			Snapshot:   snap,
+			Rev:        w.Snapshot.Rev,
+			ResumeHint: resumeHint,
+		}, true)
+	}
+	h.seqMu.Unlock()
 	return agenthost.SetResult{Snapshot: snap, Text: w.Text}
 }
 

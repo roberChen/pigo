@@ -1190,6 +1190,7 @@ create/resume ──► live(owned by lease) ──lease 过期 / detach / socke
 | 故障注入 | 可控写阻塞/断连/panic/超时/慢订阅者；subscription 队列溢出；回放环淘汰；lease 过期；权限超时/断线/无控制流；持久化失败 | 各包测试用 fake conn/httptest/脚本化 store |
 | 安全 | token/lease/ticket/权限/Origin/Host/CSRF/TLS/loopback/角色矩阵/`/sh`/`/trust`/命令白名单/cwd allowlist/图片路径/大小上限/信息泄漏 | `internal/hosthttp/security_test.go`、`hostserver/security_test.go` |
 | 并发/泄漏 | `go test -race`；并发 prompt/cancel/attach/resume/close；goroutine 泄漏检测（现有模式）；连接/订阅/lease 清理 | 各包 |
+| 进程内长稳（P0–P7 host 栈） | 环境变量门控（`PIGO_SOAK=1`，`PIGO_SOAK_DURATION`/`PIGO_SOAK_SEED`）的 `-race` 循环长稳，覆盖 P0–P7 host 栈：`TestSoak_HostLifecycle`（`agenthost` 状态机）、`TestSoak_TUIEventLoop`（本地 TUI）、`TestSoak_RemoteHost`（`hostremote` 适配器）、`TestSoak_HostStack`（`hostserver` socket + HTTP/SSE 传输）、`TestSoak_TUIRemote`（远程 TUI） | `internal/agenthost/soak_test.go`、`internal/cli/tui/soak_test.go`、`internal/hostremote/soak_test.go`、`internal/hostserver/soak_test.go`、`internal/cli/tui/soak_remote_test.go`；由 `.github/workflows/soak.yml` 运行，按可 grep 的计数标记（`agenthost soak: rounds=`、`tui soak: cycles=`、`hostremote soak: rounds=`、`hostserver soak: rounds=`、`tui remote soak: cycles=`）校验确实执行 |
 | 跨传输等价 | 同一脚本在 in-process agenthost、socket、HTTP 上运行，规范化事件序列与关键 RPC 结果；忽略 `seq`/`epoch`/时间/ID 等易变字段；白名单 lease 生命周期/事件通道差异 | `internal/hostserver/equivalence_test.go`（直调 vs socket）、`equivalence_http_test.go`（第三条路径 HTTP+SSE，`TestHTTPWireStreamMatchesDirectAndSocketStreams`）、`contract_parity_test.go`；TUI 侧 `internal/cli/tui/remote_equivalence_test.go` |
 | 手工/文档 | `curl -N` SSE、`EventSource` ticket 流程、TLS 自签/反代、`pigo serve status/stop` | `docs`/README 附例，不依赖 CI |
 
@@ -1242,6 +1243,7 @@ create/resume ──► live(owned by lease) ──lease 过期 / detach / socke
 - 持久化失败：store 写失败时 `done.saveWarning`、`session.close` 返回 `CloseResult` 的告警/错误、会话不丢；close 期间 `Done` 被丢弃时仍能拿到 `saveWarning`。
 - panic 恢复：`agenttool` 的 `runTool` 已有工具 panic 恢复；需补测的是 Provider/hook/manager/hub goroutine 的 panic 隔离——recover 后对应 RPC `-32603`、连接可继续或安全断开、不泄露栈；不得杀 host。
 - 关停：运行中 `host.shutdown`/SIGTERM；检验关闭顺序、持久化部分结果、lease/subscription 清理、连接/SSE 关闭、文件清理、goroutine 退出。
+- 进程内长稳（补充上述故障注入与并发场景）：P0–P7 host 栈另由环境变量门控（`PIGO_SOAK=1`）的进程内长稳循环压测，随 `.github/workflows/soak.yml` 在 `-race` 下运行，并以可 grep 的计数标记校验确实跑过：`TestSoak_RemoteHost`（`internal/hostremote`，真实 `hostmanager`+`hosthttp`+`hostclient` 之上的远程适配器附加/重建/租约与反向请求）、`TestSoak_HostStack`（`internal/hostserver`，socket 与 HTTP+SSE 传输）、`TestSoak_TUIRemote`（`internal/cli/tui`，真实远程栈上的 TUI ask/权限面板、resize、中断与 `/new`）。
 
 ---
 
