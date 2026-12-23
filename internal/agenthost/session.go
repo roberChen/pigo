@@ -252,11 +252,32 @@ func (h *agentHost) maybeResumeLocked(changed bool) {
 	h.startRunLocked(changed, nil)
 }
 
-// enqueueLocked appends one prompt and republishes the queue. The caller holds
-// stateMu.
+// enqueueLocked appends one prompt and republishes the queue. It also wakes any
+// run parked in the follow-up wait (see queueWakeCh). The caller holds stateMu.
 func (h *agentHost) enqueueLocked(p QueuedPrompt) {
 	h.queue = append(h.queue, p)
+	// Close the current wake channel and install the next one: a run selecting on
+	// the closed channel returns to drain the queue instead of waiting for a
+	// background job. Queued human input wins over the background wait.
+	if h.queueWake != nil {
+		close(h.queueWake)
+	}
+	h.queueWake = make(chan struct{})
 	h.publishQueueLocked()
+}
+
+// queueWakeCh returns the channel the current follow-up wait should select on. It
+// is captured before the queue is checked: an enqueue that races with an empty
+// check closes the captured channel, so the wait cannot miss it (the usual
+// capture-then-check broadcast pattern). It takes stateMu, so the pairing with
+// enqueueLocked is exact.
+func (h *agentHost) queueWakeCh() <-chan struct{} {
+	h.stateMu.Lock()
+	defer h.stateMu.Unlock()
+	if h.queueWake == nil {
+		h.queueWake = make(chan struct{})
+	}
+	return h.queueWake
 }
 
 // popLocked removes the head of the queue. The caller holds stateMu and must

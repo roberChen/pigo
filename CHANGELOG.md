@@ -351,6 +351,15 @@ interactive REPL/TUI.
   new work".
 
 ### Fixed
+- **Queued input no longer waits for a running background sub-agent.** When the
+  foreground run had finished its turns and was parked in the follow-up seam
+  waiting for an async `task` job to complete, a prompt submitted in the
+  meantime joined the queue but was not drained until the child finished. The
+  wait is now armed with the host queue's wake channel, so human input wakes it
+  immediately and is delivered as a follow-up (human input wins over a
+  background report); the child keeps running and its report still arrives
+  afterwards. The wake is captured before the queue check, so an enqueue racing
+  with the wait cannot be missed.
 - **Soak failure issues now carry the full failure evidence instead of a step
   name.** Previously an issue said which step failed and attached one log tail;
   a failing build, vet or unit test required opening the Actions run by hand,

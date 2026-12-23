@@ -106,6 +106,13 @@ func (p *taskScriptProvider) requestCount() int {
 // a gated child provider, and returns the job registry the tool reports into.
 func newBackgroundJobHost(t *testing.T) (*agentHost, *SubAgentJobHandles) {
 	t.Helper()
+	return newBackgroundJobHostWithSpec(t, nil)
+}
+
+// newBackgroundJobHostWithSpec is newBackgroundJobHost with a hook to adjust the
+// host Spec (a test barrier or fixture knob) before New is called.
+func newBackgroundJobHostWithSpec(t *testing.T, mutate func(*Spec)) (*agentHost, *SubAgentJobHandles) {
+	t.Helper()
 	t.Setenv("PIGO_HOME", t.TempDir())
 	child := &gatedChildProvider{started: make(chan struct{}), release: make(chan struct{})}
 	jobs := runtime.NewSubAgentJobs()
@@ -130,13 +137,17 @@ func newBackgroundJobHost(t *testing.T) (*agentHost, *SubAgentJobHandles) {
 		Jobs: jobs,
 	})
 	parent := &taskScriptProvider{}
-	h, err := New(Spec{
+	spec := Spec{
 		Model:        "test-model",
 		ProviderName: "test-provider",
 		Provider:     parent,
 		Tools:        []agentcore.AgentTool{tool},
 		SessionStore: newFakeStore(),
-	}, nil)
+	}
+	if mutate != nil {
+		mutate(&spec)
+	}
+	h, err := New(spec, nil)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

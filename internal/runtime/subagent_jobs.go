@@ -192,6 +192,29 @@ func subAgentOwnerScopeFrom(ctx context.Context) any {
 	return ctx.Value(subAgentOwnerScopeKey{})
 }
 
+// followUpWakeKey carries an optional channel to wake a foreground run parked in
+// SubAgentJobs.FollowUpMessages waiting for a background job. The host uses it so
+// queued human input is delivered instead of waiting behind a long-running child.
+type followUpWakeKey struct{}
+
+// WithFollowUpWake makes SubAgentJobs.FollowUpMessages stop waiting for the next
+// background completion when wake is closed, returning nil so the caller can
+// check its own input and deliver it first. A nil wake leaves ctx unchanged.
+// The caller must capture wake before it checks whether it has pending input:
+// that ordering is what makes an enqueue racing with the check impossible to
+// miss (the enqueue closes the captured channel).
+func WithFollowUpWake(ctx context.Context, wake <-chan struct{}) context.Context {
+	if wake == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, followUpWakeKey{}, wake)
+}
+
+func followUpWakeFrom(ctx context.Context) <-chan struct{} {
+	wake, _ := ctx.Value(followUpWakeKey{}).(<-chan struct{})
+	return wake
+}
+
 // Start launches run on its own goroutine and returns the job handle. Callers
 // choose the lifetime through ctx; startBackground passes a detached context.
 // run receives the job id and returns its report, session id and error.
@@ -556,7 +579,9 @@ func (r *SubAgentJobs) pending(marker *subAgentRunMarker, scope any) bool {
 // FollowUpMessages is the RunConfig.GetFollowUpMessages seam for background jobs.
 // It delivers every finished job's report as a user turn, and, when work is still
 // outstanding, waits for the next completion so the run does not settle while the
-// model has sub-agents running. A cancelled run stops waiting.
+// model has sub-agents running. A cancelled run stops waiting, and a caller that
+// armed WithFollowUpWake is handed control back as soon as it closes the wake
+// channel (human input wins over a background report).
 func (r *SubAgentJobs) FollowUpMessages(ctx context.Context, _ *agentcore.AgentContext) []agentcore.AgentMessage {
 	if r == nil {
 		return nil
@@ -568,12 +593,15 @@ func (r *SubAgentJobs) FollowUpMessages(ctx context.Context, _ *agentcore.AgentC
 	if !r.pending(subAgentRunMarkerFrom(ctx), scope) {
 		return nil
 	}
-	// Wait for the next state change (a completion), bounded by the run's ctx.
+	// Wait for the next state change (a completion), bounded by the run's ctx or
+	// woken early by the caller when it has input to deliver first.
 	r.mu.Lock()
 	changed := r.changed
 	r.mu.Unlock()
 	select {
 	case <-changed:
+	case <-followUpWakeFrom(ctx):
+		return nil
 	case <-ctx.Done():
 		return nil
 	}

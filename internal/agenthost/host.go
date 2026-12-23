@@ -187,6 +187,11 @@ type agentHost struct {
 	// a report owns the session wait here until the runtime's steering or
 	// follow-up seam drains them (or until the run before them ends).
 	queue []QueuedPrompt
+	// queueWake is closed and replaced on every enqueue (guarded by stateMu). A
+	// run parked in the follow-up seam waiting for a background job selects on
+	// it, so human input queued behind the wait wakes it at once instead of
+	// sitting until the job finishes.
+	queueWake chan struct{}
 	// runSeq names runs: each RunID is allocated in the critical section that
 	// registers the run, so a front-end can correlate a Done with its RunStarted.
 	runSeq uint64
@@ -349,6 +354,7 @@ func New(spec Spec, p Prompter) (Host, error) {
 		reportIdle:  make(chan struct{}),
 		attachments: make(map[string]*attachment),
 		jobScope:    &jobScopeToken{},
+		queueWake:   make(chan struct{}),
 		// Spec.Approve is only the construction-time seed for sessionTrusted; it
 		// is never read again (a later ClearSessionGrants must not resurrect it).
 		sessionTrusted:  spec.Approve,

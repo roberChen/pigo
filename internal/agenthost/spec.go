@@ -170,6 +170,11 @@ const (
 	// BarrierBeforeDrainSnapshot is the post-Done pop side before it takes
 	// stateMu to publish a QueueUpdate, i.e. before it reads the queue.
 	BarrierBeforeDrainSnapshot
+	// BarrierBeforeFollowUpWait is the follow-up seam after the queue drained
+	// empty and before it consults the previous follow-ups (the background
+	// sub-agent job wait). A prompt enqueued while the test parks here races
+	// directly with the wait's capture-then-check window.
+	BarrierBeforeFollowUpWait
 )
 
 // Reloader is the narrow reload seam the host owns. It is not *run.Reloader: the

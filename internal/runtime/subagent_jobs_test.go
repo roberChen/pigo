@@ -180,6 +180,46 @@ func TestFollowUpWaitsForRunningJob(t *testing.T) {
 	}
 }
 
+// TestFollowUpWakeStopsWaitingForRunningJob verifies a caller that arms
+// WithFollowUpWake gets control back when it closes the wake channel, without
+// waiting for the background child, while the job keeps running and its report
+// stays deliverable afterwards.
+func TestFollowUpWakeStopsWaitingForRunningJob(t *testing.T) {
+	jobs := NewSubAgentJobs()
+	run := withSubAgentRunMarker(context.Background())
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
+	job := jobs.Start("task", "slow", "slow", run, func(context.Context, string) (string, string, error) {
+		<-release
+		return "child report", "", nil
+	})
+	wake := make(chan struct{})
+	returned := make(chan []agentcore.AgentMessage, 1)
+	go func() { returned <- jobs.FollowUpMessages(WithFollowUpWake(run, wake), nil) }()
+	select {
+	case msgs := <-returned:
+		t.Fatalf("follow-up returned %d messages before the job finished or the wait was woken", len(msgs))
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(wake)
+	select {
+	case msgs := <-returned:
+		if len(msgs) != 0 {
+			t.Fatalf("woken follow-up returned %+v, want none (the caller drains its input first)", msgs)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("FollowUpMessages did not wake when the wake channel closed")
+	}
+	unblock()
+	<-job.done
+	msgs := jobs.FollowUpMessages(run, nil)
+	if len(msgs) != 1 || !strings.Contains(agentcore.ContentToText(msgs[0].(agentcore.UserMessage).Content), "child report") {
+		t.Fatalf("report after the woken wait = %+v, want the child report", msgs)
+	}
+}
+
 // TestBackgroundJobFailureDelivered verifies a failed background child is reported
 // as a failed job (the model learns the delegation failed).
 func TestBackgroundJobFailureDelivered(t *testing.T) {

@@ -533,13 +533,27 @@ func (h *agentHost) buildConfig(b *binding) (*turnConfig, runtime.RunConfig) {
 	}
 	previousFollowUps := cfg.GetFollowUpMessages
 	cfg.GetFollowUpMessages = func(ctx context.Context, agentCtx *agentcore.AgentContext) []agentcore.AgentMessage {
+		// Capture the wake before checking the queue: an enqueue racing with an
+		// empty drain closes this channel, so the wait below is not missed.
+		wake := h.queueWakeCh()
 		if msgs := h.drainQueuedPrompts(); len(msgs) > 0 {
 			return msgs
 		}
 		if previousFollowUps != nil {
-			return previousFollowUps(ctx, agentCtx)
+			if h.spec.QueueBarrier != nil {
+				h.spec.QueueBarrier(BarrierBeforeFollowUpWait)
+			}
+			// The previous follow-ups may wait for a background sub-agent job to
+			// finish. WithFollowUpWake lets a prompt queued during that wait wake
+			// it, so human input is not held behind a long-running child.
+			if msgs := previousFollowUps(runtime.WithFollowUpWake(ctx, wake), agentCtx); len(msgs) > 0 {
+				return msgs
+			}
 		}
-		return nil
+		// Either there were no blocking follow-ups or the wait was woken by a
+		// queued prompt: drain whatever arrives now. A run that settles with the
+		// queue empty behaves exactly as before.
+		return h.drainQueuedPrompts()
 	}
 	run.AttachMCP(&cfg, shared.mcp)
 	return tc, cfg

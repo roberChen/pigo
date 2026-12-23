@@ -3,7 +3,7 @@ package agenthost
 // Tests for the construction input (spec.go): Spec carries the eighteen
 // required harness fields, the optional ones (including the pre-allocated
 // SessionID), and exactly eight test-only function fields; Graces has the two
-// duration limits; and QueueBarrierPhase has its two phases.
+// duration limits; and QueueBarrierPhase has its three phases.
 
 import (
 	"reflect"
@@ -272,8 +272,13 @@ func TestP1_SpecFields(t *testing.T) {
 		if BarrierBeforeDrainSnapshot != 1 {
 			t.Fatalf("BarrierBeforeDrainSnapshot = %d, want 1", BarrierBeforeDrainSnapshot)
 		}
-		if BarrierBeforeEnqueue == BarrierBeforeDrainSnapshot {
-			t.Fatal("the two barrier phases must be distinct")
+		if BarrierBeforeFollowUpWait != 2 {
+			t.Fatalf("BarrierBeforeFollowUpWait = %d, want 2", BarrierBeforeFollowUpWait)
+		}
+		if BarrierBeforeEnqueue == BarrierBeforeDrainSnapshot ||
+			BarrierBeforeEnqueue == BarrierBeforeFollowUpWait ||
+			BarrierBeforeDrainSnapshot == BarrierBeforeFollowUpWait {
+			t.Fatal("the three barrier phases must be distinct")
 		}
 		var zero QueueBarrierPhase
 		if zero != BarrierBeforeEnqueue {
