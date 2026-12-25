@@ -46,6 +46,15 @@ func hostError(err error) error {
 		return hostapi.NewError(hostapi.ErrCodeNoSuchCall, "no such tool call")
 	case errors.Is(err, agenthost.ErrDetached):
 		return hostapi.NewError(hostapi.ErrCodeDetached, "the attachment was detached")
+	// Configuration values the host cannot resolve are the caller's mistake, not
+	// an internal failure: a model id with no provider (or an empty one) and a
+	// thinking level outside the seven-value enum both answer invalid-params
+	// (spec-acp-osc §3.11, §4.1). ErrBusy/ErrClosed above still win, so a busy or
+	// closing session keeps its own code.
+	case errors.Is(err, agenthost.ErrModelUnresolvable):
+		return hostapi.NewError(hostapi.CodeInvalidParams, "the model cannot be resolved")
+	case errors.Is(err, agenthost.ErrInvalidThinking):
+		return hostapi.NewError(hostapi.CodeInvalidParams, "unknown thinking level")
 	default:
 		return hostapi.ToWireError(err)
 	}

@@ -10,7 +10,9 @@
 // requests from different goroutines are safe — each waits only on its own reply.
 //
 // This file defines the message envelope and (de)serialization; transport.go
-// implements the subprocess client.
+// implements the subprocess client, and conn.go implements a bidirectional
+// stream connection (ndjson in both directions, concurrent inbound handlers,
+// outbound calls, notifications) — the transport the ACP server speaks on stdio.
 package jsonrpc
 
 import (
@@ -33,6 +35,12 @@ type ID struct {
 
 // NumID returns a numeric request id.
 func NumID(n int64) ID { return ID{num: n} }
+
+// StringID returns a string request id. Conn never generates one itself (its
+// outbound ids are numeric and start at 1), but a peer may send one and a
+// server that cancels a specific inbound request (ACP's $/cancel_request) needs
+// to rebuild the id it is naming.
+func StringID(s string) ID { return ID{str: s, isStr: true} }
 
 // String renders the id for use as a map key when correlating responses.
 func (id ID) String() string {

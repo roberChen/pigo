@@ -5,6 +5,7 @@
 package plugin
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -26,7 +27,28 @@ type Manager struct {
 // warnLog (when non-nil) and that plugin is skipped. A missing dir is not an
 // error — it yields an empty Manager. pluginStderr, when non-nil, receives every
 // plugin's stderr.
+//
+// Discover is DiscoverContext with context.Background().
 func Discover(dir string, warnLog, pluginStderr io.Writer) (*Manager, error) {
+	return DiscoverContext(context.Background(), dir, warnLog, pluginStderr)
+}
+
+// DiscoverContext is Discover with a caller context (spec-acp-osc §4.1).
+//
+// The two failure kinds are deliberately different. A plugin that fails to start
+// or handshake is one broken plugin: it is reported to warnLog and skipped so the
+// rest still load (fault tolerance). A cancelled *caller* is an aborted build, not
+// a broken plugin: every plugin already loaded is closed and ctx.Err() is
+// returned, so the caller does not keep a half-assembled plugin set alive. The
+// context is checked between plugins as well as inside each handshake, so a
+// cancelled build stops promptly instead of loading the remaining entries.
+func DiscoverContext(ctx context.Context, dir string, warnLog, pluginStderr io.Writer) (*Manager, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	m := &Manager{}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -46,9 +68,18 @@ func Discover(dir string, warnLog, pluginStderr io.Writer) (*Manager, error) {
 		if err != nil || !isExecutable(info.Mode()) {
 			continue
 		}
+		if err := ctx.Err(); err != nil {
+			_ = m.Close()
+			return nil, err
+		}
 		path := filepath.Join(dir, e.Name())
-		p, err := Load(path, nil, pluginStderr)
+		p, err := LoadContext(ctx, path, nil, pluginStderr)
 		if err != nil {
+			// An aborted build is not a bad plugin: close what loaded and stop.
+			if cerr := ctx.Err(); cerr != nil {
+				_ = m.Close()
+				return nil, cerr
+			}
 			if warnLog != nil {
 				fmt.Fprintf(warnLog, "pigo: plugin %q failed to load: %v\n", e.Name(), err)
 			}

@@ -8,7 +8,9 @@ package tui
 // path, all interactive pickers (model, resume, skill, skill-argument, MCP),
 // the status-bar drawers, configuration reloads, the sticky compaction gate
 // and rendering stay under -race in the soak loop instead of only in
-// single-shot tests.
+// single-shot tests. Every frame also carries and asserts the OSC 7501 status
+// and OSC 7577 resume records (soak_osc_test.go), including the directed
+// persistence → /new → re-persist lifecycle and the quitting done/clear state.
 //
 // Everything is hermetic: the gateway and the MCP server listen on 127.0.0.1
 // httptest endpoints, the provider is registered under a private name and
@@ -640,6 +642,7 @@ type tuiSoakCounters struct {
 	slash, resizes, nav, pickers, skillActions, mcpActions, drawerActions, modelSwitches        int
 	reloads, reloadToggles, faultToggles, saveWarnings, saveChecks, compactions, compactRetries int
 	compactionActions, toolViews, notices, mcpToggles                                           int
+	oscChecks, oscResumes, oscBlocked                                                           int
 }
 
 // TestSoak_TUIEventLoop cycles fresh Model+host pairs through directed feature
@@ -671,7 +674,12 @@ func TestSoak_TUIEventLoop(t *testing.T) {
 	}
 	t.Cleanup(shell.Close)
 
-	env := &tuiSoakEnv{gw: gw, mcpURL: mcpURL, shell: shell}
+	env := &tuiSoakEnv{
+		gw: gw, mcpURL: mcpURL, shell: shell,
+		// The local TUI injects the launch executable and whitelisted args for
+		// OSC 7577; every cycle gets the same injection and asserts the record.
+		resumeExe: filepath.Join(home, "soak-bin", "pigo"),
+	}
 	rng := rand.New(rand.NewSource(seed))
 
 	deadline := time.Now().Add(duration)
@@ -711,12 +719,16 @@ func TestSoak_TUIEventLoop(t *testing.T) {
 		total.toolViews += ctr.toolViews
 		total.notices += ctr.notices
 		total.mcpToggles += ctr.mcpToggles
+		total.oscChecks += ctr.oscChecks
+		total.oscResumes += ctr.oscResumes
+		total.oscBlocked += ctr.oscBlocked
 	}
-	t.Logf("tui soak: cycles=%d msgs=%d seed=%d prompts=%d askActions=%d askCancels=%d toolActions=%d toolKeys=%d toolDetaches=%d toolViews=%d interrupts=%d slash=%d resizes=%d nav=%d pickers=%d skillActions=%d mcpActions=%d mcpToggles=%d drawerActions=%d modelSwitches=%d reloads=%d reloadToggles=%d faultToggles=%d saveWarnings=%d saveChecks=%d compactions=%d compactRetries=%d compactionActions=%d notices=%d",
+	t.Logf("tui soak: cycles=%d msgs=%d seed=%d prompts=%d askActions=%d askCancels=%d toolActions=%d toolKeys=%d toolDetaches=%d toolViews=%d interrupts=%d slash=%d resizes=%d nav=%d pickers=%d skillActions=%d mcpActions=%d mcpToggles=%d drawerActions=%d modelSwitches=%d reloads=%d reloadToggles=%d faultToggles=%d saveWarnings=%d saveChecks=%d compactions=%d compactRetries=%d compactionActions=%d notices=%d oscChecks=%d oscResumes=%d oscBlocked=%d",
 		cycles, total.msgs, seed, total.prompts, total.askActions, total.askCancels, total.toolActions, total.toolKeys, total.toolDetaches, total.toolViews,
 		total.interrupts, total.slash, total.resizes, total.nav, total.pickers, total.skillActions, total.mcpActions, total.mcpToggles,
 		total.drawerActions, total.modelSwitches, total.reloads, total.reloadToggles,
-		total.faultToggles, total.saveWarnings, total.saveChecks, total.compactions, total.compactRetries, total.compactionActions, total.notices)
+		total.faultToggles, total.saveWarnings, total.saveChecks, total.compactions, total.compactRetries, total.compactionActions, total.notices,
+		total.oscChecks, total.oscResumes, total.oscBlocked)
 	if cycles == 0 || total.msgs == 0 {
 		t.Fatal("soak processed no frames")
 	}
@@ -728,9 +740,10 @@ func TestSoak_TUIEventLoop(t *testing.T) {
 // tuiSoakEnv holds the shared heavy fixtures started once per soak (the
 // loopback gateway, the MCP endpoint URL and the session shell).
 type tuiSoakEnv struct {
-	gw     *soakTuiGateway
-	mcpURL string
-	shell  *sessionshell.Shell
+	gw        *soakTuiGateway
+	mcpURL    string
+	shell     *sessionshell.Shell
+	resumeExe string
 }
 
 // tuiSoakCycle owns one fresh Model+host pair and everything its actions touch.
@@ -787,7 +800,10 @@ func runTUISoakCycle(t *testing.T, rng *rand.Rand, cycleEnd time.Time, env *tuiS
 		t.Fatalf("agenthost.New: %v", err)
 	}
 
-	m := NewModel(Options{}, h, nil, askCh)
+	m := NewModel(Options{
+		ResumeExecutable: env.resumeExe,
+		ResumeArgs:       []string{"--model", soakTuiModelA},
+	}, h, nil, askCh)
 	// Point the git probe at a path that does not exist so the periodic
 	// fetchGitCmd fails fast instead of spawning git on every Done frame.
 	m.cwd = filepath.Join(os.TempDir(), "pigo-tui-soak-no-such-repo")
@@ -800,6 +816,8 @@ func runTUISoakCycle(t *testing.T, rng *rand.Rand, cycleEnd time.Time, env *tuiS
 	}
 	c.pump.submit(c.m.Init())
 	c.applyMsg(tea.WindowSizeMsg{Width: 60 + rng.Intn(60), Height: 14 + rng.Intn(24)})
+	c.checkInvariants("after init")
+	c.checkView()
 
 	// The command projection is an invariant of every cycle: the /help rows and
 	// the slash menu must both come from visibleCommands(host catalog), with the
@@ -809,7 +827,7 @@ func runTUISoakCycle(t *testing.T, rng *rand.Rand, cycleEnd time.Time, env *tuiS
 
 	// The first cycles each run one directed scenario so a short soak still
 	// covers the flows random actions might not reach.
-	if seq < 4 {
+	if seq < 5 {
 		c.directed(seq)
 	}
 
@@ -863,6 +881,19 @@ func runTUISoakCycle(t *testing.T, rng *rand.Rand, cycleEnd time.Time, env *tuiS
 	close(askCh)
 	c.pump.close(t)
 	c.checkView()
+
+	// A normal quit must end with OSC 7501 done and OSC 7577 cleared, even
+	// though the terminal keeps the last status record after exit.
+	c.m.quitting = true
+	v := c.checkOSCView("quitting")
+	if v.ProgramStatus == nil || v.ProgramStatus.State != tea.ProgramStateDone {
+		ctr.oscChecks++
+		t.Fatalf("quitting View().ProgramStatus = %+v, want state=done", v.ProgramStatus)
+	}
+	if v.ProgramResume != nil {
+		ctr.oscChecks++
+		t.Fatalf("quitting View().ProgramResume = %+v, want nil (cleared)", v.ProgramResume)
+	}
 	return *ctr
 }
 
@@ -926,6 +957,7 @@ func (c *tuiSoakCycle) checkInvariants(what string) {
 	if c.m.attachOrder != nil && len(c.m.attachments) != len(c.m.attachOrder) {
 		c.t.Fatalf("%s: attachments=%d attachOrder=%d disagree", what, len(c.m.attachments), len(c.m.attachOrder))
 	}
+	c.checkOSC(what)
 }
 
 // checkView paints the frame at the current size and asserts the shell still
@@ -939,7 +971,8 @@ func (c *tuiSoakCycle) checkInvariants(what string) {
 // assembly must fit exactly; frameOverflow re-adds the rows each component
 // renders to say whether it does.
 func (c *tuiSoakCycle) checkView() {
-	content := screenTextOf(c.m)
+	v := c.checkOSCView("checkView")
+	content := stripANSI(v.Content)
 	rows := strings.Split(content, "\n")
 	if frameReservesTranscript(&c.m) {
 		if overflow := frameOverflow(&c.m); overflow > 0 {
@@ -1013,7 +1046,7 @@ func (c *tuiSoakCycle) submitLine(line string) {
 
 // directed runs one deterministic feature scenario on the fresh cycle.
 func (c *tuiSoakCycle) directed(seq int) {
-	switch seq % 4 {
+	switch seq % 5 {
 	case 0:
 		c.directedCompactionSticky()
 	case 1:
@@ -1022,6 +1055,8 @@ func (c *tuiSoakCycle) directed(seq int) {
 		c.directedSaveWarning()
 	case 3:
 		c.directedToolView()
+	case 4:
+		c.directedOSC()
 	}
 	c.checkInvariants(fmt.Sprintf("directed scenario %d", seq))
 }
@@ -1034,6 +1069,11 @@ func (c *tuiSoakCycle) directedCompactionSticky() {
 	c.applyMsg(compactDoneMsg{err: errors.New("soak summarizer down")})
 	if !c.m.compacting.active || c.m.compacting.attempt != 1 || c.m.compacting.lastErr == "" {
 		c.t.Fatalf("compactDoneMsg(err) left compacting=%+v, want active attempt 1 with lastErr", c.m.compacting)
+	}
+	if v := c.checkOSCView("sticky compaction failure"); v.ProgramStatus == nil ||
+		v.ProgramStatus.State != tea.ProgramStateBlocked || v.ProgramStatus.Kind != "" ||
+		v.ProgramStatus.Message != programStatusMsgCompaction {
+		c.t.Fatalf("compaction failure status = %+v, want blocked with the compaction message", v.ProgramStatus)
 	}
 	if !c.m.compactingOwnsKeyboard() {
 		c.t.Fatal("a failed manual compaction should own the keyboard")
@@ -1156,6 +1196,10 @@ func (c *tuiSoakCycle) directedSaveWarning() {
 	if hint := c.h.ResumeHint(); hint != "" {
 		c.t.Fatalf("ResumeHint = %q after a failed save, want empty", hint)
 	}
+	if rec := c.m.programResume(); rec != nil {
+		c.t.Fatalf("programResume() = %+v after a failed save, want nil", rec)
+	}
+	c.checkOSCView("after failed save")
 
 	c.store.clearFailures()
 	reqBefore = c.gw.requestCount()
@@ -1166,6 +1210,10 @@ func (c *tuiSoakCycle) directedSaveWarning() {
 	if hint := c.h.ResumeHint(); hint == "" {
 		c.t.Fatal("ResumeHint is empty after a clean save")
 	}
+	if rec := c.m.programResume(); rec == nil {
+		c.t.Fatal("programResume() = nil after a clean save, want an OSC 7577 record")
+	}
+	c.checkOSCView("after clean save")
 	c.ctr.saveChecks++
 }
 

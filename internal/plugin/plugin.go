@@ -37,7 +37,25 @@ type Plugin struct {
 // Load starts the plugin executable at path (with optional args) and performs
 // the initialize handshake. stderr, when non-nil, receives the plugin's stderr
 // for logging. The caller must Close the returned Plugin.
+//
+// Load is LoadContext with context.Background(); a caller with a request context
+// (the ACP host factory) uses LoadContext so a cancelled build aborts the
+// handshake instead of waiting the timeout out.
 func Load(command string, args []string, stderr io.Writer) (*Plugin, error) {
+	return LoadContext(context.Background(), command, args, stderr)
+}
+
+// LoadContext is Load with a caller context bounding the initialize handshake
+// (spec-acp-osc §4.1). The handshake is bounded by min(initTimeout, ctx): a
+// cancelled ctx stops the wait, kills the child and surfaces ctx.Err() so the
+// caller can tell an aborted build from a broken plugin.
+func LoadContext(ctx context.Context, command string, args []string, stderr io.Writer) (*Plugin, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	client, err := jsonrpc.NewClient(jsonrpc.Config{
 		Command: command,
 		Args:    args,
@@ -47,12 +65,17 @@ func Load(command string, args []string, stderr io.Writer) (*Plugin, error) {
 		return nil, fmt.Errorf("plugin: launch %q: %w", command, err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), initTimeout)
+	hsCtx, cancel := context.WithTimeout(ctx, initTimeout)
 	defer cancel()
 
-	raw, err := client.Call(ctx, "initialize", nil)
+	raw, err := client.Call(hsCtx, "initialize", nil)
 	if err != nil {
 		_ = client.Close()
+		// A cancelled caller gets the cause, not the JSON-RPC layer's wrapper: the
+		// manager turns this into an aborted build rather than a skipped plugin.
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, cerr
+		}
 		return nil, fmt.Errorf("plugin: initialize %q: %w", command, err)
 	}
 	var m Manifest
@@ -63,6 +86,10 @@ func Load(command string, args []string, stderr io.Writer) (*Plugin, error) {
 	if m.Name == "" {
 		_ = client.Close()
 		return nil, fmt.Errorf("plugin %q: manifest has empty name", command)
+	}
+	if err := ctx.Err(); err != nil {
+		_ = client.Close()
+		return nil, err
 	}
 	return &Plugin{Manifest: m, client: client}, nil
 }

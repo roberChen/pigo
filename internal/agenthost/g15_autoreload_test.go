@@ -172,6 +172,13 @@ func TestG15_P3_AutoReload(t *testing.T) {
 		}
 		firstText := hh.pendingReloadText()
 		firstID := hh.pendingReloadID()
+		// A prompt parked in the reload payload must already carry a real queue id
+		// (spec-acp-osc R3-05): the front-end correlates the prompt it submitted
+		// with this id, and a 0 here would leave it uncorrelated for the whole
+		// parked lifetime.
+		if firstID == 0 {
+			t.Fatal("the prompt parked in the auto-reload payload has queue id 0, want a real id")
+		}
 
 		// Cancel is a no-op for this kind of maintenance: the reload closes the
 		// old MCP and memory resources before returning, so dropping it could not

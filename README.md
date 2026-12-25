@@ -169,6 +169,7 @@ pigo -m ollama/qwen2.5-coder -u http://localhost:11434/v1 -p "解释 main.go 做
 | `--base-url` | `-u` | `""` | 覆盖 Provider 的 base URL（如本地 Ollama） |
 | `--api-key` | `-k` | `""` | 指定 Provider 的 API Key（覆盖 env/config，否则读 `<PROVIDER>_API_KEY`） |
 | `--protocol` | `-P` | `""` | 强制线路协议：`openai`（= `openai/chat`）\| `openai/resp_api` \| `anthropic`（默认由 model id 推断） |
+| `--provider` | | `""` | 按名字选中内置 Provider（如 `deepseek`、`minimax`），使用它的默认 base URL、协议与 API Key 环境变量；清单见[内置 Provider 一览](#内置-provider-一览--provider) |
 | `--output-format` | `-o` | `text` | 输出格式：`text` \| `stream-json` |
 | `--no-tools` | `-n` | `false` | 禁用内置文件/shell 工具（同时跳过插件发现） |
 | `--allowed-tools` | | `nil` | 工具白名单：只把这些工具交给模型；可重复、可逗号分隔、大小写不敏感；为空表示不限制 |
@@ -183,9 +184,12 @@ pigo -m ollama/qwen2.5-coder -u http://localhost:11434/v1 -p "解释 main.go 做
 | `--image` | | `nil` | 把本地图片附加到首轮提问（视觉模型用）；可重复。`-p` 下随提问一起发送，交互模式下预填到输入框让你补问题。启动时校验存在性、大小（≤ 8 MiB）与格式（PNG/JPEG/GIF/WebP，其余格式报错并提示转换） |
 | `--system-prompt` | | `""` | 用自定义系统提示词替换默认的 coding-assistant 提示词 |
 | `--append-system-prompt` | | `nil` | 向系统提示词末尾追加文本或文件内容；可重复 |
+| `--thinking-level` | | `""` | 推理强度：`off` \| `minimal` \| `low` \| `medium` \| `high` \| `xhigh` \| `max`（覆盖 `PIGO_THINKING_LEVEL` 与配置，默认 `medium`） |
+| `--no-tui` | | `false` | 用行式 REPL 代替全屏 TUI |
+| `--cwd` | `-C` | `""` | 以这个目录为当前目录运行（类似 `git -C`）：工具文件访问、信任、hooks 与项目配置都按它解析 |
 | `--version` | `-v` | `false` | 打印版本信息并退出 |
 
-> `--subagent-rpc` 为内部参数（进程隔离子 Agent 的 JSON-RPC 服务端），不用于直接调用。
+> `--subagent-rpc`、`--dream` / `--dream-dry-run` 为内部参数（进程隔离子 Agent 的 JSON-RPC 服务端、记忆整理），不用于直接调用；`--github-review` / `--github-webhook-*` 见 [GitHub PR Review Webhook](#github-pr-review-webhook)。
 
 **使用例子：**
 
@@ -690,6 +694,93 @@ curl -N "http://127.0.0.1:8787/v2/events?subscription=<subscriptionId>&ticket=<t
 `serve` / `attach` 仍不取代 TUI：行式 `attach` 是本地与 HTTP 通用的最小客户端，HTTP + SSE 传输已经落地，Web UI / 浏览器客户端可以直接经它驱动 host；远程 TUI（`pigo attach --tui`）与 P7 的工具交互 wire、`host.issueToken` 均已落地，还剩 `-p --server` 没有。
 
 一对多长稳可靠性验证使用 `go tool longstay`（不属于 `go test`）：真实 host 与 Windows 命名管道/Linux unix socket、mock LLM、客户端随时加入/退出/恢复、事件连续性校验和 JSONL 结果报告；可配置调用强度，覆盖真实 shell/后台任务、文件写入与编辑、图片、回环 webfetch、memory、todo、schedule 生命周期，以及 `task` 同步/异步子 Agent、批量结果回收、自动 follow-up、失败传播和独立 transcript；`-model-switch-every` 还会在 turn 之间反复切换会话模型，并用 mock 实际收到的请求证明新模型真的在作答、压缩计划也跟着换了窗口。用法见 [`e2e/longstay/README.md`](e2e/longstay/README.md)。
+
+### 编辑器内 Agent（`pigo acp`）
+
+`pigo acp` 是一个 **stdio 上的 ACP（Agent Client Protocol）v1 server**：编辑器（Zed、支持 ACP 的 Neovim 插件等）把 pigo 当作子进程拉起，通过 ndjson JSON-RPC 创建会话、流式接收文本/思考/工具调用、在需要时弹出权限与问题表单，并在结束时关闭会话。
+
+```bash
+pigo acp                 # 普通模式：default / plan 两个 mode
+pigo acp --read-only     # 只提供 plan：side-effect 工具一律拒绝，且无法切回 default
+pigo acp -m deepseek/deepseek-chat --provider deepseek   # 其余装配参数与普通运行一致
+```
+
+- **实现的方法**：`initialize`、`authenticate`、`session/new`、`session/load`、`session/resume`、`session/list`、`session/set_title`、`session/delete`、`session/close`、`session/prompt`、`session/set_mode`、`session/set_config_option`，加上通知 `session/cancel` / `$/cancel_request` 和出站调用 `session/update` / `session/request_permission` / `elicitation/create`。`initialize` 的 `agentCapabilities`（`loadSession: true`、`sessionCapabilities.{list,resume,close,delete,title}`、`promptCapabilities`、`mcpCapabilities`）与这里的方法集**已一致**；`session/options`、`session/fork`、`session/set_model`、`fs/*`、`terminal/*` 仍返回 `-32601`。
+- **一对一会话映射**：每个 ACP 会话就是一个 `agenthost.Host`（会话循环、工具、权限门、hooks、MCP、记忆、子 agent、JSONL 持久化全部复用），磁盘仍是 `~/.pigo/sessions/<sessionId>.jsonl`，`sessionId` 就是 pigo 的会话 id。`session/new` 返回 `modes` 与 `configOptions`（`mode` / `model` / `thinking` 三个 select），`session/set_mode` 与 `session/set_config_option` 可在运行中切换（`thinking` 仅做 7 档枚举校验，是否支持某档由 provider 决定）。
+- **权限**：宿主权限门需要人工确认时发 `session/request_permission`，固定三个选项 `allow_once` / `allow_always` / `reject_once`。`allow_always` 只授予**本会话**所有 side-effect 工具的免问权（不写 `trust.json`）；`--approve` 或目录已被信任时不会再弹权限；`plan` / `--read-only` 下 side-effect 工具直接拒绝而不询问。被拒绝或被策略阻止的工具调用以 `failed` 工具卡片出现。
+- **问题工具**：`question` 批次转成一次 `elicitation/create`（`mode: "form"`）。只有客户端在 `initialize` 声明了 `clientCapabilities.elicitation.form` 才会转发；未声明时 `question` 得到一个普通工具错误（"this client does not support interactive questions (elicitation.form)"），agent 继续，不会卡住会话。
+- **会话级串行与取消**：同一会话的 `session/prompt` 按到达顺序 FIFO 串行，排队由**适配器自己**维护（显式队列 + 读循环到达 ticket）。每次提交都带 `NoQueue`，host 自己的输入队列不参与——TUI 那套排队输入与 `/jobs` 之类的 host 侧排队语义在 ACP 会话里不存在。提交前先等 host 空闲（`!Busy && !Running && !ShellBusy && !Gate.Active && !Reload.InProgress`，最多 5 秒）；host 仍拒绝（`ErrBusy`）时按 `-32900` 失败，真被排进 host 队列就立刻撤回再按 `-32900` 失败（撤不回则 `-32603`），被塞进 reload 载荷按 host 契约违背处理（`-32603`），都不会让 prompt 悄悄排到别处。`session/cancel` 取消当前运行与所有排队 prompt，`$/cancel_request {requestId}` 只取消指定请求；取消正在等待的权限/问题请求时会对相应出站请求回发 best-effort `$/cancel_request`。权限/问题请求没有超时，由取消、`session/close` 与连接断开终结（全部 fail-closed）。
+- **stdout 只走协议**：诊断走 `diag.Diagf`（默认静默，`PIGO_DEBUG=1` 写 stderr）。`--help` / `--version` 可用；`-p`、位置参数 prompt、`--resume`、`--continue`、`--list-sessions`、`--no-tui`、`--image`、`--cwd`、`--output-format`（非 `text` 值）、`--github-review`、`--github-webhook-*`、`--subagent-rpc`、`--dream` / `--dream-dry-run` 这些对 stdio server 无意义的参数（以及配置文件里的非 `text` `output_format`）会被拒绝，以退出码 2 结束，不会进入协议。
+- **基线边界**：`tasks/spec-acp-osc.md` 工作流 A 的 A1 与 A2 方法均已实现，`initialize` 的能力声明与方法集已对齐；A3 与基线外仍不做——不桥接客户端 `fs/*` / `terminal/*`（工具仍在本地 cwd 内运行），不实现 `session/options`、`session/fork`、`session/set_model`、`additionalDirectories`、`systemPrompt` 与初始 `configOptions`，不投影 sub-agent 子会话，只有 stdio 传输（没有 ACP 的 HTTP/WebSocket），热重载在 ACP 会话中不可用。真实编辑器（Zed 等）的手工验收与真实 provider 联网 e2e 尚未做，验证来自自动化测试（`internal/acp/*_test.go` 的假 host 与真实 `agenthost` 端到端）与 `cmd/pigo/acpcmd_test.go`。
+- **会话加载与恢复（`session/load` / `session/resume`）**：`session/load` 对**不活跃**（已落盘）的会话新建 host，在启动事件泵**之前**按会话消息顺序同步回放全部历史（逐条 `session/update`，见下条偏差），回放完再启动事件泵、置 `idle` 并返回 `modes`/`configOptions`（响应没有 `sessionId`）；对**还在内存里**的会话不重建 host，只在它真正空闲时（无排队/在跑 prompt，`!Busy && !Running && !ShellBusy && !Gate.Active && !Reload.InProgress`，且没有后台 sub-agent）回放：回放期间关掉 emit gate——事件泵继续消费 host 事件并把帧按序缓冲（不丢帧；超过 1024 帧时对产生帧的一方背压而不是丢弃），历史写完后按原顺序 flush；若回放期间已有新帧到达（说明 host 并非空闲、历史快照可能已含新消息），则先 flush 再返回 `-32900`，会话回到 `idle`，已写出的历史不回退，客户端可稍后重试。任何忙状态（`loading`/`replaying`/`closing`、非空闲 host、有排队 prompt）一律 `-32900` 且不改变会话状态。`session/resume` 与 `load` 共用参数校验与会话定位，但**不回放**历史；活跃会话上要求传入的 `mcpServers` 与建会话时的规范化快照一致——省略或空数组表示保持，非空且规范化后不一致返回 `-32602`。`load`/`resume` 的 `cwd` 必须与已存 header 的 `cwd` 相等（header 没有 `cwd` 的旧会话接受并采纳请求的 `cwd`）；`$/cancel_request` 取消进行中的 `load`/`resume` 会清理 host/占位并返回 `-32800`，`session/close` 也会中止进行中的回放（该次 `load` 同样得到 `-32800`）。
+- **会话列表（`session/list`）**：把持久化 store 的会话与内存中的活跃会话合并（同 id 以活跃会话为准；尚未落盘的活跃会话 `updatedAt` 固定为创建时间 `createdAt`，`cwd` 用会话的 `cwd`），按 `updatedAt` 降序、`sessionId` 降序排序，支持 `cwd` 精确过滤（清理后的路径）和不透明 `cursor` 键游标分页，每页 50 条；`loading`/`replaying`/`closing` 的会话不列出（`idle`/`running` 列出），子会话不列出，`sessions` 永远是数组（可为空 `[]`）；非法 `cursor`/`cwd` 返回 `-32602`。列表只读，不阻塞运行中的会话。
+- **会话标题（`session/set_title`）**：先规范化（去首尾空白、折叠内部空白、去控制字符、按 rune 截断到 200），空标题返回 `-32602`；活跃会话改内存标题并立即生效（尚未落盘的会话也能改名，文件不存在时写一个只含 header 的 seed 文件；下一次持久化会把它带进 header），已关闭/仅落盘的会话直接改 store；`updatedAt` 不变，不改生命周期状态，不阻塞运行中的 turn；`loading`/`replaying`/`closing` 返回 `-32900`，未知会话 `-32002` + `data.sessionId`，子会话 id `-32602`。
+- **会话删除（`session/delete`）**：活跃会话先按 `session/close` 完成（取消在跑的 prompt、等 host 关闭），**成功后才**删除文件；仅落盘的会话直接删除；未知或已删除的 id **幂等成功**（`{}`）；`-32602` 只针对非法 id 与子会话 id；不级联子会话 transcript。close 失败时文件保留、会话停在 `closing`。
+- **客户端 MCP 快照**：`session/new`/`load`/`resume` 收到客户端 `mcpServers` 时会在内存里保留一份规范化快照（transport 归一为 `stdio`/`http`/`sse`、`env`/`headers` 按 key 排序、`args` 保序、server 顺序忽略），只用于后续活跃 `load`/`resume` 的一致性校验；它**不写入**会话 JSONL——客户端 MCP 属于活的 ACP 会话，所以非活跃 `resume`/`load` 无法恢复上一次的客户端 server，只能按该请求重新给出（见下面的 MCP 章节）。
+- **历史回放（`session/load`）的两处有意偏差**：回放按会话消息顺序逐条写出 `session/update`（`user_message_chunk` / `agent_thought_chunk` / `agent_message_chunk` / `tool_call` / `tool_call_update`），`messageId` 用稳定序号 `msg-<n>`，同一历史重复 load 得到同样的 id；历史里未闭合的工具卡片在回放结束时补一条 `failed` 更新（`interrupted…`），不会让客户端的卡片一直转。偏差一：`CompactionMessage`（压缩检查点）不回放为客户端 update——pigo 不声明 ACP 的 `session.compaction` 能力，pinned 的 schema 也只在客户端声明该能力时才回放 compaction update。偏差二：harness 注入的 user turn（`Origin` 为 `subagent_report` / `hook_guidance` / `goal_continuation`）**仍然**作为 `user_message_chunk` 回放（pinned 的 `session/load` 要求回放整段对话，省略会让后续 assistant 回复悬空），不额外伪造"用户"标记。
+
+编辑器侧示例（Zed 的 `settings.json`）：
+
+```json
+{
+  "agent_servers": {
+    "pigo": {
+      "command": "pigo",
+      "args": ["acp"],
+      "env": { "DEEPSEEK_API_KEY": "sk-..." }
+    }
+  }
+}
+```
+
+### 终端集成（OSC 7501 / OSC 7577）
+
+全屏 TUI 运行时，除了画帧之外还会按**终端状态协议**报告两件事：程序在干什么（**OSC 7501 Program Status**）和终端重启后怎么把这次会话重新拉起来（**OSC 7577 Program Resume**）。两者都是「终端支持就生效、不支持就直接忽略」的附加序列，并且全部由 Bubble Tea 渲染器发出——pigo 自己不写任何原始控制序列。`--no-tui`（行式 REPL）、`-p` / `--output-format` 机器模式与 `pigo acp` 完全不涉及它们，stdout/stderr 保持干净；TUI 状态栏、`/status` 等既有界面也不依赖它们。
+
+**OSC 7501：程序状态。** 每帧只报一个状态，优先级固定（`title` / `message` 在线上是 base64 编码，终端解码后显示；记录 id 为空表示「根程序」）：
+
+| 优先级 | 情况 | state | kind | message |
+|---|---|---|---|---|
+| 1 | 正在退出（用户主动退出：Ctrl+D、`/quit` 等） | `done` | — | `Session closed` |
+| 2 | 权限面板等待确认 | `blocked` | `permission` | `Waiting for permission` |
+| 3 | `question` 提问面板等待作答 | `blocked` | `question` | `Waiting for your answer` |
+| 4 | 压缩门控等待用户处理（重试或退出，当前没有正在运行的压缩尝试） | `blocked` | — | `Compaction needs attention` |
+| 5 | 正在跑：agent run、自动压缩、维护操作（重载/重建/MCP/拉取/`/new`·`/resume` 切换）、`/sh` 命令、后台 sub-agent | `working` | — | `Working` |
+| 6 | 其他 | `idle` | — | `Ready` |
+
+- 协议的记录**不会**在程序退出时自动清除，所以 `state=done` 一定在离开 alt-screen 之前发出——留在终端上的最后一条记录说的是「这个程序已经结束」，而不是一个早已不存在的 `working` / `blocked`。
+- 状态与消息都是固定常量，**不含**你的 prompt、文件内容、执行的命令、路径或凭据（终端 chrome 上显示的摘要不该成为信息泄漏面）；`error` 状态当前不使用（run 失败后 TUI 仍可用、host 回到 idle）。
+- 后台 sub-agent 是否在跑取自 UI 事件维护的面板计数，不逐帧深拷贝 host 的子任务快照，因此状态报告不会拖慢每一帧。
+- 远程 TUI（`pigo attach --tui`）同样报告 OSC 7501。
+
+**OSC 7577：恢复命令。** 终端（支持该协议的那些）可以把恢复命令存下来，终端重启后据此重新启动会话。pigo 只在**以下条件全部满足**时报告：
+
+1. 这是**本地** TUI（`pigo` 交互式启动；`pigo attach --tui` 暂不注入恢复命令，只报告 OSC 7501——会话在远端 host 上，本地 cwd 也不是会话的 cwd）；
+2. 当前会话**已经落盘**（至少完成过一轮、或已为该会话建立只含标题的 header 文件；后者恢复出来是空对话）；
+3. host 有可用的 session id；
+4. 当前帧不在退出流程里（见下面的生命周期）。
+
+- **命令形式**：`<pigo 绝对路径> [安全启动参数...] --resume <sessionId>`，并带上启动目录（绝对 cwd）作为恢复目录；cwd 不是绝对路径时省略该字段，由终端自己挑目录。可执行路径优先取当前进程的 `os.Executable()` 绝对路径，取不到时回退为裸名 `pigo`。
+- **安全启动参数（白名单重建，不是 `os.Args` 透传）**：只保留**有值**的 `--model`、`--provider`、`--base-url`、`--protocol`、`--thinking-level`、`--system-prompt`，可重复的 `--allowed-tools`、`--disallowed-tools`、`--append-system-prompt`、`--prompt-template`，以及为 true 的 `--no-tools`、`--no-skills`、`--no-prompt-templates`、`--approve`（`--model` 因 pflag 默认值 `openrouter/free` 且配置层可能覆盖，通常总会带上本次启动解析出的模型，恢复时以原会话模型为准；其余文本 flag 仅在有值时才出现）。**永远不会**进入恢复命令的有：`--api-key` / `-k`（凭据绝不进入 OSC 报告）、`--cwd` / `-C`（由恢复目录表达）、`-p` / `--print`、`--image`、`--output-format`、`--resume` / `--continue`（`--resume <id>` 由当前实时会话 id 追加，永远在末尾）、`--list-sessions`、`--no-tui`、`--github-*`、`--subagent-rpc`、`--dream*`、`--version`、`--credential`，以及配置层 `config.toml` 的 `prompts`（恢复时会重新读配置）。
+- **`--api-key` 不恢复**：恢复命令不带环境变量，也不带密钥。如果你只通过 `--api-key` / `-k` 提供凭据，恢复出来的进程需要靠环境变量（如 `<PROVIDER>_API_KEY`）、`config.toml`、pigorc 或凭据文件（`--credential`）拿到 key——否则会在认证上失败。这是刻意的取舍：终端保存的恢复记录可能被别的程序读到，绝不能在里面放凭据。
+- **参数卫生**：每个参数（flag 名和值）都必须是有效 UTF-8 且不含控制字符（含换行、制表、ESC）。不满足的那**一整对 flag 与值**会被丢弃（绝不会截断成半截值，否则恢复出一个不同参数的会话），`PIGO_DEBUG` 开启时写一行诊断（只记 flag 名、不记值）——这条诊断发生在 TUI 启动之前，走进程默认 `diag` 输出（即 stderr），未设置 `PIGO_DEBUG` 时完全静默。如果可执行路径本身无法被协议表示（既非绝对路径也非裸命令名，或含控制字符），整个恢复报告被禁用——等价于终端不支持。
+- **尺寸上限**（x/ansi 行为，pigo 不静默截断）：参数超过 64 个、或报告序列超过 2048 字节时，渲染器会**先发 clear 再发报告**——终端若拒绝超限报告，旧命令已经被清掉，不会恢复成过期的命令。
+- **会话切换**：`/new` 之后新会话首次落盘前不报告（旧记录被清除），落盘后换成新的 session id；`/resume`、`/fork` 同理——记录始终跟着当前会话走。
+
+**退出、信号与生命周期**：
+
+| 情形 | OSC 7501 | OSC 7577 |
+|---|---|---|
+| 用户主动退出（Ctrl+D、`/quit` 等） | 最后一帧 `done` | **清除**（clear）；滚动区仍照旧打印 `to resume this session: pigo --resume <id>` |
+| `SIGTERM`（`kill`） | 最后一帧保持最后的值 | **保留**（Bubble Tea 把它转成正常退出，模型未进入退出流程） |
+| `SIGHUP` / 终端窗口关闭 / 崩溃 | 无最后一帧 | **保留**最后一次记录，终端重启后可用 |
+| `SIGINT` 且 stdin 不是 TTY、panic、`Program.Kill()`、外部 ctx 取消 | 不渲染最后一帧 | 不渲染最后一帧、也可能不冲刷渲染器 → 终端**可能留下过期记录**（终端行为决定）；pigo 不对这些路径额外写控制序列 |
+
+恢复命令恢复的是**上一次已落盘的会话**：当前未完成 turn 里已经流式输出但尚未提交的内容不会出现在恢复后的会话中（持久化在 turn 结束时提交）。
+
+**终端与 token**：支持 OSC 7577 的终端会设置环境变量 `OSC7577_TOKEN`，报告由渲染器用它做签名。这个变量只由终端设置、只由渲染层读取——pigo 的代码**不读取、不记录、不转发**它，也不会把它写进日志、会话或恢复参数。终端不支持这些协议时，序列被忽略，没有副作用。OSC 7511 未找到公开规范，基线不实现。
+
+实现与测试位置：`internal/cli/tui/programstatus.go`（OSC 7501 状态映射）、`internal/cli/tui/programresume.go`（OSC 7577 记录构造与五条件）、`cmd/pigo/resumeargs.go`（白名单与参数卫生）；测试在 `internal/cli/tui/programstatus_test.go`、`programstatus_renderer_test.go`、`b1_programstatus_verify_test.go`（独立验证）、`programresume_test.go`、`programresume_renderer_test.go`、`b2_programresume_verify_test.go`、`b2_programresume_savefail_verify_test.go` 与 `cmd/pigo/resumeargs_test.go`、`b2_resumeargs_verify_test.go`（`b1_*`/`b2_*_verify_test.go` 为独立验证测试）；进程内长稳的 `soak_osc_test.go` 还在真实事件循环里逐帧校验两者。
 
 ### GitHub PR Review Webhook
 
@@ -1292,6 +1383,7 @@ mcp remove github
 - **OAuth**：`oauth = true` 时对 401 端点执行 MCP 授权流程——protected-resource 元数据发现、授权服务器元数据、动态客户端注册、授权码 + PKCE（本地回环回调，自动打开浏览器并打印 URL）、令牌缓存与刷新（`$PIGO_HOME/mcp-oauth/<server>.json`，0600）；
 - 每请求超时默认 60s（`timeout_seconds` 可调）；工具与其他内置工具同权（`--allowed-tools` / `--disallowed-tools`、sub-agent 继承）。
 - 用内置工具 `pigo_config` 可随时查看每个服务器的配置项、传输方式、实际连接状态与工具数量（见[内置工具](#内置工具)）。
+- **编辑器也可以在 `session/new` 里自带 MCP 服务器**（`pigo acp`）：ACP 客户端可在 `session/new` 的 `mcpServers` 里传 stdio（`name` + `command` + `args`/`env`）或远程（`name` + `type: "http"|"sse"` + `url` + `headers`）服务器，它们只属于**那一个 ACP 会话**（经 `run.WithMCPServers` 与全局 `[[mcp]]` 按 name 覆盖/追加，不写回配置文件）。`name` 必须非空且唯一，stdio 与远程二选一，`env`/`headers` 每项的 `name` 必须非空（`value` 可为空串，原样透传）——不合法一律 `-32602`（连接失败不算参数错，只在会话的 MCP 状态里可见并记 `diag`，不打印 `env`/`headers` 的值）。`--no-tools` 下客户端传来的 `mcpServers` 被忽略并记 `diag`。ACP 会话里这些服务器与全局服务器同权：同样要求工具调用带 `description`、同样先过权限门（`session/request_permission`），`allow_always` 只授予本会话、不写 `trust.json`。客户端 `mcpServers` **不持久化**在会话 JSONL 里，所以非活跃的 `session/resume`（或 `session/load`）不会恢复上一次的客户端 server——只能由那次请求的 `mcpServers` 重新给出（不再给出则只使用全局配置里的服务器）；对仍在内存里的活跃会话，`session/resume`（或 `session/load`）传空的或省略 `mcpServers` 表示保持现状，传非空且规范化后与建会话时不一致则返回 `-32602`。
 
 > 配置参考里的 `[[mcp]]` 字段与 pigorc `mcp` 语法会随内置 `pigorc` 技能的 `reference.md` 自动更新。
 
@@ -1656,6 +1748,7 @@ git push origin v0.2.0
 | `~/.config/pigo/config.toml` 的 `prompts` | 配置追加的模板来源（settings tier） |
 | `--prompt-template <path>` | CLI 追加的模板来源（cli tier，可重复） |
 | `<PROVIDER>_API_KEY` | 各 Provider 的 API Key（见[模型与 Provider](#模型与-provider)） |
+| `OSC7577_TOKEN` | 支持 OSC 7577（Program Resume）的终端为本进程设置的签名 token；只由终端设置、由渲染层读取并用于签名，pigo 代码不读取、不记录、不转发（见[终端集成](#终端集成osc-7501--osc-7577)） |
 
 ### 内置 Provider 一览（`--provider`）
 
@@ -1714,10 +1807,10 @@ git push origin v0.2.0
 
 | 工作流 | 触发 | 内容 | 耗时 |
 |---|---|---|---|
-| `.github/workflows/ci.yml` | 每次 commit（所有分支）、所有 PR | 辅助脚本自测 → `gofmt` 检查 → `go build` → `go vet` → `go test -race` → **10 分钟长稳**（`-race` 版 pigo）→ 进程内长稳（4 包：`agenthost` / 本地 TUI / `hostremote` / `hostserver`）→ ubuntu/windows 各一轮短时 longstay 冒烟 | 约 15 分钟 |
+| `.github/workflows/ci.yml` | 每次 commit（所有分支）、所有 PR | 辅助脚本自测 → `gofmt` 检查 → `go build` → `go vet` → `go test -race` → **10 分钟长稳**（`-race` 版 pigo）→ 进程内长稳（5 包：`agenthost` / `acp` / 本地 TUI / `hostremote` / `hostserver`）→ ubuntu/windows 各一轮短时 longstay 冒烟 | 约 15 分钟 |
 | `.github/workflows/soak.yml` | 每天北京时间 09:30（UTC 01:30），也可手动触发或由 `ci.yml` 调用 | 同样是先构建、vet、全量测试，再跑长稳；**定时那一轮跑满 2 小时**，手动可指定 10m～5h | 2 小时（定时） |
 
-长稳分两层：`longstay` 在真实 `pigo serve` 守护进程、socket/命名管道和多客户端抖动上跑满请求时长；进程内长稳（`PIGO_SOAK=1 go test -race -run '^TestSoak_' ./internal/agenthost/ ./internal/cli/tui/ ./internal/hostremote/ ./internal/hostserver/`）在同一个 `-race` 进程里并行驱动四个包，覆盖 longstay 触达不到的路径：`agenthost` 状态机与生命周期、本地 Bubble Tea 事件循环（帧桥、ask 面板、工具视图键盘交接、斜杠命令、维护操作与 Close）、`internal/hostremote` 适配器（真实 `hostmanager` + `hosthttp` + `hostclient` 之上）、`internal/hostserver` 的 socket 与 HTTP/SSE 传输，以及 `internal/cli/tui` 里走完整远程栈的远程 TUI（`pigo attach --tui` 路径）。上限 2 分钟，避免把 CI 的 soak job 明显拉长。进程内长稳固定种子（`PIGO_SOAK_SEED`，默认 1）：`agenthost`、`hostremote`、`hostserver` 按种子确定场景顺序，本地与远程 TUI 按种子确定变体与动作选择（其每轮动作数依赖实际帧流，故不是逐字节可重放），失败后以同一颗种子加长时长重跑即可复现问题路径；longstay 只有在显式传 `-seed` 时才确定（CI 的 `seed` 输入会传下去），不传就按时间取种子——那一轮真正用的种子记在 `summary.json` 的 `seed` 字段里，失败 issue 的复现命令会带上 `-seed <该值>`，所以 nightly 的失败一样能原样重跑。
+长稳分两层：`longstay` 在真实 `pigo serve` 守护进程、socket/命名管道和多客户端抖动上跑满请求时长；进程内长稳（`PIGO_SOAK=1 go test -race -run '^TestSoak_' ./internal/agenthost/ ./internal/acp/ ./internal/cli/tui/ ./internal/hostremote/ ./internal/hostserver/`）在同一个 `-race` 进程里并行驱动五个包，覆盖 longstay 触达不到的路径：`agenthost` 状态机与生命周期、`internal/acp` 的 ACP stdio server（真实 host + JSON-RPC + 权限/提问/加载恢复/列表分页/取消与错误恢复）、本地 Bubble Tea 事件循环（帧桥、ask 面板、工具视图键盘交接、斜杠命令、维护操作与 Close，以及每帧 OSC 7501 状态与 OSC 7577 恢复记录的生命周期）、`internal/hostremote` 适配器（真实 `hostmanager` + `hosthttp` + `hostclient` 之上）、`internal/hostserver` 的 socket 与 HTTP/SSE 传输，以及 `internal/cli/tui` 里走完整远程栈的远程 TUI（`pigo attach --tui` 路径）。上限 2 分钟，避免把 CI 的 soak job 明显拉长。进程内长稳固定种子（`PIGO_SOAK_SEED`，默认 1）：`agenthost`、`internal/acp`、`hostremote`、`hostserver` 按种子确定场景顺序，本地与远程 TUI 按种子确定变体与动作选择（其每轮动作数依赖实际帧流，故不是逐字节可重放），失败后以同一颗种子加长时长重跑即可复现问题路径；longstay 只有在显式传 `-seed` 时才确定（CI 的 `seed` 输入会传下去），不传就按时间取种子——那一轮真正用的种子记在 `summary.json` 的 `seed` 字段里，失败 issue 的复现命令会带上 `-seed <该值>`，所以 nightly 的失败一样能原样重跑。
 
 ### 为什么每次提交都要跑长稳
 
@@ -1732,7 +1825,7 @@ git push origin v0.2.0
 3. **构建受测二进制**：默认 `go build -race -o pigo-soak ./cmd/pigo`，让数据竞争从「偶发线上问题」变成当场失败；长稳进程另设 `GORACE=halt_on_error=1`，一旦检测到竞争立即退出并留下完整竞争栈。
 4. **跑 longstay**：`./longstay -duration … -pigo ./pigo-soak`。外层 `timeout --signal=INT` 只是安全网：harness 自己按 `-duration` 停止并做优雅关闭，只有卡死时才在 120s 后强杀。
 5. **提前退出判定**：longstay 把 SIGINT 视为正常停止（交互使用时这是对的），因此工作流按**墙钟时长**兜底——跑不满请求时长就判失败，即使 `summary.json` 写着 `pass: true`。
-6. **跑进程内长稳**：`PIGO_SOAK=1 PIGO_SOAK_DURATION=… go test -race -v -run '^TestSoak_' ./internal/agenthost/ ./internal/cli/tui/ ./internal/hostremote/ ./internal/hostserver/`，四个包并行，最长 2 分钟；`-v` 让每个包末尾那行计数（`agenthost soak: rounds=…` / `tui soak: cycles=…` / `hostremote soak: rounds=…` / `hostserver soak: rounds=…` / `tui remote soak: cycles=…`）进日志，日志里五行都在才算这一步真跑过（`-run` 匹配不到测试时 `go test` 也会退出 0）；真正的时长轴由 longstay 负责。`TestSoak_HostLifecycle` 循环覆盖提交/排队/取消、compact/rebuild/reload、会话切换、配置代际与报告窗口、`/sh`、MCP/技能、交互工具附着与 detach、question 工具、自动压缩、保存失败警告、子 Agent 关停与多种 Close 路径；`TestSoak_TUIEventLoop` 用真实 host + 环回网关 + tea 命令泵随机发送 prompt、斜杠命令、ask 回答/取消、工具视图按键、中断与 resize，并覆盖模型/技能/MCP/resume 选择器、工具视图键盘交接、reload 与芯片裁剪、粘性压缩重试、保存失败警告、状态栏抽屉点击与全量斜杠投影，同时持续校验 Snapshot 不变量与帧高度——帧高度不只看 `View()` 的总行数（`clipFrameToHeight` 会把超高的装配从顶部裁掉，只看它等于什么都没校验），而是把各部件各自渲染的行数重新加起来，只要 `relayout` 给正文区留了行，装配就必须自己就放得下，不许靠裁剪；`TestSoak_RemoteHost`（`internal/hostremote`）在真实 `hostmanager` + `hosthttp` + `hostclient` 之上循环驱动远程适配器的附加/重建/租约与反向请求路径；`TestSoak_HostStack`（`internal/hostserver`）循环跑真实 host 的 socket 与 HTTP+SSE 传输（握手、租约、订阅、反向请求、关闭）；`TestSoak_TUIRemote`（`internal/cli/tui`）走完整远程 TUI 栈：一个真实 host 同时开 socket 与 HTTP+SSE，每轮新建连接与会话，经 `hostremote` 适配器驱动 TUI 的 read / question（ask 面板）/ write（权限面板允许或拒绝）/ 流式进行中中断四类流程，并插入随机 resize（校验帧高）、`/new` 与会话切换，每轮校验快照与附着不变量、有界关闭与事件通道关闭。
+6. **跑进程内长稳**：`PIGO_SOAK=1 PIGO_SOAK_DURATION=… go test -race -v -run '^TestSoak_' ./internal/agenthost/ ./internal/acp/ ./internal/cli/tui/ ./internal/hostremote/ ./internal/hostserver/`，五个包并行，最长 2 分钟；`-v` 让每个包末尾那行计数（`agenthost soak: rounds=…` / `acp soak: rounds=…` / `tui soak: cycles=…` / `hostremote soak: rounds=…` / `hostserver soak: rounds=…` / `tui remote soak: cycles=…`）进日志，日志里六行都在才算这一步真跑过（`-run` 匹配不到测试时 `go test` 也会退出 0）；真正的时长轴由 longstay 负责。`TestSoak_HostLifecycle` 循环覆盖提交/排队/取消、compact/rebuild/reload、会话切换、配置代际与报告窗口、`/sh`、MCP/技能、交互工具附着与 detach、question 工具、自动压缩、保存失败警告、子 Agent 关停与多种 Close 路径；`TestSoak_ACPServer`（`internal/acp`）在真实 host 与 JSON-RPC 管道上循环覆盖流式文本/思考、权限与提问、模式/配置、只读、FIFO 取消、加载恢复、列表分页与协议错误恢复；`TestSoak_TUIEventLoop` 用真实 host + 环回网关 + tea 命令泵随机发送 prompt、斜杠命令、ask 回答/取消、工具视图按键、中断与 resize，并覆盖模型/技能/MCP/resume 选择器、工具视图键盘交接、reload 与芯片裁剪、粘性压缩重试、保存失败警告、状态栏抽屉点击与全量斜杠投影，同时持续校验 Snapshot 不变量与帧高度，并每帧断言 OSC 7501 状态与 OSC 7577 恢复记录（含「持久化 → `/new` → 新会话再次落盘」的切换与退出时 `done`/清除）；帧高度不只看 `View()` 的总行数（`clipFrameToHeight` 会把超高的装配从顶部裁掉，只看它等于什么都没校验），而是把各部件各自渲染的行数重新加起来，只要 `relayout` 给正文区留了行，装配就必须自己就放得下，不许靠裁剪；`TestSoak_RemoteHost`（`internal/hostremote`）在真实 `hostmanager` + `hosthttp` + `hostclient` 之上循环驱动远程适配器的附加/重建/租约与反向请求路径；`TestSoak_HostStack`（`internal/hostserver`）循环跑真实 host 的 socket 与 HTTP+SSE 传输（握手、租约、订阅、反向请求、关闭）；`TestSoak_TUIRemote`（`internal/cli/tui`）走完整远程 TUI 栈：一个真实 host 同时开 socket 与 HTTP+SSE，每轮新建连接与会话，经 `hostremote` 适配器驱动 TUI 的 read / question（ask 面板）/ write（权限面板允许或拒绝）/ 流式进行中中断四类流程，并插入随机 resize（校验帧高）、`/new` 与会话切换，每轮校验快照与附着不变量、有界关闭与事件通道关闭。
 
 `race` 输入在可复用工作流里是字符串（`"true"`／`"false"`）而不是 boolean：GitHub 表达式在类型不同时按数字比较，`inputs.race == false` 在 `inputs` 整个为 null（定时触发）时也为真，会让定时任务悄悄关掉 `-race`。
 
@@ -1773,9 +1866,13 @@ go tool longstay -duration 20s -seed 42 -initial-clients 2 -max-clients 4 \
 go build -race -o pigo-soak ./cmd/pigo
 GORACE=halt_on_error=1 go tool longstay -duration 10m -pigo ./pigo-soak -output e2e-results/soak
 
-# 进程内长稳（4 包；本地冒烟 30s；CI 取请求时长与 2 分钟的较小值）
+# 进程内长稳（5 包；本地冒烟 30s；CI 取请求时长与 2 分钟的较小值）
 PIGO_SOAK=1 PIGO_SOAK_DURATION=30s PIGO_SOAK_SEED=1 \
-  go test -race -run '^TestSoak_' -count=1 ./internal/agenthost/ ./internal/cli/tui/ ./internal/hostremote/ ./internal/hostserver/
+  go test -race -run '^TestSoak_' -count=1 ./internal/agenthost/ ./internal/acp/ ./internal/cli/tui/ ./internal/hostremote/ ./internal/hostserver/
+
+# 单跑 ACP 长稳（例如只改了 internal/acp 时）
+PIGO_SOAK=1 PIGO_SOAK_DURATION=30s PIGO_SOAK_SEED=1 \
+  go test -race -v -run '^TestSoak_ACPServer$' ./internal/acp/
 
 # 单跑远程 TUI 长稳（例如只改了 hostremote / hostserver / 远程 TUI 时）
 PIGO_SOAK=1 PIGO_SOAK_DURATION=30s PIGO_SOAK_SEED=1 \

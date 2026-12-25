@@ -57,23 +57,41 @@ func (h *agentHost) permitConfigWrite() error {
 
 // SetModel switches the model (and the provider that serves it) for the next
 // run, resolving the compaction plan for the new model in the same step.
+//
+// A switch that cannot be resolved is an error, not just a failure sentence
+// (spec-acp-osc §3.11 / §4.1): SetModel wraps ErrModelUnresolvable so a caller
+// can tell "you asked for a model that does not exist" (invalid params) from a
+// real internal failure, and the desired generation is left untouched. The
+// /model <id> command keeps its sentence — it calls applyModelSwitch directly.
 func (h *agentHost) SetModel(ctx context.Context, id string) (SetResult, error) {
 	if err := h.permitConfigWrite(); err != nil {
 		return SetResult{}, err
 	}
 	live, baseline := h.commandLive()
-	text := applyModelSwitch(live, id)
+	text, err := applyModelSwitch(live, id)
+	if err != nil {
+		// Nothing is committed: applyModelSwitch leaves live untouched on a
+		// failed resolution, so the desired generation (and the next run) still
+		// uses the previous model.
+		return SetResult{Snapshot: h.Snapshot(), Text: text}, err
+	}
 	h.commitCommandDeltaFrom(live, baseline)
 	return SetResult{Snapshot: h.Snapshot(), Text: text}, nil
 }
 
 // SetThinking sets the reasoning-effort level for the next run.
+//
+// The level must be one of the seven agentcore.ThinkingLevel values (spec-acp-osc
+// §3.11 / §4.1); anything else — including an empty value — is rejected with
+// ErrInvalidThinking before the desired generation is touched. Whether a given
+// provider honours the level is that provider's own encoding: there is no
+// runtime per-model downgrade, and the host does not fake one.
 func (h *agentHost) SetThinking(ctx context.Context, l agentcore.ThinkingLevel) (SetResult, error) {
 	if err := h.permitConfigWrite(); err != nil {
 		return SetResult{}, err
 	}
-	if l == "" {
-		return SetResult{}, fmt.Errorf("agenthost: thinking level is empty")
+	if _, ok := validThinkingLevel(string(l)); !ok {
+		return SetResult{}, fmt.Errorf("%w: %q", ErrInvalidThinking, string(l))
 	}
 	live, baseline := h.commandLive()
 	live.ThinkingLevel = l

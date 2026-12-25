@@ -159,6 +159,7 @@ func (v remoteSoakVariant) turns(hold <-chan struct{}, seq, phase int) []tuiTurn
 type remoteSoakCounters struct {
 	msgs, prompts, toolCalls, askAnswers, permissionAnswers int
 	interrupts, resizes, closes                             int
+	oscChecks, oscResumes, oscBlocked                       int
 }
 
 // remoteSoakScript publishes the turn script for the session the host is about
@@ -251,10 +252,13 @@ func TestSoak_TUIRemote(t *testing.T) {
 		total.interrupts += ctr.interrupts
 		total.resizes += ctr.resizes
 		total.closes += ctr.closes
+		total.oscChecks += ctr.oscChecks
+		total.oscResumes += ctr.oscResumes
+		total.oscBlocked += ctr.oscBlocked
 	}
-	t.Logf("tui remote soak: cycles=%d msgs=%d seed=%d prompts=%d toolCalls=%d askAnswers=%d permissionAnswers=%d interrupts=%d resizes=%d closes=%d",
+	t.Logf("tui remote soak: cycles=%d msgs=%d seed=%d prompts=%d toolCalls=%d askAnswers=%d permissionAnswers=%d interrupts=%d resizes=%d closes=%d oscChecks=%d oscResumes=%d oscBlocked=%d",
 		cycles, total.msgs, seed, total.prompts, total.toolCalls, total.askAnswers, total.permissionAnswers,
-		total.interrupts, total.resizes, total.closes)
+		total.interrupts, total.resizes, total.closes, total.oscChecks, total.oscResumes, total.oscBlocked)
 	if cycles == 0 || total.msgs == 0 {
 		t.Fatal("tui remote soak processed no cycles/frames")
 	}
@@ -393,6 +397,18 @@ func runRemoteSoakCycle(t *testing.T, rng *rand.Rand, fixture *tuiHostFixture, f
 		t.Fatalf("tui remote soak: an operator panel outlived the cycle (ask=%v permission=%v, cycle %d)",
 			c.m.ask != nil, c.m.permission != nil, seq)
 	}
+	// Attach never injects ResumeExecutable, so OSC 7577 must stay nil even
+	// after persisted turns, while quitting must still clear it and report done.
+	c.m.quitting = true
+	v := c.checkOSCView("quitting")
+	if v.ProgramStatus == nil || v.ProgramStatus.State != tea.ProgramStateDone {
+		c.ctr.oscChecks++
+		t.Fatalf("tui remote soak: quitting View().ProgramStatus = %+v, want state=done", v.ProgramStatus)
+	}
+	if v.ProgramResume != nil {
+		c.ctr.oscChecks++
+		t.Fatalf("tui remote soak: quitting View().ProgramResume = %+v, want nil", v.ProgramResume)
+	}
 	c.releaseAskReader()
 	c.pump.close(t)
 	ctr.closes++
@@ -460,6 +476,10 @@ func (c *remoteSoakCycle) step(msg tea.Msg) {
 	c.msgs++
 	c.ctr.msgs++
 	c.applyMsg(msg)
+	c.checkOSC("after frame")
+	if c.m.ask != nil || c.m.permission != nil {
+		c.checkOSCView("panel open")
+	}
 	if c.m.ask != nil {
 		c.answerAsk()
 	}
@@ -767,6 +787,7 @@ func (c *remoteSoakCycle) checkInvariants(what string) {
 	if c.m.attachOrder != nil && len(c.m.attachments) != len(c.m.attachOrder) {
 		c.t.Fatalf("tui remote soak %s: attachments=%d attachOrder=%d disagree", what, len(c.m.attachments), len(c.m.attachOrder))
 	}
+	c.checkOSC(what)
 }
 
 // checkView paints the frame at the current size and asserts the shell occupies
@@ -775,7 +796,8 @@ func (c *remoteSoakCycle) checkInvariants(what string) {
 // (frameOverflow re-adds the rows each component renders).
 func (c *remoteSoakCycle) checkView(what string) {
 	c.t.Helper()
-	rows := strings.Split(screenTextOf(c.m), "\n")
+	v := c.checkOSCView(what)
+	rows := strings.Split(stripANSI(v.Content), "\n")
 	if frameReservesTranscript(&c.m) {
 		if overflow := frameOverflow(&c.m); overflow > 0 {
 			c.t.Fatalf("tui remote soak %s: assembly overflows the terminal by %d rows while relayout reserved %d transcript rows (w=%d h=%d running=%v compact=%v ask=%v permission=%v)",

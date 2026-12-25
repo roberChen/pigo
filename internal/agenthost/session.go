@@ -79,11 +79,11 @@ func (h *agentHost) Submit(ctx context.Context, req SubmitRequest) (SubmitResult
 	changed := h.reloader != nil && h.reloader.Changed()
 
 	h.stateMu.Lock()
-	// The id is allocated exactly here, once per new prompt, and reused through
-	// every later transition (merge into a reload payload, back onto the queue).
-	h.nextQueueID++
-	p.ID = h.nextQueueID
-	state, run, queueID, err := h.startRunLocked(changed, &p)
+	// The queue id is allocated lazily, at the first place the prompt can
+	// actually be seen (the queue or the reload payload), and reused through
+	// every later transition — see ensureQueueIDLocked. A Submit refused by
+	// NoQueue therefore never advances nextQueueID (spec-acp-osc §4.1, R3-05).
+	state, run, queueID, err := h.startRunLocked(changed, &p, req.NoQueue)
 	h.stateMu.Unlock()
 	if err != nil {
 		return SubmitResult{State: SubmitRefused}, err
@@ -124,16 +124,27 @@ func firstTextBlockSummary(content agentcore.ContentList) string {
 // pending is non-nil when the prompt came from Submit (so the idle branch must
 // not take the "queue is empty" exit); nil means the caller wants the head of
 // the queue. The returned queue id is non-zero only for SubmitQueued.
-func (h *agentHost) startRunLocked(changed bool, pending *QueuedPrompt) (SubmitState, *activeRun, uint64, error) {
+func (h *agentHost) startRunLocked(changed bool, pending *QueuedPrompt, noQueue bool) (SubmitState, *activeRun, uint64, error) {
 	if h.closing {
 		return SubmitRefused, nil, 0, ErrClosed
 	}
-	// A report in flight may only be joined by a prompt that queues: the report
-	// reads the message list, and appending to the queue does not touch it.
+	// noQueue is the "this caller must never enter the host queue" flag a
+	// serialized front-end (the ACP adapter) submits with: it drives every run
+	// itself, so a prompt that cannot start now must be refused rather than
+	// parked in the queue or merged into a pending reload's payload where that
+	// front-end could not correlate or cancel it. Each refusal below is the same
+	// branch a normal Submit would have queued from; nothing is written to the
+	// queue, no QueueUpdate is published, the reload payload is untouched and no
+	// queue id is allocated (spec-acp-osc §4.1).
 	if h.reporting > 0 && h.shell == nil {
+		// A report in flight may only be joined by a prompt that queues: the report
+		// reads the message list, and appending to the queue does not touch it.
 		if pending != nil {
-			h.enqueueLocked(*pending)
-			return SubmitQueued, nil, pending.ID, nil
+			if noQueue {
+				return SubmitRefused, nil, 0, ErrBusy
+			}
+			id := h.enqueueLocked(*pending)
+			return SubmitQueued, nil, id, nil
 		}
 		return SubmitRefused, nil, 0, nil
 	}
@@ -144,6 +155,9 @@ func (h *agentHost) startRunLocked(changed bool, pending *QueuedPrompt) (SubmitS
 			// the newer, complete prompt) but keeps the first id, so a front-end
 			// can still correlate it.
 			if pending != nil {
+				if noQueue {
+					return SubmitRefused, nil, 0, ErrBusy
+				}
 				h.mergeReloadPayloadLocked(*pending)
 				return SubmitAwaitingReload, nil, 0, nil
 			}
@@ -151,8 +165,11 @@ func (h *agentHost) startRunLocked(changed bool, pending *QueuedPrompt) (SubmitS
 		case maintCompactAttempt:
 			// The gate admits prompts (they queue) but not a second operation.
 			if pending != nil {
-				h.enqueueLocked(*pending)
-				return SubmitQueued, nil, pending.ID, nil
+				if noQueue {
+					return SubmitRefused, nil, 0, ErrBusy
+				}
+				id := h.enqueueLocked(*pending)
+				return SubmitQueued, nil, id, nil
 			}
 			return SubmitRefused, nil, 0, nil
 		default:
@@ -163,8 +180,11 @@ func (h *agentHost) startRunLocked(changed bool, pending *QueuedPrompt) (SubmitS
 	}
 	if h.run != nil {
 		if pending != nil {
-			h.enqueueLocked(*pending)
-			return SubmitQueued, nil, pending.ID, nil
+			if noQueue {
+				return SubmitRefused, nil, 0, ErrBusy
+			}
+			id := h.enqueueLocked(*pending)
+			return SubmitQueued, nil, id, nil
 		}
 		return SubmitRefused, nil, 0, nil
 	}
@@ -178,8 +198,11 @@ func (h *agentHost) startRunLocked(changed bool, pending *QueuedPrompt) (SubmitS
 	}
 	if h.gate.Active {
 		if pending != nil {
-			h.enqueueLocked(*pending)
-			return SubmitQueued, nil, pending.ID, nil
+			if noQueue {
+				return SubmitRefused, nil, 0, ErrBusy
+			}
+			id := h.enqueueLocked(*pending)
+			return SubmitQueued, nil, id, nil
 		}
 		return SubmitRefused, nil, 0, nil
 	}
@@ -192,6 +215,11 @@ func (h *agentHost) startRunLocked(changed bool, pending *QueuedPrompt) (SubmitS
 	// when it finishes. The pop happens only here, so a prompt is never in two
 	// places at once.
 	if changed && h.reloader != nil {
+		if noQueue && pending != nil {
+			// Parking in the reload payload is a queue in everything but name:
+			// refuse instead, leaving the payload (if any) and the queue alone.
+			return SubmitRefused, nil, 0, ErrBusy
+		}
 		var p QueuedPrompt
 		popped := false
 		if pending != nil {
@@ -199,6 +227,10 @@ func (h *agentHost) startRunLocked(changed bool, pending *QueuedPrompt) (SubmitS
 		} else {
 			p, popped = h.popLocked()
 		}
+		// The payload is the only place this prompt is visible while the reload
+		// runs, so it gets its queue id here — the earliest point it can be
+		// parked — and keeps it through a merge and a failed-reload requeue.
+		h.ensureQueueIDLocked(&p)
 		m := &activeMaint{kind: maintAutoReload, done: make(chan struct{}), payload: &p}
 		h.maint = m
 		h.reloadState.InProgress = true
@@ -249,12 +281,15 @@ func (h *agentHost) maybeResumeLocked(changed bool) {
 	if len(h.queue) == 0 {
 		return
 	}
-	h.startRunLocked(changed, nil)
+	h.startRunLocked(changed, nil, false)
 }
 
 // enqueueLocked appends one prompt and republishes the queue. It also wakes any
 // run parked in the follow-up wait (see queueWakeCh). The caller holds stateMu.
-func (h *agentHost) enqueueLocked(p QueuedPrompt) {
+// It returns the prompt's queue id — allocated here when the prompt has none
+// yet, kept when it already has one (a failed reload putting its payload back).
+func (h *agentHost) enqueueLocked(p QueuedPrompt) uint64 {
+	h.ensureQueueIDLocked(&p)
 	h.queue = append(h.queue, p)
 	// Close the current wake channel and install the next one: a run selecting on
 	// the closed channel returns to drain the queue instead of waiting for a
@@ -264,6 +299,22 @@ func (h *agentHost) enqueueLocked(p QueuedPrompt) {
 	}
 	h.queueWake = make(chan struct{})
 	h.publishQueueLocked()
+	return p.ID
+}
+
+// ensureQueueIDLocked gives a prompt its queue id exactly once. A prompt's id is
+// allocated the first time it becomes visible anywhere a front-end can see it —
+// appended to the queue, or parked in the pending reload's payload — and is then
+// carried through every later transition (merge into the payload, requeue after
+// a failed reload). Allocating at Submit time instead would burn ids on prompts
+// that were refused, and would leave a reload-parked prompt with no id at all.
+// The caller holds stateMu.
+func (h *agentHost) ensureQueueIDLocked(p *QueuedPrompt) {
+	if p == nil || p.ID != 0 {
+		return
+	}
+	h.nextQueueID++
+	p.ID = h.nextQueueID
 }
 
 // queueWakeCh returns the channel the current follow-up wait should select on. It
@@ -278,6 +329,43 @@ func (h *agentHost) queueWakeCh() <-chan struct{} {
 		h.queueWake = make(chan struct{})
 	}
 	return h.queueWake
+}
+
+// WithdrawQueued removes one pending prompt by its queue id and reports whether
+// it was there. It is a local-only optional seam — deliberately NOT part of the
+// Host interface, which is frozen at its 36 methods, and never sent over the
+// wire — for a front-end that submits with SubmitRequest.NoQueue and wants a
+// belt-and-braces withdrawal if the host ever queued a prompt anyway
+// (spec-acp-osc §3.5 step 4, §4.1).
+//
+// The id may name an entry in the queue or the prompt parked in a pending
+// auto-reload's payload: both are queues in the only sense that matters to the
+// caller, so both are withdrawn. An unknown id (never allocated, already
+// drained, already withdrawn) reports false rather than guessing.
+func (h *agentHost) WithdrawQueued(queueID uint64) bool {
+	if queueID == 0 {
+		return false
+	}
+	h.stateMu.Lock()
+	defer h.stateMu.Unlock()
+	for i := range h.queue {
+		if h.queue[i].ID != queueID {
+			continue
+		}
+		copy(h.queue[i:], h.queue[i+1:])
+		h.queue[len(h.queue)-1] = QueuedPrompt{}
+		h.queue = h.queue[:len(h.queue)-1]
+		h.publishQueueLocked()
+		return true
+	}
+	if h.maint != nil && h.maint.payload != nil && h.maint.payload.ID == queueID {
+		// Drop the parked prompt itself, not just its id: the reload's completion
+		// path starts whatever payload is left, and a withdrawn prompt must not
+		// start a run nobody is waiting for.
+		h.maint.payload = nil
+		return true
+	}
+	return false
 }
 
 // popLocked removes the head of the queue. The caller holds stateMu and must
@@ -303,14 +391,20 @@ func (h *agentHost) publishQueueLocked() {
 
 // mergeReloadPayloadLocked replaces the pending auto-reload's prompt wholesale.
 // The content, text and display are the newer Submit's complete product, not a
-// concatenation; the id stays so the front-end can still correlate it.
+// concatenation; the id stays so the front-end can still correlate it. A payload
+// without an id yet (an older/abnormal state) gets one now, so the invariant
+// "every parked prompt has an id" holds however it got there.
 func (h *agentHost) mergeReloadPayloadLocked(p QueuedPrompt) {
-	if h.maint == nil || h.maint.payload == nil {
-		h.maint.payload = &QueuedPrompt{}
+	if h.maint == nil {
+		return
 	}
-	keep := h.maint.payload.ID
+	var keep uint64
+	if h.maint.payload != nil {
+		keep = h.maint.payload.ID
+	}
 	merged := p
 	merged.ID = keep
+	h.ensureQueueIDLocked(&merged)
 	h.maint.payload = &merged
 }
 
@@ -486,7 +580,7 @@ func (h *agentHost) switchSession(resumeID string) (res SessionResult, err error
 	h.stateMu.Lock()
 	h.reminders = freshReminders
 	h.stateMu.Unlock()
-	h.wireHooks(b, resumeID != "")
+	h.wireHooks(context.Background(), b, resumeID != "")
 	// The image gate is re-attached to this session's tool set: a /new or /resume
 	// replaces agentCtx, and the tools' gate must keep reading the applied model.
 	run.AttachImageCapability(tools, h.imageCap)
@@ -614,7 +708,7 @@ func (h *agentHost) runAutoReload(m *activeMaint) {
 	}
 
 	h.stateMu.Lock()
-	state, _, _, err := h.startRunLocked(appliedChanged, payload)
+	state, _, _, err := h.startRunLocked(appliedChanged, payload, false)
 	if state == SubmitRefused && !errors.Is(err, ErrClosed) && payload != nil {
 		// Something else took the slot while the reload ran (a /reload, or a /sh):
 		// put this prompt back at the tail of the queue and let the resume hook

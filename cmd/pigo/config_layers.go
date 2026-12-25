@@ -140,12 +140,25 @@ func publishLayers(file config.FileConfig, pigorc *config.Pigorc) []string {
 // CLI flags and finishes the resolution startup and reload share: model-id
 // canonicalization and the named-credential lookup. It returns the effective
 // options plus the layer messages to display.
+//
+// It is the flag.CommandLine wrapper of resolveConfigWithChanged: every existing
+// caller reads the global flag set, while a subcommand that owns its own FlagSet
+// (pigo acp) passes its own Changed func so CLI > config.toml > default holds for
+// it too.
 func resolveConfig(flags cliOptions, cwd string, sess *config.Session) (cliOptions, []string) {
+	return resolveConfigWithChanged(flags, cwd, sess, flagCommandLineChanged)
+}
+
+// resolveConfigWithChanged is resolveConfig with an explicit changed predicate
+// (spec-acp-osc §5): loadConfigLayers runs once here and publishes the
+// process-level state the layers define (providers, pigorc env, MCP table,
+// memory settings); a caller must not run loadConfigLayers a second time.
+func resolveConfigWithChanged(flags cliOptions, cwd string, sess *config.Session, changed func(string) bool) (cliOptions, []string) {
 	layers := loadConfigLayers(sess, cwd, version, flags.approve || run.Trusted(cwd))
 	opts := flags
 	// file values replace built-in defaults, but a flag the user set on the command
 	// line always wins (CLI > file > default).
-	applyFileConfig(&opts, layers.file, flagCommandLineChanged)
+	applyFileConfig(&opts, layers.file, changed)
 
 	// A bare provider name ("zai", "deepseek") means that provider's default model,
 	// so canonicalize once here: every downstream consumer (SetupEnv, the REPL/TUI

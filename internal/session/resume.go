@@ -12,6 +12,7 @@ package session
 
 import (
 	"errors"
+	"fmt"
 	"os"
 
 	"github.com/roberChen/pigo/internal/agentcore"
@@ -96,6 +97,19 @@ func MessagesSinceLastCompaction(msgs agentcore.MessageList) agentcore.MessageLi
 // how much it summarizes (an older session, or a checkpoint built without a cut
 // point), or the session has no persisted entries to attach to.
 func (s *Store) AppendCompactedContext(header SessionHeader, leafID string, msgs agentcore.MessageList) (leaf string, appended bool, err error) {
+	if err := ValidateID(header.ID); err != nil {
+		return "", false, fmt.Errorf("session: %w", err)
+	}
+	// One lock hold covers the whole read-modify-write: the tree is read, the
+	// checkpoint is attached and the result is written without another writer
+	// (a rename, a concurrent persist) slipping in between.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.appendCompactedLocked(header, leafID, msgs)
+}
+
+// appendCompactedLocked is AppendCompactedContext with the write lock held.
+func (s *Store) appendCompactedLocked(header SessionHeader, leafID string, msgs agentcore.MessageList) (leaf string, appended bool, err error) {
 	if len(msgs) == 0 {
 		return "", false, nil
 	}
@@ -103,7 +117,7 @@ func (s *Store) AppendCompactedContext(header SessionHeader, leafID string, msgs
 	if !ok || marker.CoveredMessages <= 0 {
 		return "", false, nil
 	}
-	_, entries, err := s.LoadEntries(header.ID)
+	_, entries, err := s.loadEntriesLocked(header.ID)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return "", false, nil
@@ -137,7 +151,7 @@ func (s *Store) AppendCompactedContext(header SessionHeader, leafID string, msgs
 			return "", false, nil
 		}
 	}
-	leaf, err = s.AppendBranch(header, path[offset+covered-1].ID, msgs)
+	leaf, err = s.appendBranchLocked(header, path[offset+covered-1].ID, msgs)
 	if err != nil {
 		return "", false, err
 	}

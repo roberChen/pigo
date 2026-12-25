@@ -351,8 +351,14 @@ func TestP1_OutcomeTypes(t *testing.T) {
 
 	t.Run("SubmitRequest", func(t *testing.T) {
 		typ := reflect.TypeOf(SubmitRequest{})
-		if got := structFieldNames(typ); !reflect.DeepEqual(got, []string{"Content", "Display", "Raw", "Skills"}) {
+		// NoQueue is the ACP seam (spec-acp-osc §4.1): a submit that must never be
+		// parked in the host queue. It is the only field the contract gained; the
+		// zero value keeps every existing caller's behaviour.
+		if got := structFieldNames(typ); !reflect.DeepEqual(got, []string{"Content", "Display", "NoQueue", "Raw", "Skills"}) {
 			t.Fatalf("SubmitRequest fields = %v", got)
+		}
+		if f, ok := typ.FieldByName("NoQueue"); !ok || f.Type.Kind() != reflect.Bool {
+			t.Fatalf("SubmitRequest.NoQueue = %+v, want bool", f)
 		}
 		// Content is the optional structured-content pass-through for the wire
 		// path (spec-host-standard-interface §3.3 item 5a). There is deliberately

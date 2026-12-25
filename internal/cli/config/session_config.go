@@ -224,6 +224,20 @@ type Session struct {
 // pigorc file happens to exist — is what makes `option` / `hook add` / `agent add`
 // available in *every* later command of the session: the bash tool, a hook, /sh.
 func NewSession(dir string, env []string) (*Session, error) {
+	return NewSessionContext(context.Background(), dir, env)
+}
+
+// NewSessionContext is NewSession with a caller context that bounds the prelude
+// run (spec-acp-osc §4.1): a request whose context is cancelled while the prelude
+// is sourcing aborts the build instead of leaking a half-built shell. The shell is
+// created and owned here, so a failure or cancellation closes it before returning.
+func NewSessionContext(ctx context.Context, dir string, env []string) (*Session, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	store := NewSessionConfig()
 	sh, err := sessionshell.New(sessionshell.Options{
 		Dir:        dir,
@@ -234,7 +248,7 @@ func NewSession(dir string, env []string) (*Session, error) {
 		return nil, err
 	}
 	sess := &Session{Shell: sh, Config: store}
-	if err := sess.loadPrelude(); err != nil {
+	if err := sess.loadPrelude(ctx); err != nil {
 		sh.Close()
 		return nil, err
 	}
@@ -243,12 +257,21 @@ func NewSession(dir string, env []string) (*Session, error) {
 
 // loadPrelude sources the generated DSL prelude into the session shell. The
 // prelude's trailing environment dump needs the same scaffolding a pigorc
-// evaluation provides, so it is exported for this one command only.
-func (s *Session) loadPrelude() error {
+// evaluation provides, so it is exported for this one command only. ctx bounds
+// the run: a cancelled context stops the source and returns ctx.Err() (the shell
+// is closed by the caller, which owns it).
+func (s *Session) loadPrelude(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	dir, err := os.MkdirTemp("", "pigo-session-prelude-")
 	if err != nil {
 		return fmt.Errorf("session prelude: %w", err)
 	}
+	defer os.RemoveAll(dir)
 	prelude := filepath.Join(dir, "prelude.sh")
 	if err := os.WriteFile(prelude, []byte(pigorcPrelude), 0o600); err != nil {
 		return fmt.Errorf("session prelude: %w", err)
@@ -257,11 +280,17 @@ func (s *Session) loadPrelude() error {
 		"PIGO_RC_ENV_BEFORE=" + filepath.Join(dir, "env.before"),
 		"PIGO_RC_ENV_AFTER=" + filepath.Join(dir, "env.after"),
 	}
-	code := s.Shell.Run(context.Background(), "source "+shellQuote(prelude), sessionshell.RunOptions{
+	code := s.Shell.Run(ctx, "source "+shellQuote(prelude), sessionshell.RunOptions{
 		Env:    overlay,
 		Stdout: io.Discard,
 		Stderr: io.Discard,
 	})
+	// A cancelled context is an aborted build, not a shell failure: the shell's
+	// Run reports 130 for SIGINT, which would otherwise read as "the prelude is
+	// broken". Check the context first so the error carries the cause.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if code != 0 {
 		return fmt.Errorf("session prelude: sourcing the pigorc prelude failed with status %d", code)
 	}

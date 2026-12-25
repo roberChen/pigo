@@ -245,6 +245,13 @@ func main() {
 		os.Exit(runHostSubcommand(os.Args, version, os.Stdout, os.Stderr))
 	}
 
+	// `pigo acp` is the stdio ACP server (spec-acp-osc §5): a standalone flag
+	// surface like serve/attach, peeled off before the agent-mode flags so its
+	// own FlagSet and --read-only apply.
+	if isACPSubcommand(os.Args) {
+		os.Exit(runACPSubcommand(os.Args, version, os.Stdout, os.Stderr))
+	}
+
 	// Session subcommands (pigo session export|list, issue #570) dispatch early
 	// like the package-management ones: they are standalone actions that never
 	// touch the interactive/headless flag surface.
@@ -698,11 +705,19 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 			// can show an upgrade hint on this or the next launch without blocking
 			// startup (US-004). No-ops for dev builds or a fresh cache.
 			selfupdate.StartBackgroundCheck(version)
+			// The OSC 7577 resume command (spec-acp-osc §6.3): rebuilt from the
+			// resolved options by whitelist, so no credential or one-shot flag can
+			// reach the terminal's record, with the running binary's absolute path.
+			// The remote TUI (`pigo attach --tui`) supplies neither field and so
+			// reports OSC 7501 only.
+			resume := buildResumeLaunch(opts, resumeExecutable())
 			if err := tui.Run(tui.Options{
 				Version: version,
 				// --image pre-fills the composer (references only) instead of
 				// submitting; the interactive modes still need the question.
-				InitialInput: ui.AttachImages("", opts.images),
+				InitialInput:     ui.AttachImages("", opts.images),
+				ResumeExecutable: resume.Executable,
+				ResumeArgs:       resume.Args,
 			}, agenthost.Spec{
 				Model:             opts.model,
 				ProviderName:      env.ProviderName,

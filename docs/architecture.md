@@ -15,6 +15,7 @@ cmd/pigo                     flag 解析 + dispatch（唯一的进程入口）
        ├─ internal/hosthttp      HTTP + SSE 传输（`--http` 时启用）
        ├─ internal/hostmanager   唯一业务入口（lease / 会话 / 订阅 / 反向请求 / ticket）
        └─ internal/hostclient    任意 UI 使用的客户端库（socket + HTTP 两种传输）
+  └─ internal/acp            pigo acp：stdio 上的 ACP v1 server（每会话一个 agenthost.Host）
 
 internal/runtime              agent loop、prompt 组装、compaction、sub-agent、skills、slash
 internal/agentcore            核心类型：消息、content block、事件、AgentTool、AgentContext
@@ -27,7 +28,8 @@ internal/hooks                用户 shell hooks（9 类事件）
 internal/plugin / pkgmgr / pihost   外部插件、pi 生态包安装、内嵌 Node host
 internal/memory / dream       SQLite + FTS5 持久记忆、LLM 归纳整理
 internal/perf                 热路径阶段耗时/字节数采集（无条件记录，/perf 与 PIGO_PERF 读取）
-internal/jsonrpc              子进程 JSON-RPC 2.0（MCP / plugin / process 隔离子 agent）
+internal/jsonrpc              JSON-RPC 2.0 连接层（MCP / plugin / process 隔离子 agent / ACP stdio）
+internal/acp                  ACP v1 服务端：线协议 DTO、会话状态机与 prompt FIFO、权限/提问适配、session/load 回放与生命周期方法（load/resume/list/set_title/delete）
 internal/hostapi              v2 线协议契约：信封、DTO、方法/事件表、错误码、能力、限额、schema（只依赖 stdlib）
 internal/hostpath             host 的磁盘 footprint：状态目录、endpoint、token、状态文件、单实例锁
 internal/hostmanager          host 唯一业务入口：租约、会话、hub/订阅、反向请求、SSE ticket
@@ -44,6 +46,7 @@ cmd/pigo → internal/cli/{tui,repl,headless,run,hostcmd}
          → internal/agenttool → internal/provider / internal/compaction
          → internal/agentcore（叶子，依赖极少）
 cmd/pigo → internal/cli/hostcmd → internal/{hostserver,hosthttp,hostclient,hostmanager}
+cmd/pigo → internal/acp → internal/{jsonrpc,agenthost,agentcore,session,mcp,diag}（装配在 cmd/pigo/acpcmd.go 里经 internal/cli/run）
 hostserver / hosthttp → hostmanager（hostmanager 不 import 任何传输）
 hostserver → hosthttp（import 无条件；仅 `--http` 装配时由 hostserver 启动并管理其生命周期；hosthttp 不 import hostserver，单向）
 hostclient → hostapi + hostpath（+ 标准库）
@@ -56,7 +59,7 @@ internal/{runtime,cli/tui,cli/repl,cli/perfcmd,session} → internal/perf（叶�
 
 1. `cmd/pigo` 解析 flag，`resolveConfig` 叠加 `pigorc` 与 `~/.config/pigo/config.toml`（CLI > 文件 > 默认）。
 2. `run.SetupEnv` 装配 `Env`：解析 provider、按 cwd 构造内置工具、加载 skills/plugins/MCP/memory、应用 `--allowed-tools`/`--disallowed-tools` 边界、拼出 system prompt（含 `AGENTS.md` 逐层注入）。
-3. 驱动方（REPL / TUI / headless / host）把用户消息追加进 `agentcore.AgentContext.Messages`，然后：
+3. 驱动方（REPL / TUI / headless / host / ACP）把用户消息追加进 `agentcore.AgentContext.Messages`，然后：
 
 ```go
 stream := runtime.StartRun(ctx, agentCtx, cfg)          // 生产者 goroutine
@@ -74,17 +77,20 @@ final, err := runtime.DrainStream(ctx, stream, handler) // 消费者，永远 dr
 - **诊断只走 `diag.Diagf`**。TUI 会装 `diag.Collector`，机器模式（`-p`、`stream-json`）要保持 stdout/stderr 干净。
 - **会话游标**（`curLeaf` + `persisted`）由驱动方持有，loop 只改 `agentCtx.Messages`。
 
-## 3. 三种前端如何复用同一套装配
+## 3. 各前端如何复用同一套装配
 
 | 前端 | 入口 | 装配方式 | 输出 |
 |---|---|---|---|
 | `-p` / `stream-json` | `headless.Run` | `run.SetupEnv` + `runtime.RunHeadless` | stdout 文本或 NDJSON |
 | TUI | `tui.Run` | `run.SetupEnv` + `tui.startRun` | alt-screen |
 | REPL | `repl.Run` | `run.SetupEnv` + `streamRun` | 行式 |
+| ACP（`pigo acp`） | `acp.Server`（`cmd/pigo/acpcmd.go` 装配） | 每会话 `run.SetupEnvInContext` + `agenthost.NewContext` | stdio ndjson（ACP v1） |
 
-三者都调用 `run.NewConfig` 构造 `runtime.RunConfig`（provider stream、`GetAPIKey`、`Batch`、follow-up、MCP 刷新），并在每轮把 hooks seam 装到**当轮新建的** cfg 上（`run.InstallSeams`）。
+前三者都调用 `run.NewConfig` 构造 `runtime.RunConfig`（provider stream、`GetAPIKey`、`Batch`、follow-up、MCP 刷新），并在每轮把 hooks seam 装到**当轮新建的** cfg 上（`run.InstallSeams`）。
 
 `pigo serve` 是同一套装配的第四个驱动方，但不再直接持有 runner：`hostserver`（本地 socket / 命名管道）与 `hosthttp`（`--http` 时的 HTTP + SSE）只做传输，`hostmanager` 是唯一的业务入口（`spec-host-standard-interface` P3/P5/P6），每个会话由 `agenthost`（单进程内 TUI 使用的同一个会话内核）驱动。`hostmanager` 的生产 `SpecFactory` 经 `run.SetupEnvIn` + `run.InstallDriverHooks` 装配每个会话，因此 `SessionEnd` / `PreCompact` 与其它前端一致。**不要**只取 dispatcher 而丢掉第二个返回值——那会让 host 会话静默少两个 hook 点。
+
+`pigo acp` 是第五个驱动方，形态与 host 最接近：**每个 ACP 会话就是一个 `agenthost.Host`**，由 `internal/acp` 的 `HostFactory` 经 `run.SetupEnvInContext` + `agenthost.NewContext` 装配（与 `hostmanager` 的生产 `SpecFactory` 同一条路径），会话循环、工具、权限门、hooks、MCP、memory、sub-agent 与 JSONL 持久化全部复用，`sessionId` 就是 pigo 的会话 id。差异只在协议面：prompt 并发由适配器自己的 FIFO 队列串行（每次 `Submit` 带 `NoQueue`，不用 host 队列），权限走 `session/request_permission`、`question` 走 `elicitation/create`，事件流按 ACP `session/update` 投影（`spec-acp-osc`）。工作流 A 的 A1 与 A2 方法均已实现：`initialize` / `authenticate` / `session/new` / `session/load` / `session/resume` / `session/list` / `session/set_title` / `session/delete` / `session/close` / `session/prompt` / `session/set_mode` / `session/set_config_option`（外加 `session/cancel` 与 `$/cancel_request` 通知）——`session/load` 在回合前回放持久化历史（活跃会话走 emit gate 不丢帧），`session/resume` 不回放并校验客户端 MCP 的规范化快照；`session/options`、`session/fork`、`session/set_model`、`fs/*`、`terminal/*` 返回 `-32601`（A3 与基线外）。`internal/acp` 的 `replay.go` / `session_lifecycle.go` / `mcpsnapshot.go` 承载回放、生命周期方法与 MCP 快照，回放期间与 `session.go` 的 emit gate 配合。
 
 `internal/cli/host.go` 定义 `Host` 接口，让 `/goal`、`/btw`、`/status` 这些控制命令读写会话状态而不依赖 `replDeps` 具体聚合体。
 
@@ -103,6 +109,7 @@ final, err := runtime.DrainStream(ctx, stream, handler) // 消费者，永远 dr
 | 会话持久化/树 | `internal/session/*_test.go` |
 | hooks | `internal/hooks/*_test.go`（真实 shell，临时目录） |
 | host 协议 | `internal/hostapi/*_test.go`、`internal/hostserver/*_test.go`、`internal/hostmanager/*_test.go`、`internal/hosthttp/*_test.go`、`internal/hostclient/*_test.go` |
+| ACP server | `internal/acp/*_test.go`（协议契约、会话状态机、权限/提问、历史回放与 emit gate、加载/恢复/列表/标题/删除、MCP 快照、elicitation 边界）、`cmd/pigo/acpcmd_test.go`（参数面与退出码） |
 | 公开 SDK | `agent/*_test.go` |
 
 约定：测试不碰真实用户状态，读 `~/.pigo` 的用例必须 `t.Setenv("PIGO_HOME", t.TempDir())`。

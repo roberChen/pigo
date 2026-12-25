@@ -103,6 +103,17 @@ type SubmitRequest struct {
 	Content agentcore.ContentList
 	Skills  []SkillSelection
 	Display string
+	// NoQueue forbids the host from parking this prompt: if it cannot start a
+	// run right now (a run in flight, a report window, the compaction gate, a
+	// pending auto-reload, a foreground shell, or a configuration file that
+	// changed under a reloader) Submit refuses with ErrBusy instead of appending
+	// to the queue or merging into the reload payload (spec-acp-osc §4.1, D17).
+	//
+	// It exists for a front-end that serializes prompts itself and cancels by
+	// its own bookkeeping (the ACP adapter): a prompt parked invisibly in the
+	// host queue could neither be correlated with its request nor withdrawn in
+	// time. The zero value is false, so every existing caller is unaffected.
+	NoQueue bool
 }
 
 // SubmitState says what Submit did with the prompt.

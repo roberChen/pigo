@@ -2643,7 +2643,13 @@ func (m Model) View() tea.View {
 	// line joining visible here.
 	defer perf.Span("tui.view")()
 	if m.quitting {
-		return tea.View{AltScreen: true}
+		// The program status is not cleared when the program exits, so the last
+		// frame has to say done: leaving working or blocked behind would describe
+		// a program the terminal can see has gone (spec-acp-osc §6.2).
+		v := tea.View{AltScreen: true}
+		v.ProgramStatus = m.programStatus() // done
+		v.ProgramResume = nil               // clear the resume record
+		return v
 	}
 
 	content := m.applySelection(m.renderContent())
@@ -2652,7 +2658,16 @@ func (m Model) View() tea.View {
 	// alt-screen swallows the wheel (no native scrollback), so history could only
 	// be reached via PgUp/PgDn; enabling it lets the wheel scroll the transcript
 	// and drives both scrollbar drag and mouse text selection.
-	return tea.View{Content: content, AltScreen: true, MouseMode: tea.MouseModeCellMotion}
+	v := tea.View{Content: content, AltScreen: true, MouseMode: tea.MouseModeCellMotion}
+	// The (OSC 7501) status report rides on every frame. Bubble Tea compares it
+	// with the previous frame's and only writes the sequence when it changed, so
+	// deriving it per frame costs no terminal traffic.
+	v.ProgramStatus = m.programStatus()
+	// How to reopen this session (OSC 7577) rides on the same frame: nil until
+	// the session is persisted, then the whitelisted command built from the
+	// launch options and the live session id (spec-acp-osc §6.3).
+	v.ProgramResume = m.programResume()
+	return v
 }
 
 // renderContent builds the full-screen shell string (transcript, autocomplete

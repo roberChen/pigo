@@ -91,9 +91,9 @@ else
 	no "定时下限是 2h，改小会当场失败" "soak.yml 里没有 schedule 的 2h 下限"
 fi
 
-# 进程内长稳这一步的契约：-v 让覆盖计数进日志；四个包、五个计数标记缺一个就判
+# 进程内长稳这一步的契约：-v 让覆盖计数进日志；五个包、六个计数标记缺一个就判
 # 失败（-run 匹配不到测试时 go test 也会退出 0、PIGO_SOAK 不传则整步 t.Skip）；
-# 包列表与复现命令必须同时覆盖 hostremote 与 hostserver；失败 issue 的复现命令只跟
+# 包列表与复现命令必须同时覆盖 ACP、hostremote 与 hostserver；失败 issue 的复现命令只跟
 # 真正失败的层走（longstay 失败时这一层会被 skipped，不能把它当成失败，否则 nightly
 # 最有价值的信号会失去自己的复现命令）。
 if grep -Fq -- "-v -run '^TestSoak_'" "$soak_yml"; then
@@ -101,22 +101,22 @@ if grep -Fq -- "-v -run '^TestSoak_'" "$soak_yml"; then
 else
 	no "进程内长稳带 -v（覆盖计数会进日志）" "soak.yml 的 go test 没有 -v"
 fi
-if grep -Fq "for marker in 'agenthost soak: rounds=' 'tui soak: cycles=' 'hostremote soak: rounds=' 'hostserver soak: rounds=' 'tui remote soak: cycles='; do" "$soak_yml"; then
-	ok "进程内长稳没跑就算失败（四个包、五个计数行都要在日志里）"
+if grep -Fq "for marker in 'agenthost soak: rounds=' 'acp soak: rounds=' 'tui soak: cycles=' 'hostremote soak: rounds=' 'hostserver soak: rounds=' 'tui remote soak: cycles='; do" "$soak_yml"; then
+	ok "进程内长稳没跑就算失败（五个包、六个计数行都要在日志里）"
 else
-	no "进程内长稳没跑就算失败（四个包、五个计数行都要在日志里）" "soak.yml 里没有覆盖计数守卫（应匹配五个 marker）"
+	no "进程内长稳没跑就算失败（五个包、六个计数行都要在日志里）" "soak.yml 里没有覆盖计数守卫（应匹配六个 marker）"
 fi
 # 包列表与复现命令都必须带上新加入的两个 host 包，否则定时/手动触发时的
 # 进程内长稳会悄悄少跑两包，而复现命令只跑旧的两包，复现出来的就不是同一轮。
-if grep -Fq -- "./internal/agenthost/ ./internal/cli/tui/ ./internal/hostremote/ ./internal/hostserver/ 2>&1 | tee inproc-soak.log" "$soak_yml"; then
-	ok "进程内长稳的包列表包含 hostremote 与 hostserver"
+if grep -Fq -- "./internal/agenthost/ ./internal/acp/ ./internal/cli/tui/ ./internal/hostremote/ ./internal/hostserver/ 2>&1 | tee inproc-soak.log" "$soak_yml"; then
+	ok "进程内长稳的包列表包含 ACP、hostremote 与 hostserver"
 else
-	no "进程内长稳的包列表包含 hostremote 与 hostserver" "soak.yml 的 go test 没有同时列出四个包"
+	no "进程内长稳的包列表包含 ACP、hostremote 与 hostserver" "soak.yml 的 go test 没有同时列出五个包"
 fi
-if grep -Fq "go test -race -run '^TestSoak_' -count=1 ./internal/agenthost/ ./internal/cli/tui/ ./internal/hostremote/ ./internal/hostserver/" "$soak_yml"; then
-	ok "进程内长稳的复现命令与包列表一致（四个包）"
+if grep -Fq "go test -race -run '^TestSoak_' -count=1 ./internal/agenthost/ ./internal/acp/ ./internal/cli/tui/ ./internal/hostremote/ ./internal/hostserver/" "$soak_yml"; then
+	ok "进程内长稳的复现命令与包列表一致（五个包）"
 else
-	no "进程内长稳的复现命令与包列表一致（四个包）" "soak.yml 的复现命令没有同时列出四个包"
+	no "进程内长稳的复现命令与包列表一致（五个包）" "soak.yml 的复现命令没有同时列出五个包"
 fi
 if grep -Fq 'if [ "${OUTCOME_LONGSTAY:-skipped}" != "failure" ] && [ "$OUTCOME_INPROC" = "failure" ]; then' "$soak_yml"; then
 	ok "只有真正失败的层才换复现命令（longstay 的失败保住自己的复现命令）"

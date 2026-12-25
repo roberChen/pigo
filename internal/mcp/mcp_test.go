@@ -213,7 +213,7 @@ func TestManagerSkipsBrokenServers(t *testing.T) {
 	t.Cleanup(func() { transportFactory = original })
 
 	made := map[string]*fakeTransport{}
-	transportFactory = func(cfg ServerConfig, _ io.Writer) (Transport, error) {
+	transportFactory = func(_ context.Context, cfg ServerConfig, _ io.Writer) (Transport, error) {
 		if cfg.Name == "broken" {
 			return nil, fmt.Errorf("cannot start")
 		}

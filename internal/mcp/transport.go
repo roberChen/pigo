@@ -51,8 +51,16 @@ type handlerSetter interface {
 	SetHandler(handler transportHandler)
 }
 
-// defaultTransport picks the transport from the server definition.
-func defaultTransport(cfg ServerConfig, logw io.Writer) (Transport, error) {
+// defaultTransport picks the transport from the server definition. ctx bounds the
+// transport's own setup (the legacy SSE endpoint discovery is a network wait), so
+// a cancelled build does not sit in it.
+func defaultTransport(ctx context.Context, cfg ServerConfig, logw io.Writer) (Transport, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
@@ -68,8 +76,9 @@ func defaultTransport(cfg ServerConfig, logw io.Writer) (Transport, error) {
 		if strings.TrimSpace(cfg.URL) == "" {
 			return nil, fmt.Errorf("the sse transport requires a url")
 		}
-		// Bound waiting for the server to announce its message endpoint.
-		setupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		// Bound waiting for the server to announce its message endpoint, under the
+		// caller's context: a cancelled build must not wait the 30s out.
+		setupCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 		return newSSETransport(setupCtx, cfg, logw)
 	default:

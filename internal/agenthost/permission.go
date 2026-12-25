@@ -7,6 +7,7 @@ package agenthost
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -138,13 +139,20 @@ func (h *agentHost) authorizeToolCall(ctx context.Context, call agentcore.AgentT
 	defer cancel()
 
 	dec, err := h.spec.Approver.ApproveTool(reqCtx, req)
-	if err != nil {
-		if reqCtx.Err() == context.DeadlineExceeded {
+	// The gate's context is re-checked unconditionally, before the decision is
+	// read: a late allow is still a refusal once the wait was cancelled or
+	// timed out. Without this an Approver that answers {Allow:true} after its
+	// context was cancelled (a user pressing "allow" as the run is cancelled, a
+	// response already buffered) would let the side-effect tool run on a run
+	// that is already over, and would stamp alwaysApproved from a cancelled
+	// request. Fail closed instead (spec-host-standard-interface §3.3).
+	if reqCtxErr := reqCtx.Err(); reqCtxErr != nil {
+		if errors.Is(reqCtxErr, context.DeadlineExceeded) {
 			return blockDecision(fmt.Sprintf("tool %q blocked: permission request timed out (%s)", call.Name, PermissionGuidanceText))
 		}
-		if reqCtx.Err() == context.Canceled {
-			return blockDecision(fmt.Sprintf("tool %q blocked: permission request was cancelled (%s)", call.Name, PermissionGuidanceText))
-		}
+		return blockDecision(fmt.Sprintf("tool %q blocked: permission request was cancelled (%s)", call.Name, PermissionGuidanceText))
+	}
+	if err != nil {
 		// An Approver error is carried as-is: the manager's error already ends
 		// with the same actionable guidance, so appending it again would repeat
 		// it.

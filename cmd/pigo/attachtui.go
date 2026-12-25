@@ -86,6 +86,11 @@ func runAttachTUI(opts hostcmd.AttachOptions, errOut io.Writer) int {
 	if len(history) == 0 {
 		history = nil
 	}
+	// No ResumeExecutable / ResumeArgs: the OSC 7577 resume record is built from
+	// a local launch's whitelisted flags and a local cwd, and neither exists on
+	// this path (the session lives on the remote host and the local cwd is not
+	// the session's). The remote TUI therefore reports OSC 7501 status only
+	// (spec-acp-osc §6.3).
 	if err := tui.RunWithHost(tui.Options{Version: version}, h, history, channels); err != nil {
 		fmt.Fprintf(errOut, "pigo: %v\n", err)
 		return 1

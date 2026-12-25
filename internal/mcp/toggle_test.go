@@ -27,7 +27,7 @@ func switchManager(t *testing.T) (*Manager, *agenttool.ToolRegistry, *int) {
 
 	var mu sync.Mutex
 	spawned := 0
-	transportFactory = func(cfg ServerConfig, _ io.Writer) (Transport, error) {
+	transportFactory = func(_ context.Context, cfg ServerConfig, _ io.Writer) (Transport, error) {
 		if cfg.Name == "broken" {
 			return nil, fmt.Errorf("cannot start")
 		}

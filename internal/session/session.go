@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/roberChen/pigo/internal/agentcore"
@@ -99,6 +100,12 @@ type SessionHeader struct {
 	// from the resume listings and can only be continued by its parent agent.
 	// Optional and additive: older schemas omit it and load as top-level.
 	SubAgent string `json:"subAgent,omitempty"`
+	// Title is the session's user-visible name (spec-acp-osc §3.12 / §4.5). It
+	// is an additive v3 field: the schema version is unchanged and an older
+	// reader simply ignores it. Title is owned exclusively by SetTitle and
+	// SetTitleSeed — Save/SaveEntries never overwrite a persisted title — and a
+	// rename never touches UpdatedAt, so listing order stays "recently used".
+	Title string `json:"title,omitempty"`
 }
 
 // IsSubAgent reports whether this session belongs to a sub-agent run rather than
@@ -220,6 +227,39 @@ func PathToLeaf(entries []Entry, leafID string) []Entry {
 
 // FileName returns the on-disk file name for a session id (id + ".jsonl").
 func FileName(id string) string { return id + ".jsonl" }
+
+// MaxIDLen caps a session id, in bytes (the allowed alphabet is ASCII, so this
+// is also its rune length).
+const MaxIDLen = 128
+
+// ValidateID reports whether id is a safe session identifier (spec-acp-osc
+// §4.5). A session id becomes a file name inside the store directory and is
+// also accepted from remote clients (ACP's sessionId), so it must never be able
+// to name anything outside the store: it has to be non-empty, at most MaxIDLen
+// bytes, made only of [A-Za-z0-9._-], and free of the "." / ".." / ".."
+// substring forms that a path join would resolve as a directory step.
+// NewID always produces a valid id.
+func ValidateID(id string) error {
+	if id == "" {
+		return fmt.Errorf("session: session id must not be empty")
+	}
+	if len(id) > MaxIDLen {
+		return fmt.Errorf("session: session id is %d bytes, longer than the %d-byte limit", len(id), MaxIDLen)
+	}
+	if id == "." || id == ".." || strings.Contains(id, "..") {
+		return fmt.Errorf("session: session id %q is not a valid name", id)
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case c == '.', c == '_', c == '-':
+		default:
+			return fmt.Errorf("session: session id %q contains the invalid character %q", id, string(c))
+		}
+	}
+	return nil
+}
 
 // TreeLine pairs one entry with its rendered display line, so a caller can print
 // the tree AND map a 1-based selection index back to the entry it refers to (the
@@ -381,8 +421,24 @@ func OpenDefaultStore() (*Store, error) {
 
 // Store persists sessions as JSONL files under a directory (typically
 // ~/.pigo/sessions). The zero value is unusable; construct with NewStore.
+//
+// Every write goes through one global, non-reentrant mutex (mu). A per-id lock
+// was rejected on purpose: Fork touches two ids (source and destination) and
+// would have to fix a lock order, while a single lock also makes "read the
+// current header, merge Title/Cwd, write" one atomic step — which is what lets
+// a concurrent rename (SetTitle) and a run's persistence (AppendBranch / Save)
+// linearize instead of overwriting each other (spec-acp-osc §4.5).
+//
+// The convention every method follows: a public write method validates its
+// arguments, takes mu, and calls the corresponding ...Locked helper; the
+// helpers assume the lock is already held, so they never take it again (that is
+// what keeps Append -> appendLocked -> saveLocked from self-deadlocking). Pure
+// reads (Load*, Preview, Exists, List, Summaries) read outside the lock: a
+// session file is replaced by an atomic rename, so a reader never sees a partial
+// file, and listing does not need a consistent snapshot across files.
 type Store struct {
 	dir string
+	mu  sync.Mutex
 }
 
 // NewStore returns a Store rooted at dir, creating the directory if needed.
@@ -399,49 +455,151 @@ func NewStore(dir string) (*Store, error) {
 // Dir returns the store's root directory.
 func (s *Store) Dir() string { return s.dir }
 
-// path returns the on-disk path for a session id.
+// path returns the on-disk path for a session id. Every caller validates the id
+// first (ValidateID), so the join can never step outside the store directory.
 func (s *Store) path(id string) string { return filepath.Join(s.dir, FileName(id)) }
 
 // Exists reports whether a session file for id is on disk. A session that ran no
 // turn has no file at all (message persistence is what creates one), so callers
 // offering a way back to a session — the exit hint both front-ends print — check
-// this first instead of advertising a command that would only fail.
+// this first instead of advertising a command that would only fail. An id that
+// is not a safe session id is not a session this store holds.
 func (s *Store) Exists(id string) bool {
-	if s == nil || id == "" {
+	if s == nil || ValidateID(id) != nil {
 		return false
 	}
 	fi, err := os.Stat(s.path(id))
 	return err == nil && fi.Mode().IsRegular()
 }
 
-// Save writes header and messages to a fresh session file, overwriting any
-// existing file for the same id. The header's Version is forced to
-// SchemaVersion; CreatedAt/UpdatedAt are left as the caller set them. Save is
-// the whole-session write; Append adds messages to an existing file.
+// Save writes header and messages to a session file, overwriting any existing
+// file for the same id. The header's Version is forced to SchemaVersion;
+// CreatedAt/UpdatedAt are left as the caller set them. Save is the whole-session
+// write; Append adds messages to an existing file.
+//
+// For an existing file the persisted Title and Cwd win (spec-acp-osc §4.5): the
+// title is owned by SetTitle/SetTitleSeed, and a non-empty persisted Cwd is
+// never rolled back by a stale header copy. The merge and the write happen
+// inside one hold of the store's write lock, so a rename that lands concurrently
+// is linearized either before or after this write, never lost.
 func (s *Store) Save(header SessionHeader, messages agentcore.MessageList) error {
-	header.Version = SchemaVersion
-	if header.ID == "" {
-		return fmt.Errorf("session: header ID must not be empty")
+	if err := ValidateID(header.ID); err != nil {
+		return fmt.Errorf("session: %w", err)
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.saveLocked(header, messages)
+}
+
+// saveLocked is Save with the lock already held: merge the persisted Title/Cwd,
+// then write.
+func (s *Store) saveLocked(header SessionHeader, messages agentcore.MessageList) error {
+	header, err := s.mergeHeaderLocked(header)
+	if err != nil {
+		return err
+	}
+	return s.writeSessionLocked(header, messages)
+}
+
+// writeSessionLocked writes header+messages without touching the persisted
+// Title/Cwd (the caller already merged). The caller holds the write lock.
+func (s *Store) writeSessionLocked(header SessionHeader, messages agentcore.MessageList) error {
+	header.Version = SchemaVersion
 	return s.atomicWrite(header.ID, func(w io.Writer) error {
 		return writeSession(w, header, messages)
 	})
 }
 
 // SaveEntries writes header plus the given entries verbatim — preserving each
-// entry's id/parentId — to a fresh session file, overwriting any existing file
-// for header.ID. Unlike Save (which generates fresh ids and a linear chain from
-// a MessageList), SaveEntries persists an already-known tree, which is what Fork
+// entry's id/parentId — to a session file, overwriting any existing file for
+// header.ID. Unlike Save (which generates fresh ids and a linear chain from a
+// MessageList), SaveEntries persists an already-known tree, which is what Fork
 // needs: it copies a path of existing entries into a new session file without
 // disturbing their identifiers. The header's Version is forced to SchemaVersion.
+// The persisted Title/Cwd rules are the same as Save's.
 func (s *Store) SaveEntries(header SessionHeader, entries []Entry) error {
-	header.Version = SchemaVersion
-	if header.ID == "" {
-		return fmt.Errorf("session: header ID must not be empty")
+	if err := ValidateID(header.ID); err != nil {
+		return fmt.Errorf("session: %w", err)
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.saveEntriesLocked(header, entries)
+}
+
+// saveEntriesLocked is SaveEntries with the lock already held.
+func (s *Store) saveEntriesLocked(header SessionHeader, entries []Entry) error {
+	header, err := s.mergeHeaderLocked(header)
+	if err != nil {
+		return err
+	}
+	return s.writeEntriesLocked(header, entries)
+}
+
+// writeEntriesLocked writes header+entries verbatim without re-reading the
+// persisted header. The caller holds the write lock.
+func (s *Store) writeEntriesLocked(header SessionHeader, entries []Entry) error {
+	header.Version = SchemaVersion
 	return s.atomicWrite(header.ID, func(w io.Writer) error {
 		return writeSessionEntries(w, header, entries)
 	})
+}
+
+// mergeHeaderLocked applies the Title/Cwd ownership rules against the header
+// currently on disk (spec-acp-osc §4.5, R3-06). The caller holds the write lock,
+// so the read and the write it precedes are one atomic step.
+func (s *Store) mergeHeaderLocked(in SessionHeader) (SessionHeader, error) {
+	persisted, err := s.persistedHeaderLocked(in.ID)
+	if err != nil {
+		return in, err
+	}
+	return mergeHeader(in, persisted), nil
+}
+
+// persistedHeaderLocked returns the header currently on disk for id, or nil when
+// there is no file yet. The caller holds the write lock.
+//
+// The one error it passes through is a header that names a *different* session:
+// such a file is not this id's to overwrite (spec-acp-osc §4.5 — a header/stem
+// mismatch is refused on write as well as on read), so Save and SaveEntries fail
+// instead of silently replacing a forged or copied file. Any other read failure
+// (no JSON header, missing version, a schema newer than we know, a truncated
+// file) still reports nil, so the write repairs the damaged file rather than
+// stranding the session on one corrupt line.
+func (s *Store) persistedHeaderLocked(id string) (*SessionHeader, error) {
+	h, err := s.loadHeader(id)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		var mismatch *headerMismatchError
+		if errors.As(err, &mismatch) {
+			return nil, err
+		}
+		return nil, nil
+	}
+	return &h, nil
+}
+
+// mergeHeader applies the Title and Cwd ownership rules:
+//
+//   - Title belongs to SetTitle/SetTitleSeed. For an existing file the persisted
+//     title wins unconditionally — the incoming header's Title is ignored, even
+//     when it is non-empty — so a stale header copy held by a running turn can
+//     never roll back a rename. A brand-new file keeps the incoming title.
+//   - Cwd is "persisted non-empty wins": a non-empty persisted Cwd is kept
+//     whatever the input says, and the input's non-empty Cwd is adopted only
+//     when the persisted one is empty (an old session that never recorded it).
+//     Both empty stays empty.
+//   - Every other field is taken from the input, unchanged.
+func mergeHeader(in SessionHeader, persisted *SessionHeader) SessionHeader {
+	if persisted == nil {
+		return in
+	}
+	in.Title = persisted.Title
+	if persisted.Cwd != "" {
+		in.Cwd = persisted.Cwd
+	}
+	return in
 }
 
 // atomicWrite writes a session file for id by streaming through write into a
@@ -457,10 +615,22 @@ func (s *Store) atomicWrite(id string, write func(w io.Writer) error) error {
 			perf.SetGauge("session.bytes", written)
 		}
 	}()
-	tmp := s.path(id) + ".tmp"
-	f, err := os.Create(tmp)
+	// One unique temp file per write (os.CreateTemp appends a random suffix to
+	// "<id>.*.tmp"). A fixed "<id>.jsonl.tmp" name would let two writers — a
+	// rename racing a turn's persist — truncate each other's half-written
+	// file; the unique name plus the atomic rename is what makes concurrent
+	// writers safe.
+	f, err := os.CreateTemp(s.dir, id+".*.tmp")
 	if err != nil {
-		return fmt.Errorf("session: create %s: %w", tmp, err)
+		return fmt.Errorf("session: create temp file in %s: %w", s.dir, err)
+	}
+	tmp := f.Name()
+	// Keep the long-standing readability of a session file (CreateTemp's 0600
+	// would make existing files suddenly owner-only).
+	if err := f.Chmod(0o644); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return fmt.Errorf("session: chmod %s: %w", tmp, err)
 	}
 	bw := bufio.NewWriter(f)
 	w := &countingWriter{w: bw, n: &written}
@@ -559,12 +729,57 @@ func (s *Store) Load(id string) (SessionHeader, agentcore.MessageList, error) {
 // ParentID chained to the previous entry, so old sessions load and resume
 // exactly as they did before (US-005 acceptance criterion b/d).
 func (s *Store) LoadEntries(id string) (SessionHeader, []Entry, error) {
+	if err := ValidateID(id); err != nil {
+		return SessionHeader{}, nil, fmt.Errorf("session: %w", err)
+	}
+	return s.loadEntriesLocked(id)
+}
+
+// loadEntriesLocked reads a session's header and entries. The "Locked" suffix
+// marks it as a helper the write lock's owner calls; it takes no lock itself,
+// and reads are safe without one (files are replaced by an atomic rename). It
+// rejects a file whose header names a different session than its file name —
+// a forged or copied header must never be able to stand in for another session.
+func (s *Store) loadEntriesLocked(id string) (SessionHeader, []Entry, error) {
 	f, err := os.Open(s.path(id))
 	if err != nil {
 		return SessionHeader{}, nil, fmt.Errorf("session: open %s: %w", id, err)
 	}
 	defer f.Close()
-	return readSession(f)
+	header, entries, err := readSession(f)
+	if err != nil {
+		return SessionHeader{}, nil, err
+	}
+	if err := checkHeaderID(id, header); err != nil {
+		return SessionHeader{}, nil, err
+	}
+	return header, entries, nil
+}
+
+// headerMismatchError is the "a file's header names a different session than
+// its file name" failure. It is a type (not a bare string) so the write paths
+// can tell it apart from a damaged file: spec-acp-osc §4.5 requires a mismatch
+// to be refused on *both* read and write, while an unparseable file may still be
+// repaired by overwriting it.
+type headerMismatchError struct {
+	// Stem is the session id the file name encodes.
+	Stem string
+	// HeaderID is the id the file's own header carries.
+	HeaderID string
+}
+
+func (e *headerMismatchError) Error() string {
+	return fmt.Sprintf("session: %s holds a header for a different session (%q)", e.Stem, e.HeaderID)
+}
+
+// checkHeaderID verifies that a file's header identifies the session its file
+// name does. An empty header id is tolerated for pre-v3 fixtures that omitted
+// it; anything else must match exactly.
+func checkHeaderID(stem string, header SessionHeader) error {
+	if header.ID != "" && header.ID != stem {
+		return &headerMismatchError{Stem: stem, HeaderID: header.ID}
+	}
+	return nil
 }
 
 // readSession decodes a session stream: header line first, then entries. For
@@ -673,6 +888,12 @@ func (s *Store) allHeaders() ([]SessionHeader, error) {
 			continue
 		}
 		id := strings.TrimSuffix(e.Name(), ".jsonl")
+		// A file whose stem is not a safe session id (a hand-edited name, a temp
+		// file, an encoding artefact) is not a session this store addresses, so
+		// listing skips it rather than surfacing an id no method would accept.
+		if err := ValidateID(id); err != nil {
+			continue
+		}
 		h, err := s.loadHeader(id)
 		if err != nil {
 			continue // skip unreadable/corrupt session
@@ -717,6 +938,9 @@ func (s *Store) Summaries(limit int) ([]SessionSummary, error) {
 // that message, so describing a session costs a few lines of I/O instead of a
 // full transcript read even when the conversation is large.
 func (s *Store) Preview(id string) string {
+	if ValidateID(id) != nil {
+		return ""
+	}
 	f, err := os.Open(s.path(id))
 	if err != nil {
 		return ""
@@ -729,6 +953,13 @@ func (s *Store) Preview(id string) string {
 	}
 	var header SessionHeader
 	if err := json.Unmarshal(sc.Bytes(), &header); err != nil {
+		return ""
+	}
+	// The same header/stem check every other read path makes (loadHeader,
+	// loadEntriesLocked): a file whose header names another session has no
+	// preview for this id, so it reads as empty rather than leaking the other
+	// session's first prompt into a listing row (spec-acp-osc §4.5).
+	if err := checkHeaderID(id, header); err != nil {
 		return ""
 	}
 	// v3+ lines are wrapped entries; v1/v2 lines are bare messages (see
@@ -767,7 +998,12 @@ func (s *Store) Preview(id string) string {
 func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
 
 // loadHeader reads only the header line of a session file (cheap for listing).
+// An id that is not a safe session id is an error, so no listing or write path
+// can be talked into touching a file outside the store.
 func (s *Store) loadHeader(id string) (SessionHeader, error) {
+	if err := ValidateID(id); err != nil {
+		return SessionHeader{}, fmt.Errorf("session: %w", err)
+	}
 	f, err := os.Open(s.path(id))
 	if err != nil {
 		return SessionHeader{}, err
@@ -784,6 +1020,9 @@ func (s *Store) loadHeader(id string) (SessionHeader, error) {
 	}
 	if header.Version == 0 {
 		return SessionHeader{}, fmt.Errorf("session: missing version")
+	}
+	if err := checkHeaderID(id, header); err != nil {
+		return SessionHeader{}, err
 	}
 	return header, nil
 }
@@ -806,19 +1045,35 @@ func (s *Store) LoadHeader(id string) (SessionHeader, error) {
 // load-modify-save under the hood, which is simple and correct for the session
 // sizes pigo produces.
 func (s *Store) Append(id string, updatedAt time.Time, messages agentcore.MessageList) error {
+	if err := ValidateID(id); err != nil {
+		return fmt.Errorf("session: %w", err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.appendLocked(id, updatedAt, messages)
+}
+
+// appendLocked is Append with the lock held: load, append, rewrite. The header
+// it writes back is the one it just read from the file, so the Title/Cwd merge
+// is a no-op — but going through writeSessionLocked keeps one write path.
+func (s *Store) appendLocked(id string, updatedAt time.Time, messages agentcore.MessageList) error {
 	// Append round-trips the whole file (load-modify-save), so its cost is
 	// proportional to the session's length. It runs once per turn, not per delta,
 	// but with a long history it is a visible part of a short reply's latency —
 	// /perf's session.append / session.write rows quantify it.
 	start := time.Now()
 	defer func() { perf.Record("session.append", time.Since(start)) }()
-	header, existing, err := s.Load(id)
+	header, entries, err := s.loadEntriesLocked(id)
 	if err != nil {
 		return err
 	}
+	existing := make(agentcore.MessageList, len(entries))
+	for i, e := range entries {
+		existing[i] = e.Message
+	}
 	header.UpdatedAt = updatedAt
 	existing = append(existing, messages...)
-	return s.Save(header, existing)
+	return s.writeSessionLocked(header, existing)
 }
 
 // AppendBranch appends messages as a chain descending from parentLeafID,
@@ -835,15 +1090,29 @@ func (s *Store) Append(id string, updatedAt time.Time, messages agentcore.Messag
 // entry — so the caller can track the active branch. If the session file does not
 // yet exist it is created (the fresh-session first-turn case).
 func (s *Store) AppendBranch(header SessionHeader, parentLeafID string, messages agentcore.MessageList) (string, error) {
-	if header.ID == "" {
-		return "", fmt.Errorf("session: header ID must not be empty")
+	if err := ValidateID(header.ID); err != nil {
+		return "", fmt.Errorf("session: %w", err)
 	}
-	var entries []Entry
-	if _, existing, err := s.LoadEntries(header.ID); err == nil {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.appendBranchLocked(header, parentLeafID, messages)
+}
+
+// appendBranchLocked is AppendBranch with the lock held. The read of the
+// existing tree, the Title/Cwd merge and the write are one atomic step, so a
+// concurrent SetTitle can never be overwritten by this append (and vice versa).
+func (s *Store) appendBranchLocked(header SessionHeader, parentLeafID string, messages agentcore.MessageList) (string, error) {
+	var (
+		entries   []Entry
+		persisted *SessionHeader
+	)
+	if h, existing, err := s.loadEntriesLocked(header.ID); err == nil {
 		entries = existing
+		persisted = &h
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", err
 	}
+	header = mergeHeader(header, persisted)
 	now := time.Now().UTC()
 	parent := parentLeafID
 	leaf := parentLeafID
@@ -853,7 +1122,7 @@ func (s *Store) AppendBranch(header SessionHeader, parentLeafID string, messages
 		parent = e.ID
 		leaf = e.ID
 	}
-	if err := s.SaveEntries(header, entries); err != nil {
+	if err := s.writeEntriesLocked(header, entries); err != nil {
 		return "", err
 	}
 	return leaf, nil
@@ -879,7 +1148,18 @@ func (s *Store) AppendBranch(header SessionHeader, parentLeafID string, messages
 // source), which is the correct behavior for forking before the very first
 // message.
 func (s *Store) Fork(sourceID, leafID string, now time.Time) (SessionHeader, []Entry, error) {
-	srcHeader, entries, err := s.LoadEntries(sourceID)
+	if err := ValidateID(sourceID); err != nil {
+		return SessionHeader{}, nil, fmt.Errorf("session: %w", err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.forkLocked(sourceID, leafID, now)
+}
+
+// forkLocked is Fork with the lock held. One global lock is what made the
+// two-id operation safe without a lock order between source and destination.
+func (s *Store) forkLocked(sourceID, leafID string, now time.Time) (SessionHeader, []Entry, error) {
+	srcHeader, entries, err := s.loadEntriesLocked(sourceID)
 	if err != nil {
 		return SessionHeader{}, nil, err
 	}
@@ -893,8 +1173,127 @@ func (s *Store) Fork(sourceID, leafID string, now time.Time) (SessionHeader, []E
 		SystemPrompt:  srcHeader.SystemPrompt,
 		ParentSession: sourceID,
 	}
-	if err := s.SaveEntries(newHeader, path); err != nil {
+	// A fresh id names a file that does not exist yet, so the Title/Cwd merge is
+	// a no-op; writing through the same helper keeps a single write path.
+	if err := s.writeEntriesLocked(newHeader, path); err != nil {
 		return SessionHeader{}, nil, err
 	}
 	return newHeader, path, nil
+}
+
+// SetTitle renames a session on disk (spec-acp-osc §3.12 / §4.5): it reads the
+// current file, sets header.Title and rewrites it atomically, keeping the tree,
+// the entries and every other header field exactly as they were. UpdatedAt is
+// deliberately untouched — a rename does not change when a session was last
+// used, so the "recently used" listing order stays stable.
+//
+// Title is normalized by the caller (trim, control characters, length); the
+// store only refuses an empty one, because an empty title would clear the name
+// rather than rename the session. Renaming does not need the session to be
+// active: an idle on-disk session can be renamed directly, and the read of the
+// current header happens inside the same lock hold as the write (no
+// LoadHeader-then-write TOCTOU window).
+//
+// A missing file is reported as os.ErrNotExist (wrapped), which callers map to
+// "unknown session".
+func (s *Store) SetTitle(id, title string) error {
+	if err := ValidateID(id); err != nil {
+		return fmt.Errorf("session: %w", err)
+	}
+	if title == "" {
+		return fmt.Errorf("session: title must not be empty")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.setTitleLocked(id, title)
+}
+
+// setTitleLocked is SetTitle with the write lock held: load, set the title,
+// rewrite. UpdatedAt and Cwd are left exactly as the file has them.
+func (s *Store) setTitleLocked(id, title string) error {
+	header, entries, err := s.loadEntriesLocked(id)
+	if err != nil {
+		return err
+	}
+	header.Title = title
+	return s.writeEntriesLocked(header, entries)
+}
+
+// SetTitleSeed is SetTitle for a session that may not have a file yet
+// (spec-acp-osc §3.12): a fresh session is only persisted once its first turn
+// ends, but a rename must be on disk before the response returns.
+//
+// If the file already exists — the session ran a turn, or a concurrent persist
+// created it — this degrades to setTitleLocked, so the real header and tree are
+// kept and the seed header is never written over them. If it does not exist, a
+// header-only file is created from header plus title: no entries, Version
+// SchemaVersion, CreatedAt/UpdatedAt kept (or filled with now when zero), and
+// Cwd written only here — an existing file keeps its own persisted Cwd.
+//
+// The existence check and the create happen in one hold of the lock, so a
+// persist that lands at the same moment either wins (and we rename its file) or
+// sees our file and appends to it.
+func (s *Store) SetTitleSeed(header SessionHeader, title string) error {
+	if err := ValidateID(header.ID); err != nil {
+		return fmt.Errorf("session: %w", err)
+	}
+	if title == "" {
+		return fmt.Errorf("session: title must not be empty")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.setTitleSeedLocked(header, title)
+}
+
+// setTitleSeedLocked is SetTitleSeed with the write lock held.
+func (s *Store) setTitleSeedLocked(header SessionHeader, title string) error {
+	if _, _, err := s.loadEntriesLocked(header.ID); err == nil {
+		// Already persisted: rename the real session, never replace it with the
+		// seed header the caller is holding in memory.
+		return s.setTitleLocked(header.ID, title)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	now := time.Now().UTC()
+	seed := SessionHeader{
+		Version:      SchemaVersion,
+		ID:           header.ID,
+		CreatedAt:    header.CreatedAt,
+		UpdatedAt:    header.UpdatedAt,
+		Model:        header.Model,
+		Provider:     header.Provider,
+		SystemPrompt: header.SystemPrompt,
+		Cwd:          header.Cwd,
+		Title:        title,
+	}
+	if seed.CreatedAt.IsZero() {
+		seed.CreatedAt = now
+	}
+	if seed.UpdatedAt.IsZero() {
+		seed.UpdatedAt = now
+	}
+	return s.writeEntriesLocked(seed, nil)
+}
+
+// Delete removes a session's JSONL file. A missing file is reported as
+// os.ErrNotExist (wrapped) so the caller can treat "already gone" as success.
+//
+// Only the target file is deleted: sub-agent sessions live in the same store as
+// files of their own and are never cascaded (spec-acp-osc D15), so deleting a
+// conversation cannot destroy another session's transcript.
+func (s *Store) Delete(id string) error {
+	if err := ValidateID(id); err != nil {
+		return fmt.Errorf("session: %w", err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.deleteLocked(id)
+}
+
+// deleteLocked is Delete with the write lock held.
+func (s *Store) deleteLocked(id string) error {
+	if err := os.Remove(s.path(id)); err != nil {
+		return fmt.Errorf("session: delete %s: %w", id, err)
+	}
+	return nil
 }

@@ -77,7 +77,7 @@ func capabilityTransport() *fakeTransport {
 func TestResourcesAndPromptsExposed(t *testing.T) {
 	original := transportFactory
 	t.Cleanup(func() { transportFactory = original })
-	transportFactory = func(ServerConfig, io.Writer) (Transport, error) { return capabilityTransport(), nil }
+	transportFactory = func(context.Context, ServerConfig, io.Writer) (Transport, error) { return capabilityTransport(), nil }
 
 	m := Connect(context.Background(), []ServerConfig{{Name: "full", Command: "x"}}, nil)
 	defer m.Close()
@@ -145,7 +145,7 @@ func TestToolsOnlyServerHasNoResourceTools(t *testing.T) {
 	fake.handlers["tools/list"] = func(json.RawMessage) (any, error) {
 		return map[string]any{"tools": []map[string]any{{"name": "run"}}}, nil
 	}
-	transportFactory = func(ServerConfig, io.Writer) (Transport, error) { return fake, nil }
+	transportFactory = func(context.Context, ServerConfig, io.Writer) (Transport, error) { return fake, nil }
 
 	m := Connect(context.Background(), []ServerConfig{{Name: "tiny", Command: "x"}}, nil)
 	defer m.Close()
@@ -210,7 +210,7 @@ func TestListChangedRefresh(t *testing.T) {
 		}
 		return map[string]any{"tools": tools}, nil
 	}
-	transportFactory = func(ServerConfig, io.Writer) (Transport, error) { return fake, nil }
+	transportFactory = func(context.Context, ServerConfig, io.Writer) (Transport, error) { return fake, nil }
 
 	reg := agenttool.NewToolRegistry()
 	m := Connect(context.Background(), []ServerConfig{{Name: "dyn", Command: "x"}}, nil)

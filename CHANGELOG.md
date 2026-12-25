@@ -12,6 +12,49 @@ interactive REPL/TUI.
 ## [Unreleased]
 
 ### Added
+- **Editor/IDE front-end: `pigo acp` (Agent Client Protocol v1 over stdio).** The
+  new subcommand runs pigo as an ACP agent a client such as Zed or an ACP-aware
+  Neovim plugin launches as a subprocess: ndjson JSON-RPC 2.0 on stdin/stdout,
+  one `agenthost.Host` per ACP session assembled through the same
+  `run.SetupEnvInContext` + `agenthost.NewContext` path every other front-end
+  uses, so the loop, tools, permission gate, hooks, MCP servers, memory,
+  sub-agents and JSONL persistence are reused rather than re-implemented, and
+  `sessionId` is the pigo session id. It serves `initialize`,
+  `authenticate`, `session/new`, `session/prompt`, `session/set_mode`,
+  `session/set_config_option` and `session/close` plus the `session/cancel` /
+  `$/cancel_request` notifications; a session's prompts are serialized by the
+  adapter's own FIFO (every submit carries `NoQueue`, so the host's input queue
+  is not used), permission prompts become `session/request_permission`
+  (`allow_once` / `allow_always` / `reject_once`, with `allow_always` scoped to
+  the session and never written to `trust.json`), question batches become one
+  form-mode `elicitation/create` when the client declared
+  `clientCapabilities.elicitation.form`, and `--read-only` locks a session to
+  the `plan` mode. stdout carries protocol messages only — diagnostics go
+  through `diag.Diagf` — and flags that make no sense for a stdio server (`-p`,
+  a positional prompt, `--resume`, `--continue`, `--list-sessions`, `--no-tui`,
+  `--image`, `--cwd`, a non-`text` `--output-format`, `--github-*`,
+  `--subagent-rpc`, `--dream*`) are refused with exit code 2.
+  The session lifecycle methods are served as well. `session/load` replays the
+  persisted conversation as `session/update` notifications before it answers:
+  an inactive session writes the history before its event pump starts, while an
+  active one replays behind a paused emit gate that keeps buffering live frames
+  and flushes them in order — if a frame arrives during the replay the buffered
+  frames are flushed first and the load answers `-32900`, leaving the session
+  idle. `session/resume` answers without replaying and checks that a non-empty
+  `mcpServers` list matches the canonical snapshot the session was started
+  with; `session/list` merges the session store with the live sessions and
+  pages with an opaque key cursor (50 per page); `session/set_title`
+  normalizes and persists a title (200 runes max); `session/delete` closes an
+  active session before removing its file and is idempotent for unknown ids.
+  The declared `agentCapabilities` (`loadSession`, `sessionCapabilities.
+  {list,resume,close,delete,title}`) now match the served method set —
+  `session/options`, `session/fork`, `session/set_model`, `fs/*` and
+  `terminal/*` still answer `-32601`. Client `mcpServers` are kept as a
+  canonical in-memory snapshot for the active-session consistency check and
+  are not written to the session JSONL. The history replay deliberately skips
+  a compaction checkpoint (pigo does not declare `session.compaction`) and
+  replays synthetic user turns (`Origin != ""`) as `user_message_chunk`,
+  because the pinned `session/load` requires the whole conversation.
 - **HTTP + SSE host transport (`pigo serve --http`).** The v2 host protocol is no
   longer socket-only: `pigo serve --http 127.0.0.1:0` (or an explicit `host:port`)
   binds an opt-in HTTP endpoint on top of the same `hostmanager`. The startup line

@@ -35,6 +35,18 @@ var (
 	// ErrNoSuchCall means no tool call with that id is registered: it has
 	// already ended, or was never announced.
 	ErrNoSuchCall = errors.New("agenthost: no such tool call")
+	// ErrModelUnresolvable means SetModel could not resolve the requested model
+	// id (or provider) to anything runnable, or was handed an empty id. It is
+	// returned as an error (not just a failure sentence) so a caller — the ACP
+	// server's session/set_config_option, or the remote host's session.set_model
+	// — can answer invalid-params instead of an internal error (spec-acp-osc
+	// §3.11, §4.1). The command text path (/model <id>) still prints its own
+	// sentence.
+	ErrModelUnresolvable = errors.New("agenthost: model cannot be resolved")
+	// ErrInvalidThinking means SetThinking was handed a value outside the seven
+	// agentcore.ThinkingLevel values (or an empty one). It maps to invalid-params
+	// (spec-acp-osc §3.11, §4.1).
+	ErrInvalidThinking = errors.New("agenthost: invalid thinking level")
 )
 
 // ErrDetached is the same value as agentcore.ErrDetached, re-exported so a

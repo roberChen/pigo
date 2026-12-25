@@ -5,9 +5,11 @@
 package hostmanager
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"testing"
 	"time"
 
@@ -229,6 +231,38 @@ func writePersistedSession(t *testing.T, f *fixture, id, model, prompt string) s
 		t.Fatalf("save persisted session %s: %v", id, err)
 	}
 	return id
+}
+
+// plantSessionFile writes a transcript directly at an explicit path, bypassing
+// the store's id validation. It exists for the traversal tests: Store.Save now
+// refuses an id like "../escape-persisted" (session.ValidateID), so the file a
+// traversal would reach has to be planted at its resolved path by hand — the
+// point being that a *missing* validation would still load it.
+func plantSessionFile(t *testing.T, path, id, prompt string) {
+	t.Helper()
+	now := time.Now().UTC()
+	header := session.SessionHeader{
+		Version:   session.SchemaVersion,
+		ID:        id,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	entry := session.Entry{
+		ID:        "escape-entry-1",
+		Timestamp: now,
+		Message:   userMsg(prompt, 1),
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	if err := enc.Encode(header); err != nil {
+		t.Fatalf("encode planted header: %v", err)
+	}
+	if err := enc.Encode(entry); err != nil {
+		t.Fatalf("encode planted entry: %v", err)
+	}
+	if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {
+		t.Fatalf("plant session file %s: %v", path, err)
+	}
 }
 
 // installDelivery installs a router delivery hook that reports every request as

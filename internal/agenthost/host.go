@@ -180,8 +180,10 @@ type agentHost struct {
 	rev uint64
 	// txq holds session-scoped frames waiting for the single dispatcher.
 	txq []Event
-	// nextQueueID allocates QueuedPrompt ids. It increments once per new pending
-	// prompt and never again for that prompt's later transitions.
+	// nextQueueID allocates QueuedPrompt ids. It increments once per prompt that
+	// actually becomes visible somewhere (queued, or parked in the pending
+	// reload's payload — see ensureQueueIDLocked) and never again for that
+	// prompt's later transitions.
 	nextQueueID uint64
 	// queue is the pending-input FIFO: prompts submitted while a run, the gate or
 	// a report owns the session wait here until the runtime's steering or
@@ -342,6 +344,22 @@ type agentHost struct {
 // and holds at most one pending signal because publishLocked only ever sends
 // non-blockingly; stopDrain and drained stop and join the drain side.
 func New(spec Spec, p Prompter) (Host, error) {
+	return NewContext(context.Background(), spec, p)
+}
+
+// NewContext is New with a caller context that bounds the assembly
+// (spec-acp-osc §4.1). The context reaches every cancellable step — the
+// SessionStart hook dispatch in wireHooks is the blocking one — and is checked
+// at each boundary in between; a context cancelled before assembly finishes
+// makes NewContext fail rather than returning a half-built host. The ACP host
+// factory passes the session/new (or load/resume) request context here so a
+// cancelled request aborts the build instead of leaking a host.
+//
+// New(spec, p) is NewContext(context.Background(), spec, p).
+func NewContext(ctx context.Context, spec Spec, p Prompter) (Host, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	h := &agentHost{
 		spec:        spec,
 		prompter:    p,
@@ -361,7 +379,7 @@ func New(spec Spec, p Prompter) (Host, error) {
 		denySideEffects: spec.DenySideEffects,
 	}
 	close(h.reportIdle) // idle until the first report takes the window
-	if err := h.assemble(); err != nil {
+	if err := h.assemble(ctx); err != nil {
 		return nil, err
 	}
 	go h.dispatch()

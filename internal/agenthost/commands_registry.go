@@ -242,14 +242,23 @@ func fetchModelCatalog(live *cli.LiveConfig, creds *provider.CredentialStore) st
 // applyModelSwitch implements the /model action for both front-ends: with an
 // empty argument it reports the current model; otherwise it resolves the given
 // id to a provider, mutates live so the next turn uses it, and returns a status
-// line. It is exported so an interactive picker (the TUI's model chooser) can
-// perform the exact same switch as typing "/model <id>", including the two
-// special cases below.
-func applyModelSwitch(live *cli.LiveConfig, args string) string {
+// line. An interactive picker (the TUI's model chooser) and Host.SetModel call
+// it, so a picker selection performs the exact same switch as typing
+// "/model <id>", including the two special cases below.
+//
+// It returns (text, err) so the two audiences can be served from one switch
+// (spec-acp-osc §4.1): the command surface prints text for either outcome
+// (a failure sentence is still a sentence), while Host.SetModel turns a
+// non-nil err — the id could not be resolved to a provider, or was empty — into
+// ErrModelUnresolvable. On error live is left untouched.
+func applyModelSwitch(live *cli.LiveConfig, args string) (string, error) {
 	id := strings.TrimSpace(args)
 	if id == "" {
+		// An empty argument means "what is the current model?" for the command;
+		// it is not a switch, so there is nothing to resolve. SetModel treats it
+		// as an unresolvable id (see below) — reporting is not switching.
 		return fmt.Sprintf("model: %s (provider: %s)\nimage input: %s\nrun /models to see presets, or /model <id> to switch",
-			live.Model, live.ProviderName, imageSupportSummary(live.ProviderName, live.Model))
+			live.Model, live.ProviderName, imageSupportSummary(live.ProviderName, live.Model)), ErrModelUnresolvable
 	}
 	// A bare provider name ("zai") selects that provider's default model
 	// (issue #564): carry the canonical id into live.Model so the wire request
@@ -260,7 +269,7 @@ func applyModelSwitch(live *cli.LiveConfig, args string) string {
 	if providerName := live.ProviderName; len(live.FetchedModels) > 0 && slices.Contains(live.FetchedModels, id) {
 		prov, name, err := provider.ResolveProvider(id, live.BaseURL, live.Protocol, providerName, os.Getenv)
 		if err != nil {
-			return fmt.Sprintf("model: cannot switch to %q: %v", id, err)
+			return fmt.Sprintf("model: cannot switch to %q: %v", id, err), fmt.Errorf("%w: %q: %v", ErrModelUnresolvable, id, err)
 		}
 		live.Model = id
 		live.ProviderName = name
@@ -269,7 +278,7 @@ func applyModelSwitch(live *cli.LiveConfig, args string) string {
 		// re-resolved here rather than left at the previous model's values.
 		live.RefreshCompaction()
 		return fmt.Sprintf("model switched to %s (provider: %s, from fetched catalog)\nimage input: %s",
-			id, name, imageSupportSummary(name, id))
+			id, name, imageSupportSummary(name, id)), nil
 	}
 	model := provider.CanonicalizeModel(id)
 	// A session whose endpoint the host fixed at startup (--base-url or
@@ -285,14 +294,14 @@ func applyModelSwitch(live *cli.LiveConfig, args string) string {
 	}
 	prov, providerName, err := provider.ResolveProvider(model, live.BaseURL, live.Protocol, pinned, os.Getenv)
 	if err != nil {
-		return fmt.Sprintf("model: cannot switch to %q: %v", id, err)
+		return fmt.Sprintf("model: cannot switch to %q: %v", id, err), fmt.Errorf("%w: %q: %v", ErrModelUnresolvable, id, err)
 	}
 	live.Model = model
 	live.ProviderName = providerName
 	live.Provider = prov
 	live.RefreshCompaction()
 	return fmt.Sprintf("model switched to %s (provider: %s)\nimage input: %s",
-		model, providerName, imageSupportSummary(providerName, model))
+		model, providerName, imageSupportSummary(providerName, model)), nil
 }
 
 // imageSupportSummary renders the active model's image capability for /model.
@@ -385,7 +394,11 @@ func registerLiveCommands(reg *runtime.SlashRegistry, live *cli.LiveConfig, cred
 		Name:        "model",
 		Description: "view or switch the active model: /model [model-id] (see /models for presets)",
 		Action: func(args string) string {
-			return applyModelSwitch(live, args)
+			// The command always shows text: a failed switch prints its "cannot
+			// switch" sentence, exactly as it always did (only Host.SetModel
+			// turns the failure into ErrModelUnresolvable).
+			text, _ := applyModelSwitch(live, args)
+			return text
 		},
 	})
 	reg.AddBuiltin(runtime.SlashCommand{

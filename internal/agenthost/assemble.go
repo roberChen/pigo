@@ -44,7 +44,16 @@ import (
 
 // assemble builds the first session from the Spec and publishes it. It is the
 // only place New reads disk.
-func (h *agentHost) assemble() error {
+//
+// ctx bounds the assembly (spec-acp-osc §4.1): it is checked at each stage
+// boundary — the individual steps are short, non-blocking file/system work — and
+// is handed to the SessionStart hook dispatch in wireHooks, which is the one
+// step that can block on a child process. A cancelled context aborts the build
+// with ctx.Err() instead of publishing a host nobody asked for any more.
+func (h *agentHost) assemble(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	store := h.spec.SessionStore
 	if store == nil {
 		st, err := headless.SessionStore()
@@ -108,6 +117,9 @@ func (h *agentHost) assemble() error {
 		h.reminders = run.TodoReminders(h.spec.Tools)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	b, replayPrefix, err := h.buildBinding(h.spec.ResumeID, h.spec.SessionID, h.spec.Tools, h.spec.SysPrompt, h.spec.Skills)
 	if err != nil {
 		return err
@@ -135,7 +147,13 @@ func (h *agentHost) assemble() error {
 	// dispatcher, dispatch SessionStart once, and compose the plugin notifier
 	// with the session-end/pre-compact hook notifier. A malformed hook layer
 	// disables hooks with a warning rather than failing the launch.
-	h.wireHooks(b, h.spec.ResumeID != "")
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	h.wireHooks(ctx, b, h.spec.ResumeID != "")
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	// The image gate reads the applied configuration rather than a snapshot, so
 	// a /model switch to a text-only model stops read/view_image handing it a
@@ -287,6 +305,16 @@ func (h *agentHost) buildBinding(resumeID, freshID string, tools []agentcore.Age
 		}
 		history = session.Messages(path)
 		curLeaf = session.TipLeaf(path)
+		// An old session that never recorded its working directory (schema v1/v2,
+		// or a session created without one) adopts the directory the caller is
+		// resuming it in (spec-acp-osc §4.1, §3.4): ResolveConfig/hooks already
+		// ran against h.cwd, and the next persist writes the adopted cwd back so
+		// the session is still attributable to its project after a close. A
+		// recorded cwd is never overwritten — the persist merge keeps a non-empty
+		// persisted Cwd over the incoming one.
+		if hh.Cwd == "" && h.cwd != "" {
+			hh.Cwd = h.cwd
+		}
 		header = hh
 		resumedPrompt := hh.SystemPrompt
 		if resumedPrompt == "" {
@@ -349,7 +377,7 @@ func (h *agentHost) buildBinding(resumeID, freshID string, tools []agentcore.Age
 // wireHooks resolves the trust-gated hook set, builds the dispatcher, dispatches
 // SessionStart once, and composes the plugin notifier with the hook notifier into
 // the binding's observer.
-func (h *agentHost) wireHooks(b *binding, resume bool) {
+func (h *agentHost) wireHooks(ctx context.Context, b *binding, resume bool) {
 	b.hookDeps = run.HookDeps{
 		SessionID:  b.header.ID,
 		ProjectDir: h.cwd,
@@ -384,7 +412,10 @@ func (h *agentHost) wireHooks(b *binding, resume bool) {
 	}
 	h.stateMu.Unlock()
 	ssCfg := runtime.RunConfig{Reminders: reminders}
-	run.DispatchSessionStart(context.Background(), d, &ssCfg, b.hookDeps, sessionStartSource(resume))
+	// The caller's context reaches the SessionStart hooks so a cancelled
+	// assembly terminates a hook command instead of waiting it out
+	// (spec-acp-osc §4.1). A hook runner that fails is fail-open as before.
+	run.DispatchSessionStart(ctx, d, &ssCfg, b.hookDeps, sessionStartSource(resume))
 	h.stateMu.Lock()
 	h.reminders = ssCfg.Reminders
 	h.stateMu.Unlock()

@@ -385,8 +385,11 @@ func TestSessionIDValidationRejectsTraversal(t *testing.T) {
 		t.Fatal("the fixture has no session store")
 	}
 	escapeID := "../escape-persisted"
-	writePersistedSession(t, f, escapeID, "m", "SECRET-ESCAPE")
 	escapePath := filepath.Join(filepath.Dir(f.m.store.Dir()), "escape-persisted.jsonl")
+	// Store.Save refuses the traversal id now (session.ValidateID), so the file is
+	// planted at the path a traversal would resolve to instead: the test's point is
+	// that the manager refuses the id *before* reaching the store.
+	plantSessionFile(t, escapePath, escapeID, "SECRET-ESCAPE")
 	if _, err := os.Stat(escapePath); err != nil {
 		t.Fatalf("the traversal target was not planted: %v", err)
 	}

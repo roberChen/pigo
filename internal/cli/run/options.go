@@ -8,6 +8,7 @@ package run
 import (
 	"github.com/roberChen/pigo/internal/agentcore"
 	"github.com/roberChen/pigo/internal/agenttool"
+	"github.com/roberChen/pigo/internal/mcp"
 	"github.com/roberChen/pigo/internal/runtime"
 	"github.com/roberChen/pigo/internal/sessionshell"
 )
@@ -39,6 +40,11 @@ type options struct {
 	// assembly (AttachHooksTrusted). When set it wins over hooksTrusted and is
 	// consulted on every sub-agent spawn.
 	hooksTrust *runtime.HooksTrustCell
+	// mcpServers are per-session MCP server definitions layered over the global
+	// configuration (WithMCPServers): a definition whose Name matches a global one
+	// replaces it, a new Name is appended. The global table itself is never
+	// modified.
+	mcpServers []mcp.ServerConfig
 }
 
 // WithContextWindow overrides the context window PlanCompaction resolves for a
@@ -79,6 +85,28 @@ func WithHooksTrusted(trusted *bool) Option {
 // trust changes.
 func WithHooksTrust(cell *runtime.HooksTrustCell) Option {
 	return func(o *options) { o.hooksTrust = cell }
+}
+
+// WithMCPServers layers per-session MCP server definitions over the global
+// configuration (spec-acp-osc §4.1 step 1, §4.4). A definition whose Name matches
+// a globally configured server replaces it for this assembly only; a definition
+// with a new Name is appended after the global ones. The global table
+// (config.CurrentMCP) is neither read into the option nor modified — the merge
+// happens at assembly time, so a config reload between building the option and
+// running the assembly is honoured — and an empty list leaves the global
+// configuration exactly as it was.
+//
+// This is how the ACP adapter injects the mcpServers a client sent with
+// session/new|load|resume without writing them to any configuration store.
+// Under --no-tools the servers are ignored (the assembly dials no MCP at all) and
+// a diagnostic records it.
+func WithMCPServers(servers []mcp.ServerConfig) Option {
+	return func(o *options) {
+		if len(servers) == 0 {
+			return
+		}
+		o.mcpServers = append(o.mcpServers, servers...)
+	}
 }
 
 // resolveOptions folds opts into one value.

@@ -8,6 +8,7 @@ package run
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -105,7 +106,7 @@ type Env struct {
 // than exiting so the caller owns exit-code mapping.
 func SetupEnv(model, baseURL, protocol, providerName, apiKey string, noTools, noSkills bool, systemPrompt string, appendSystemPrompt []string, memEnabled bool, policy ToolPolicy, opts ...Option) (Env, error) {
 	cwd, _ := os.Getwd()
-	return setupEnv(cwd, model, baseURL, protocol, providerName, apiKey, noTools, noSkills, systemPrompt, appendSystemPrompt, memEnabled, policy, nil, resolveOptions(opts))
+	return setupEnv(context.Background(), cwd, model, baseURL, protocol, providerName, apiKey, noTools, noSkills, systemPrompt, appendSystemPrompt, memEnabled, policy, nil, resolveOptions(opts))
 }
 
 // SetupEnvIn is SetupEnv with an explicit working directory instead of the
@@ -118,10 +119,84 @@ func SetupEnv(model, baseURL, protocol, providerName, apiKey string, noTools, no
 // Note that cwd is a property of the assembly, not of the process: it does not
 // chdir, so two sessions in different directories can run concurrently.
 func SetupEnvIn(cwd, model, baseURL, protocol, providerName, apiKey string, noTools, noSkills bool, systemPrompt string, appendSystemPrompt []string, memEnabled bool, policy ToolPolicy, opts ...Option) (Env, error) {
+	return SetupEnvInContext(context.Background(), cwd, model, baseURL, protocol, providerName, apiKey, noTools, noSkills, systemPrompt, appendSystemPrompt, memEnabled, policy, opts...)
+}
+
+// SetupEnvInContext is SetupEnvIn with a caller context (spec-acp-osc §4.1).
+//
+// ctx bounds every blocking step of the assembly — the session shell's prelude
+// run, plugin discovery and handshakes, MCP dialing and capability listing — and
+// is checked at the boundary of each non-blocking step. A cancelled ctx aborts the
+// build and returns ctx.Err() rather than a half-built Env.
+//
+// Resource ownership is two-layered: every resource this call creates (the shell,
+// the memory store, the plugin manager, the MCP manager) is rolled back here, in
+// reverse creation order, when any step returns an error; a resource reused from
+// the caller (WithShell, or the ToolState a reload carries over) is neither
+// recorded nor closed. On success ownership of everything in Env moves to the
+// caller, which closes it with CloseEnv (or hands it to an agenthost, whose
+// finalizer closes it). SetupEnvIn / SetupEnv are context.Background() wrappers.
+func SetupEnvInContext(ctx context.Context, cwd, model, baseURL, protocol, providerName, apiKey string, noTools, noSkills bool, systemPrompt string, appendSystemPrompt []string, memEnabled bool, policy ToolPolicy, opts ...Option) (Env, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return Env{}, err
+	}
 	if cwd == "" {
 		cwd, _ = os.Getwd()
 	}
-	return setupEnv(cwd, model, baseURL, protocol, providerName, apiKey, noTools, noSkills, systemPrompt, appendSystemPrompt, memEnabled, policy, nil, resolveOptions(opts))
+	return setupEnv(ctx, cwd, model, baseURL, protocol, providerName, apiKey, noTools, noSkills, systemPrompt, appendSystemPrompt, memEnabled, policy, nil, resolveOptions(opts))
+}
+
+// CloseEnv closes the resources an Env owns, in reverse creation order: the MCP
+// manager, the plugin manager, the persistent memory store and the session shell.
+// Nil fields are skipped. It is the caller's half of the two-layer ownership story
+// (spec-acp-osc §4.1): a host factory that built an Env and then failed to build
+// the host calls CloseEnv once, because the aborted SetupEnvInContext had already
+// succeeded and handed ownership over. Closing twice is safe — every one of these
+// Close methods is idempotent (mcp.Manager drops its client list, plugin.Manager
+// closes already-closed transports, memory.Store's *sql.DB is idempotent and
+// sessionshell.Shell guards its closed flag) — so a caller may also defer it
+// without tracking whether the host took over.
+func CloseEnv(env Env) error {
+	var errs []error
+	for _, step := range envCloseSteps(env) {
+		if err := step.close(); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", step.what, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// envCloseStep is one resource CloseEnv releases: the name used in a joined
+// error and the close call. envCloseSteps builds the list in reverse creation
+// order so the order itself is a testable value rather than an accident of the
+// order the ifs happen to be written in.
+type envCloseStep struct {
+	what  string
+	close func() error
+}
+
+// envCloseSteps returns the close calls CloseEnv makes, in order: the MCP
+// manager (created last, so closed first), the plugin manager, the persistent
+// memory store and the session shell. Nil fields contribute no step. The shell's
+// Close reports no error, so it is wrapped to fit the shape.
+func envCloseSteps(env Env) []envCloseStep {
+	var steps []envCloseStep
+	if env.MCP != nil {
+		steps = append(steps, envCloseStep{"mcp", env.MCP.Close})
+	}
+	if env.Plugins != nil {
+		steps = append(steps, envCloseStep{"plugins", env.Plugins.Close})
+	}
+	if env.Memory != nil {
+		steps = append(steps, envCloseStep{"memory", env.Memory.Close})
+	}
+	if env.Shell != nil {
+		steps = append(steps, envCloseStep{"shell", func() error { env.Shell.Close(); return nil }})
+	}
+	return steps
 }
 
 // setupEnv is SetupEnv plus the session state a rebuild must carry over. state is
@@ -129,10 +204,46 @@ func SetupEnvIn(cwd, model, baseURL, protocol, providerName, apiKey string, noTo
 // the previous run's ToolState so the rebuilt tool set keeps its background bash
 // jobs, todo list, schedule, sub-agent registry, memory database, plugins and —
 // above all — the session shell instead of orphaning them.
-func setupEnv(cwd, model, baseURL, protocol, providerName, apiKey string, noTools, noSkills bool, systemPrompt string, appendSystemPrompt []string, memEnabled bool, policy ToolPolicy, state *ToolState, opts options) (Env, error) {
+func setupEnv(ctx context.Context, cwd, model, baseURL, protocol, providerName, apiKey string, noTools, noSkills bool, systemPrompt string, appendSystemPrompt []string, memEnabled bool, policy ToolPolicy, state *ToolState, opts options) (env Env, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return Env{}, err
+	}
 	if cwd == "" {
 		cwd, _ = os.Getwd()
 	}
+
+	// created records the resources THIS call made (never the ones handed in by
+	// the caller or carried over in state), in creation order, each with a Close
+	// that undoes it. Any error return below rolls them back in reverse order —
+	// mcp manager, plugin manager, memory store, shell — so no failure path
+	// (unresolvable provider, unreadable append file, invalid tool policy, a
+	// broken skill or prompt, a cancelled ctx) leaks a subprocess, a database or a
+	// shell. On success the list is dropped: ownership moves to the returned Env.
+	type ownedResource struct {
+		what  string
+		close func() error
+	}
+	var created []ownedResource
+	release := func(r ownedResource) {
+		created = append(created, r)
+	}
+	defer func() {
+		if err == nil {
+			created = nil
+			return
+		}
+		for i := len(created) - 1; i >= 0; i-- {
+			if cerr := created[i].close(); cerr != nil {
+				diag.Diagf("run assembly rollback: close %s: %v", created[i].what, cerr)
+			}
+		}
+		created = nil
+		env = Env{}
+	}()
+
 	// One shell per session. A reload keeps the previous one (a second shell
 	// would lose every export, function and directory the session built up); a
 	// first assembly takes the caller's or creates one.
@@ -147,11 +258,19 @@ func setupEnv(cwd, model, baseURL, protocol, providerName, apiKey string, noTool
 		// pigo gives the agent, so `agent add ...` typed in a bash tool call has to
 		// work here exactly as it does in the CLI's session. Without this the SDK and
 		// the host server would answer "command not found" for the entire DSL.
-		created, err := config.NewSession(cwd, nil)
-		if err != nil {
-			return Env{}, fmt.Errorf("session shell: %w", err)
+		//
+		// The shell is created on the caller's context: a request whose context is
+		// cancelled while the prelude sources aborts the build and the shell is not
+		// left running.
+		sess, cerr := newSessionShell(ctx, cwd, nil)
+		if cerr != nil {
+			return Env{}, fmt.Errorf("session shell: %w", cerr)
 		}
-		shell = created.Shell
+		shell = sess.Shell
+		release(ownedResource{"session shell", func() error { shell.Close(); return nil }})
+	}
+	if err := ctx.Err(); err != nil {
+		return Env{}, err
 	}
 	prov, resolvedName, err := provider.ResolveProvider(model, baseURL, protocol, providerName, os.Getenv)
 	if err != nil {
@@ -183,11 +302,12 @@ func setupEnv(cwd, model, baseURL, protocol, providerName, apiKey string, noTool
 		memStore = state.Memory
 		tools = append(tools, &agenttool.MemorySearchTool{Store: state.Memory})
 	default:
-		if store, err := OpenMemoryStore(memEnabled); err != nil {
+		if store, err := openMemoryStore(memEnabled); err != nil {
 			diag.Diagf("memory disabled: %v", err)
 			memoryNote = "open failed: " + err.Error()
 		} else if store != nil {
 			memStore = store
+			release(ownedResource{"memory store", store.Close})
 			tools = append(tools, &agenttool.MemorySearchTool{Store: store})
 		} else if !memEnabled {
 			memoryNote = "memory.enabled = false"
@@ -277,9 +397,14 @@ func setupEnv(cwd, model, baseURL, protocol, providerName, apiKey string, noTool
 			// Plugins are processes: restarting them on a reload would drop their
 			// in-memory state for no reason.
 			mgr = state.Plugins
-		} else if m, err := plugin.Discover(PluginsDir(), diag.Writer(), diag.Writer()); err == nil {
-			tools = append(tools, m.Tools()...)
+		} else if m, err := plugin.DiscoverContext(ctx, PluginsDir(), diag.Writer(), diag.Writer()); err == nil {
 			mgr = m
+			release(ownedResource{"plugin manager", m.Close})
+			tools = append(tools, m.Tools()...)
+		} else if cerr := ctx.Err(); cerr != nil {
+			// A cancelled build aborts plugin discovery instead of degrading to
+			// "no plugins": the caller asked to stop, so the assembly stops.
+			return Env{}, cerr
 		} else {
 			diag.Diagf("plugin discovery failed: %v", err)
 		}
@@ -289,8 +414,25 @@ func setupEnv(cwd, model, baseURL, protocol, providerName, apiKey string, noTool
 	// skipped rather than failing the run. MCP commands run with the user's
 	// privileges, exactly like hooks and plugins.
 	var mcpMgr *mcp.Manager
-	if !noTools {
-		mcpMgr = connectMCP(context.Background(), config.CurrentMCP(), diag.Writer())
+	if noTools {
+		// --no-tools is a hard boundary: no MCP server is dialed, including the
+		// ones a caller injected with WithMCPServers. Say so rather than letting a
+		// front-end believe its servers are live.
+		if len(opts.mcpServers) > 0 {
+			diag.Diagf("--no-tools: ignoring %d client MCP server(s)", len(opts.mcpServers))
+		}
+	} else {
+		mergedMCP := mergeMCPServers(config.CurrentMCP(), opts.mcpServers)
+		mcpMgr = connectMCP(ctx, mergedMCP, diag.Writer())
+		if mcpMgr != nil {
+			release(ownedResource{"mcp manager", mcpMgr.Close})
+		}
+		if cerr := ctx.Err(); cerr != nil {
+			// The dial stopped early (Connect checks the context before each server
+			// and threads it into every handshake). Everything that did connect is
+			// already recorded for rollback; surface the cause, not a partial env.
+			return Env{}, cerr
+		}
 		// The policy must also govern servers switched on later with /mcp, or the
 		// boundary could be widened at runtime by enabling a server whose tools it
 		// had excluded.
@@ -345,6 +487,9 @@ func setupEnv(cwd, model, baseURL, protocol, providerName, apiKey string, noTool
 	if noTools && !policy.IsZero() {
 		diag.Diagf("warning: --no-tools disables all tools; --allowed-tools/--disallowed-tools are ignored (and unvalidated)")
 	}
+	if err := ctx.Err(); err != nil {
+		return Env{}, err
+	}
 	// Load skills once (shared between prompt injection and /skill). A partial
 	// parse error still yields the skills that DID load,
 	// so one malformed file is a non-fatal warning rather than a hard failure.
@@ -361,6 +506,9 @@ func setupEnv(cwd, model, baseURL, protocol, providerName, apiKey string, noTool
 	}
 	// The model can only load a skill's body when the read tool is present, so
 	// advertise skills in the prompt only then (mirrors pi's selectedTools check).
+	if err := ctx.Err(); err != nil {
+		return Env{}, err
+	}
 	sysPrompt, err := runtime.BuildSystemPrompt(runtime.PromptConfig{
 		BaseInstruction:    systemPrompt,
 		WorkingDir:         cwd,
@@ -1004,3 +1152,44 @@ func FollowUps(jobs *runtime.SubAgentJobs, sched *agenttool.Schedule) func(ctx c
 // connectMCP is the MCP connection seam; tests replace it to avoid spawning
 // processes while still exercising the tool-set assembly.
 var connectMCP = mcp.Connect
+
+// newSessionShell and openMemoryStore are the seams for the two resources the
+// assembly creates that a test cannot otherwise observe being closed: the
+// session shell and the persistent memory store. They default to the real
+// constructors; a test replaces them to capture the handle and assert that the
+// rollback closed it (a closed shell refuses to run — Fork().Run reports 130 —
+// and a closed store's *sql.DB fails to Ping).
+var (
+	newSessionShell = config.NewSessionContext
+	openMemoryStore = OpenMemoryStore
+)
+
+// mergeMCPServers layers session-scoped server definitions over the globally
+// configured ones (spec-acp-osc §4.1, §4.4): a definition whose Name matches a
+// global entry replaces it in place, a new Name is appended in the order given.
+// The global slice is never written to — the result is a fresh slice — and an
+// empty extra list yields a copy of the global one, so "no client servers" means
+// "keep the global configuration" rather than "clear it".
+//
+// A replacement is recorded as a diagnostic: the operator's config.toml/pigorc
+// entry is still there, it just does not apply to this session.
+func mergeMCPServers(global, extra []mcp.ServerConfig) []mcp.ServerConfig {
+	out := make([]mcp.ServerConfig, 0, len(global)+len(extra))
+	out = append(out, global...)
+	for _, sc := range extra {
+		replaced := false
+		for i := range out {
+			if out[i].Name != sc.Name {
+				continue
+			}
+			diag.Diagf("mcp server %q: the session's definition overrides the configured one", sc.Name)
+			out[i] = sc
+			replaced = true
+			break
+		}
+		if !replaced {
+			out = append(out, sc)
+		}
+	}
+	return out
+}

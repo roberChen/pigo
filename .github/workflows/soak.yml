@@ -218,16 +218,17 @@ jobs:
           fi
           echo "长稳跑满 ${elapsed}s，未发现问题"
 
-      - name: Run in-process soak (host + TUI + hostremote + hostserver)
+      - name: Run in-process soak (host + ACP + TUI + hostremote + hostserver)
         id: inproc
         env:
           SOAK_SECONDS: ${{ steps.duration.outputs.seconds }}
         run: |
           set -o pipefail
           # longstay 覆盖真实 pigo serve 的 wire/socket 路径；这一步在进程内用
-          # -race 并行驱动四个包，把 longstay 触达不到的改动路径也纳入同一轮长稳：
+          # -race 并行驱动五个包，把 longstay 触达不到的改动路径也纳入同一轮长稳：
           #   internal/agenthost    host 状态机与生命周期
-          #   internal/cli/tui      本地 TUI 事件循环（帧桥、ask 面板、工具视图、斜杠命令）
+          #   internal/acp          ACP stdio server（真实 host + JSON-RPC + 持久化）
+          #   internal/cli/tui      本地 TUI 事件循环（帧桥、ask 面板、工具视图、斜杠命令、OSC 7501/7577）
           #   internal/hostremote   远程适配器（真实 hostmanager + hosthttp + hostclient）
           #   internal/hostserver   host 传输层（socket 与 HTTP/SSE）
           # 其中 TUI 包里的 TestSoak_TUIRemote 走真实远程栈（`pigo attach --tui` 路径）：
@@ -238,8 +239,9 @@ jobs:
           secs=$SOAK_SECONDS
           if [ "$secs" -gt 120 ]; then secs=120; fi
           dur="${secs}s"
-          echo "in-process soak duration: $dur（agenthost / TUI / hostremote / hostserver 四个包并行）"
-          # -v 是必需的：五个 t.Logf 计数行（agenthost 的 rounds/counts、本地 TUI 的
+          echo "in-process soak duration: $dur（agenthost / ACP / TUI / hostremote / hostserver 五个包并行）"
+          # -v 是必需的：六个 t.Logf 计数行（agenthost 的 rounds/counts、ACP 的
+          # rounds/prompts/notifications/providerCalls、本地 TUI 的
           # cycles/msgs/askActions/compactions…、hostremote 的 rounds、hostserver 的
           # rounds、远程 TUI 的 cycles/msgs/permissionAnswers…）只在 -v 下打印，缺了
           # 它们，inproc-soak.log 与 step summary 里只剩一句 "ok <pkg> 21s"，看不出
@@ -251,7 +253,7 @@ jobs:
             PIGO_SOAK_DURATION="$dur" \
             PIGO_SOAK_SEED="$SOAK_SEED" \
             go test -race -timeout "$((secs + 300))s" -v -run '^TestSoak_' -count=1 \
-              ./internal/agenthost/ ./internal/cli/tui/ ./internal/hostremote/ ./internal/hostserver/ 2>&1 | tee inproc-soak.log || rc=$?
+              ./internal/agenthost/ ./internal/acp/ ./internal/cli/tui/ ./internal/hostremote/ ./internal/hostserver/ 2>&1 | tee inproc-soak.log || rc=$?
           echo "$(( $(date +%s) - start ))" > step-inproc.elapsed
           if [ "$rc" -ne 0 ]; then
             echo "::error::进程内长稳退出码 $rc"
@@ -259,11 +261,11 @@ jobs:
           fi
 
           # 「跑过了」要自己证明：go test -run '^TestSoak_' 在没有测试匹配时照样退出
-          # 0（[no tests to run]），而四个包里的长稳在 PIGO_SOAK 未设置时会 t.Skip。
+          # 0（[no tests to run]），而五个包里的长稳在 PIGO_SOAK 未设置时会 t.Skip。
           # 少了这层校验，改个测试名就足以让这一步什么都不跑、还绿着通过。
-          # 四个包共五个可 grep 的计数标记：agenthost、本地 TUI、hostremote、
+          # 五个包共六个可 grep 的计数标记：agenthost、ACP、本地 TUI、hostremote、
           # hostserver、远程 TUI；任何一个缺失都说明对应的长稳没真的跑。
-          for marker in 'agenthost soak: rounds=' 'tui soak: cycles=' 'hostremote soak: rounds=' 'hostserver soak: rounds=' 'tui remote soak: cycles='; do
+          for marker in 'agenthost soak: rounds=' 'acp soak: rounds=' 'tui soak: cycles=' 'hostremote soak: rounds=' 'hostserver soak: rounds=' 'tui remote soak: cycles='; do
             if ! grep -Fq "$marker" inproc-soak.log; then
               echo "::error::进程内长稳没有真的跑：日志里找不到 \"$marker\"（检查 -run '^TestSoak_' 是否还匹配到测试，以及 PIGO_SOAK 有没有传进来）"
               exit 1
@@ -283,7 +285,7 @@ jobs:
             bash .github/scripts/soak-summary.sh e2e-results/soak/summary.json
             if [ -f inproc-soak.log ]; then
               echo
-              echo "### 进程内长稳（host + TUI + hostremote + hostserver + 远程 TUI）"
+              echo "### 进程内长稳（host + ACP + TUI + hostremote + hostserver + 远程 TUI）"
               echo '```'
               tail -n 30 inproc-soak.log
               echo '```'
@@ -399,7 +401,7 @@ jobs:
           # 那个信号（2 小时 longstay 失败）就会失去自己的复现命令，改印一条
           # inproc 的。判断写成「longstay 真的失败就保留它的复现命令」。
           if [ "${OUTCOME_LONGSTAY:-skipped}" != "failure" ] && [ "$OUTCOME_INPROC" = "failure" ]; then
-            repro="PIGO_SOAK=1 PIGO_SOAK_DURATION=30s PIGO_SOAK_SEED=${SOAK_SEED:-1} go test -race -run '^TestSoak_' -count=1 ./internal/agenthost/ ./internal/cli/tui/ ./internal/hostremote/ ./internal/hostserver/"
+            repro="PIGO_SOAK=1 PIGO_SOAK_DURATION=30s PIGO_SOAK_SEED=${SOAK_SEED:-1} go test -race -run '^TestSoak_' -count=1 ./internal/agenthost/ ./internal/acp/ ./internal/cli/tui/ ./internal/hostremote/ ./internal/hostserver/"
           fi
 
           # 日志小节按失败层挂载：只有真的失败的步骤才带自己的日志，且 longstay
@@ -435,7 +437,7 @@ jobs:
             add_log "events.jsonl" "evidence/events.jsonl.tail"
           fi
           if [ "${OUTCOME_INPROC:-skipped}" = "failure" ]; then
-            add_log "进程内长稳（host + TUI + hostremote + hostserver + 远程 TUI）" "inproc-soak.log"
+            add_log "进程内长稳（host + ACP + TUI + hostremote + hostserver + 远程 TUI）" "inproc-soak.log"
           fi
           # 兜底：没有任何具名层可挂时，至少带上最可能解释失败的那份日志。
           if [ "${#log_arg[@]}" -eq 0 ]; then

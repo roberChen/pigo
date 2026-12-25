@@ -420,7 +420,17 @@ type Manager struct {
 // and wraps each capability it advertises. A nil/empty config returns an empty
 // manager. The disabled definitions are remembered too so /mcp can activate
 // them later, and a failed server keeps its error for the same listing.
+//
+// ctx bounds the whole dial (spec-acp-osc §4.1): it is checked before each server
+// and threaded into the transport, the initialize handshake and the capability
+// listing, so a cancelled build stops dialing instead of starting every remaining
+// server. The manager is still returned when ctx is cancelled — the caller owns it
+// and is expected to Close it on ctx.Err() (the ACP host factory rolls back with
+// run.CloseEnv) — and a cancelled server is not recorded as a broken one.
 func Connect(ctx context.Context, cfg []ServerConfig, logw io.Writer) *Manager {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if logw == nil {
 		logw = io.Discard
 	}
@@ -432,6 +442,14 @@ func Connect(ctx context.Context, cfg []ServerConfig, logw io.Writer) *Manager {
 	}
 	seen := make(map[string]bool, len(cfg))
 	for _, sc := range cfg {
+		if err := ctx.Err(); err != nil {
+			// The caller abandoned the build: stop before touching the remaining
+			// servers at all (no definition registered, no error recorded — being
+			// cancelled is not a property of the server). The manager is returned
+			// with whatever connected so far; the caller owns it and closes it, as
+			// the ACP host factory does with run.CloseEnv.
+			break
+		}
 		if seen[sc.Name] {
 			fmt.Fprintf(logw, "pigo: mcp server %q skipped: duplicate name\n", sc.Name)
 			continue
@@ -448,6 +466,11 @@ func Connect(ctx context.Context, cfg []ServerConfig, logw io.Writer) *Manager {
 			continue
 		}
 		if err := m.connectServer(ctx, sc); err != nil {
+			// A cancelled handshake is the caller aborting, not a broken server:
+			// stop dialing and leave the error off the server's status.
+			if ctx.Err() != nil {
+				break
+			}
 			fmt.Fprintf(logw, "pigo: mcp server %q skipped: %v\n", sc.Name, err)
 			m.lastError[sc.Name] = err
 		}
@@ -462,18 +485,32 @@ func Connect(ctx context.Context, cfg []ServerConfig, logw io.Writer) *Manager {
 // publishes the resulting tools under the manager lock. It is the single place
 // Connect and Enable share.
 func (m *Manager) connectServer(ctx context.Context, sc ServerConfig) error {
-	tr, err := newTransport(sc, m.logw)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	tr, err := newTransport(ctx, sc, m.logw)
 	if err != nil {
 		return err
 	}
 	client, err := NewClient(ctx, sc, tr)
 	if err != nil {
+		// The handshake failed (or ctx was cancelled during it): close the transport
+		// so no subprocess or HTTP connection is left behind.
 		_ = tr.Close()
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
 		return err
 	}
-	tools, err := m.buildTools(client)
+	tools, err := m.buildTools(ctx, client)
 	if err != nil {
 		_ = client.Close()
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
 		return err
 	}
 	m.mu.Lock()
@@ -634,8 +671,11 @@ func (m *Manager) Disable(name string) error {
 // therefore contributes exactly its tools; a server advertising resources or
 // prompts contributes the list/read (or list/get) adapters as well. Duplicate tool
 // names within one server keep their first definition.
-func (m *Manager) buildTools(client *Client) ([]agentcore.AgentTool, error) {
-	tools, err := client.ListTools(context.Background())
+func (m *Manager) buildTools(ctx context.Context, client *Client) ([]agentcore.AgentTool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tools, err := client.ListTools(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list tools: %w", err)
 	}
@@ -753,7 +793,7 @@ func (m *Manager) Refresh(ctx context.Context) bool {
 		if !dt && !dr && !dp {
 			continue
 		}
-		tools, err := m.buildTools(client)
+		tools, err := m.buildTools(ctx, client)
 		if err != nil {
 			fmt.Fprintf(m.logw, "pigo: mcp server %q: refresh failed, keeping the previous tools: %v\n", client.Name(), err)
 			continue
@@ -798,10 +838,15 @@ func (m *Manager) Close() error {
 }
 
 // transportFactory builds the transport for a server. It is a variable so tests can
-// substitute in-memory transports without spawning processes.
+// substitute in-memory transports without spawning processes. ctx bounds whatever
+// the transport does while being set up (spawning the child, discovering the SSE
+// message endpoint, a 401 OAuth flow), so a cancelled build aborts it.
 var transportFactory = defaultTransport
 
 // newTransport builds a server's transport through the injected factory.
-func newTransport(cfg ServerConfig, logw io.Writer) (Transport, error) {
-	return transportFactory(cfg, logw)
+func newTransport(ctx context.Context, cfg ServerConfig, logw io.Writer) (Transport, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return transportFactory(ctx, cfg, logw)
 }
