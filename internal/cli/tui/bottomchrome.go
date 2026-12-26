@@ -1,6 +1,6 @@
 package tui
 
-// maxSubagentStatusRows bounds the bottom status area independently of the
+// maxSubagentStatusRows bounds the sub-agent status drawer independently of the
 // number of live jobs. A taller list is windowed around its selected/target row.
 const maxSubagentStatusRows = 6
 
@@ -8,8 +8,10 @@ const maxSubagentStatusRows = 6
 // rendering, hit testing, and the frame tests. previewContentRows counts only
 // body slots; previewRows includes its header and hint.
 //
-// D2 owns the preview renderer. D1 already allocates its exact slot so the
-// status-area geometry and lifecycle contract do not change when it lands.
+// The persistent status bar is always the last row of the shell (barRows); the
+// sub-agent status drawer and its preview sit above it and only take rows while
+// the bar's sub-agent block has the drawer open. Classic status-bar drawers use
+// the same slot and are mutually exclusive with the sub-agent drawer.
 type bottomChromeLayout struct {
 	statusMode         bool
 	visible            []string
@@ -23,6 +25,9 @@ type bottomChromeLayout struct {
 	previewHidden      bool
 }
 
+// barRows is the persistent status bar: always the last row of the shell.
+func (l bottomChromeLayout) barRows() int { return 1 }
+
 func (l bottomChromeLayout) previewRows() int {
 	if !l.previewShown {
 		return 0
@@ -31,7 +36,7 @@ func (l bottomChromeLayout) previewRows() int {
 }
 
 func (l bottomChromeLayout) totalRows() int {
-	return l.statusRows + l.previewRows() + l.drawerRows
+	return l.barRows() + l.statusRows + l.previewRows() + l.drawerRows
 }
 
 // bottomChrome computes bottom geometry without consulting input.Height behind
@@ -40,18 +45,29 @@ func (l bottomChromeLayout) totalRows() int {
 // composer -> chrome, never chrome -> composer -> chrome.
 func (m Model) bottomChrome(inputRows int) bottomChromeLayout {
 	active := m.subagents.active()
-	if active == 0 {
-		// Keep the classic path exactly equivalent to the pre-status-area shell.
-		// statusPanelHeight/statusPanelCapacity intentionally remain unchanged.
+	// The classic status-bar drawer is available whether or not sub-agents are
+	// running; the persistent bar never disappears, so its drawers keep their
+	// slot. Opening one closes the sub-agent drawer, so only one is counted.
+	drawerOpen := m.statusPanel.open()
+	drawerRows := 0
+	if drawerOpen {
+		drawerRows = m.statusPanelHeight()
+	}
+	// The sub-agent status area is an above-the-bar drawer of its own: it is
+	// drawn only while the bar's sub-agent block opened it and no classic drawer
+	// took the slot. With no live child it never shows.
+	panelOpen := active > 0 && m.subagents.panelOpen && !drawerOpen
+	if !panelOpen {
 		return bottomChromeLayout{
-			statusRows:   1,
-			drawerRows:   m.statusPanelHeight(),
-			statusDrawer: m.statusPanel.open(),
+			drawerRows:   drawerRows,
+			statusDrawer: drawerOpen,
 		}
 	}
 
 	otherFixed := inputRows + m.bottomChromeFixedRows()
-	avail := m.height - otherFixed
+	// The status bar is permanent, so the sub-agent panel and its preview get the
+	// rows left after the fixed chrome and that one bar row.
+	avail := m.height - otherFixed - 1
 	wantPreview := m.inspector.mode == inspectorPreview && m.inspector.targetID != ""
 	if avail <= 0 {
 		return bottomChromeLayout{statusMode: true, previewHidden: wantPreview}

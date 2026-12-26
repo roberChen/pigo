@@ -282,9 +282,21 @@ func TestModelSubagentPanelLifecycle(t *testing.T) {
 	if row := m.subagents.byID["task-1"]; row == nil || row.activity != "Editing" {
 		t.Fatalf("row after progress = %+v, want activity=Editing", row)
 	}
-	// The running child replaces the bottom status bar with a numbered status row.
-	if view := m.View().Content; !strings.Contains(view, "1/1 · build parser") || !strings.Contains(view, "Editing") {
-		t.Errorf("view missing status line: %q", view)
+	// The persistent status bar shows the new sub-agent item; its status drawer
+	// stays closed until clicked, so the numbered row is not painted yet.
+	if view := stripANSI(m.View().Content); !strings.Contains(view, glyphSubagent+" 1") {
+		t.Errorf("bar missing sub-agent item: %q", view)
+	}
+	if view := stripANSI(m.View().Content); strings.Contains(view, "1/1 · build parser") {
+		t.Errorf("closed sub-agent drawer painted a status row: %q", view)
+	}
+	// Clicking the bar item opens the status drawer above the persistent bar.
+	m = clickSubagentBar(t, m)
+	if view := stripANSI(m.View().Content); !strings.Contains(view, "1/1 · build parser") || !strings.Contains(view, "Editing") {
+		t.Errorf("view missing status line after opening the drawer: %q", view)
+	}
+	if view := stripANSI(m.View().Content); !strings.Contains(view, "pigo") {
+		t.Errorf("persistent status bar vanished with the sub-agent drawer open: %q", view)
 	}
 
 	// A non-task tool must not open a panel row.
@@ -297,8 +309,11 @@ func TestModelSubagentPanelLifecycle(t *testing.T) {
 	if got := m.subagents.active(); got != 0 {
 		t.Errorf("active after task end = %d, want 0", got)
 	}
-	if view := m.View().Content; strings.Contains(view, "1/1 · build parser") {
-		t.Errorf("view still shows retired status line: %q", view)
+	if m.subagents.panelOpen {
+		t.Error("the sub-agent drawer stayed open after the last child ended")
+	}
+	if view := stripANSI(m.View().Content); strings.Contains(view, "1/1 · build parser") || strings.Contains(view, glyphSubagent) {
+		t.Errorf("view still shows retired status line or bar item: %q", view)
 	}
 }
 
@@ -347,8 +362,8 @@ func TestModelCompactionIndicator(t *testing.T) {
 }
 
 // TestModelSubagentPanelHeightReservation verifies the panel's rows are reserved
-// out of the transcript height so the total shell height is unchanged whether or
-// not sub-agents are active.
+// out of the transcript height only while the drawer is open, and the total shell
+// height is unchanged either way: the persistent bar still stays on the last row.
 func TestModelSubagentPanelHeightReservation(t *testing.T) {
 	m := apply(t, newModel(t, testOptions{}), tea.WindowSizeMsg{Width: 80, Height: 20})
 	m.running = true
@@ -358,12 +373,19 @@ func TestModelSubagentPanelHeightReservation(t *testing.T) {
 
 	m = apply(t, m, toolStartMsg{id: "t1", name: "task", input: map[string]any{"description": "a"}})
 	m = apply(t, m, toolStartMsg{id: "t2", name: "task", input: map[string]any{"description": "b"}})
-	if got := m.transcript.viewportHeight(); got != base-1 {
-		t.Errorf("transcript height with 2 bottom status rows = %d, want %d (base %d - 1)", got, base-1, base)
+	if got := m.transcript.viewportHeight(); got != base {
+		t.Errorf("closed sub-agent drawer changed the transcript height to %d, want base %d", got, base)
+	}
+	m = clickSubagentBar(t, m)
+	if got := m.transcript.viewportHeight(); got != base-2 {
+		t.Errorf("transcript height with 2 open status rows = %d, want %d (base %d - 2)", got, base-2, base)
 	}
 	// Every rendered frame stays exactly Height rows tall regardless of the panel.
 	if got := strings.Count(m.View().Content, "\n"); got != 19 {
 		t.Errorf("newline count = %d, want 19 (20 rows)", got)
+	}
+	if rows := screenRows(m); len(rows) != 20 || !strings.Contains(rows[19], "pigo") {
+		t.Errorf("persistent bar is not the last row: %q", rows[len(rows)-1])
 	}
 }
 
@@ -379,6 +401,9 @@ func TestModelSubagentPanelNavigation(t *testing.T) {
 	m = apply(t, m, toolStartMsg{id: "b", name: "task", input: map[string]any{"description": "task B"}})
 	// The inspector receives metadata snapshots, not forwarded message bodies.
 	m = apply(t, m, subagentProgressMsg{id: "b", desc: "task B", activity: "Thinking", tokens: 120, blocks: inspectorBlocks()})
+
+	// The status rows live in the drawer the bar item opens; open it first.
+	m = clickSubagentBar(t, m)
 
 	// ↓ selects the top row, a second ↓ moves to row b.
 	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyDown})
@@ -401,17 +426,57 @@ func TestModelSubagentPanelNavigation(t *testing.T) {
 		t.Errorf("inline expansion returned:\n%s", content)
 	}
 
-	// Esc collapses/clears the selection and does NOT quit (no quit command).
+	// The innermost Esc closes the preview first and leaves the drawer open;
+	// the next Esc clears the selection, then a final Esc closes the drawer.
 	next, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
 	m = next.(Model)
+	if m.inspector.mode != inspectorNone || m.inspector.targetID != "" {
+		t.Fatalf("esc did not close the preview: mode=%v target=%q", m.inspector.mode, m.inspector.targetID)
+	}
 	if m.subagents.hasSelection() {
 		t.Error("esc should clear the panel selection")
 	}
-	if cmd != nil {
-		if _, isQuit := cmd().(tea.QuitMsg); isQuit {
+	if !m.subagents.panelOpen {
+		t.Error("closing the preview should leave the status drawer open")
+	}
+	if !m.running {
+		t.Error("esc closing the preview must not interrupt the run")
+	}
+	for _, sub := range flattenTeaCmd(cmd) {
+		if _, isQuit := sub().(tea.QuitMsg); isQuit {
 			t.Error("esc with an active selection should not quit the program")
 		}
 	}
+	next, cmd = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	m = next.(Model)
+	if m.subagents.panelOpen {
+		t.Error("the second esc should close the sub-agent drawer")
+	}
+	for _, sub := range flattenTeaCmd(cmd) {
+		if _, isQuit := sub().(tea.QuitMsg); isQuit {
+			t.Error("esc closing the drawer should not quit the program")
+		}
+	}
+}
+
+// flattenTeaCmd expands one level of a command's Batch result without running
+// nested commands, so tests can inspect a leaf result without executing
+// anything that might block.
+func flattenTeaCmd(cmd tea.Cmd) []tea.Cmd {
+	if cmd == nil {
+		return nil
+	}
+	msg := cmd()
+	if batch, ok := msg.(tea.BatchMsg); ok {
+		out := make([]tea.Cmd, 0, len(batch))
+		for _, sub := range batch {
+			if sub != nil {
+				out = append(out, sub)
+			}
+		}
+		return out
+	}
+	return []tea.Cmd{func() tea.Msg { return msg }}
 }
 
 // TestModelSubagentEscReturnsToInput verifies that Esc clears panel selection
@@ -423,7 +488,10 @@ func TestModelSubagentEscReturnsToInput(t *testing.T) {
 	m.input.Blur() // exercise restoration even if another surface blurred it
 	m = apply(t, m, toolStartMsg{id: "a", name: "task", input: map[string]any{"description": "task A"}})
 
-	// Arrow into the panel: a selection is now active while the input stays blurred.
+	// Open the sub-agent drawer, then arrow into it: a selection is now active
+	// while the input stays blurred.
+	m.subagents.panelOpen = true
+	m.relayout()
 	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyDown})
 	if !m.subagents.hasSelection() {
 		t.Fatal("down should select a sub-agent row")
@@ -432,12 +500,15 @@ func TestModelSubagentEscReturnsToInput(t *testing.T) {
 		t.Fatal("the composer should be blurred while a sub-agent run streams")
 	}
 
-	// One Esc escapes: selection cleared AND the input box re-focused, in a single
-	// press, without interrupting the run.
+	// One Esc escapes the selection AND re-focuses the input in a single press,
+	// without interrupting the run; the drawer stays open for a second Esc.
 	next, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
 	m = next.(Model)
 	if m.subagents.hasSelection() {
 		t.Error("one Esc should clear the panel selection")
+	}
+	if !m.subagents.panelOpen {
+		t.Error("clearing the selection should keep the status drawer open")
 	}
 	if !m.input.Focused() {
 		t.Error("one Esc should re-focus the input box (return to the composer)")

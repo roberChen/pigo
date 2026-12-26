@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 
@@ -889,4 +890,68 @@ func rowByLabel(rows []statusPanelRow) map[string]statusPanelRow {
 		out[r.label] = r
 	}
 	return out
+}
+
+// TestStatusBarSubagentItemOpensDrawerAndKeepsBar pins the persistent-bar
+// contract: the bar's sub-agent item appears only while a child is live, toggles
+// the status drawer above the bar, and the bar itself always remains the last row.
+func TestStatusBarSubagentItemOpensDrawerAndKeepsBar(t *testing.T) {
+	m := statusPanelTestModel(t, "openai/gpt-4o")
+	if bar := m.renderedStatusBar(); strings.Contains(bar.Render(m.contentWidth(), sectionNone), glyphSubagent) {
+		t.Fatal("sub-agent item rendered with no live child")
+	}
+	m.subagents.add("job-1", "inspect parser", time.Now())
+	m.relayout()
+
+	rows := screenRows(m)
+	last := rows[len(rows)-1]
+	if !strings.Contains(last, "openai/gpt-4o") || !strings.Contains(last, glyphSubagent+" 1") {
+		t.Fatalf("bar = %q, want model and sub-agent item", last)
+	}
+	if m.subagents.panelOpen || m.bottomChromeLayout().statusMode {
+		t.Fatal("the drawer opened without a click")
+	}
+
+	opened := clickBar(t, m, sectionSubagent)
+	if !opened.subagents.panelOpen || !opened.bottomChromeLayout().statusMode {
+		t.Fatalf("click did not open the sub-agent drawer: panelOpen=%v layout=%+v", opened.subagents.panelOpen, opened.bottomChromeLayout())
+	}
+	content := stripANSI(opened.renderContent())
+	if !strings.Contains(content, "1/1 · inspect parser") {
+		t.Fatalf("open drawer does not paint the status row:\n%s", content)
+	}
+	rows = screenRows(opened)
+	if !strings.Contains(rows[len(rows)-1], "openai/gpt-4o") {
+		t.Fatalf("persistent bar is not the last row with the drawer open: %q", rows[len(rows)-1])
+	}
+
+	// Clicking the item again closes the drawer; the bar stays.
+	closed := clickBar(t, opened, sectionSubagent)
+	if closed.subagents.panelOpen || closed.bottomChromeLayout().statusMode {
+		t.Fatalf("second click did not close the sub-agent drawer: %+v", closed.bottomChromeLayout())
+	}
+	if !strings.Contains(closed.renderContent(), "openai/gpt-4o") {
+		t.Fatal("bar vanished after closing the sub-agent drawer")
+	}
+}
+
+// TestModelFullscreenComposerKeepsSubagentBar checks that entering the
+// fullscreen composer never trades the persistent bar for the sub-agent drawer:
+// the bar stays the last row, and the drawer renders above it when opened.
+func TestModelFullscreenComposerKeepsSubagentBar(t *testing.T) {
+	m := statusTestModel(t, 80, 20, 2)
+	m.statusBar.SetModel("openai/gpt-test")
+	m.input.SetFullscreen(true, m.fullscreenRows(m.bottomChrome(0)))
+	m.relayout()
+	rows := screenRows(m)
+	if len(rows) != 20 || !strings.Contains(rows[19], "openai/gpt-test") {
+		t.Fatalf("fullscreen composer hid the persistent bar: %q", rows[len(rows)-1])
+	}
+	content := stripANSI(m.renderContent())
+	if !strings.Contains(content, "openai/gpt-test") || !strings.Contains(content, glyphSubagent+" 2") {
+		t.Fatalf("fullscreen frame missing bar items:\n%s", content)
+	}
+	if !strings.Contains(content, "1/2 · 任务-1") {
+		t.Fatalf("fullscreen frame missing the open sub-agent drawer:\n%s", content)
+	}
 }

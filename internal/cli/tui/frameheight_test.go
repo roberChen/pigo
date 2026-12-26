@@ -153,7 +153,7 @@ func TestFrameHeightSubagentStatusMatrix(t *testing.T) {
 					// are handled by clipFrameToHeight; only the fitting classes assert
 					// overflow == 0.
 					otherFixed := m.input.Height() + m.bottomChromeFixedRows()
-					overloadedInline := !fullscreen && otherFixed > height
+					overloadedInline := !fullscreen && otherFixed+layout.barRows() > height
 					tinyFullscreen := fullscreen && height < layout.totalRows()+fullscreenMinRows
 					if !overloadedInline && !tinyFullscreen && assembly > height {
 						t.Fatalf("assembly=%d height=%d chrome=%+v parts=%s", assembly, height, layout, strings.Join(parts, " "))
@@ -166,7 +166,7 @@ func TestFrameHeightSubagentStatusMatrix(t *testing.T) {
 						t.Fatalf("painted rows=%d want=%d", len(rows), height)
 					}
 					if layout.statusRows > 0 && height > 0 {
-						if id, ok := m.subagentStatusRowAt(height - 1 - layout.overflowRow); !ok || id == "" {
+						if id, ok := m.subagentStatusRowAt(height - 2 - layout.overflowRow); !ok || id == "" {
 							t.Fatalf("last visible status row not clickable at clipped bottom: id=%q ok=%v layout=%+v", id, ok, layout)
 						}
 					}

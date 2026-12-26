@@ -64,6 +64,11 @@ type statusBar struct {
 
 	// task is the current activity text (e.g. the running tool or turn state).
 	task string
+
+	// subagents is how many live sub-agents are running. 0 hides the segment:
+	// with nothing to list there is nothing to open, and the persistent bar must
+	// stay byte-identical to the classic bar when no child exists.
+	subagents int
 }
 
 // statusSection names a bar segment that opens a drawer above the bar when
@@ -79,6 +84,7 @@ const (
 	sectionMCP
 	sectionFiles
 	sectionContext
+	sectionSubagent
 )
 
 // statusZone is one clickable block's column span on the bar, in display columns
@@ -136,6 +142,10 @@ func (s *statusBar) SetContext(ev telemetryEventView) {
 // priority slot of the bar.
 func (s *statusBar) SetTask(task string) { s.task = task }
 
+// SetSubagents updates the live sub-agent count shown in the subagent block.
+// Zero hides the segment.
+func (s *statusBar) SetSubagents(n int) { s.subagents = n }
+
 // telemetryEventView is the minimal projection of the context meter the status
 // bar needs, so the status bar itself does not depend on agentcore for a
 // three-field read.
@@ -158,19 +168,20 @@ const appName = "pigo"
 // bar needs neither a powerline font nor a Nerd Font; ui.Width accounts for each
 // during truncation and layout.
 const (
-	glyphGit     = "⎇" // git branch
-	glyphAhead   = "⇡" // commits ahead of upstream
-	glyphFiles   = "±" // changed files, with the added/removed line totals
-	glyphModel   = "✱" // model name
-	glyphThink   = "✽" // thinking level
-	glyphSkill   = "✧" // loaded skills
-	glyphMCP     = "⚙" // active MCP servers
-	glyphCwd     = "▸" // working directory
-	glyphCtx     = "◔" // context-window usage
-	glyphTask    = "⏵" // current activity
-	glyphAdded   = "+" // added lines
-	glyphRemoved = "−"
-	glyphAction  = "↵" // a drawer row that acts when clicked
+	glyphGit      = "⎇" // git branch
+	glyphAhead    = "⇡" // commits ahead of upstream
+	glyphFiles    = "±" // changed files, with the added/removed line totals
+	glyphModel    = "✱" // model name
+	glyphThink    = "✽" // thinking level
+	glyphSkill    = "✧" // loaded skills
+	glyphMCP      = "⚙" // active MCP servers
+	glyphSubagent = "◈" // live sub-agents
+	glyphCwd      = "▸" // working directory
+	glyphCtx      = "◔" // context-window usage
+	glyphTask     = "⏵" // current activity
+	glyphAdded    = "+" // added lines
+	glyphRemoved  = "−"
+	glyphAction   = "↵" // a drawer row that acts when clicked
 )
 
 // Powerline palette (ANSI 256-color cube, so it renders without true-color).
@@ -201,6 +212,9 @@ const (
 
 	sbMcpFg = "231" // mcp text
 	sbMcpBg = "68"  // mcp block (steel blue)
+
+	sbSubagentFg = "231" // sub-agent count text
+	sbSubagentBg = "104" // sub-agent block (blue-violet)
 
 	sbCwdFg = "231" // cwd text
 	sbCwdBg = "67"  // cwd block (steel blue)
@@ -236,15 +250,16 @@ type segment struct {
 // terminal loses the branch before the skill and MCP counts — both of which are a
 // couple of columns and double as the entry points to their drawers.
 const (
-	prioCwd   = 0
-	prioGit   = 1
-	prioSkill = 1
-	prioMCP   = 1
-	prioToken = 2
-	prioFiles = 2
-	prioModel = 3
-	prioApp   = 3 // the app badge rides at the model tier
-	prioTask  = 4
+	prioCwd      = 0
+	prioGit      = 1
+	prioSkill    = 1
+	prioMCP      = 1
+	prioToken    = 2
+	prioFiles    = 2
+	prioModel    = 3
+	prioApp      = 3 // the app badge rides at the model tier
+	prioSubagent = 3
+	prioTask     = 4
 )
 
 // Render lays the bar out to exactly the configured width. Each segment is a
@@ -383,6 +398,11 @@ func (s statusBar) segments() []segment {
 	if s.mcpTotal > 0 {
 		// "2/5" reads as active-of-configured, the same shape /mcp reports.
 		segs = append(segs, segment{text: fmt.Sprintf("%s %d/%d", glyphMCP, s.mcpActive, s.mcpTotal), fg: sbMcpFg, bg: sbMcpBg, priority: prioMCP, section: sectionMCP})
+	}
+	if s.subagents > 0 {
+		// The live sub-agent count doubles as the entry point to the status area
+		// above the bar; zero hides it so the classic bar stays unchanged.
+		segs = append(segs, segment{text: fmt.Sprintf("%s %d", glyphSubagent, s.subagents), fg: sbSubagentFg, bg: sbSubagentBg, priority: prioSubagent, section: sectionSubagent})
 	}
 	if s.cwd != "" {
 		segs = append(segs, segment{text: glyphCwd + " " + s.cwd, fg: sbCwdFg, bg: sbCwdBg, priority: prioCwd})

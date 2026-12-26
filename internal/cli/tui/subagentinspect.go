@@ -370,6 +370,41 @@ func resetViewIndex(v *subagentTranscriptView) {
 // Mode transitions (spec §8.2 rules 2/8, §8.7, §8.8)
 // ---------------------------------------------------------------------------
 
+// toggleSubagentPanel handles a click on the status bar's sub-agent item: it
+// opens the status drawer above the persistent bar, or closes it (including any
+// open preview) when it is already up. With no live child there is nothing to
+// show and the bar item is hidden, so the call is a no-op.
+func (m *Model) toggleSubagentPanel() tea.Cmd {
+	if m.subagents.active() == 0 {
+		return nil
+	}
+	if m.subagents.panelOpen {
+		return m.closeSubagentPanel()
+	}
+	return m.openSubagentPanel()
+}
+
+// openSubagentPanel shows the sub-agent status rows above the status bar. The
+// classic status-bar drawer is mutually exclusive with it, so opening this one
+// closes that one and the bar stays the last row either way.
+func (m *Model) openSubagentPanel() tea.Cmd {
+	m.statusPanel.close()
+	m.subagents.panelOpen = true
+	return nil
+}
+
+// closeSubagentPanel hides the sub-agent status drawer and any preview attached
+// to it, returning the inspector's Release command when one was open. The live
+// rows keep receiving progress while closed, so reopening shows current state.
+func (m *Model) closeSubagentPanel() tea.Cmd {
+	m.subagents.panelOpen = false
+	m.subagents.clearSelection()
+	if m.inspector.mode == inspectorNone {
+		return nil
+	}
+	return m.closeInspector(retireObserved)
+}
+
 // openSubagentPreview enters preview mode on id and starts its first fetch.
 // Opening the target that is already the preview target is a mode no-op: it
 // never re-issues a Rev=0 request and never discards an in-flight page.
@@ -379,6 +414,7 @@ func (m *Model) openSubagentPreview(id string) tea.Cmd {
 			continue
 		}
 		m.statusPanel.close()
+		m.subagents.panelOpen = true
 		m.ensureSubagentWatchID()
 		m.subagents.selecting = true
 		m.subagents.selected = i
@@ -411,6 +447,7 @@ func (m *Model) enterInspectorFullscreen() tea.Cmd {
 	}
 	m.sel = selection{}
 	m.selectedCardID = ""
+	m.subagents.panelOpen = true
 	m.inspector.mode = inspectorFullscreen
 	// The viewport window is heap-allocated here so a later value-receiver
 	// render can update the scroll offset through the pointer.
@@ -1252,6 +1289,7 @@ func (m *Model) onSubagentRetired(id string, reason retireReason) tea.Cmd {
 	if reason == retireSweep && !everLive {
 		m.subagents.detachRow(id, false)
 		if m.inspector.mode != inspectorNone && m.inspector.targetID == id {
+			m.subagents.panelOpen = true
 			m.inspector.errMsg = ""
 			m.inspector.retry = 0
 			m.inspector.starting = time.Now()

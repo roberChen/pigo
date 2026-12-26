@@ -175,12 +175,25 @@ func (m Model) handleCompactingKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.quitting = true
 		return m, tea.Quit
 	case "ctrl+c", "esc":
-		// Esc closes the drawer first, so the "innermost thing on top" rule still
-		// holds inside the compacting state.
+		// Esc dismisses the innermost layer first, so the "innermost thing on top"
+		// rule still holds inside the compacting state: a classic drawer or the
+		// preview drawer closes alone (leaving an open sub-agent drawer behind for
+		// the next Esc), then the sub-agent drawer, and only then does Esc reach
+		// the interrupt/quit escape hatch.
 		if msg.String() == "esc" && m.statusPanel.open() {
 			m.statusPanel.close()
 			m.relayout()
 			return m, nil
+		}
+		if msg.String() == "esc" && m.inspector.mode == inspectorPreview {
+			cmd := m.closeInspector(retireObserved)
+			m.relayout()
+			return m, tea.Batch(cmd, m.input.Focus())
+		}
+		if msg.String() == "esc" && m.subagents.panelOpen {
+			cmd := m.closeSubagentPanel()
+			m.relayout()
+			return m, cmd
 		}
 		return m.compactingInterrupt()
 	case "enter":

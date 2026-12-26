@@ -35,6 +35,10 @@ type subagentPanel struct {
 	retired   map[string]struct{}
 	selecting bool
 	selected  int
+	// panelOpen reports whether the bar item opened the sub-agent status drawer
+	// above the persistent bar. The rows keep updating while it is closed; a
+	// click on the bar's sub-agent block toggles it.
+	panelOpen bool
 }
 
 // sanitizeRowText makes a description or activity safe to paint on exactly one
@@ -167,6 +171,7 @@ func (p *subagentPanel) detachRow(id string, tombstone bool) bool {
 	}
 	if len(p.order) == 0 {
 		p.clearSelection()
+		p.panelOpen = false
 	} else if p.selected >= len(p.order) {
 		p.selected = len(p.order) - 1
 	}

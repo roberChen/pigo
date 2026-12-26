@@ -215,8 +215,9 @@ type Model struct {
 	spinnerArmed bool
 
 	// subagents is the ordered set of live sub-agents dispatched by the `task`
-	// tool. While non-empty its bounded status area replaces the bottom status
-	// bar; no inline transcript panel is reserved.
+	// tool. They appear as a clickable item on the persistent bottom status bar;
+	// its status drawer renders above the bar while open and reserves no rows
+	// while closed.
 	subagents subagentPanel
 	// liveSeen is the id set of the last live-registry snapshot. everLive records
 	// every id-bearing observation until retirement, so a fast register+end within
@@ -598,6 +599,7 @@ func (m *Model) recoverBusyDisplay() {
 // sources the /skill and /mcp drawers list, so the bar's counts and their drawers
 // cannot disagree.
 func (m *Model) refreshStatusCounts() {
+	m.statusBar.SetSubagents(m.subagents.active())
 	m.statusBar.SetSkills(len(m.availableSkills()))
 	statuses := m.mcpStatuses()
 	active := 0
@@ -714,7 +716,9 @@ func (m Model) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 			return m, nil
 		}
 		// With a drawer open, the wheel over the drawer or the bar scrolls the
-		// drawer's own window: the pointer says which list the user means.
+		// drawer's own window: the pointer says which list the user means. The
+		// sub-agent drawer has no independent scroll offset (its window follows
+		// the selected row), so the wheel moves that selection the way ↑/↓ do.
 		if m.statusPanel.open() && m.pointerOverStatusPanel(msg.X, msg.Y) {
 			switch msg.Button {
 			case tea.MouseWheelUp:
@@ -723,6 +727,11 @@ func (m Model) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 				m.scrollStatusPanel(1)
 			}
 			return m, nil
+		}
+		if m.subagents.panelOpen && m.pointerOverSubagentDrawer(msg.X, msg.Y) {
+			cmd := m.wheelSubagentDrawer(msg.Button)
+			m.relayout()
+			return m, cmd
 		}
 		// Mouse-wheel scrolling reaches the transcript viewport whether idle or
 		// running, so history stays scrollable with the wheel — not just PgUp/PgDn.
@@ -774,9 +783,20 @@ func (m Model) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 				// display-only block leaves the bar alone. Either way the bar owns the
 				// press, so no text selection starts (a stale highlight is dropped).
 				m.sel = selection{}
-				if section, ok := m.statusBar.sectionAt(msg.X, m.contentWidth(), m.statusPanel.section); ok {
+				if section, ok := m.renderedStatusBar().sectionAt(msg.X, m.contentWidth(), m.activeStatusSection()); ok {
+					if section == sectionSubagent {
+						cmd := m.toggleSubagentPanel()
+						m.relayout()
+						return m, cmd
+					}
+					wasOpen := m.statusPanel.open()
 					m.statusPanel.toggle(section)
+					var cmd tea.Cmd
+					if !wasOpen && m.statusPanel.open() && m.subagents.panelOpen {
+						cmd = m.closeSubagentPanel()
+					}
 					m.relayout()
+					return m, cmd
 				}
 				return m, nil
 			}
@@ -1043,9 +1063,6 @@ func (m Model) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 				m.inspector.terminalErr = ""
 				m.inspector.starting = time.Time{}
 			}
-		}
-		if m.subagents.active() == 0 && m.subagents.byID[msg.id] == nil {
-			m.statusPanel.close()
 		}
 		if m.subagents.observe(agentcore.SubAgentProgressEvent{
 			ToolCallID: msg.id, Description: msg.desc, Activity: msg.activity,
@@ -1745,8 +1762,8 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if model, cmd, handled := m.handleInspectorPreviewKey(msg); handled {
 		return model, cmd
 	}
-	panelOwnsArrows := m.running || m.subagents.hasSelection()
-	if m.inspector.mode == inspectorNone && panelOwnsArrows && m.subagents.active() > 0 && m.input.Value() == "" {
+	panelOwnsArrows := m.subagents.panelOpen && m.subagents.active() > 0 && !m.input.Fullscreen()
+	if m.inspector.mode == inspectorNone && panelOwnsArrows && m.input.Value() == "" {
 		switch msg.String() {
 		case "up":
 			m.subagents.selectUp()
@@ -1813,6 +1830,12 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.statusPanel.close()
 			m.relayout()
 			return m, nil
+		}
+		if m.subagents.panelOpen && !m.input.Fullscreen() {
+			cmd := m.closeSubagentPanel()
+			focus := m.input.Focus()
+			m.relayout()
+			return m, tea.Batch(cmd, focus)
 		}
 		// In the full-screen composer Esc belongs to the editor: insert → normal,
 		// and in normal mode it cancels a pending count/operator. It must not
@@ -2868,35 +2891,17 @@ func (m Model) renderContent() string {
 	if m.inspectorFullscreenVisible() {
 		return m.renderFullscreenInspector(width, height)
 	}
-	status := m.statusBar.Render(width, m.statusPanel.section)
-
-	// The classic open status-bar drawer is hinged to the bar. Sub-agent mode
-	// closes it on entry and allocates the same bottom slot to preview + status.
-	drawer := m.statusPanelView(width)
-	if layout.statusMode {
-		m.statusPanel.close()
-		drawer = ""
-	}
+	status := m.renderedStatusBar().Render(width, m.activeStatusSection())
+	// The area between the composer and the persistent bar: a classic status-bar
+	// drawer, or the sub-agent preview drawer plus its status rows. The two are
+	// mutually exclusive, and the bar itself always stays the last row.
+	aboveBar := m.renderBottomAboveBar(width, layout)
 
 	// In fullscreen the composer owns every row above the shared bottom chrome;
-	// the status area remains visible. D2 prepends its preview when shown.
+	// the status bar and any open drawer remain visible.
 	if m.input.Fullscreen() {
-		if layout.statusMode {
-			bottom := m.renderSubagentStatus(width, layout, time.Now())
-			if layout.previewShown {
-				preview := m.renderSubagentPreview(width, layout)
-				if bottom != "" {
-					return m.clipFrame(m.input.View()+"\n"+preview+"\n"+bottom, m.height)
-				}
-				return m.clipFrame(m.input.View()+"\n"+preview, m.height)
-			}
-			if bottom != "" {
-				return m.clipFrame(m.input.View()+"\n"+bottom, m.height)
-			}
-			return m.clipFrame(m.input.View(), m.height)
-		}
-		if drawer != "" {
-			return m.clipFrame(m.input.View()+"\n"+drawer+"\n"+status, m.height)
+		if aboveBar != "" {
+			return m.clipFrame(m.input.View()+"\n"+aboveBar+"\n"+status, m.height)
 		}
 		return m.clipFrame(m.input.View()+"\n"+status, m.height)
 	}
@@ -2990,28 +2995,58 @@ func (m Model) renderContent() string {
 	}
 	b.WriteString(input)
 	b.WriteByte('\n')
-	if layout.statusMode {
-		if layout.previewShown {
-			b.WriteString(m.renderSubagentPreview(width, layout))
-			if layout.statusRows > 0 {
-				b.WriteByte('\n')
-			}
-		}
-		if layout.statusRows > 0 {
-			b.WriteString(m.renderSubagentStatus(width, layout, time.Now()))
-		}
-	} else {
-		// Classic drawer/bar order and bytes are unchanged.
-		if drawer != "" {
-			b.WriteString(drawer)
-			b.WriteByte('\n')
-		}
-		b.WriteString(status)
+	if aboveBar != "" {
+		b.WriteString(aboveBar)
+		b.WriteByte('\n')
 	}
+	b.WriteString(status)
 	if sized {
 		return m.clipFrame(b.String(), height)
 	}
 	return b.String()
+}
+
+// renderedStatusBar returns the bar carrying the live sub-agent count, so the
+// bar's hit map and its painted row never disagree about whether the sub-agent
+// block exists.
+func (m Model) renderedStatusBar() statusBar {
+	bar := m.statusBar
+	bar.SetSubagents(m.subagents.active())
+	return bar
+}
+
+// activeStatusSection names the bar block painted in the active palette: the
+// sub-agent block while its status drawer is open, otherwise the classic drawer
+// section (if any).
+func (m Model) activeStatusSection() statusSection {
+	if m.subagents.active() > 0 && m.subagents.panelOpen && !m.statusPanel.open() {
+		return sectionSubagent
+	}
+	return m.statusPanel.section
+}
+
+// renderBottomAboveBar renders the rows between the composer and the persistent
+// status bar: the classic drawer when one is open, or the sub-agent preview and
+// status rows while the sub-agent drawer is open.
+func (m Model) renderBottomAboveBar(width int, layout bottomChromeLayout) string {
+	if layout.statusMode {
+		var parts []string
+		if layout.previewShown {
+			if preview := m.renderSubagentPreview(width, layout); preview != "" {
+				parts = append(parts, preview)
+			}
+		}
+		if layout.statusRows > 0 {
+			if status := m.renderSubagentStatus(width, layout, time.Now()); status != "" {
+				parts = append(parts, status)
+			}
+		}
+		return strings.Join(parts, "\n")
+	}
+	if layout.statusDrawer {
+		return m.statusPanelView(width)
+	}
+	return ""
 }
 
 // clipFrame trims content to height and records how many leading rows were
@@ -3155,6 +3190,7 @@ func (m Model) fullscreenRows(layout bottomChromeLayout) int {
 // on resize. It is called on every resize and after any edit that changes the
 // input height or menu row count.
 func (m *Model) relayout() {
+	m.statusBar.SetSubagents(m.subagents.active())
 	if m.width <= 0 || m.height <= 0 {
 		return
 	}
@@ -3192,8 +3228,7 @@ func (m Model) contentWidth() int {
 // onStatusBar reports whether (x, y) is the status bar's own row — the last row of
 // the shell. A press there belongs to the bar's drawers, not to text selection.
 func (m Model) onStatusBar(x, y int) bool {
-	layout := m.bottomChromeLayout()
-	if layout.statusMode || m.height <= 0 || y != m.height-1 {
+	if m.height <= 0 || y != m.height-1 {
 		return false
 	}
 	return x >= 0 && x < m.contentWidth()
@@ -3211,6 +3246,40 @@ func (m Model) pointerOverStatusPanel(x, y int) bool {
 		return false
 	}
 	return y >= m.height-layout.totalRows() && y <= m.height-1
+}
+
+// pointerOverSubagentDrawer reports whether the terminal cell (x, y) belongs to
+// the open sub-agent drawer's own rows or to the bar below it. The preview rows
+// above are excluded: clicking them enters fullscreen, and the wheel there is
+// not defined as selection navigation.
+func (m Model) pointerOverSubagentDrawer(x, y int) bool {
+	layout := m.bottomChromeLayout()
+	if !layout.statusMode || m.height <= 0 {
+		return false
+	}
+	if x < 0 || x >= m.contentWidth() {
+		return false
+	}
+	top := m.height - layout.totalRows() + layout.previewRows()
+	return y >= top && y <= m.height-1
+}
+
+// wheelSubagentDrawer scrolls the sub-agent drawer through its selection: the
+// drawer window follows the selected row, so wheel up/down walk the list the
+// same way ↑/↓ do, and an open preview follows the newly selected target.
+func (m *Model) wheelSubagentDrawer(button tea.MouseButton) tea.Cmd {
+	switch button {
+	case tea.MouseWheelUp:
+		m.subagents.selectUp()
+	case tea.MouseWheelDown:
+		m.subagents.selectDown()
+	default:
+		return nil
+	}
+	if m.inspector.mode != inspectorPreview || !m.subagents.hasSelection() {
+		return nil
+	}
+	return m.openSubagentPreview(m.subagents.order[m.subagents.selected])
 }
 
 // onScrollbar reports whether the terminal cell (x, y) is the transcript's
@@ -3475,9 +3544,6 @@ func (m *Model) applyToolStart(id, name string, input map[string]any, rawArgs st
 	// the tool-call id (matching the later progress/end events) and record its
 	// start so elapsed can be shown live (SPEC 4.4).
 	if name == "task" && !processIsolatedTask(input) {
-		if m.subagents.active() == 0 {
-			m.statusPanel.close()
-		}
 		m.subagents.add(id, taskDescription(input), time.Now())
 	}
 	m.relayout() // the new panel/card changes the transcript's available rows

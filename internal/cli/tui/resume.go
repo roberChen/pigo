@@ -343,7 +343,8 @@ func (m Model) swapToSession(oldSID string, res agenthost.SessionResult) (Model,
 		m.transcript.addSystem("Session save failed: " + res.PreviousSaveErr.Error())
 	}
 	// A local jobs registry survives /new and /resume. Re-adopt its still-running
-	// children immediately so the replacement status area appears in this frame.
+	// children immediately so the bar's sub-agent item and open drawer refresh in
+	// this frame.
 	_, refreshCmd := m.refreshLiveChildren()
 	return m, tea.Batch(rel, refreshCmd)
 }

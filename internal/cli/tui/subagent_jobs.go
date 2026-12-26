@@ -31,9 +31,6 @@ func (m *Model) refreshLiveChildren() (bool, tea.Cmd) {
 			m.everLive = make(map[string]bool)
 		}
 		m.everLive[snapshot.ID] = true
-		if m.subagents.active() == 0 && m.subagents.byID[snapshot.ID] == nil {
-			m.statusPanel.close()
-		}
 		if m.subagents.observe(agentcore.SubAgentProgressEvent{
 			ToolCallID: snapshot.ID, Description: snapshot.Desc, Activity: snapshot.Activity,
 			Tokens: snapshot.Tokens, Blocks: snapshot.Blocks, StartedAt: snapshot.StartedAt,

@@ -21,7 +21,10 @@ func TestModelClickOpensSubagentPreviewTarget(t *testing.T) {
 	m = apply(t, m, toolStartMsg{id: "task-1", name: "task", input: map[string]any{"description": "inspect"}})
 	m = apply(t, m, subagentProgressMsg{id: "task-1", desc: "inspect", activity: "Thinking", tokens: 120, blocks: inspectorBlocks()})
 
-	row := m.height - 1
+	// Click the bar's sub-agent item to open the status drawer, then click the
+	// status row above the persistent bar to open its preview.
+	m = clickSubagentBar(t, m)
+	row := m.height - 2
 	m = apply(t, m, tea.MouseClickMsg{X: 2, Y: row, Button: tea.MouseLeft})
 	if got := m.inspector.targetID; got != "task-1" || m.inspector.mode != inspectorPreview {
 		t.Fatalf("click target=%q mode=%v, want task-1/preview", got, m.inspector.mode)
@@ -222,8 +225,12 @@ func TestModelBackgroundDigestOutlivesForegroundRun(t *testing.T) {
 	if got == nil || got.tokens != 420 || len(got.blocks) != len(inspectorBlocks()) {
 		t.Fatalf("live host snapshot row = %+v, want the host's tokens and blocks", got)
 	}
-	if !strings.Contains(m.renderContent(), "background inspection") {
-		t.Fatal("idle view does not show the background child")
+	if !strings.Contains(stripANSI(m.View().Content), glyphSubagent+" 1") {
+		t.Fatal("idle bar does not show the background sub-agent item")
+	}
+	m = clickSubagentBar(t, m)
+	if !strings.Contains(stripANSI(m.View().Content), "background inspection") {
+		t.Fatal("idle view does not show the background child after opening the drawer")
 	}
 
 	// The child settles: the host stops reporting it and the next frame retires

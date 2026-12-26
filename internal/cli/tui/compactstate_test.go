@@ -365,6 +365,62 @@ func TestCompactingStateInterruptIsTwoStage(t *testing.T) {
 	}
 }
 
+// TestCompactingStateEscDismissesPreviewThenDrawerBeforeInterrupt pins the
+// innermost-first rule inside the sticky state: with a sub-agent preview open,
+// the first Esc closes only the preview and the second closes the status drawer;
+// only a further Esc reaches the compaction interrupt/quit hatch. Closing either
+// surface is not a reason to drop the compacting gate.
+func TestCompactingStateEscDismissesPreviewThenDrawerBeforeInterrupt(t *testing.T) {
+	m, host, _ := inspectorModel(t, inspectorLinesScript(4), "a", "b")
+	m = previewReady(t, m, "a")
+	m.compacting = compactState{active: true, attempt: 1, lastErr: "summarizer down"}
+	m.relayout()
+	if !m.subagents.panelOpen || m.inspector.mode != inspectorPreview {
+		t.Fatalf("fixture not at preview over drawer: panelOpen=%v mode=%v", m.subagents.panelOpen, m.inspector.mode)
+	}
+
+	// The first Esc owns the preview: close it and release its pin, leaving the
+	// status drawer and the compacting state untouched.
+	before := len(host.releaseCalls())
+	next, cmd := m.Update(keyPress("esc"))
+	m = next.(Model)
+	if m.inspector.mode != inspectorNone || m.inspector.targetID != "" {
+		t.Fatalf("first Esc left inspector mode=%v target=%q, want closed", m.inspector.mode, m.inspector.targetID)
+	}
+	execCmdTree(cmd, 400*time.Millisecond)
+	if got := len(host.releaseCalls()); got != before+1 {
+		t.Fatalf("first Esc issued %d Release RPCs, want %d", got, before+1)
+	}
+	if !m.subagents.panelOpen {
+		t.Error("first Esc closed the status drawer along with the preview")
+	}
+	if m.quitting || !m.compacting.active {
+		t.Errorf("first Esc reached the compaction exit: quitting=%v compacting=%+v", m.quitting, m.compacting)
+	}
+
+	// The second Esc closes the status drawer and still keeps the compacting gate.
+	next, cmd = m.Update(keyPress("esc"))
+	m = next.(Model)
+	if m.subagents.panelOpen {
+		t.Error("second Esc left the status drawer open")
+	}
+	if m.quitting || !m.compacting.active {
+		t.Errorf("second Esc reached the compaction exit: quitting=%v compacting=%+v", m.quitting, m.compacting)
+	}
+	for _, sub := range flattenTeaCmd(cmd) {
+		if _, isQuit := sub().(tea.QuitMsg); isQuit {
+			t.Error("second Esc issued a quit command")
+		}
+	}
+
+	// With nothing left on top, Esc is the existing escape hatch again.
+	next, _ = m.Update(keyPress("esc"))
+	m = next.(Model)
+	if !m.quitting {
+		t.Error("Esc with no drawer left should reach compactingInterrupt and quit")
+	}
+}
+
 // TestCompactingStateCtrlDStillExits verifies the hard exit stays hard even
 // mid-attempt: a summarizer that hangs must not be able to hold the terminal.
 func TestCompactingStateCtrlDStillExits(t *testing.T) {

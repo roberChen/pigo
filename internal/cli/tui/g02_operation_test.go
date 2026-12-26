@@ -266,6 +266,7 @@ func TestG02_TranscriptContentInFrame(t *testing.T) {
 	m.spinner.begin(time.Now(), "")
 	m = apply(t, m, subagentProgressMsg{id: "task-1", desc: "inspect parser", activity: "Editing", tokens: 120})
 	m = apply(t, m, tea.WindowSizeMsg{Width: width, Height: height})
+	m = clickSubagentBar(t, m)
 
 	content := screenTextOf(m)
 	for _, want := range []string{

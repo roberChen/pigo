@@ -40,20 +40,21 @@ func frameAssemblyRows(m *Model) (int, []string) {
 	}
 
 	preview := ""
-	status := m.statusBar.Render(width, m.statusPanel.section)
-	drawer := m.statusPanelView(width)
+	bar := m.renderedStatusBar().Render(width, m.activeStatusSection())
+	drawer := ""
+	if layout.statusDrawer {
+		drawer = m.statusPanelView(width)
+	}
+	substatus := ""
 	if layout.statusMode {
-		drawer = ""
 		if layout.previewShown {
 			preview = m.renderSubagentPreview(width, layout)
 		}
 		if layout.statusRows > 0 {
-			status = m.renderSubagentStatus(width, layout, time.Now())
-		} else {
-			status = ""
+			substatus = m.renderSubagentStatus(width, layout, time.Now())
 		}
 	}
-	paintedBottom := rowCount(preview) + rowCount(status) + rowCount(drawer)
+	paintedBottom := rowCount(preview) + rowCount(bar) + rowCount(substatus) + rowCount(drawer)
 	if paintedBottom != layout.totalRows() {
 		parts = append(parts, "reserved=painted-violation")
 	}
@@ -64,7 +65,8 @@ func frameAssemblyRows(m *Model) (int, []string) {
 		add("input", m.input.View())
 		add("preview", preview)
 		add("drawer", drawer)
-		add("status", status)
+		add("substatus", substatus)
+		add("status", bar)
 		return total, parts
 	}
 
@@ -96,7 +98,8 @@ func frameAssemblyRows(m *Model) (int, []string) {
 	add("input", m.input.View())
 	add("preview", preview)
 	add("drawer", drawer)
-	add("status", status)
+	add("substatus", substatus)
+	add("status", bar)
 	return total, parts
 }
 

@@ -398,17 +398,21 @@ interactive REPL/TUI.
   transcript viewer.** A running sub-agent used to be a floating inline list of
   metadata rows with no way to see what it actually wrote; now the harness has
   three layers with separate data paths and lifetimes (`tasks/spec-tui-subagent-display.md`):
-  - A **status area replaces the bottom status bar** while any sub-agent is
-    running — one row per sub-agent (dispatch order, spinner, index/total,
-    description, current activity such as `Editing internal/auth.go`, elapsed
-    time and context tokens, up to six rows plus a non-clickable `… N more
-    running` summary; narrow terminals drop optional columns in a fixed order
-    without splitting CJK/emoji). A finished sub-agent's row is removed
-    immediately, and once the last one goes the original status bar returns
-    byte-for-byte (its model/thinking/context/file fields kept updating in the
-    background throughout). Explicitly process-isolated `task` calls create no
-    row and cannot be viewed; a task resolved to process implicitly is demoted
-    to "unregistered" after a 5s startup grace rather than faking a transcript.
+  - A **persistent `◈ N` item on the bottom status bar** carries live
+    sub-agents while the bar itself always stays the last row. Clicking the item
+    opens (or closes) a status drawer above the bar — one row per sub-agent in
+    dispatch order, with spinner, index/total, description, current activity
+    such as `Editing internal/auth.go`, elapsed time and context tokens, up to
+    six rows plus a non-clickable `… N more running` summary; narrow terminals
+    drop optional columns in a fixed order without splitting CJK/emoji. The
+    drawer takes no rows while closed and keeps updating in the background; a
+    finished sub-agent's row is removed immediately, and once the last one goes
+    the drawer closes automatically, the `◈ N` item disappears, and the bar is
+    byte-for-byte what it was before any child ran (its model/thinking/context/
+    file fields kept updating throughout). Explicitly process-isolated `task`
+    calls create no row and cannot be viewed; a task resolved to process
+    implicitly is demoted to "unregistered" after a 5s startup grace rather than
+    faking a transcript.
   - The **`task` tool card** now lists every argument that was actually
     dispatched — `mode`, `prompt`, `description`, `agent`, `model`, `provider`,
     `thinking_level`, `isolation`, `timeout`, `context_window`, `session_id`,
@@ -416,9 +420,10 @@ interactive REPL/TUI.
     both collapsed and expanded states, with the report still rendered as
     Markdown under a 10/40-line budget; named sub-agent cards keep their old
     rendering, and an unparseable argument JSON is shown raw.
-  - Clicking a status row (or selecting one with `↑`/`↓` and pressing `Enter`
-    while the composer is empty) opens a **preview drawer** above the status
-    area showing the header metadata and the first rows of the transcript, then
+  - Clicking a status row in the open drawer (after selecting it with `↑`/`↓`
+    and pressing `Enter` while the composer is empty) opens a **preview drawer**
+    above the status drawer showing the header metadata and the first rows of
+    the transcript, then
     `Enter` (or a click on the drawer) opens a **full-screen viewer** with the
     same block styles as the main agent (user input, thinking, Markdown, tool
     cards, diffs, todos, compaction checkpoints, image placeholders) but none
@@ -442,7 +447,7 @@ interactive REPL/TUI.
     manager. Errors stay classified (`subagent_not_found` vs
     `transcript_cursor_expired`, `payload_too_large`, cancellation/deadline) and
     an old host answers `ERR_UNSUPPORTED`, which the TUI probes once and turns
-    into a fixed degradation notice (the status area still works).
+    into a fixed degradation notice (the status drawer still works).
   - The runtime keeps full blocks per live sub-agent in `subAgentDigest` on the
     event path (never reading `childCtx.Messages`), bounded to
     `min(32 MiB, 128 MiB/n)` resident per instance and spilling settled blocks

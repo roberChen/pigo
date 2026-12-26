@@ -1,4 +1,4 @@
-# TUI 子 Agent 状态栏、预览抽屉与全屏实时查看（v13）
+# TUI 子 Agent 状态栏、预览抽屉与全屏实时查看（v14）
 
 > 本文是设计规格（SPEC），不包含实现。落地时按本文的契约与文件清单实施。
 >
@@ -86,6 +86,8 @@
 > **v13 根据 Round 12 独立复审（`/tmp/pigo-spec-reports/TSD-review12-kimi.md`：0 BLOCKER / 1 MAJOR；MiniMax 连续三轮未产出报告）修订**：
 > - **K12-1（MAJOR）**：锁文件删除**以 spool 目录确实已删除为前提**——`Shutdown` 顺序改为「关 spool 文件句柄 → `RemoveAll(spoolDir)` → 仅当目录确实不存在才解锁关锁句柄并 `os.Remove(jobs-<id>.lock)`」；`RemoveAll` 失败时**保留锁文件**（解锁关句柄后不删），`diag.Diagf` 一次，残留目录由下一创建 spool 的进程按 reaper ①–④正常回收；`os.Remove(lock)` 自身失败仅在目录已删后发生，走⑤孤儿锁文件规则。§6.2、§6.4、§12.1、§13.1、§14 同步。
 >
+> **v14 落地修订（常驻状态栏 + 可切换子 agent 状态抽屉）**：按产品要求，底部状态栏**不再被替换**——它始终是 shell 的最后一行（`barRows()`=1），有运行中子 agent 时在栏上新增可点击的 `◈ N` 项（N=运行中数量，0 时隐藏）。点击该项在状态栏**上方**展开（或收起）子 agent 状态抽屉；抽屉默认关闭、关闭时不占任何屏幕行（列表仍在后台更新），最后一个个子 agent 结束即自动关闭、`◈ N` 消失，状态栏逐字节恢复。经典状态栏抽屉与子 agent 状态抽屉互斥（打开其一关闭另一）。鼠标滚轮在子 agent 抽屉或状态栏上移动的是抽屉选择（窗口跟随），在转录正文上仍滚转录。全屏 composer 与阻塞层期间常驻状态栏及已打开抽屉照常绘制。compacting 粘性态下 Esc 仍按最内层优先：预览 → 子 agent 抽屉 → `compactingInterrupt`。本节以下条文（§1、§2.1、§3 D-1、§4、§8.1、§8.4、§8.5、§8.6、§8.7、§8.8、§8.9、§9、§10、§11.3、§12.1、§13.1、§14、§15 O-2）已同步为常驻状态栏契约。
+>
 > 逐条处置见 §15（15.1 Round 1，15.2 Round 2，15.3 Round 3，15.4 Round 4，15.5 Round 5，15.6 Round 6，15.7 Round 7，15.8 Round 8，15.9 Round 9，15.10 Round 10，15.11 Round 11，15.12 Round 12）。
 
 ## 1. 背景
@@ -100,7 +102,7 @@ pigo 的 TUI 目前对运行中的子 agent（`task` 工具的同步/异步子�
 本规格解决三件事：
 
 1. **task 工具卡完整展示下发参数与 prompt**（修复上述分支缺陷）。
-2. **用子 agent 状态区替代底部状态栏**：有运行中子 agent 时，底部状态栏整块替换为子 agent 列表（一行一个、多行显示）；没有子 agent 时恢复原状态栏。只显示运行中的子 agent，结束即移除。
+2. **常驻底部状态栏 + 可切换子 agent 状态抽屉**：底部状态栏始终保留；有运行中子 agent 时新增 `◈ N` 项，点击后在状态栏上方展开子 agent 列表（一行一个、多行显示），再次点击或按 `Esc` 收起。抽屉未打开时不占屏幕行；只显示运行中的子 agent，结束即移除。
 3. **先预览、再全屏实时查看子 agent 的完整转录**：鼠标点击状态行进入预览（只显示前面的部分），Enter 进入全屏，Esc 退出；全屏实时更新并完整显示子 agent 的全部内容（user/assistant 文本、thinking、工具参数、工具结果/错误/diff、压缩摘要），渲染风格与主 agent 的 transcript / 工具卡一致，不截断；支持多个子 agent 之间切换。
 
 ---
@@ -110,8 +112,8 @@ pigo 的 TUI 目前对运行中的子 agent（`task` 工具的同步/异步子�
 ### 2.1 目标
 
 - `task` 工具卡的 dispatch 参数区完整展示所有已下发参数值与完整 `prompt`（含多行），默认与展开状态都可见；`task` 报告仍是卡片的响应区。
-- 有 ≥1 个运行中子 agent 时，底部状态栏区域替换为子 agent 状态区：一行一个子 agent，稳定顺序，支持多行；结束的运行中子 agent 立即移除；无运行中子 agent 时恢复原状态栏（在相同模型状态下与改动前逐字节一致）。
-- 状态区每行显示描述、当前活动/最新工具主题、已运行时间、子 agent 上下文 token 数；支持点击与键盘选择。
+- 有 ≥1 个运行中子 agent 时，常驻底部状态栏保留并新增可点击的 `◈ N` 项（N 为运行中数量，0 时隐藏）；点击该项在状态栏上方展开/收起子 agent 状态抽屉：一行一个子 agent，稳定顺序，支持多行；抽屉未打开时不占屏幕行；结束的运行中子 agent 立即移除；无运行中子 agent 时抽屉自动关闭、`◈ N` 消失，状态栏在相同模型状态下与改动前逐字节一致。
+- 子 agent 状态抽屉每行显示描述、当前活动/最新工具主题、已运行时间、子 agent 上下文 token 数；支持点击与键盘选择。
 - 鼠标点击状态行打开该子 agent 的**预览抽屉**：显示头部元信息与转录最前面的若干行（固定上限，不滚动）；点击同一行/其他行可关闭/切换。
 - 预览中按 **Enter**（composer 为空时）或点击预览区域进入**全屏查看器**；全屏以整屏遮罩方式展示完整转录，滚动查看，Esc 退出。
 - 全屏内容实时更新：子 agent 生成文本/思考、工具参数流式到达、工具结果落地时，已打开的全屏在下一帧（~120ms）看到增量；最终结束前可拿到完整最终快照（查看目标被 pin，直到退出/最终拉取完成）。
@@ -125,7 +127,7 @@ pigo 的 TUI 目前对运行中的子 agent（`task` 工具的同步/异步子�
 - 不把子 agent 的逐 token 内容加进全局有序事件流（那样会向所有订阅者、回放环与 headless 放大流量）。完整内容只按需拉取。
 - 不新增子 agent 的控制能力（暂停、取消、重跑）；仍使用既有 `/jobs`、`task_output` 等。
 - 不改变 `task` 报告在工具卡中的行数预算（折叠 10 行 / 展开 40 行）；完整内容通过全屏实时查看获取。
-- **范围限定为字面 `task` 工具**：用户配置的固定子 agent 以各自名字注册为普通工具（`internal/cli/run/agents.go`），其工具卡保持既有行为，不套用 §5 的 dispatch 区；不在本轮把它们纳入状态区/检查器。加回归测试固定该范围。
+- **范围限定为字面 `task` 工具**：用户配置的固定子 agent 以各自名字注册为普通工具（`internal/cli/run/agents.go`），其工具卡保持既有行为，不套用 §5 的 dispatch 区；不在本轮把它们纳入状态抽屉/检查器。加回归测试固定该范围。
 - **已结束子 agent 的转录只在「当前仍打开的全屏」中可继续查看**：退出全屏或关闭预览后，不再提供已结束子 agent 的重开入口（retained 快照只服务正在进行的最终拉取）。见 §13.1（m-3）。
 - **不提供跨会话/跨重启的转录重放**；retired 只服务最终拉取。spool 文件属于子 agent 实例，随 retired 过期/同 id 复用/`Shutdown` 删除；**查看者的 `Release` 绝不删除 spool**。
 - 不改变 REPL / headless / ACP 的展示；不向 ACP 暴露子 agent 转录。
@@ -142,15 +144,15 @@ pigo 的 TUI 目前对运行中的子 agent（`task` 工具的同步/异步子�
 
 | 编号 | 决策 | 选择 | 理由 |
 |---|---|---|---|
-| D-1 | 状态栏替换还是叠加 | **替换**：运行中子 agent 存在时底部状态栏整块隐藏，由状态区占据；为 0 时恢复原状态栏 | 用户明确要求「底部状态栏整块替换为子 agent 信息，无子 agent 时恢复」；原字段仍在后台更新，恢复无 flashing/丢数据；classic 分支保持逐字节不变（O-2） |
-| D-2 | 状态区行数与顺序 | 一行一个子 agent，稳定派发顺序；默认最多 6 行 + 1 行溢出摘要；由共享无环底部分配器（输入行数显式传入，`previewRows()/totalRows()` 含 header+hint）按可用高度收缩 | 多子 agent 可读；不让 20 个子 agent 吃掉整屏；绘制、relayout、命中、测试镜像用同一几何，reserved == painted（M-10） |
+| D-1 | 状态栏替换还是叠加 | **叠加（常驻 + 可切换抽屉）**：底部状态栏始终是最后一行；有 ≥1 个运行中子 agent 时栏上新增 `◈ N` 项，点击在状态栏上方展开/收起子 agent 状态抽屉；抽屉关闭时不占行、列表后台更新；为 0 时自动关闭并回到原状态栏 | 产品要求底部状态栏不再被覆盖；原字段全程可见且更新；抽屉关闭时 classic 渲染逐字节不变（O-2） |
+| D-2 | 子 agent 状态抽屉行数与顺序 | 一行一个子 agent，稳定派发顺序；默认最多 6 行 + 1 行溢出摘要；由共享无环底部分配器（输入行数显式传入，`previewRows()/totalRows()` 含 header+hint）按可用高度收缩 | 多子 agent 可读；不让 20 个子 agent 吃掉整屏；绘制、relayout、命中、测试镜像用同一几何，reserved == painted（M-10） |
 | D-3 | 完整转录如何过 wire | **按需拉取（pull）**：只读 RPC `session.subagentTranscript`，复用 frame clock（120ms）轮询；不进事件流 | 全量内容体积大，只对正在看的人传输；不污染 replay 环、headless、观察者 |
 | D-4 | 全量内容存哪 | `subAgentDigest` 内与 metadata 块同源维护完整块（同 Seq），不读 `childCtx.Messages` | 子 loop 拥有 messages，并发读取有竞态；digest 已在事件路径上，天然一致且覆盖 prior 历史 |
 | D-5 | 增量协议 | 每 digest 全局单调 `rev` + **`Instance`（同 id 复用换新）** + 每块 `rev`；changed = `block.Rev > query.Rev`；**有界 Known（≤16）** + 每字段 append 基准只发后缀；分页用**不可变 pinned 快照 + 由构造有界的不透明 cursor（只含快照 id `s-<n>` 与偏移） + 块内字段字节偏移分片**；页预算按**最终返回 snapshot 的精确 JSON 字节**测量（含确切 `NextCursor`/`Resync`/`Pinned`/`HasMore`/元信息/非 nil Blocks），精确字节记账 + rune 二分，末页一次 marshal 断言 | 不截断任何块（单块可跨多页）；请求/响应大小有界且与 wire 逐字节一致；不 O(page²)；`Unchanged` 只在完整快照已安装后生效且要求 Rev+Instance 匹配（M-1/B-4/R3-B1） |
 | D-6 | 全屏渲染 | 复用 transcript / toolCard 样式与渲染器，新增 `unbounded` 模式：无 6/40/400 行预算、无参数截断、无 todo/diff/view 省略；流式文本/思考用增量 wrap，Done 后 Markdown 一次；大块走 `blockRowSource` 分段/分节行源 | 「与主 agent 显示方式一样」+「完整显示所有内容」；避免 O(n²) 重渲染与无界行数组（M-5/M-6/R3-M7） |
-| D-7 | 结束后的最终快照 | `SubAgentJobs` 保留最近结束子 agent 的最终快照（有界 4 项/60s/16 MiB；正文在 spool，内存只留元数据）；**pin 按 `WatchID` 归属（60s，最多 8 个活跃查看者；满则拒绝 newcomer 且不驱逐既有；目标校验通过后才获取）**；每个 watchID 至多 1 个 pinned 快照且受保护项不淘汰；未受保护快照 ≤ 8；**watchID 为检查器会话级稳定标识**；retired 的读取与 live 同规则（`Unchanged`/delta/全量分页）；全屏目标结束触发最终拉取（含其分页）完成后才冻结（含 `Unchanged+Done`） | 保证最终完整内容，不被容量淘汰；retained 不在状态区显示（M-3/R3-M1/R3-M3/R3-M4） |
+| D-7 | 结束后的最终快照 | `SubAgentJobs` 保留最近结束子 agent 的最终快照（有界 4 项/60s/16 MiB；正文在 spool，内存只留元数据）；**pin 按 `WatchID` 归属（60s，最多 8 个活跃查看者；满则拒绝 newcomer 且不驱逐既有；目标校验通过后才获取）**；每个 watchID 至多 1 个 pinned 快照且受保护项不淘汰；未受保护快照 ≤ 8；**watchID 为检查器会话级稳定标识**；retired 的读取与 live 同规则（`Unchanged`/delta/全量分页）；全屏目标结束触发最终拉取（含其分页）完成后才冻结（含 `Unchanged+Done`） | 保证最终完整内容，不被容量淘汰；retained 不在状态抽屉显示（M-3/R3-M1/R3-M3/R3-M4） |
 | D-8 | task 卡片参数 | 新增专用 dispatch 区，折叠/展开均**完整显示**所有参数与 prompt，无行数/列宽截断；修复 markdownBody 分支跳过参数的问题 | 满足「所有下发参数与 prompt 完整显示」（O-1/O-4） |
-| D-9 | 协议兼容 | `session.subagentTranscript` 为 v2 增量只读方法；旧远端不支持时一次性探测并缓存 `unsupported`，显示固定降级提示，状态区仍可用；不新增 capability 字符串 | 不破坏既有方法/证据/能力表；旧 host 不被强行升级（m-4） |
+| D-9 | 协议兼容 | `session.subagentTranscript` 为 v2 增量只读方法；旧远端不支持时一次性探测并缓存 `unsupported`，显示固定降级提示，常驻状态栏与状态抽屉仍可用；不新增 capability 字符串 | 不破坏既有方法/证据/能力表；旧 host 不被强行升级（m-4） |
 | D-10 | 权限 | 与 `session.history` 同权限：`methodPolicies` 登记 `needHistory`（owner 或持 `history` 能力的 observer）；op 内 `sessionForRead` 校验会话可见性，不再重复能力检查 | 全量转录等同会话历史敏感度；单一授权来源（B-1） |
 | D-11 | 空闲时的键盘行为 | 不抢占空闲状态的 ↑/↓ 历史召回；运行中（或已有选择）↑/↓ 选状态行、Enter 预览；空闲后台子 agent 用鼠标点击进入预览 | 保持既有 UX；预览打开后 ↑/↓/Enter/Esc 在 composer 为空时归预览（M-9） |
 | D-12 | 进程隔离子 agent | 显式 `isolation:"process"` 的 task 不建状态行；其余沿用「不在 registry 就不显示」+ 启动宽限降级 | 不改变既有展示语义，也不假装可查看（m-2） |
@@ -173,9 +175,9 @@ pigo 的 TUI 目前对运行中的子 agent（`task` 工具的同步/异步子�
                                                        │
                                                        └─► 子 agent 报告（既有 Markdown 10/40 预算）
 
-                       (2) 状态区（只含运行中）
+                       (2) 状态抽屉（只含运行中；点击常驻状态栏的 ◈ N 项展开）
    runtime subAgentDigest ──► SubAgentProgressEvent ──► TUI subagentPanel（metadata 行）
-        │                         + SubAgentsSnapshot ──► 状态区（替换底部状态栏）
+        │                         + SubAgentsSnapshot ──► 状态抽屉（位于常驻状态栏上方，默认关闭）
         │
         │  (3) 按需完整转录（打开预览/全屏时；Pin=true, WatchID 会话级稳定）
         ▼
@@ -192,7 +194,7 @@ pigo 的 TUI 目前对运行中的子 agent（`task` 工具的同步/异步子�
 
 关键点：
 
-- **状态区和查看器分离**。状态区继续用既有的轻量 metadata 进度（`SubAgentProgressEvent` / `SubAgentsSnapshot`），每帧本来就刷新；完整内容只在预览或全屏打开时，由 `subagentInspector` 通过只读查询按需拉取。
+- **子 agent 状态抽屉和查看器分离**。状态抽屉继续用既有的轻量 metadata 进度（`SubAgentProgressEvent` / `SubAgentsSnapshot`），每帧本来就刷新；完整内容只在预览或全屏打开时，由 `subagentInspector` 通过只读查询按需拉取。
 - **全量块为每个 live 子 agent 维护**（不因无人查看而省略），以保证打开查看器时立刻有完整历史；驻留受 `min(32 MiB, 128 MiB/n)` 约束，超出的已落定块溢出到会话 spool 并可完整读回；活跃块实时预览受 2 MiB 前缀上限（`LiveCapped`）约束，落定替换（§6.2、§13.1）。
 - **分页永远来自同一个不可变快照**；delta 响应恒为单页且字段永不截断；任何需要多页的响应都升级为 pinned 全量快照（`Resync=true`），快照只保存元数据与 spool 引用，页预算按最终返回 snapshot 的精确 JSON 字节测量（含确切 `NextCursor`）；客户端用 `pending` 累积、只接受匹配游标与身份的续页，收齐末页才提交（§8.3）。
 - **一次性提交与诚实降级**：`Done+HasMore` 不提前冻结；最终拉取失败/超时标注「可能不完整」；spool 不可用/超配额标注 `Omitted`；活跃实时预览截断标注 `LiveCapped`；TUI 本地存储超限标注本地 `omitted`；pin 满标注「未固定最终内容」。
@@ -739,7 +741,7 @@ type retiredChild struct {
   - 惰性清理：每次 `watchChild` / `unwatchChild` / `Transcript` / `Shutdown` 时 prune 过期/超限项；`watchChild` 复用同 id 时分配新 `instance`，删除旧 retired、该 id 的旧分页快照（旧游标返回 `ErrTranscriptCursorExpired`）、以及旧实例的 spool 文件；**保留指向该 id 的 pins**（OBS-7：watchID 是会话级，pin 会随下一次查询刷新；临时视图不会闪现「未固定」）；旧客户端携带旧 `instance`/cursor 会得到 `Resync` 或 `ErrTranscriptCursorExpired`（n-12）。
   - 当某 retired 项因过期/容量/同 id 复用被清理时：删除其 spool 文件，并同时删除所有仍指向该 `targetID` 的**未受保护**分页快照（受保护快照因 pin 保护 retired 而不存在此情形）；这些游标此后返回 `ErrTranscriptCursorExpired`。
   - `Shutdown` 清空 `retired`、`pins`、`snapshots`，关闭全部 spool 文件句柄，删除本注册表的整个 spool 目录（`spoolDir`），然后释放兄弟锁文件 `jobs-<id>.lock` 的锁并关闭句柄；**仅当 `spoolDir` 确实已不存在才 `os.Remove` 该锁文件**（K12-1）；`RemoveAll` 失败时**不删锁文件**并 `diag.Diagf` 一次（锁已释放，下一创建 spool 的进程按 reaper ①–④回收残留目录）；`os.Remove(lock)` 自身失败仅 `diag.Diagf`（目录已删，走⑤孤儿锁文件规则）；`Shutdown` 超时（`ErrCloseTimeout`）不阻塞退出（K10-2 / K11-1）。
-  - retired 只在 `live` 无该 id 时被 `Transcript` 命中；不在状态区/`LiveSnapshot` 中显示。
+  - retired 只在 `live` 无该 id 时被 `Transcript` 命中；不在状态抽屉/`LiveSnapshot` 中显示。
 - **游标（不透明、由构造有界，n-1 修复）**：`base64.RawURLEncoding` 编码的紧凑 JSON：
   `{v:1, s:<snapKey>, b:<blockIdx>, t:<textOff>, a:<argsOff>, r:<resultOff>, d:<diffOff>, m:<moreMask>}`。
   - 不含原始 targetID/instance/watchID；`s` 是快照表 key `snapKey`（`s-<uint64>` ≤32 字节），由 `snapshots[s]` 查得 `targetID`、`instance`、`watchID`、`pageBytes`、`blocks`。**响应快照的 `ID` 字段始终等于 target id**（不是 `s`）。
@@ -1063,7 +1065,7 @@ func (h *Host) SubAgentTranscript(ctx context.Context, sessionID, id string, q a
 
 | 错误（sentinel / 形状） | 本地来源 | 远程来源 | TUI 行为 |
 |---|---|---|---|
-| `ErrNoSuchSubAgent` | jobs 查不到（live 与 retired 都无；**不产生 pin**） | NOT_FOUND+`subagent_not_found` | 若目标行仍在状态区且未超过启动宽限（5s）→ 保留「启动中」占位并按普通退避重试；否则按结束流程（预览关闭 / 全屏冻结并标注不完整；§8.4） |
+| `ErrNoSuchSubAgent` | jobs 查不到（live 与 retired 都无；**不产生 pin**） | NOT_FOUND+`subagent_not_found` | 若目标行仍在状态抽屉且未超过启动宽限（5s）→ 保留「启动中」占位并按普通退避重试；否则按结束流程（预览关闭 / 全屏冻结并标注不完整；§8.4） |
 | `ErrTranscriptCursorExpired` | 游标非法/目标或实例不符/watchID 不符/快照过期或被淘汰/未受 pin 保护的快照到期 | NOT_FOUND+`transcript_cursor_expired` | `bumpResync(view, "cursor expired", count=false)`：丢弃 `pending` 与当前游标，清空 view，立即从完整同步（`Rev=0`）重启，**不计入** `>=3` 终态阈值（不计入错误退避；N-10；§8.3） |
 | `ErrTranscriptUnsupported` | 无（本地 host 总支持） | -32601 / 1010 / 1005 | 终止：固定提示「远端不支持子 agent 转录查询」，停止轮询；标记 `unsupported`（按 sessionGen 缓存，切换后重置） |
 | `ErrTranscriptForbidden` | — | 1004 / 1001 | 终止：权限提示（observer 无 history 能力等），停止轮询；可关闭检查器 |
@@ -1079,19 +1081,21 @@ func (h *Host) SubAgentTranscript(ctx context.Context, sessionID, id string, q a
 - **取消/超时与归并（R3-m3 修复）**：`transcriptFinal` 及其 `transcriptPage` 的每次请求 context 超时取 `min(10s, max(0, time.Until(finalAt)))`；**不设 1s 下限**（`finalAt` 前 100ms 就只给 100ms；`time.Until(finalAt) <= 0` 时 `inspectorCheckTick` 在发起请求前直接冻结为不完整，不会发出 0 超时请求）。`inspectorCheckTick` 发现 `now >= finalAt` 且仍有 final 请求/待续页时立即 `current.cancel()` 并冻结为「已结束（最终内容可能不完整：超时）」（§8.2/§8.4）。测试覆盖 `finalAt` 前 100ms 的亚秒边界。
 
 ---
-## 8. TUI：状态栏替换、预览抽屉与全屏查看器
+## 8. TUI：常驻状态栏、子 agent 状态抽屉、预览抽屉与全屏查看器
 
-### 8.1 状态区替代底部状态栏（O-2 / M-10）
+### 8.1 常驻状态栏与可切换子 agent 状态抽屉（O-2 / M-10）
 
 **显示规则**
 
-- `m.subagents.active() == 0`（无运行中子 agent）：底部状态栏**完全走既有路径**——`statusBar.Render(width, section)` 1 行、`statusPanel` 抽屉（打开/关闭/窗口/命中/滚动）、`relayout` 公式（等价性见下）与 `renderContent` 的组装顺序都**保持逐字节不变**；因此所有既有状态栏/抽屉测试与帧高度测试不需要改断言。子 agent 模式下状态栏抽屉永远关闭。
+- 底部状态栏**始终存在**，永远是 shell 的最后一行（`barRows() == 1`）。`statusBar` 新增 `subagents int` 字段与 `sectionSubagent` 块：`SetSubagents(n)` 更新数量，`segments()` 在 `n > 0` 时输出 `◈ N`（当前选中/打开的块用 active 调色板高亮），`n == 0` 时完全不输出，因此无子 agent 时栏的渲染与改动前**逐字节一致**。绘制与命中统一经由 `m.renderedStatusBar()`（覆盖 `subagents` 数量）与 `m.activeStatusSection()`（子 agent 抽屉打开且无 classic 抽屉时高亮 `sectionSubagent`，否则高亮 `section`）。
+- `m.subagents.active() == 0`：`◈ N` 不出现；`statusPanel` 抽屉（打开/关闭/窗口/命中/滚动）、`relayout` 公式（等价性见下）与 `renderContent` 的组装顺序都保持逐字节不变；子 agent 抽屉不可能打开（`panelOpen` 被 `detachRow` 在最后一行移除时清零）。
 - `m.subagents.active() > 0`：
-  - 底部状态栏不渲染；进入该模式时关闭原 `statusPanel` 抽屉（`m.statusPanel.close()`），模式期间不可打开（点击底部不再查 `statusBar.sectionAt`）。
-  - 底部区域由子 agent 状态区占据：一行一个运行中子 agent（`m.subagents.order` 派发顺序），结束（retire）立即移除，其余行保持相对顺序。
-  - 状态栏字段（model/thinking/context/git/task 等）仍在原 setter/事件路径上更新，只是不绘制；最后一个子 agent 移除后恢复原状态栏，且与「从未进入子 agent 模式」的同一状态模型逐字节一致。
-  - 该替换同样适用于 `m.input.Fullscreen()`（全屏 composer）：编辑器上方不变，底部状态区仍显示。
-  - `/new`、`/resume` 等会话切换后按 §8.2/§8.4 的 `swapToSession` 立即刷新并重建状态区。
+  - 栏上出现 `◈ N` 块；点击该块调用 `toggleSubagentPanel()`：关闭时调用 `openSubagentPanel()`（关闭 classic `statusPanel` 抽屉并置 `panelOpen=true`），打开时调用 `closeSubagentPanel()`（清 `panelOpen`、清选择、若有预览则 `closeInspector(retireObserved)` 并返回其 Release cmd）。`◈ N` 不依赖 `statusPanel` 是否打开；打开 classic 抽屉会关闭子 agent 抽屉，反之亦然，二者互斥。
+  - 子 agent 抽屉默认**关闭**；关闭时不预留、不绘制任何行，但 `subagentPanel` 仍持续接收 `subAgentProgressMsg`/`refreshLiveChildren` 更新，重新打开即可看到当前状态。
+  - 抽屉打开时，在状态栏**上方**绘制子 agent 状态行：一行一个运行中子 agent（`m.subagents.order` 派发顺序），结束（retire）立即移除，其余行保持相对顺序；最后一个子 agent 移除时 `detachRow` 自动清零 `panelOpen`，状态栏恢复逐字节原样。
+  - 状态栏字段（model/thinking/context/git/task 等）仍在原 setter/事件路径上更新并继续绘制；子 agent 计数在 `refreshStatusCounts`/`relayout` 及 `renderedStatusBar` 同步。
+  - 该规则同样适用于 `m.input.Fullscreen()`（全屏 composer）：编辑器上方不变，常驻状态栏与已打开的抽屉仍显示在上方。
+  - `/new`、`/resume` 等会话切换后按 §8.2/§8.4 的 `swapToSession` 立即刷新并重建状态栏项与已打开的抽屉。
 
 **共享底部分配器（M-10 核心，修正环依赖与行数计量）**
 
@@ -1101,17 +1105,20 @@ func (h *Host) SubAgentTranscript(ctx context.Context, sessionID, id string, q a
 // bottomChromeLayout 是一次性算出的底部几何，绘制、relayout、命中测试与测试镜像
 // (frameassembly_test.go) 全部使用同一个返回值，绝不各自重算。
 type bottomChromeLayout struct {
-    statusMode         bool     // true = 子 agent 状态区（无原状态栏/抽屉）；false = 原状态栏（+可选抽屉）
-    visible            []string // 状态区可见的 id（窗口平移后，长度 <= maxSubagentStatusRows）
-    overflow           int      // 状态区溢出隐藏的运行中数量（>0 时渲染 1 行溢出摘要）
+    statusMode         bool     // true = 子 agent 状态抽屉打开（绘制在常驻状态栏上方）；false = 未打开
+    visible            []string // 状态抽屉可见的 id（窗口平移后，长度 <= maxSubagentStatusRows）
+    overflow           int      // 状态抽屉溢出隐藏的运行中数量（>0 时渲染 1 行溢出摘要）
     overflowRow        int      // 溢出摘要行数：0 或 1
     previewContentRows int      // 预览正文行数（0 表示未显示）
     previewShown       bool     // 预览是否实际渲染
-    statusRows         int      // 状态区总行数（len(visible)+overflowRow）；classic 模式为 1（状态栏）
+    statusRows         int      // 子 agent 状态抽屉行数（len(visible)+overflowRow）；抽屉关闭时为 0
     drawerRows         int      // classic 模式下打开的 statusPanel 抽屉行数（含 header）
     statusDrawer       bool     // classic 模式下状态栏抽屉是否打开
     previewHidden      bool     // 预览状态被保留但因高度不足隐藏
 }
+
+// barRows 恒为 1：常驻状态栏始终是 shell 的最后一行。
+func (l bottomChromeLayout) barRows() int { return 1 }
 
 // bottomChrome 是纯函数：inputRows 由调用方显式传入——内联 composer 传 m.input.Height()，
 // 全屏 composer 传 0（与 statusPanelCapacity 的既有约定一致：全屏 composer 从剩余行里
@@ -1119,7 +1126,7 @@ type bottomChromeLayout struct {
 // 的环（MiniMax N-2）。
 func (m Model) bottomChrome(inputRows int) bottomChromeLayout
 func (l bottomChromeLayout) previewRows() int // previewShown ? 1(header)+previewContentRows+1(hint) : 0
-func (l bottomChromeLayout) totalRows() int   // statusRows + previewRows() + drawerRows
+func (l bottomChromeLayout) totalRows() int   // barRows() + statusRows + previewRows() + drawerRows
 func (m Model) bottomChromeLayout() bottomChromeLayout // inputRows = 0 if input.Fullscreen() else input.Height()
 func (m Model) bottomChromeHeight() int                // layout.totalRows()
 ```
@@ -1128,33 +1135,33 @@ func (m Model) bottomChromeHeight() int                // layout.totalRows()
 
 分配算法（`inputRows` 已由参数给出；确定性降级，先满足底部最必要项，再压内容）：
 
-1. **classic 模式**（`active == 0`）：直接用既有公式——`statusRows=1`；`drawerRows = statusPanelHeight()`（既有 `statusPanelCapacity` 公式保持不变，内部全屏 composer 仍按 0 行输入计算）；`previewShown=false, previewContentRows=0`；`statusDrawer = m.statusPanel.open()`。`totalRows() == 1 + statusPanelHeight()`，与旧 `relayout` 的 `1 + m.statusPanelHeight()` 完全相等。
-2. **子 agent 模式**（`active > 0`）：`otherFixed` = 输入框行数（= 参数 `inputRows`）+ 菜单 + 各 picker + ask + permission + queue + chips + spinner/compacting 行。`avail = m.height - otherFixed`。
+1. **抽屉关闭**（`active == 0` 或 `!m.subagents.panelOpen` 或 `statusPanel.open()`）：不使用子 agent 状态行——`statusRows=0, previewShown=false, previewContentRows=0`；`drawerRows = statusPanelHeight()`（既有 `statusPanelCapacity` 公式保持不变，内部全屏 composer 仍按 0 行输入计算）；`statusDrawer = m.statusPanel.open()`；`totalRows() == 1 + statusPanelHeight()`，与旧 `relayout` 的 `1 + m.statusPanelHeight()` 完全相等。
+2. **子 agent 抽屉打开**（`active > 0 && m.subagents.panelOpen && !m.statusPanel.open()`）：`otherFixed` = 输入框行数（= 参数 `inputRows`）+ 菜单 + 各 picker + ask + permission + queue + chips + spinner/compacting 行。`avail = m.height - otherFixed - barRows()`（常驻状态栏占 1 行）。
    - `desiredVisible = min(active, maxSubagentStatusRows, max(1, m.height/3))`；`overflowRow = 1` iff `desiredVisible < active`。
    - 预览期望行只由状态输入 `m.inspector.mode == inspectorPreview` 决定（n-11 修复：**不读 `previewHidden`**，它是本函数的输出）：期望 `wantContent = min(8, max(1, m.height/4))`；预览总行 `wantPreview = 2 + wantContent`；关闭时 `wantPreview=0`。
    - 让 `chrome = desiredVisible + overflowRow + wantPreview`（若预览关闭则 `wantPreview=0`）。**当 `chrome > avail` 时按顺序降级直到装下或全为 0**：
      1. 压缩预览正文（`wantContent--`，直到 0；`wantContent==0` 时预览仍可显示 header+hint，或按第 4 步隐藏）；
-     2. 压缩状态区可见行（`desiredVisible--`，直到 1；`overflowRow` 相应保持 1 若 `desiredVisible < active`）；
+     2. 压缩状态抽屉可见行（`desiredVisible--`，直到 1；`overflowRow` 相应保持 1 若 `desiredVisible < active`）；
      3. 去掉溢出摘要行（`overflowRow=0`）；
      4. 隐藏预览（`previewShown=false, previewHidden=true, wantPreview=0`；`mode` 保留）；
-     5. 状态区可见行降到 0（`statusRows=0, overflowRow=0`）。
+     5. 状态抽屉可见行降到 0（`statusRows=0, overflowRow=0`）。
    - 不变式：`otherFixed + totalRows() <= m.height` 对所有 `avail >= 0` 成立（当 `avail <= 0` 时子 agent 模式产出 `statusRows=0, previewShown=false`，不写其它组件，由既有 `clipFrameToHeight` 兜底；与既有 `TestFrameHeightClipsOverloadedChrome` 语义一致）。注意 `TestFrameHeightClipsOverloadedChrome` 故意在内联 composer 下让 **otherFixed 本身**超过 height（例如很高的队列/overlay），因此「装配行数 == height」只在 `otherFixed + totalRows() <= height` 时成立（n-5 修复）。
    - 若 `visible` 不包含当前选中/预览目标，窗口平移使其可见（默认从第一个开始，平移后序号仍显示全局 `i/total`）。
    - `maxSubagentStatusRows = 6`；预览 hint 行固定 1 行（`… 还有 N 块 · Enter 全屏 · ↑/↓ 切换 · Esc 关闭`）；`startupGrace = 5 * time.Second` 与 `transcriptRequestTimeout = 10 * time.Second` 在 `subagentinspect.go` 顶部声明为包级常量（n-11）。
 
 **使用点（修正 `relayout` 双计，MiniMax N-1）**：
 
-- `classic` 等价性证明：旧 `relayout` 的 `rows = height - 1 - input.Height() - menu - … - statusPanelHeight()`；新公式 `rows = height - input.Height() - menu - … - layout.totalRows()`，classic 下 `layout.totalRows() == 1 + statusPanelHeight()`，两者**逐项相等**（没有前导 `-1`）。子 agent 模式 `layout.totalRows()` 已含状态区/预览/抽屉，不再有旧的 `m.subagents.lineCount` 扣减（旧内联面板移除）。
+- 等价性证明：旧 `relayout` 的 `rows = height - 1 - input.Height() - menu - … - statusPanelHeight()`；新公式 `rows = height - input.Height() - menu - … - layout.totalRows()`，classic 下 `layout.totalRows() == barRows() + statusPanelHeight() == 1 + statusPanelHeight()`，两者**逐项相等**（没有前导 `-1`）。子 agent 抽屉打开时 `layout.totalRows()` 已含常驻状态栏 + 状态抽屉/预览，不再有旧的 `m.subagents.lineCount` 扣减（旧内联面板移除）。
 - `relayout()` 顺序（无环）：
   1. `m.input.SetWidth(m.width)`；
   2. `layout := m.bottomChromeLayout()`（全屏 composer 时 `inputRows=0`）；
   3. 若 `m.input.Fullscreen()`：`m.input.SetFullHeight(max(m.height - layout.totalRows(), fullscreenMinRows))`（classic 下等于旧的 `height - 1 - statusPanelHeight()`）；
   4. `rows := m.height - m.input.Height() - menu - pickers - chips - layout.totalRows() - ask.rows(...) - permission.rows(...) - promptQueueRows(...)`；`if m.running || m.compacting.active { rows-- }`；`if rows < 0 { rows = 0 }`；`m.transcript.setSize(m.width, rows)`。
-- **极小终端的全屏 composer（显式分类，Kimi M-10）**：`input.setFullRows` 的既有 `fullscreenMinRows=4` 保持不变。当 `m.height - layout.totalRows() < fullscreenMinRows`（例如 height 1..3，或 height 4 且有底部 chrome）时，composer 自身强制 4 行，装配后的 shell 高于终端，由既有 `clipFrameToHeight` 从顶部裁剪（与今天 Ctrl+E + 抽屉在极小终端的行为完全一致）。本规格**不**声称此类极端情形 `frameOverflow==0`：测试对 inline composer 要求溢出=0；对 fullscreen composer 在 `height >= totalRows + fullscreenMinRows` 时要求溢出=0，在更小高度断言「无 panic、底部最末行仍归属状态区/状态栏、点击命中与裁剪后的屏幕行一致」。
-- `renderContent()`：子 agent 模式不渲染 `m.statusBar`，底部按 `layout.totalRows()` 行组装 `renderSubagentPreview`（若 `previewShown`）与 `renderSubagentStatus`；classic 路径代码顺序与文本逐字节不变。**挂起规则见 §8.9：底部区域始终按 `layout` 绘制（reserved == painted）**，即使上层有阻塞 Overlay。
+- **极小终端的全屏 composer（显式分类，Kimi M-10）**：`input.setFullRows` 的既有 `fullscreenMinRows=4` 保持不变。当 `m.height - layout.totalRows() < fullscreenMinRows`（例如 height 1..3，或 height 4 且有底部 chrome）时，composer 自身强制 4 行，装配后的 shell 高于终端，由既有 `clipFrameToHeight` 从顶部裁剪（与今天 Ctrl+E + 抽屉在极小终端的行为完全一致）。本规格**不**声称此类极端情形 `frameOverflow==0`：测试对 inline composer 要求溢出=0；对 fullscreen composer 在 `height >= totalRows + fullscreenMinRows` 时要求溢出=0，在更小高度断言「无 panic、底部最末行仍归属状态栏、点击命中与裁剪后的屏幕行一致」。
+- `renderContent()`：常驻状态栏始终绘制为最后一行（`renderedStatusBar().Render(width, activeStatusSection())`）；子 agent 抽屉打开时，在它与 composer 之间按 `layout` 组装 `renderBottomAboveBar`：`renderSubagentPreview`（若 `previewShown`）在上、`renderSubagentStatus` 在下，或 classic 的 `statusPanelView`（二者互斥）。抽屉关闭时该区域为空，classic 路径的代码顺序与文本逐字节不变。**挂起规则见 §8.9：底部区域始终按 `layout` 绘制（reserved == painted）**，即使上层有阻塞 Overlay。
 - `fullscreenRows()` 改为 `fullscreenRows(layout bottomChromeLayout) int`：`if m.height <= 0 { return 0 }`；`return max(m.height - layout.totalRows(), fullscreenMinRows)`。调用点统一先算 `layout`。
-- 命中测试：`subagentStatusRowAt`、`subagentPreviewAt`、`onStatusBar`/`onBottomStatusArea`、`pointerOverStatusPanel` 全部调用 `bottomChromeLayout()` 取几何（不是各自推算）。
-- 测试镜像 `frameassembly_test.go` 的 `frameAssemblyRows` **不再复制公式**：从 `layout` 加各组件的实际渲染行数独立计数（transcript 视口 + spinner + overlay + queue + chips + composer + 预览行 + 状态区/状态栏 + 抽屉），并断言 `layout.totalRows() == 预览实际行数 + 底部实际行数`、`装配行数 == height`（或显式归入上述 fullscreen-composer 极小终端类 / otherFixed 超限类）、末行归属正确。
+- 命中测试：`renderedStatusBar().sectionAt`、`subagentStatusRowAt`、`subagentPreviewAt`、`onStatusBar`/`onBottomStatusArea`、`pointerOverStatusPanel`、`pointerOverSubagentDrawer` 全部调用 `bottomChromeLayout()` 取几何（不是各自推算）。
+- 测试镜像 `frameassembly_test.go` 的 `frameAssemblyRows` **不再复制公式**：从 `layout` 加各组件的实际渲染行数独立计数（transcript 视口 + spinner + overlay + queue + chips + composer + 预览行 + 子 agent 状态行 + 常驻状态栏 + classic 抽屉），并断言 `layout.totalRows() == 预览实际行数 + 底部实际行数`、`装配行数 == height`（或显式归入上述 fullscreen-composer 极小终端类 / otherFixed 超限类）、末行归属正确。
 
 **行格式**（宽度自适应，使用 `ui.Width`/`TruncateToWidth`，不拆 CJK/emoji）：
 
@@ -1164,7 +1171,7 @@ func (m Model) bottomChromeHeight() int                // layout.totalRows()
 ```
 
 - 前缀：当前选中/预览目标行用 `❯`/高亮底色；其余行使用 spinner 帧（复用 frame clock 当前帧；`m.spinner` 不可用时用静态 `⏺`）。序号 `i/total`（全局）。溢出摘要行 `… 还有 N 个运行中`（不可点击，样式 dim）。
-- **空闲时的 spinner 帧（O-5）**：`spinnerTickMsg` 中 `m.spinner.advance()` 的条件改为 `m.running || m.subagents.active() > 0`（即后台子 agent 无前景运行时也推进帧），避免状态区所有行停在同一个静止字形；frame clock 的停机条件不变（`!running && active==0 && !inspectorNeedsClock()`）。
+- **空闲时的 spinner 帧（O-5）**：`spinnerTickMsg` 中 `m.spinner.advance()` 的条件改为 `m.running || m.subagents.active() > 0`（即后台子 agent 无前景运行时也推进帧），避免状态抽屉所有行停在同一个静止字形；frame clock 的停机条件不变（`!running && active==0 && !inspectorNeedsClock()`）。
 - 描述：`Description`；为空时回退到 `program/agent` 或 id（`job-1` / tool call id）。活动：`Activity`；若 metadata 最后有 `latestDetail()` 则拼成 `Editing internal/auth.go`（沿用 `subagentRow.latestDetail` 规则）；`sanitizeRowText` 单行化。耗时：`StartedAt` 与 `now` 实时计算（`mm:ss`，≥1h `h:mm:ss`）。token：`Tokens` 显示 `↓12,480`（未知省略）。
 - 选中/预览行高亮；鼠标悬停无关。
 
@@ -1219,7 +1226,7 @@ type subagentInspector struct {
     finalAt      time.Time // 最终拉取截止（5s）
     finalPending bool      // 目标已结束，等待最终拉取（含其续页）完成/超时
     frozen       bool      // 全屏目标已结束且最终拉取完成/失败：停止轮询
-    ended        bool      // 目标已从状态区移除（retired）
+    ended        bool      // 目标已从状态抽屉移除（retired）
     terminalErr  string    // 终止错误提示（unsupported/forbidden/too large/invalid params/desync）；粘性
     unsupported  bool      // 旧 host 一次性探测结果（sessionGen 重置）
     pinSeq       uint64    // 本 watchID 的单调请求序号（每次发请求 +1；Release 携带自身序号；R5-8/N5-4）
@@ -1547,11 +1554,11 @@ const (
   - 目标 id 仍在 `m.subagents.order` 且处于启动宽限内（`starting` 为零则置 `now`；`now < starting.Add(startupGrace)`）：保留「启动中…」占位，按普通退避重试。宽限到期由 `inspectorCheckTick` 置终止错误并清 `starting`。
   - 目标不在状态行（已退役且已从 retired 淘汰）：预览 → `closePreview`；全屏 → 冻结：`frozen=true, finalPending=false, ended=true`，保留最后一次成功快照，header/footer 标「已结束（最终内容可能不完整：子 agent 已不可用）」。
 - `ErrTranscriptCursorExpired`：`discardPending(view)`；`return bumpResync(view, "cursor expired", false)`（N-10：不计入终态阈值；立即全量同步，不计退避）；清 `starting`。
-- `ErrTranscriptUnsupported`：`settleTerminal("远端不支持子 agent 转录查询")`，`unsupported=true`（sessionGen 内不再请求）；保留状态区；清 `starting`。
+- `ErrTranscriptUnsupported`：`settleTerminal("远端不支持子 agent 转录查询")`，`unsupported=true`（sessionGen 内不再请求）；保留常驻状态栏与状态抽屉；清 `starting`。
 - `ErrTranscriptForbidden`：`settleTerminal("无权限查看该子 agent 转录（需要会话历史读取权限）")`；清 `starting`。
 - `ErrTranscriptTooLarge`：`settleTerminal("转录片段超过协议帧上限")`，保留已到达内容；清 `starting`。
 - `INVALID_PARAMS`（`WireError CodeInvalidParams`）：`settleTerminal("转录请求无效："+消息)`；不重试。
-- `ErrClosed`：走 `resetSubagentInspector()`（**不发 Release**——host 已关闭，请求无处送达；释放并换新 `watchID`/`pinSeq`、清视图/缓存/选择；若仍有 active 行状态区继续；K8-4 / K9-1 与 §8.2 规则 8 一致）。
+- `ErrClosed`：走 `resetSubagentInspector()`（**不发 Release**——host 已关闭，请求无处送达；释放并换新 `watchID`/`pinSeq`、清视图/缓存/选择；若仍有 active 行常驻状态栏与状态抽屉继续；K8-4 / K9-1 与 §8.2 规则 8 一致）。
 - 其它（可重试）：保留现有内容；`errMsg = "获取失败：" + err + "（重试中）"`；退避 `0.5s → 1s → 2s` 封顶；`nextTry = now + backoff[retry]`；`retry++`；若 `finalPending` 且 `now >= finalAt` → 冻结不完整（§8.4）。`context.Canceled` 的响应已按 reqID 丢弃；`DeadlineExceeded` 视为可重试（final 期间仍受 `finalAt` 约束）。
 - `settleTerminal(msg)`：`terminalErr=msg`（粘性）、`starting=0`、`retry=0`、取消在途（若有）；若 `finalPending` → 同时 `frozen=true, finalPending=false, ended=true` 并标注不完整；否则停在当前内容并显示错误。
 
@@ -1579,7 +1586,7 @@ const (
 - **`retireSweep` 且该 id 从未在 `everLive` 出现（MiniMax N-3 修复）**：**只从 `m.subagents` 移除行，不 tombstone、不通知检查器结束流程（不关预览、不冻结、不发起/不触发最终拉取）**。若检查器当前目标正是该 id（预览或全屏）：保持 `mode/targetID`，清空 `errMsg/retry`，把 `starting = now`（重给一个 `startupGrace` 窗口）；若子 agent 随后注册（`observe` 重新收养行），继续正常轮询/增量拉取且不显示「已结束」；若窗口内仍不注册，由 `inspectorCheckTick` 的宽限到期退出（`terminalErr="子 agent 尚未注册或已不可用"`）。测试：「run 结束 → 宽限过期被 sweep → 3s 后子 agent 注册 → 检查器恢复轮询且不显示已结束」。
 - 其它 reason（`retireObserved`/`retireLaunchFail`，或 `retireSweep` 但该 id 曾在 `liveSeen` 出现）：先更新 `m.subagents`（去掉行、移入 `retired` tombstone——仅当 `reason == retireObserved` 或 `retireLaunchFail`；`retireSweep` 若曾在 `liveSeen` 出现也 tombstone）。
 - 通知检查器：若 `id != inspector.targetID` 或检查器未打开 → 清理 `views[id]`（LRU，关闭 store），无其它动作。
-- 若 `mode == inspectorPreview`：关闭预览（等价于调用 `closeInspector(retireObserved)` 并把它返回的 Release cmd 作为本函数返回值；`mode=none`、清选择、`releaseSubAgentPin(m.currentSessionID(), targetID, watchID, ++inspector.pinSeq)`，见 §8.2 Release 调用点）、清 `view` 缓存；恢复底部（若这是最后一个，原状态栏回来）。
+- 若 `mode == inspectorPreview`：关闭预览（等价于调用 `closeInspector(retireObserved)` 并把它返回的 Release cmd 作为本函数返回值；`mode=none`、清选择、`releaseSubAgentPin(m.currentSessionID(), targetID, watchID, ++inspector.pinSeq)`，见 §8.2 Release 调用点）、清 `view` 缓存；若这是最后一个子 agent，`detachRow` 同时清零 `panelOpen` 关闭状态抽屉，常驻状态栏的 `◈ N` 项消失并逐字节恢复。
 - 若 `mode == inspectorFullscreen`：
   - 若已 `frozen` → 幂等 no-op（保留终态画面）。
   - 否则 `ended=true`、`finalPending=true`、`finalAt=now+5s`；按 §8.2 规则 3 抢占/续接最终拉取（若 `pending.fromFinal` 则不打断；否则丢弃非 final 的 pending、取消 poll/page、立即 `transcriptFinal`）。
@@ -1609,15 +1616,16 @@ const (
 ### 8.5 布局与命中测试
 
 - 几何全部来自 `bottomChromeLayout()`（§8.1）；`relayout`、`renderContent`、`fullscreenRows(layout)`、`pointerOverStatusPanel`、`onStatusBar`/`onBottomStatusArea`、`subagentStatusRowAt`、`subagentPreviewAt`、测试镜像都调用它。
-- **状态区命中**：最底部 `statusRows` 行；`visible` 行中第 `i` 行点击 → 该 id（溢出摘要行不可点）；`statusMode==false` 时 `subagentStatusRowAt` 返回 false。
-- **预览命中**：预览占状态区上方 `layout.previewRows()` 行（header + content + hint）当 `previewShown`；点击预览任意行（header/内容/提示）→ 进入全屏（M-9：点击 preview 区域总是进入全屏）。
+- **常驻状态栏命中**：最底部 1 行（`barRows()`）；`renderedStatusBar().sectionAt(x, width, activeStatusSection())` 返回 `sectionSubagent` 时点击调用 `toggleSubagentPanel()`，返回其它可点块时切换 classic `statusPanel` 抽屉（并关闭子 agent 抽屉）。
+- **状态抽屉命中**：状态抽屉打开时占状态栏上方的 `statusRows` 行（`layout.statusMode==true`）；`visible` 行中第 `i` 行点击 → 该 id（溢出摘要行不可点）；抽屉关闭时 `subagentStatusRowAt` 返回 false。
+- **预览命中**：预览占状态抽屉上方 `layout.previewRows()` 行（header + content + hint）当 `previewShown`；点击预览任意行（header/内容/提示）→ 进入全屏（M-9：点击 preview 区域总是进入全屏）。
 - **全屏命中**：遮罩期间整屏只有滚轮事件交给查看器正文滚动；点击不开始文本选择（`m.sel = selection{}`；禁用选择拖拽）；`onScrollbar` 返回 false。
-- **原状态栏抽屉**：classic 路径不变；子 agent 模式下 `statusPanel` 强制关闭且点击底部不会打开抽屉；切回 classic 时若 `section` 已是 none，状态栏正常可点。
-- **全屏 composer（Ctrl+E）**：`fullscreenRows(layout) = max(height - layout.totalRows(), fullscreenMinRows)`；子 agent 状态区/预览在编辑器下方照常渲染与命中；预览打开时仍按 §8.9 的按键优先级（全屏 composer 拥有按键，预览仅鼠标可点；`Enter` 归编辑器）。极小终端按 §8.1 的显式分类处理。
+- **原状态栏抽屉**：classic 路径不变；它与子 agent 状态抽屉互斥——点击另一块会关闭对方，反之亦然；常驻状态栏始终可点。
+- **全屏 composer（Ctrl+E）**：`fullscreenRows(layout) = max(height - layout.totalRows(), fullscreenMinRows)`；常驻状态栏与已打开的子 agent 状态抽屉/预览在编辑器下方照常渲染与命中；抽屉关闭时点击 `◈ N` 仍可展开（点击归鼠标）；预览打开时仍按 §8.9 的按键优先级（全屏 composer 拥有按键，预览仅鼠标可点；`Enter` 归编辑器）。极小终端按 §8.1 的显式分类处理。
 - **阻塞层与全屏 composer（MiniMax N-5 修复）**：当 `m.blockingOverlayActive()` 为 true 而 `m.input.Fullscreen()` 为 true（ask/permission/compacting/picker/menu/toolView 在 composer 全屏期间激活），**先退出 composer 全屏**（`m.input.SetFullscreen(false, 0)`，保留草稿；与进入检查器全屏时同一处理）再 `relayout()`，然后按普通布局绘制阻塞层与底部区域。此规则集中在 `m.reconcileComposerFullscreen()`，**只在 `Update` 处理任何可能激活阻塞层的消息后与 `handleKey` 入口调用**（两者返回值接收者，状态改动可持久化；`renderContent` 是值接收者，**不得**在其中改状态，只按 `m.blockingOverlayActive()` 选择渲染分支，OBS-6/N4-O4-1）；保证阻塞层永远可见且拥有按键、reserved==painted；进入检查器全屏保持同样的退出。
 - 预览隐藏态（`previewHidden`）：渲染不画预览，键盘/点击不作用于预览（但 `mode` 保留；高度恢复后重新显示）。`Esc` 仍关闭预览（若焦点不在阻塞层）。
 
-### 8.6 子 agent 状态区渲染细节
+### 8.6 子 agent 状态抽屉渲染细节
 
 新增 `internal/cli/tui/subagentstatus.go`：
 
@@ -1629,7 +1637,7 @@ func (m Model) subagentVisibleIDs() (ids []string, start int) // 窗口平移后
 
 - 行内容见 §8.1；所有文本 `sanitizeRowText`，宽度 `ui.TruncateToWidth`（优先保留序号/描述，其次活动，再耗时/token；窄宽度可省略部分段，但不拆分 CJK/emoji）；选中/预览用 `m.theme` 高亮。
 - 时间与 spinner 用 `now` 与 `m.spinner` 当前帧，不建 ticker；后台 active 时 spinner 帧随 frame clock 推进（§8.1 O-5）。
-- 视觉上与原状态栏明显区分（状态行用 `theme.System`/`theme.Accent`，不占满色块），但复用同宽高约束。
+- 视觉上与原状态栏明显区分（状态行用 `theme.System`/`theme.Accent`，不占满色块），但复用同宽高约束；它们绘制在常驻状态栏**上方**，状态栏本身始终是最后一行。
 - 溢出摘要 `… 还有 N 个运行中`；`N = active - len(visible)`。
 - 失败/结束无额外行（结束即移除）。
 
@@ -1637,7 +1645,7 @@ func (m Model) subagentVisibleIDs() (ids []string, start int) // 窗口平移后
 
 （`subagentinspect.go` 内实现，绘制函数 `renderSubagentPreview`）
 
-- 位置：紧贴状态区上方，占原状态栏抽屉槽位；`statusPanel` 与预览互斥（子 agent 模式下 statusPanel 关闭；打开预览不影响 classic 状态栏因为此时 active>0）。
+- 位置：紧贴子 agent 状态抽屉上方（与 classic 抽屉共用状态栏上方槽位）；`statusPanel` 与子 agent 状态抽屉/预览互斥（打开预览会关闭 classic 抽屉并确保子 agent 抽屉打开）。
 - 结构（宽度 = 终端宽度；扁平风格）：
 
 ```
@@ -1661,7 +1669,7 @@ func (m Model) subagentVisibleIDs() (ids []string, start int) // 窗口平移后
 
 ### 8.8 全屏实时查看器
 
-- 进入：预览中 `Enter`（composer 为空）或点击预览区域。遮罩整屏（不渲染 transcript、spinner、composer、状态区、状态栏；进入时清除鼠标选择、退出卡片选择 `selectedCardID=""`、禁用选择拖拽）；进入时若 `m.input.Fullscreen()` 先 `SetFullscreen(false, 0)`（§8.9）；若此时存在阻塞层（§8.9），查看器**挂起**：不绘制、不取键、状态保留，阻塞层结束后自动恢复全屏（阻塞层激活时同样先退出 composer 全屏）。
+- 进入：预览中 `Enter`（composer 为空）或点击预览区域。遮罩整屏（不渲染 transcript、spinner、composer、状态抽屉、常驻状态栏；进入时清除鼠标选择、退出卡片选择 `selectedCardID=""`、禁用选择拖拽）；进入时若 `m.input.Fullscreen()` 先 `SetFullscreen(false, 0)`（§8.9）；若此时存在阻塞层（§8.9），查看器**挂起**：不绘制、不取键、状态保留，阻塞层结束后自动恢复全屏（阻塞层激活时同样先退出 composer 全屏）。
 - 布局（`height` 行；统一由 `fullscreenInspectorLayout(height)` 给出，保证任何高度都有定义）：
   - `height >= 4`：第 1 行 header；第 2..height-1 body（`lineWindow`）；最后 1 行 footer。
   - `height == 3`：header + 1 body + footer。
@@ -1732,7 +1740,7 @@ type blockRowSource interface {
 - 键盘/鼠标范围：
   - 全屏期间拦截所有可打印按键（不向 composer 写入）；只处理导航/切换/Esc、滚动键、滚轮与全局 Ctrl+C/Ctrl+D（保持既有语义）。
   - 鼠标：滚轮滚动 3 行（复用 `wheelRows` 或既有常量）；点击不产生选择/不切换卡片。
-  - Esc（非阻塞层）：当前目标存活 → 回预览（`mode=preview`，`targetID` 保持不变、释放 `window` 但保留 view）；目标已结束/冻结 → 退出全屏（`mode=none`、按 §8.2「Release 调用点」发 Release、清 `window`/索引/行缓存，不回到已结束目标的预览）。退出后若有存活子 agent，底部状态区继续显示；无则恢复原状态栏。
+  - Esc（非阻塞层）：当前目标存活 → 回预览（`mode=preview`，`targetID` 保持不变、释放 `window` 但保留 view）；目标已结束/冻结 → 退出全屏（`mode=none`、按 §8.2「Release 调用点」发 Release、清 `window`/索引/行缓存，不回到已结束目标的预览）。退出后若有存活子 agent，常驻状态栏的 `◈ N` 项与状态抽屉继续显示；无则抽屉关闭、状态栏恢复逐字节原样。
 
 ### 8.9 按键与渲染优先级矩阵（M-9，修正挂起行数一致性与 composer 全屏阻塞层）
 
@@ -1740,16 +1748,16 @@ type blockRowSource interface {
 
 | 优先级 | 模式 | 键归属 | 渲染 |
 |---|---|---|---|
-| 1 | ask 提问面板（`m.ask != nil`） | ask 处理器 | ask 面板；底部按 `layout` 照常绘制（状态区/预览/状态栏）；全屏查看器**挂起**（不绘制）；composer 全屏已退出（`reconcileComposerFullscreen`） |
+| 1 | ask 提问面板（`m.ask != nil`） | ask 处理器 | ask 面板；底部按 `layout` 照常绘制（抽屉/预览/常驻状态栏）；全屏查看器**挂起**（不绘制）；composer 全屏已退出（`reconcileComposerFullscreen`） |
 | 2 | permission 请求（`m.permission != nil`） | permission 处理器 | permission 面板；底部照常绘制；全屏查看器挂起；composer 全屏已退出 |
 | 3 | compacting 粘性态 | `handleCompactingKey` | compacting 状态行；底部照常绘制；全屏查看器挂起；composer 全屏已退出 |
 | 4 | modelPicker / skillArgForm / skillPicker / mcpPicker / session picker（active） | 各 picker | picker 面板；底部照常绘制；全屏查看器挂起；composer 全屏已退出 |
 | 5 | 活动 toolView 键盘（`handleToolViewKey`） | 工具面板 | 工具面板；底部照常绘制；全屏查看器挂起；composer 全屏已退出 |
 | 6 | slash 菜单（`m.menu.active`） | 菜单 | 菜单；底部照常绘制；全屏查看器挂起；composer 全屏已退出 |
-| 7 | **全屏检查器**（`mode==fullscreen` 且无阻塞层） | 查看器（§8.8）；Esc/Tab/Shift+Tab/滚动键/Home/End/滚轮、Ctrl+C/Ctrl+D；其它可打印键吞掉 | 整屏遮罩（仅查看器）；`renderContent` 直接返回查看器画面；底部区域不渲染（整屏被查看器占据）；进入时已退出 composer 全屏 |
-| 8 | 状态栏抽屉（`statusPanel.open()`，仅 classic 且无 active） | 抽屉（既有） | 抽屉；无子 agent 时检查器不打开 |
-| 9 | **预览**（`mode==preview` 且无阻塞层且 **`!m.input.Fullscreen()`**） | 仅当 `m.input.Value() == ""`：↑/↓/Enter/Esc；composer 非空时预览不消费 Enter/↑/↓；**Esc 在 composer 非空时也关闭预览**；N-9：全屏 composer 时预览不消费任何键，`Enter`/`↑/↓`/`Esc` 归编辑器（第 12 行） | 预览抽屉 + 状态区（状态区在下，预览在其上） |
-| 10 | 子 agent 选择（`panelOwnsArrows && active>0 && input.Value()==""`，仅非预览态） | ↑/↓ 选行、Enter 打开预览、Esc 清选择（既有行为迁移） | 状态区高亮 |
+| 7 | **全屏检查器**（`mode==fullscreen` 且无阻塞层） | 查看器（§8.8）；Esc/Tab/Shift+Tab/滚动键/Home/End/滚轮、Ctrl+C/Ctrl+D；其它可打印键吞掉 | 整屏遮罩（仅查看器）；`renderContent` 直接返回查看器画面；底部区域不渲染（整屏被查看器占据，含常驻状态栏）；进入时已退出 composer 全屏 |
+| 8 | 状态栏抽屉（`statusPanel.open()`）与子 agent 抽屉打开时的行选择 | 抽屉（既有）；子 agent 抽屉 ↑/↓ 选行、Enter 打开预览、Esc 清选择 | 常驻状态栏 + 上方抽屉/预览 |
+| 9 | **预览**（`mode==preview` 且无阻塞层且 **`!m.input.Fullscreen()`**） | 仅当 `m.input.Value() == ""`：↑/↓/Enter/Esc；composer 非空时预览不消费 Enter/↑/↓；**Esc 在 composer 非空时也关闭预览**；N-9：全屏 composer 时预览不消费任何键，`Enter`/`↑/↓`/`Esc` 归编辑器（第 12 行） | 预览抽屉 + 子 agent 状态抽屉 + 常驻状态栏（状态栏在下，状态抽屉居中，预览在其上） |
+| 10 | 子 agent 选择（`panelOwnsArrows && panelOpen && active>0 && input.Value()==""`，仅非预览态） | ↑/↓ 选行、Enter 打开预览、Esc 清选择（既有行为迁移）；再按 Esc（无选择时）关闭状态抽屉 | 子 agent 状态行高亮 |
 | 11 | 全局键（Esc 两阶段、Ctrl+C 选择复制/中断、Ctrl+D、Ctrl+O、Alt+↑/↓ 卡片选择、Ctrl+E 全屏 composer） | 既有 | 既有 |
 | 12 | composer 编辑器 | 编辑器 | composer |
 
@@ -1758,7 +1766,7 @@ type blockRowSource interface {
 - 全屏检查器存在时，全局键（Ctrl+C/Ctrl+D/Ctrl+O/Ctrl+E/Alt+方向）仍须可达：矩阵第 7 行规定查看器把 **Ctrl+C/Ctrl+D** 交回全局语义（不吞掉），Ctrl+O/Ctrl+E/Alt+方向在全屏下忽略；Esc 归查看器。
 - **挂起（suspend）规则（reserved == painted，修复 MiniMax N-3）**：`layout` 只依赖模型状态、不依赖挂起。当优先级 1–6 任一模式激活且检查器为全屏：
   - 键盘：归阻塞层；查看器不取键。
-  - 渲染：`renderContent` 走**普通布局**（与检查器未打开时相同：transcript（按 `relayout` 预留的视口）+ spinner + overlay/picker/menu + queue + chips + composer + **底部区域按 `layout` 照常绘制**：状态区/预览/状态栏/抽屉），**不画全屏遮罩**；被预留的每一行都被实际绘制，`len(rows)==height` 不变量与既有帧高度测试保持成立。
+  - 渲染：`renderContent` 走**普通布局**（与检查器未打开时相同：transcript（按 `relayout` 预留的视口）+ spinner + overlay/picker/menu + queue + chips + composer + **底部区域按 `layout` 照常绘制**：抽屉/预览/常驻状态栏），**不画全屏遮罩**；被预留的每一行都被实际绘制，`len(rows)==height` 不变量与既有帧高度测试保持成立。
   - 阻塞层结束后，若 `mode == fullscreen` 且目标仍有效，自动恢复全屏遮罩绘制与按键。
   - 预览在阻塞层期间同样照常绘制、保留占位，但不取键；阻塞层结束后恢复按键。
 - **全屏 composer 与阻塞层（MiniMax N-5 修复）**：`m.reconcileComposerFullscreen()` 在 `blockingOverlayActive()` 为真且 `m.input.Fullscreen()` 为真时调用 `m.input.SetFullscreen(false, 0)`（保留草稿）并 `relayout()`。触发点：`Update` 在分派消息后统一调用（覆盖后台子 agent 触发 ask/permission、compacting、picker、菜单激活等所有路径）以及 `handleKey` 入口（幂等防御）。**`renderContent` 是值接收者，不调用它改状态**（OBS-6），只按 `m.blockingOverlayActive()` 选择分支。因此阻塞层永远不会在 composer 全屏下不可见；进入检查器全屏（规则 §8.8）同样先退出 composer 全屏。测试：「Ctrl+E composer 全屏 → 后台 permission/ask 到达 → overlay 可见、composer 回内联、末行归属/装配行数正确、按键归 overlay；结束后全屏查看器（若原为挂起）恢复」。**不自动恢复 composer 全屏**（与 Esc 一致）。
@@ -1768,18 +1776,20 @@ type blockRowSource interface {
 **渲染优先级（`renderContent` 组装顺序）**：
 
 1. `m.inspectorFullscreenVisible()`：直接返回 `renderFullscreenInspector(width, height)`（进入时已退出 composer 全屏）。
-2. 否则（无阻塞层且 `m.input.Fullscreen()`，或任何阻塞层激活）：普通布局——transcript → spinner/compacting → ask → permission → pickers → menu → queue → chips → composer → 预览（若 `layout.previewShown`）→ 底部（`layout.statusMode` ? 状态区 : 状态栏/抽屉）。注意：检查器全屏被挂起时也走此分支（挂起时阻塞层已由 `reconcileComposerFullscreen` 退出 composer 全屏）。
-3. 子 agent 模式不再绘制旧的内联 `m.subagents.view(...)` 面板（从 `renderContent` 与 `relayout` 移除）。
+2. 否则（无阻塞层且 `m.input.Fullscreen()`，或任何阻塞层激活）：普通布局——transcript → spinner/compacting → ask → permission → pickers → menu → queue → chips → composer → 状态栏上方区域（`renderBottomAboveBar`：子 agent 抽屉打开时为预览+状态抽屉，否则为 classic 抽屉或空）→ 常驻状态栏。注意：检查器全屏被挂起时也走此分支（挂起时阻塞层已由 `reconcileComposerFullscreen` 退出 composer 全屏）。
+3. 子 agent 抽屉打开时不再绘制旧的内联 `m.subagents.view(...)` 面板（从 `renderContent` 与 `relayout` 移除）；抽屉关闭时不保留其行。
 
 ---
 ## 9. 交互总表
 
 | 场景 | 输入 | 行为 |
 |---|---|---|
-| 状态区（无预览） | 鼠标左键点击状态行 | 打开该子 agent 预览；若已是当前预览目标则关闭预览 |
-| 状态区（运行中或已选择，composer 空） | ↑ / ↓ | 上下移动状态行选择（窗口跟随；先按 ↓ 选第一行，先按 ↑ 选最后一行，沿用旧行为） |
-| 状态区（同上） | Enter | 打开选中行的预览（预览模式下改为此键在 composer 空时被预览消费，见下） |
-| 状态区（同上） | Esc | 清除选择，焦点回 composer |
+| 常驻状态栏 | 鼠标左键点击 `◈ N` 项 | 展开（或收起）子 agent 状态抽屉；点击其它可点块打开/切换 classic 抽屉并关闭子 agent 抽屉 |
+| 子 agent 状态抽屉（无预览） | 鼠标左键点击状态行 | 打开该子 agent 预览；若已是当前预览目标则关闭预览 |
+| 子 agent 状态抽屉 | 滚轮（在抽屉或状态栏上） | 上下移动抽屉选择（窗口跟随；预览打开时跟随目标）；在转录正文上仍滚转录 |
+| 状态抽屉（已打开且 composer 空） | ↑ / ↓ | 上下移动状态行选择（窗口跟随；先按 ↓ 选第一行，先按 ↑ 选最后一行，沿用旧行为） |
+| 状态抽屉（同上） | Enter | 打开选中行的预览（预览模式下改为此键在 composer 空时被预览消费，见下） |
+| 状态抽屉（同上） | Esc | 先清除选择、焦点回 composer；无选择时关闭状态抽屉 |
 | 预览打开（composer 空） | ↑ / ↓ | 在存活子 agent 间切换预览目标 |
 | 预览打开（composer 空） | Enter / 点击预览区域 | 进入全屏 |
 | 预览打开（composer 非空） | 普通字符/编辑键/↑/↓/Enter | 照常编辑/提交 composer（预览不消费，M-9） |
@@ -1790,7 +1800,7 @@ type blockRowSource interface {
 | 全屏 | Ctrl+C / Ctrl+D | 保持全局行为（运行中中断、空闲退出） |
 | 全屏 | 其它可打印键 | 吞掉，不写 composer |
 | 阻塞层（ask/permission/compacting/picker/menu/toolView）出现 | 任意 | 阻塞层绘制并拥有按键；composer 全屏先退出（保留草稿）；底部区域照常绘制；全屏查看器挂起，结束自动恢复 |
-| 无子 agent | 任何原按键 | 完全不变；底部恢复原状态栏与抽屉 |
+| 无子 agent | 任何原按键 | 完全不变；常驻状态栏不含 `◈ N` 项，抽屉无法打开 |
 
 注意：空闲且只有后台子 agent 时，↑/↓ 仍归 prompt 历史（D-11）；点击状态行即可进预览，进入预览且 composer 为空后 ↑/↓ 负责切换，Esc 退出后焦点回 composer。
 
@@ -1884,14 +1894,14 @@ internal/cli/tui/
 ├── viewstore_test.go             [NEW]    小预算下 Set/Get/SpillUntil 往返字节相等、内存峰值 ≤ budget、物理磁盘 ≤ quota、
 │                                          单块 > 上限 omitted、Close 删文件、mergeBlocks 内存适配器差分
 ├── subagentpanel.go              [MODIFY] 保留 metadata 行/顺序/选择/provisionalUntil；移除内联展开与 view/expandedLines/statusRowAt（迁移）
-├── subagentstatus.go             [NEW]    状态区渲染、窗口平移、溢出、点击命中
+├── subagentstatus.go             [NEW]    子 agent 状态抽屉渲染、窗口平移、溢出、点击命中
 ├── subagentinspect.go            [NEW]    检查器状态机、请求身份/取消范围、bumpResync/pending 合并与重同步、预览抽屉、全屏有界窗口、
 │                                          渲染缓存、watchID 稳定/pin 原子移动/Release
 ├── bottomchrome.go               [NEW]    共享底部几何分配器（输入行数显式参数、无环、totalRows/previewRows 分离）
 ├── subagent_jobs.go              [MODIFY] refreshLiveChildren() (bool, tea.Cmd) / retireUnregisteredRows() tea.Cmd 通知 onSubagentRetired(reason) 并把返回的 Release cmd 上抛（K10-3 / N10-2）；provisionalUntil；
 │                                          retireSweep 从未 live 只移行
 ├── msgs.go                       [MODIFY] subagentTranscriptMsg + subagentIndexMsg（大块行数索引异步分批回填；命令只接收块值（不可变字符串头别名）与纯值 indexReq、只返回计数）
-├── model.go                      [MODIFY] 状态区替代/恢复、relayout 无环公式/renderContent/fullscreenRows(layout)/命中、键盘/鼠标路由、toolEndMsg/subagentDoneMsg/runEndMsg/spinnerTickMsg 调用点把 applyToolEnd/onSubagentRetired/refreshLiveChildren/retireUnregisteredRows 返回的 cmd 并入 tea.Batch（K10-3 / N10-2）、
+├── model.go                      [MODIFY] 常驻状态栏同步/子 agent 抽屉开关恢复、relayout 无环公式/renderContent/fullscreenRows(layout)/命中、键盘/鼠标路由、toolEndMsg/subagentDoneMsg/runEndMsg/spinnerTickMsg 调用点把 applyToolEnd/onSubagentRetired/refreshLiveChildren/retireUnregisteredRows 返回的 cmd 并入 tea.Batch（K10-3 / N10-2）、
 │                                          挂起（底部照常绘制）、reconcileComposerFullscreen、spinner 帧推进条件、frame clock 条件、
 │                                          异步 jobId 迁移、blockingOverlayActive/inspectorFullscreenVisible
 ├── resync.go                     [MODIFY] 调用 applyToolEnd/refreshLiveChildren/retireUnregisteredRows 时收集返回的 tea.Cmd 并入 cmds（K10-3 / N10-2）
@@ -1910,12 +1920,12 @@ internal/cli/tui/
 # g13 / resume / reload / statuspanel / frameheight 既有测试保持通过（classic 路径逐字节不变）。
 
 docs / 契约:
-README.md                           [MODIFY] TUI 章节：状态区替换规则、查看器键位/鼠标、task 卡完整参数、已结束不可重开/进程隔离限制、
+README.md                           [MODIFY] TUI 章节：常驻状态栏与子 agent 状态抽屉规则、查看器键位/鼠标、task 卡完整参数、已结束不可重开/进程隔离限制、
                                              内存/spool 上界说明
 tasks/spec-host-standard-interface.md [MODIFY] 方法表增补只读方法 session.subagentTranscript 与 4 个 DTO；注明不新增 capability、
                                                不改变 Host 接口（可选能力）；不改既有条目
 CHANGELOG.md                        [MODIFY] [Unreleased] 新增条目（英文）
-docs/architecture.md                [MODIFY] 数据流补充子 agent 状态区/按需转录查询/实例 spool/viewStore
+docs/architecture.md                [MODIFY] 数据流补充常驻状态栏与子 agent 状态抽屉/按需转录查询/实例 spool/viewStore
 docs/harness-capability-matrix.md   [MODIFY] **必改**：按文档要求更新子 agent 可观测性相关行（不再「如涉及」）
 tasks/spec-tui-subagent-display.md  [本文件]
 ```
@@ -1977,7 +1987,7 @@ TUI apply: 合并 Text（Start==L → append）进 viewStore；仅重渲染块 3
        → 剩余未溢出正文冻结入实例 spool（失败则块 Omitted）
        → SubAgentJobs: live→retired（保留 instance/rev/元数据/spoolFile；按 watchID 的 pin 保护不淘汰）；SubAgentEndEvent 随后发出
 TUI: subagentDoneMsg / snapshot retire → onSubagentRetired(id, retireObserved)
-       ├─ 从状态区移除行（最后一个时原状态栏恢复）
+       ├─ 从状态抽屉移除行（最后一个时抽屉自动关闭、`◈ N` 消失）
        ├─ preview: 关闭抽屉、closeInspector(retireObserved) 构造 Release cmd 并作为 onSubagentRetired 返回值交回 bubbletea（releaseSubAgentPin(m.currentSessionID(), targetID, watchID, ++inspector.pinSeq)）
        └─ fullscreen: 结束态 → 若已有 final pending 不打断；否则丢非 final pending，取消 poll/page，
                        立即 transcriptFinal(Pin=true, WatchID, PinSeq=++inspector.pinSeq, 当前 rev/instance/known)
@@ -2018,7 +2028,7 @@ swapToSession(oldSID, res) (Model, tea.Cmd):
   … replay history …
   _, rcmd := refreshLiveChildren()  ← 立即 (本地 h.jobs 跨会话存活，g13) 重新收养仍存活的 rows（并给它们 provisionalUntil=now+5s）
   return m, tea.Batch(rel, rcmd)    ← 调用方 newSession/resumeSession 再并入 m.input.Focus()（K10-3 / N10-2）
-  若仍有存活 rows → 状态区立即出现；ensureFrameClock 在 Update defer 重新武装
+  若仍有存活 rows → 常驻状态栏立即出现 `◈ N` 项（抽屉默认关闭）；ensureFrameClock 在 Update defer 重新武装
   若曾打开预览/全屏 → 已重置为 none；用户可重新点击新列表
 远程 host：新 session 由 factory.NewSession 组装（独立 jobs）→ 新会话列表为空
 （旧 watchID 的 Release 只清 pin/快照；本地仍存活子 agent 的实例 spool 不受影响）
@@ -2120,15 +2130,15 @@ swapToSession(oldSID, res) (Model, tea.Cmd):
 - hostclient：`SubAgentTranscript` 表驱动 case；本地 `checkFrameSize` 返回 `errors.Is(..., hostapi.ErrPayloadTooLarge)`；生成的请求 id ≤ 24 字节（信封契约）。
 - hostremote：成功路径；**本地 preflight `ErrPayloadTooLarge` → `ErrTranscriptTooLarge`（非 WireError）**；逐错误码映射表（含 INVALID_PARAMS / 取消）；`method not found`/旧 host → `ErrTranscriptUnsupported`；NOT_FOUND 带/不带 reason 绝不变 `ErrNoSuchCall`；sessionId 在调用开始捕获且 lease 重试复用同一 sid；**显式 `sessionID` 优先于 `sessionIDValue()`，切换会话后带旧 sid 的 Release 仍发往旧会话；省略 sid 回退到当前会话（K9-2 / N9-1）**；**取消只停止本地等待**（阻塞的服务端 fake 仍完成；客户端立即返回 `context.Canceled`；迟到响应被忽略且不破坏状态）；结果转换形状与本地一致。
 
-**TUI 状态区（M-10/O-2）**
+**TUI 常驻状态栏与子 agent 状态抽屉（M-10/O-2）**
 - 无子 agent：状态栏渲染与改动前逐字节一致（golden/现有断言）；状态栏抽屉全部既有测试通过；**classic `relayout` 视口行数与改动前逐项相等**（独立比对新旧公式的 matrix）。
-- 子 agent 出现：状态栏消失、状态区出现；全部结束：原状态栏与「从未进入子 agent 模式」的同一状态模型逐字节一致。
+- 子 agent 出现：常驻状态栏保留并出现 `◈ N` 项；点击后抽屉在状态栏上方展开、再次点击收起；抽屉关闭时不占行、列表仍后台更新；全部结束：抽屉自动关闭、`◈ N` 消失，状态栏与「从未进入子 agent 模式」的同一状态模型逐字节一致。
 - 行内容：序号 `i/total`、描述回退、latestDetail 拼接、耗时、token、CJK/emoji 宽度截断；一行一个、顺序稳定、结束即删；空闲后台 active 时 spinner 帧随 tick 推进（O-5）。
 - 数量/窗口：>6 溢出摘要；选中/预览目标在窗口外时平移；`bottomChromeLayout` 高度进入 relayout；transcript 视口正确收缩/恢复。
-- 点击：行→打开/切换/关闭预览（含窗口平移后命中）；溢出行不可点；子 agent 模式点击底部不开状态栏抽屉。
-- 键盘：运行中/已选择 ↑/↓/Enter/Esc；空闲后台子 agent 不抢占 ↑/↓ 历史；进程隔离 `isolation:"process"` 的 task 不建行。
+- 点击：常驻状态栏 `◈ N` → 展开/收起子 agent 抽屉；抽屉内行→打开/切换/关闭预览（含窗口平移后命中）；溢出行不可点；打开 subagent 抽屉会关闭 classic 抽屉，反之亦然（互斥）。
+- 键盘：抽屉打开时 ↑/↓/Enter/Esc（Esc 先清选择，无选择再关抽屉）；空闲后台子 agent 不抢占 ↑/↓ 历史；进程隔离 `isolation:"process"` 的 task 不建行；compacting 粘性态 Esc 按预览 → 抽屉 → 中断的最内层优先。
 - **几何与高度矩阵（M-10 / n-5 修正）**：`bottomChromeLayout` 的 `previewRows()=2+previewContentRows` 与 `totalRows()` 一致；`avail` 降级顺序逐级断言；height 0..15 × 子 agent 数 {0,1,7} × 预览 {关,开} × 队列 {无,有} × composer {内联,全屏} × 宽度 {窄,CJK}：
-  - 内联 composer：**独立计数各组件实际行数**，装配行数 ≤ height，`reserved(bottomChromeLayout) == painted(预览+底部实际行数)`；当 `otherFixed + totalRows() <= height` 时装配行数 == height 且末行归属状态区/状态栏（`otherFixed > height` 的过载矩阵项只断言 ≤ height 与无 panic，如既有 `TestFrameHeightClipsOverloadedChrome`）；点击命中与绘制几何一致（含平移）。
+  - 内联 composer：**独立计数各组件实际行数**，装配行数 ≤ height，`reserved(bottomChromeLayout) == painted(预览+底部实际行数)`；当 `otherFixed + totalRows() <= height` 时装配行数 == height 且末行归属常驻状态栏（`otherFixed > height` 的过载矩阵项只断言 ≤ height 与无 panic，如既有 `TestFrameHeightClipsOverloadedChrome`）；点击命中与绘制几何一致（含平移）。
   - 全屏 composer：`height >= totalRows + fullscreenMinRows` 时溢出=0；更小高度断言无 panic、末行归属、命中与裁剪后屏幕行一致（显式分类，不断言溢出=0）。
   - **无环与幂等（n-5 修正）**：同一 `inputRows` 下重复调用 `relayout()` 后 `bottomChromeLayout()` 输出相同；全屏 composer 时草稿变化不影响 `bottomChromeLayout()`（`inputRows=0`），内联 composer 下布局只随 `input.Height()` 变化；断言 `relayout` 在 `SetFullHeight` 之前算出的 `layout` 与重新调用 `bottomChromeLayout()` 相等（顺序无关，不把不同草稿比较当幂等）。
   - **阻塞层 + composer 全屏（MiniMax N-5）**：Ctrl+E 全屏 composer 时注入 ask / permission / compacting / picker / menu / toolView → composer 退出全屏（草稿保留）、阻塞层可见且拥有按键、装配行数/末行归属正确、底部区域照常绘制；阻塞层结束后不自动恢复 composer 全屏。
@@ -2155,14 +2165,14 @@ swapToSession(oldSID, res) (Model, tea.Cmd):
 - **请求竞态（Kimi M-2）**：close/reset/换会话后 `current==nil` 时收到迟到响应 → 不 panic、不触碰状态；无替代请求的迟到消息覆盖测试；旧 reqID 不清新 `current`。
 - 最终拉取：普通 poll 在途时目标结束 → 取消并立即 final；final 与 poll 双向竞态；hung final 到 `finalAt` → tick 主动取消并冻结+不完整提示（fake clock）；**final 请求 context 为 `min(10s, max(0, time.Until(finalAt)))`；`finalAt` 前 100ms 发起的 final 超时为 100ms（不是 1s）；`time.Until(finalAt) <= 0` 不发请求直接冻结（R3-m3）**；最终拉取期间 pin 保持（3–5 个同时结束 + 目标被阻塞仍拿到完整最终内容；9 个 WatchID 竞争时目标仍受保护）；**最终响应为 `Unchanged=true, Done=true`（已提交同一 rev）→ 立即冻结、无重试、无「可能不完整」提示（R3-M3）**；`Unchanged=true, Done=false`（final）→ 保持 finalPending 重试而非冻结；`Pinned=false` 时 header 标注；`Release` 释放且不删 spool；无定时器泄漏（冻结后 `inspectorNeedsClock()` false；`starting` 各清除点覆盖）。
 - 错误矩阵：not found 启动宽限内重试/到期终止并清 starting；not found 绝不触发 pin 获取（服务端测试配合）；**cursor expired 重同步且不计入 `>=3` 终态阈值（N-10：连续 5 次 cursor expired 仍可恢复，不变成终端 `transcript desync`）**；协议违例 >=3 次终止；unsupported 一次性终止+sessionGen 重置；forbidden/too large/invalid params 终止；可重试退避 0.5/1/2 且成功后清零；**`closeInspector` 发一次 Release；`resetSubagentInspector` 永不发 Release（`ErrClosed`/host close 路径不发）；`swapToSession` 恰发一次（Counting 断言每个流程 ≤ 1 次 Release 命令，K9-1 / N9-2）**；**cmd 投递（K10-3 / N10-2）**：对 `/new`、`/resume`、预览 Esc、全屏 Esc、retire 自动关闭逐条**执行返回的 `tea.Cmd`/`tea.Batch`** 并断言恰有 1 次 `Release=true` RPC（携带旧 `sessionId`、旧 target/watchID/pinSeq），同时 focus/既有命令仍执行；**负面控制**：只调用 `swapToSession` 而不执行返回 cmd → 0 次 Release；`tea.Batch(nil, focus)` 等价于 `focus`；**Release 超时（K10-4）**：fake host 阻塞 `SubAgentTranscript`（Release 路径），`releaseSubAgentPin` 命令必须在 `releaseTimeout(5s)` 内返回、ctx 取消被观察、无消息产生、不阻塞后续切换；hostremote lease 重试两次都被阻塞时同样在 5s 内返回且两次用同一 sid（用注入 fake clock/client seam）；重复 `/new` N 次后无遗留 goroutine（`runtime.NumGoroutine` 或客户端 in-flight 表为空）；本地 preflight PTL 终止；context cancel 丢弃；**远程取消只停本地等待**（fake host 阻塞读，TUI 取消后立即收到 Canceled 且旧响应迟到被丢弃，fake 读仍完成）；**晚注册恢复（OBS-4）**：宽限到期 `terminalErr` 后子 agent 注册并被 `observe` 重新收养 → `terminalErr` 清除并恢复轮询。
-- 挂起/优先级（M-9 修复）：预览/全屏期间触发 ask、permission、compacting、modelPicker/skillPicker/mcpPicker、menu、toolView → 阻塞层与**底部区域**（按 layout）都可见且拥有按键，查看器不绘制；**装配行数 == height / reserved==painted**；结束后全屏自动恢复；预览在 composer 非空时不消费 Enter/↑/↓（草稿保护），Esc 仍关预览；**Ctrl+E 全屏 composer 且草稿为空、预览打开 → `Enter`/`↑/↓`/`Esc` 归编辑器（N-9）**；全屏 Ctrl+C（无选择）中断/退出；全屏期间点击不产生选择、不切卡；Ctrl+E 全屏 composer 下状态区/预览布局与命中正确（进入检查器全屏先退出 composer 全屏）；**composer 全屏 + 阻塞层 → 退出 composer 全屏、overlay 可见可操作（MiniMax N-5），且状态改动只发生在 `Update`/`handleKey`（OBS-6：renderContent 值接收者不持久化）**。
+- 挂起/优先级（M-9 修复）：预览/全屏期间触发 ask、permission、compacting、modelPicker/skillPicker/mcpPicker、menu、toolView → 阻塞层与**底部区域**（按 layout）都可见且拥有按键，查看器不绘制；**装配行数 == height / reserved==painted**；结束后全屏自动恢复；预览在 composer 非空时不消费 Enter/↑/↓（草稿保护），Esc 仍关预览；**Ctrl+E 全屏 composer 且草稿为空、预览打开 → `Enter`/`↑/↓`/`Esc` 归编辑器（N-9）**；全屏 Ctrl+C（无选择）中断/退出；全屏期间点击不产生选择、不切卡；Ctrl+E 全屏 composer 下常驻状态栏/状态抽屉/预览布局与命中正确（进入检查器全屏先退出 composer 全屏）；**composer 全屏 + 阻塞层 → 退出 composer 全屏、overlay 可见可操作（MiniMax N-5），且状态改动只发生在 `Update`/`handleKey`（OBS-6：renderContent 值接收者不持久化）**。
 - 异步 jobId 迁移（M-7 + Kimi/MiniMax N-8）：各顺序（ToolStart→preview→ToolEnd(jobId)→**runEnd sweep**→watchChild→progress；progress 先于 ToolEnd；job 在迁移前已结束；启动失败；重复/迟到 ToolEnd）→ 一行连续、**runEnd 不误 tombstone、后续 progress 仍被收养**、无 premature freeze、目标跟随迁移、最终结束时正确冻结；`retireSweep` 对从未 live 的 id 不 tombstone；**「run 结束 → 宽限过期被 sweep → 3s 后子 agent 注册」→ 检查器恢复轮询、不显示已结束、不进入冻结（MiniMax N-3）**；**快子 agent 在一个 tick 内注册并结束（`everLive` 已记）→ sweep 走正常结束路径而非 never-live 分支（OBS-1 / N5-5：测试直接驱动 `subagentProgressMsg{id:X}` 写入 `everLive` 后调 `retireSweep`，无需等待 tick 快照；`closeInspector` 不清 `everLive`）**。
 - 会话切换（M-8）：A 中启动后台 job，`/new`/`/resume` 到 B 且 A 的转录请求阻塞，释放旧响应 → 被丢弃；旧 watchID Release 被调用（且不删 A 仍存活 job 的 spool）；**远程 `/new`：断言 Release 的 `sessionId` 为旧会话 A（切换前捕获的 `oldSID`），新会话 B 未收到该 watchID 的请求、`releasedAt` 无此条目（K9-2 / N9-1；fake host 按 sessionId 记录收到的 `release:true`）；执行 `newSession`/`resumeSession` 返回的 cmd 才计为发送（K10-3）**；本地仍存活 job 立即重新收养并显示；远程新会话无旧 job；不跨会话泄露；`viewStore` 临时文件全部删除。
 - 远程等价：remote harness 跑同一组预览/全屏/结束/分页/错误场景，与本地结果一致；小 `MaxFrameBytes` 端到端（含整帧 ≤ 上限断言、最大游标边界页）。
 
 ### 12.2 手工验收（可选）
 
-- 在 TUI 中并发派发 3 个 `task`（sync+async），观察底部状态区 3 行、活动/耗时/token 实时变化；逐个结束回收行；全部结束恢复状态栏。
+- 在 TUI 中并发派发 3 个 `task`（sync+async），确认常驻状态栏出现 `◈ 3`，点击展开后在状态栏上方看到 3 行、活动/耗时/token 实时变化；逐个结束回收行；全部结束抽屉自动关闭、`◈ 3` 消失，状态栏逐字节恢复。
 - 打开预览（点击/Enter），确认只显示前几行；Enter 全屏，观察流式文本/工具参数/结果实时增长；滚动/End 跟随；Tab 切换；结束冻结；Esc 退出。
 - 展开一个 `task` 工具卡，确认所有参数与完整 prompt 可见（Ctrl+O 不改变参数区，仅报告预算变化）。
 - 在预览/全屏中触发 ask/permission，确认模态可见且可操作（含 Ctrl+E composer 全屏时）、底部区域仍在、关闭后全屏恢复。
@@ -2174,11 +2184,11 @@ swapToSession(oldSID, res) (Model, tea.Cmd):
 
 ### 13.1 边界与兼容性
 
-- **协议版本**：新增方法不改变既有事件/方法/字段；`MinVersion` 保持 2；不新增能力字符串；`Limits` 冻结不新增字段。旧 host 不识别 `session.subagentTranscript` 时，hostremote 得到 -32601 → `ErrTranscriptUnsupported`；TUI 一次性探测并显示「远端不支持子 agent 转录查询」，状态区仍由既有事件驱动正常工作（m-4）。
+- **协议版本**：新增方法不改变既有事件/方法/字段；`MinVersion` 保持 2；不新增能力字符串；`Limits` 冻结不新增字段。旧 host 不识别 `session.subagentTranscript` 时，hostremote 得到 -32601 → `ErrTranscriptUnsupported`；TUI 一次性探测并显示「远端不支持子 agent 转录查询」，常驻状态栏与状态抽屉仍由既有事件驱动正常工作（m-4）。
 - **信封契约（R3-B1）**：`SubAgentTranscriptFrameReserve=512` 的整帧保证覆盖请求 id ≤ 64 字节的客户端（`hostclient` 生成 `c-<uint64>` ≤ 24 字节）。协议对任意客户端 id 无长度上限，超长 id 不在该保证内；manager 用 64 字节占位 id 对真实 `hostapi.Response` 做整帧硬检查并返回 `ERR_PAYLOAD_TOO_LARGE`（不截断）。
 - **`agenthost.Host` 冻结**：36 方法不变；新增可选接口 `SubAgentTranscriptHost`；所有既有 Host fake 编译不变（B-3）。
 - **进程隔离子 agent**（m-2）：显式 `isolation:"process"` 的 task 不建状态行、不进 registry、不可查看；由某配置面默认解析为 process 而未在参数写明时，按启动宽限 5s 后降级，不伪造转录（文档说明）。
-- **嵌套子 agent**：通用 `task` 的子工具集不含 `task`（既有护栏）；固定自定义 agent 若挂了 subagent 工具且注册 jobs，其块也会出现在父全屏转录中（作为普通工具卡），状态区只列顶层 live 子 agent。
+- **嵌套子 agent**：通用 `task` 的子工具集不含 `task`（既有护栏）；固定自定义 agent 若挂了 subagent 工具且注册 jobs，其块也会出现在父全屏转录中（作为普通工具卡），常驻状态栏/状态抽屉只列顶层 live 子 agent。
 - **图片**：只显示 MIME/字节占位，不内嵌 base64。
 - **超长单块（B-4 / R3-B1 修复后）**：本地无帧上限，整块分页完整返回；远程在 `MaxFrameBytes - SubAgentTranscriptFrameReserve > 固定信封` 且客户端 id ≤ 64B 的任何配置下都通过「最终返回 snapshot 序列化 ≤ pageBytes」分页完整传输（含 2000 小块、CJK、转义、含确切游标）；只有病理极小帧（连固定元信息 + 1 rune 都装不下）返回 `ERR_PAYLOAD_TOO_LARGE`，UI 明确报错、不截断、不静默丢内容、不无限重试。`pageBytes` 受 `Limits.MaxHistoryPageBytes` 约束（默认 4 MiB < 32 MiB 帧）。
 - **「完整」的定义（M-4）**：执行器后的投影。工具输出已由 `agenttool.clipToolResultContent`（默认 100,000 字节）裁剪并带 `[truncated N bytes]` 标记；查看器不叠加任何截断并原样展示该标记。结果内容按 `ContentList` 顺序投影（text/image 原地占位）。`Details` 通过 `DetailsDiff` 稳健提取。运行中实时预览（`ToolExecutionUpdateEvent`）是裁剪前部分结果，可能暂时大于最终投影（O-6）；活跃块实时预览另受 2 MiB 前缀上限（`LiveCapped`），落定后清除并由权威完整内容替换。
@@ -2201,7 +2211,7 @@ swapToSession(oldSID, res) (Model, tea.Cmd):
 | 轮询开销（尤其远程） | 打开查看时 8 次/秒请求 | Unchanged 快路径；只发变更块；文本/参数/结果 append 后缀；Known 有界（≤16）；in-flight 合并；复用 120ms frame clock；错误退避 |
 | 分片/分页正确性 | 大块或长会话截断/卡死 | 精确字节记账装页（含确切游标，测试与 marshal 差分等价）+ rune 二分 + 末页后置断言；不可变 pinned 快照只存元数据+spoolRef；游标由构造 ≤512B 且绑定快照 id；续页身份/游标校验；`bumpResync` 唯一入口；测试覆盖大块/CJK/2000 小块/边界页/并发变更/过期/跨目标 |
 | 结束瞬间丢失最终内容 | 全屏停在倒数第二帧 | retired 保留 instance/rev/元数据/spool 且明确读语义；目标校验后才获取 pin；按 watchID 的 pin 满则拒绝 newcomer 不驱逐；每 watchID 单快照且受保护不淘汰；final 抢占不打断 final 分页；`Done+HasMore` 不提前冻结；`Unchanged+Done` 立即完成；失败/超时明确标注不完整 |
-| 状态区挤占 transcript / 小终端溢出 | 布局错位/控件被裁剪 | 共享无环 `bottomChromeLayout`（输入行数显式传入）+ `previewRows()/totalRows()` 分离 + 确定性降级；height 0..15 矩阵测试与独立行数计数/命中一致；极小 fullscreen composer 显式分类 |
+| 子 agent 状态抽屉挤占 transcript / 小终端溢出 | 布局错位/控件被裁剪 | 共享无环 `bottomChromeLayout`（输入行数显式传入）+ `previewRows()/totalRows()` 分离 + 确定性降级；height 0..15 矩阵测试与独立行数计数/命中一致；极小 fullscreen composer 显式分类 |
 | 全屏/预览与阻塞层抢输入或行数不一致 | 看不见模态/误答/短帧 | 显式优先级与挂起矩阵；底部区域始终按 layout 绘制（reserved==painted）；`reconcileComposerFullscreen()` 在阻塞层激活时退出 composer 全屏（保留草稿）；阻塞层永远可见且拥有按键；结束后恢复 |
 | 异步 jobId 迁移竞态 | 页面提前冻结/丢行 | 定义全顺序迁移规则（含 job 先结束/重复 ToolEnd/失败）；迁移行带 `provisionalUntil`，run-end sweep 不误 tombstone 未见 live 的行；`retireSweep` 从未 live 只移行不冻结；幂等 tombstone |
 | 协议守护测试遗漏 | CI 失败 | 同步 `MethodTable`/DTO registry/golden/round-trip/映射守护（`HostMethodWireMap` 无需改）；全部常量一致性断言 |
@@ -2215,25 +2225,25 @@ swapToSession(oldSID, res) (Model, tea.Cmd):
 1. **task 工具卡**：`toolcard.go` dispatch 区与 render 修复 + `cardInterrupted`（仅 `markdownBody` 顶部规则）+ 测试（最小、独立价值高）。
 2. **agentcore + runtime 全量转录**：`subagent_transcript.go`、`details.go`、`subagent_spool.go`、digest（字段合并/Update 部分结果/`markDone`/孤立结果/元信息/活跃块 `LiveCapped`/`fit`）、`SubAgentJobs.Transcript(ctx,..)`（Release 短路、目标校验先于 pin、pin 移动、精确字节记账装页、游标校验、retired live 等价、快照只存元数据+spoolRef、instance）+ 测试。
 3. **host 链路**：`agenthost` 可选接口 + errors；`hostapi` DTO/常量/表/golden；`hostwire` 转换；`hostmanager` 权限表+dispatch(ctx)+op+映射+后置条件+真实 Response 整帧检查+测试；`hostclient` 包装+表测；`hostremote` 实现 + `mapTranscriptError` 测试。
-4. **TUI 状态区替换**：`bottomchrome.go`、`subagentstatus.go`、`subagentpanel.go` 清理、`model.go` 无环布局/命中/键盘/spinner 帧、`reconcileComposerFullscreen`、`resume.go` 刷新、`frameassembly_test.go` 独立计数；替换/恢复逐字节测试、高度矩阵测试（0..15）。
+4. **TUI 常驻状态栏与子 agent 状态抽屉**：`bottomchrome.go`、`subagentstatus.go`、`subagentpanel.go` 清理、`model.go` 无环布局/命中/键盘/spinner 帧、`reconcileComposerFullscreen`、`resume.go` 刷新、`frameassembly_test.go` 独立计数；状态栏逐字节等价/抽屉开合与恢复测试、高度矩阵测试（0..15）。
 5. **TUI 预览与全屏检查器**：`viewstore.go`、`rowsource.go`、`subagentinspect.go`、`msgs.go`、请求状态机/取消范围/最终抢占与 pending 身份、`bumpResync`、toolCard `unbounded`+`cardInterrupted`+`cardSections`、挂起/优先级矩阵、`lineWindow` 有界行、jobId 迁移与 provisional、测试。
 6. **文档与收尾**：README、`tasks/spec-host-standard-interface.md`、CHANGELOG、docs/architecture、`docs/harness-capability-matrix.md`；全量 `go test -race ./...`、`gofmt`、`go vet`、`GOOS=windows go vet ./...`、soak/selftest。
 
 ### 验收检查表
 
 - [ ] `task` 工具卡折叠/展开都完整显示所有下发参数与完整 prompt（含多行、未知参数、`tools`/`system_prompt`），且报告仍按 10/40 行渲染；命名子 agent 工具不套用且行为不变；settled task 卡 `body == result`。
-- [ ] 有运行中子 agent 时，底部状态栏被替换为多行子 agent 状态区（一行一个），活动/耗时/token 实时更新；无子 agent 时原状态栏在相同状态下逐字节恢复且 classic 视口行数不变；状态栏抽屉测试不变；后台 active 时 spinner 帧推进。
-- [ ] 状态区只显示运行中子 agent，结束即移除；多个时顺序稳定、有溢出/窗口处理；显式 process 隔离的 task 不建行；reserved==painted（底部区域在阻塞层挂起期间照常绘制）；composer 全屏遇阻塞层自动退出全屏并保留草稿。
-- [ ] 鼠标点击状态行进入预览（只显示前 N 行）；composer 为空时 Enter 或点击预览进入全屏；Esc 退出；↑/↓ 或点击状态行切换（composer 空时）；全屏 Tab/Shift+Tab 切换；Tab 循环 9 个目标不耗尽 pin 槽；预览↔全屏切换不使在途游标失效。
+- [ ] 有运行中子 agent 时，常驻状态栏保留并新增 `◈ N` 项；点击后在状态栏上方展开/收起多行子 agent 状态抽屉（一行一个），活动/耗时/token 实时更新；抽屉关闭时不占行且 classic 视口行数不变；无子 agent 时状态栏逐字节一致；状态栏抽屉测试不变；后台 active 时 spinner 帧推进。
+- [ ] 状态抽屉只显示运行中子 agent，结束即移除、最后一个结束时自动关闭；多个时顺序稳定、有溢出/窗口处理；显式 process 隔离的 task 不建行；reserved==painted（底部区域在阻塞层挂起期间照常绘制）；composer 全屏遇阻塞层自动退出全屏并保留草稿。
+- [ ] 鼠标点击 `◈ N` 展开/收起状态抽屉，点击抽屉内状态行进入预览（只显示前 N 行）；composer 为空时 Enter 或点击预览进入全屏；Esc 退出；↑/↓ 或点击状态行切换（composer 空时）；全屏 Tab/Shift+Tab 切换；Tab 循环 9 个目标不耗尽 pin 槽；预览↔全屏切换不使在途游标失效。
 - [ ] 全屏实时且完整展示所有块内容（user/text/thinking/tool 参数/结果/错误/diff/compaction/图片占位/未知 kind/spool Omitted/LiveCapped 占位；被中断且曾 capped 的块如实提示），无截断/无省略/无假绿（`Interrupted` 只由 markDone 产生），渲染与主 agent 一致；流式增量不重发未变块、不重复 Markdown；大块可滚动到任意位置（`Rows(0,total)` 与全量一致），`lineWindow` ≤ `3×viewport+2`，首次索引 O(块) 一次（大块异步分批、footer `… / …`）、随机跳转 O(相交段)。
 - [ ] 大块/长会话经远程分片分页完整传输（含 CJK/转义、2000 小块、含确切 `NextCursor` 的边界页），每个响应整帧 ≤ `MaxFrameBytes`（id 24B 与 64B），游标由构造 ≤512B 并经过快照/目标/watchID/偏移校验，过期可自动重同步，极小帧明确终止不无限重试。
-- [ ] 子 agent 结束：预览关闭、全屏最终拉取（含多页 `Done+HasMore` 与 `Unchanged+Done`）完成后冻结完整内容并停止轮询（目标校验后才获取 pin；pin 满不驱逐既有；失败/超时明确标注）；状态区移除行；最后一个结束时恢复原状态栏；宽限过期被 sweep 的晚注册子 agent 不冻结并在注册后恢复轮询。
+- [ ] 子 agent 结束：预览关闭、全屏最终拉取（含多页 `Done+HasMore` 与 `Unchanged+Done`）完成后冻结完整内容并停止轮询（目标校验后才获取 pin；pin 满不驱逐既有；失败/超时明确标注）；状态抽屉移除行；最后一个结束时抽屉自动关闭、状态栏逐字节恢复；宽限过期被 sweep 的晚注册子 agent 不冻结并在注册后恢复轮询。
 - [ ] 内存/磁盘硬上界：runtime 驻留 `min(32 MiB, 128 MiB/n)`、活跃块 2 MiB `LiveCapped`、spool 文件当前占用 256 MiB/会话（含 64 MiB 保留、死字节压缩回收、单页不冻结）可完整读回、`Release` 不删 spool、快照表 ≤16 且不持有正文、按需 rehydrate（未变化零读取、delta 只读变更块、全量流式冻结）；TUI `viewStore` 8 MiB RAM + 32 MiB 临时文件（物理大小 `DiskBytes`、死字节驱动压缩、关 handle 后 rename）、行缓存 ≤8192 行、合计静息 RAM ≤40 MiB（瞬态 ≤56 MiB）/ 磁盘 ≤160 MiB（物理大小含 pending，`viewsMaxDisk` 防御性强制），所有丢弃路径（含仍有 active 行的 `closeInspector`）经 `discardPending`/Close 删除临时文件使目录为空。
 - [ ] 异步启动调用正确迁移 callID→jobID，run-end sweep 不误清除尚未注册的运行中 job，无提前冻结/丢行；重复/迟到 ToolEnd 幂等。
 - [ ] 过期或重复/跨目标的 Pin 与续页不移动 pin、不删快照（`pinSeqSeen` 统一判定表，含 `Pin=false` 请求）；持久 spool 有跨进程兄弟锁文件 `jobs-<id>.lock` 与全程持锁的孤儿回收（活目录不误删、多次崩溃不累积、根目录保留、锁文件打开期间不重命名/删除、`Shutdown` 删除失败保留锁文件可回收）；Release cmd 经 `tea.Batch` 真正执行且以 `releaseTimeout=5s` 为界；控制字符 JSON 记账与 `json.Marshal` 逐字节一致。
 - [ ] 本地与远程行为一致；旧远端/权限不足/网络错误/closed/invalid params/未找到/载荷过大（含本地 preflight）有明确分类与终止或重试，不崩溃、不丢已有内容、不无限重试；远程取消只停本地等待（文档如实说明）；`Host` 36 方法冻结与所有 import guard 通过。
 - [ ] 阻塞层（ask/permission/compacting/picker/menu/toolView）出现时可见且拥有按键，查看器挂起并在结束后恢复；全屏不污染 composer、不产生选择；Ctrl+C 中断/退出语义不变。
-- [ ] 既有状态栏抽屉、全屏 composer、鼠标选择、其它工具卡与 headless/REPL/ACP 行为无回归；`/new`、`/resume`、`/reload` 后本地存活 job 与状态区正确，旧 watchID 已释放。
+- [ ] 既有状态栏抽屉、全屏 composer、鼠标选择、其它工具卡与 headless/REPL/ACP 行为无回归；`/new`、`/resume`、`/reload` 后本地存活 job 与常驻状态栏 `◈ N`/状态抽屉正确，旧 watchID 已释放。
 
 ---
 
@@ -2263,7 +2273,7 @@ swapToSession(oldSID, res) (Model, tea.Cmd):
 | m-4 | MINOR | sentinel + `mapTranscriptError` + TUI 错误矩阵；旧 host 一次性探测缓存 `unsupported`；无新 capability | §3(D-15)、§7.5、§7.6、§8.3 |
 | m-5 | MINOR | 字段级单调合并；重复 End 幂等；空成功合法；可见字段计入 rev；Done 原子提交 | §6.1、§6.2 |
 | O-1 | OBS | 保留根因诊断与窄插入点；回归测试防跳过 | §5、§12.1 |
-| O-2 | OBS | 整块替换为已确认产品决策；classic 逐字节不变；恢复等价与抽屉回归测试 | §3(D-1)、§8.1、§12.1 |
+| O-2 | OBS | v14 改为常驻状态栏 + 可切换子 agent 状态抽屉（产品要求状态栏不再被覆盖）；classic 逐字节不变；状态栏等价/抽屉开关与恢复回归测试 | §3(D-1)、§8.1、§12.1 |
 | O-3 | OBS | 完整文件/guard/测试/文档清单；`a0_review_test.go` 可选 seam 列为模板；`docs/harness-capability-matrix.md` 升为必改 | §10、§12.1 |
 | O-4 | OBS | 范围限定字面 `task`；命名子 agent 不套用并加回归测试 | §2.2、§5.2、§12.1 |
 
