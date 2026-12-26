@@ -339,3 +339,55 @@ func TestContextMeterPartsSumToTotal(t *testing.T) {
 		t.Errorf("breakdown sums to %d, tokens() = %d", got, want)
 	}
 }
+
+// TestContextMeterHonorsWireCapability verifies the live meter prices historical
+// thinking the same way the loop does: an OpenAI-wire turn's reasoning is not
+// charged to the context estimate, while an Anthropic-wire turn keeps it.
+func TestContextMeterHonorsWireCapability(t *testing.T) {
+	thinkingTurn := func() agentcore.AssistantMessage {
+		return agentcore.AssistantMessage{
+			RoleField: agentcore.RoleAssistant,
+			Content: agentcore.ContentList{
+				agentcore.NewThinkingContent(strings.Repeat("t", 400)), // 100 tokens
+				agentcore.NewTextContent("abcdefgh"),                   // 2 tokens
+			},
+		}
+	}
+
+	var openai contextMeter
+	openai.reset(128_000)
+	openai.setWire("openai")
+	openai.observeTurn(thinkingTurn(), nil)
+	if got, want := openai.tokens(), 2; got != want {
+		t.Errorf("openai-wire meter tokens = %d, want %d (thinking not sent)", got, want)
+	}
+
+	var anthropic contextMeter
+	anthropic.reset(128_000)
+	anthropic.setWire("anthropic")
+	anthropic.observeTurn(thinkingTurn(), nil)
+	if got, want := anthropic.tokens(), 102; got != want {
+		t.Errorf("anthropic-wire meter tokens = %d, want %d (thinking replayed)", got, want)
+	}
+}
+
+// TestCompactionTriggerCarriesWireCapability verifies the drawer's rebuilt
+// trigger detail keeps the provider wire capability, so every TriggerDetail
+// producer stays consistent with the loop's accounting.
+func TestCompactionTriggerCarriesWireCapability(t *testing.T) {
+	for _, tc := range []struct {
+		provider string
+		want     bool
+	}{
+		{"openai", true},
+		{"anthropic", false},
+	} {
+		h := &fakeHost{snapshot: agenthost.Snapshot{
+			Model: agenthost.ModelInfo{Provider: tc.provider, Budget: agenthost.BudgetInfo{LoopWindow: 128_000}},
+		}}
+		m := NewModel(Options{}, h, agentcore.MessageList{}, nil)
+		if got := m.compactionTrigger().DropsThinking; got != tc.want {
+			t.Errorf("%s: DropsThinking = %v, want %v", tc.provider, got, tc.want)
+		}
+	}
+}

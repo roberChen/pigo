@@ -66,7 +66,7 @@ func TestAutoCompactionEmitsProgressStampedWithAttempt(t *testing.T) {
 	})
 	cfg := newRunCfg(main)
 	cfg.SummaryStream = progressSummaryStream("weighing the history", "## Goal\ncompacted")
-	cfg.ContextWindow = 2000
+	cfg.ContextWindow = 2700
 	cfg.Compaction = compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100}
 	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 800)}
 

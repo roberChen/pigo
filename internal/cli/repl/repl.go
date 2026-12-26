@@ -1132,7 +1132,7 @@ func runCopy(out io.Writer, deps *replDeps) {
 // the numbers reflect unsaved messages too.
 func runSession(out io.Writer, deps *replDeps) {
 	msgs := deps.agentCtx.Messages
-	tokens := compaction.EstimateContextTokens(msgs).Tokens
+	tokens := compaction.EstimateContextTokensForWire(msgs, deps.live.CompactionSettings().ReplaysThinking()).Tokens
 	compactions := 0
 	for _, m := range msgs {
 		if _, ok := m.(agentcore.CompactionMessage); ok {
@@ -1226,7 +1226,8 @@ func runManualCompact(out io.Writer, deps replDeps) {
 // (the original context is kept unchanged).
 func runManualRebuild(out io.Writer, deps replDeps) {
 	msgs := deps.agentCtx.Messages
-	before := compaction.EstimateContextTokens(msgs).Tokens
+	replaysThinking := deps.live.CompactionSettings().ReplaysThinking()
+	before := compaction.EstimateContextTokensForWire(msgs, replaysThinking).Tokens
 
 	// Build a RunConfig matching a normal turn so the no-checkpoint fallback can
 	// summarize against the live provider/model (RebuildFromCheckpoint reuses the

@@ -5,6 +5,7 @@ import (
 	"github.com/roberChen/pigo/internal/agenthost"
 	"github.com/roberChen/pigo/internal/cli"
 	"github.com/roberChen/pigo/internal/compaction"
+	"github.com/roberChen/pigo/internal/provider"
 )
 
 // This file implements the live context-usage meter behind the status bar's
@@ -56,6 +57,11 @@ type contextMeter struct {
 	// measured reports whether any count is known; before the first measurement
 	// the bar shows its placeholder instead of a hard 0%.
 	measured bool
+	// dropsThinking mirrors CompactionSettings.DropsThinking for the selected
+	// provider wire: historical assistant thinking costs nothing on an OpenAI
+	// wire, so the live estimate must not charge it. The zero value (false) is
+	// the conservative "thinking is replayed" default for hand-built meters.
+	dropsThinking bool
 
 	// compactions counts the checkpoints this conversation carries: seeded from
 	// the message list on bind, incremented by each CompactionEvent that actually
@@ -80,13 +86,20 @@ func (m *contextMeter) setWindow(window int) {
 	}
 }
 
+// setWire updates whether the current provider wire replays historical thinking,
+// derived from its provider name exactly as PlanCompaction derives the loop's
+// setting, so the meter and the loop estimate the same transcript.
+func (m *contextMeter) setWire(providerName string) {
+	m.dropsThinking = !provider.ReplaysThinking(providerName)
+}
+
 // seed recomputes the meter from a message list. It must only be called while no
 // run is in flight (the run goroutine owns the list otherwise).
 func (m *contextMeter) seed(msgs []agentcore.Message, window int) {
 	if window > 0 {
 		m.window = window
 	}
-	est := compaction.EstimateContextTokens(msgs)
+	est := compaction.EstimateContextTokensForWire(msgs, !m.dropsThinking)
 	m.usageTokens = est.UsageTokens
 	m.trailing = est.TrailingTokens
 	m.streamBytes = 0
@@ -149,10 +162,10 @@ func (m *contextMeter) seedUsage(u agenthost.UsageInfo, window int) {
 // bar moves the moment the user sends a message rather than only at the end of
 // the run.
 func (m *contextMeter) addUserPrompt(prompt string) {
-	m.trailing += compaction.EstimateTokens(agentcore.UserMessage{
+	m.trailing += compaction.EstimateTokensForWire(agentcore.UserMessage{
 		RoleField: agentcore.RoleUser,
 		Content:   agentcore.ContentList{agentcore.NewTextContent(prompt)},
-	})
+	}, !m.dropsThinking)
 	m.measured = true
 }
 
@@ -174,7 +187,7 @@ func (m *contextMeter) observeTurn(msg agentcore.AssistantMessage, results []age
 	m.streamBytes = 0
 	// Reuse the compaction accounting on the single message: it decides whether
 	// the usage block is usable (skipping aborted/error/zero-token responses).
-	est := compaction.EstimateContextTokens([]agentcore.Message{msg})
+	est := compaction.EstimateContextTokensForWire([]agentcore.Message{msg}, !m.dropsThinking)
 	if est.LastUsageIndex >= 0 {
 		m.usageTokens = est.UsageTokens
 		m.trailing = 0
@@ -182,7 +195,7 @@ func (m *contextMeter) observeTurn(msg agentcore.AssistantMessage, results []age
 		m.trailing += est.TrailingTokens
 	}
 	for _, r := range results {
-		m.trailing += compaction.EstimateTokens(r)
+		m.trailing += compaction.EstimateTokensForWire(r, !m.dropsThinking)
 	}
 	m.measured = true
 }
@@ -279,6 +292,7 @@ func (m *Model) seedContextMeter() {
 		window = w
 	}
 	m.ctxMeter.reset(window)
+	m.ctxMeter.setWire(m.displayModel().Provider)
 	m.ctxMeter.seedUsage(snap.Usage, window)
 	m.statusBar.SetContext(m.contextView())
 }
@@ -310,6 +324,7 @@ func (m *Model) syncContextWindow() {
 	if w := m.contextWindow(); w > 0 {
 		m.ctxMeter.setWindow(w)
 	}
+	m.ctxMeter.setWire(m.displayModel().Provider)
 	m.statusBar.SetContext(m.contextView())
 }
 

@@ -127,14 +127,15 @@ func RebuildFromCheckpointWithProgress(
 		waitForCheckpoint()
 	}
 	now := nowMillis()
-	tokensBefore := compaction.EstimateContextTokens(msgs).Tokens
+	replaysThinking := cfg.Compaction.ReplaysThinking()
+	tokensBefore := compaction.EstimateContextTokensForWire(msgs, replaysThinking).Tokens
 
 	cp, ok, err := LoadCheckpoint(sessionID, memoryRoot)
 	if err != nil {
 		return nil, err
 	}
 	if ok {
-		return rebuildFromLoadedCheckpoint(msgs, cp, tokensBefore, now), nil
+		return rebuildFromLoadedCheckpoint(msgs, cp, tokensBefore, now, replaysThinking), nil
 	}
 
 	// No checkpoint: fall back to the ordinary lossy compaction path. Only this
@@ -162,7 +163,7 @@ func RebuildFromCheckpointWithProgress(
 		SummarizedCount: len(msgs) - kept,
 		KeptCount:       kept,
 		TokensBefore:    tokensBefore,
-		TokensAfter:     compaction.EstimatePostCompactionTokens(rebuilt),
+		TokensAfter:     compaction.EstimatePostCompactionTokensForWire(rebuilt, replaysThinking),
 	}, nil
 }
 
@@ -171,7 +172,7 @@ func RebuildFromCheckpointWithProgress(
 // carrying cp.Summary, and the tail from the (clamped) watermark on is preserved
 // verbatim. It reuses compaction.CompactionResult.RebuildContext so the summary
 // message is shaped exactly like a compaction checkpoint.
-func rebuildFromLoadedCheckpoint(msgs agentcore.MessageList, cp *Checkpoint, tokensBefore int, now int64) *RebuildResult {
+func rebuildFromLoadedCheckpoint(msgs agentcore.MessageList, cp *Checkpoint, tokensBefore int, now int64, replaysThinking bool) *RebuildResult {
 	w := cp.Watermark
 	if w < 0 {
 		w = 0
@@ -194,6 +195,6 @@ func rebuildFromLoadedCheckpoint(msgs agentcore.MessageList, cp *Checkpoint, tok
 		SummarizedCount: w,
 		KeptCount:       kept,
 		TokensBefore:    tokensBefore,
-		TokensAfter:     compaction.EstimatePostCompactionTokens(rebuilt),
+		TokensAfter:     compaction.EstimatePostCompactionTokensForWire(rebuilt, replaysThinking),
 	}
 }

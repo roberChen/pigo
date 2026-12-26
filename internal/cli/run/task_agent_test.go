@@ -508,3 +508,25 @@ func TestAgentDefinitionProvider(t *testing.T) {
 		t.Errorf("provider = %q, want the definition's", p)
 	}
 }
+
+// TestPlanCompactionWireCapability verifies the resolver records the provider
+// wire's thinking replay capability, so compaction accounting and the summary
+// transcript follow what the provider actually accepts: OpenAI wires drop
+// historical thinking, Anthropic replays it.
+func TestPlanCompactionWireCapability(t *testing.T) {
+	t.Setenv("PIGO_HOME", t.TempDir())
+	openaiPlan := PlanCompaction("openai", "gpt-4o")
+	if !openaiPlan.Settings.DropsThinking {
+		t.Error("openai plan should set DropsThinking (OpenAI wire omits historical thinking)")
+	}
+	if !openaiPlan.TriggerInfo.DropsThinking {
+		t.Error("TriggerInfo must carry DropsThinking so displays can estimate with the same wire rule")
+	}
+	anthropicPlan := PlanCompaction("anthropic", "claude-sonnet-4")
+	if anthropicPlan.Settings.DropsThinking {
+		t.Error("anthropic plan must keep thinking (Anthropic replays signed thinking blocks)")
+	}
+	if anthropicPlan.TriggerInfo.DropsThinking {
+		t.Error("anthropic TriggerInfo must not mark thinking dropped")
+	}
+}

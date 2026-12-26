@@ -729,7 +729,7 @@ func (t *SubAgentTool) runChild(ctx context.Context, spec SubAgentSpec, emitID, 
 	// The digest is updated on the child's event path but copied only when a
 	// consumer asks (the TUI frame clock), so per-delta work stays O(1)-ish and
 	// the wire never sees a line per token.
-	digest := newSubAgentDigest(prior, prompt)
+	digest := newSubAgentDigest(prior, prompt, runCfg.Compaction.ReplaysThinking())
 	started := time.Now()
 	if spec.Jobs != nil {
 		spec.Jobs.watchChild(emitID, description, started, digest)

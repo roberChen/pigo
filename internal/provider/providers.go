@@ -439,7 +439,16 @@ func encodeAnthropicRequest(req CompletionRequest, models []Model, thinkingDiale
 		if !explicitCap && maxTok < anthropicEffortThinkingFloor {
 			maxTok = anthropicEffortThinkingFloor
 		}
-		if effort := anthropicEffortLevel(req.Config.ThinkingLevel); effort != "" {
+		effort := anthropicEffortLevel(req.Config.ThinkingLevel)
+		if effort == "" && explicitCap {
+			// A capped off-level request cannot be lifted to the floor (the
+			// caller's cap wins), and leaving an always-thinking model at its
+			// deepest default effort could spend the whole allowance on reasoning
+			// — exactly what compaction asks not to happen when it caps the
+			// summary reply. Ask for the lowest effort instead.
+			effort = "low"
+		}
+		if effort != "" {
 			body["thinking"] = map[string]any{"type": "adaptive"}
 			body["output_config"] = map[string]any{"effort": effort}
 		}

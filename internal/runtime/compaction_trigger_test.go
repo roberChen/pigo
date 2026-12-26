@@ -88,19 +88,19 @@ func TestAutoCompactionFixedReasonStaysThreshold(t *testing.T) {
 }
 
 func TestAutoCompactionBudgetGuardOverridesDecliningPolicy(t *testing.T) {
-	// Combined window 2000 with a 1000-token input ceiling, so the request budget
-	// is 1000 while the fixed policy's 50% fraction fires at 500. The seeded
-	// context (~2.5K) is past the budget guard (1000 - 10 = 990): a policy that
-	// declines must not be allowed to send that request, because the provider
-	// would reject it outright.
+	// Combined window 4000 with a 2900-token input ceiling: the request budget is
+	// 2900, the budget guard fires past 2900 - 500 = 2400, and the fixed policy's
+	// 99% ladder fires only past 2871, so the seeded context (~2.7K) is past the
+	// guard but below the fixed ladder. A policy that declines must not be allowed
+	// to send that request, because the provider would reject it outright.
 	cfg := triggerRunCfg(t, compaction.CompactionSettings{
-		Enabled: true, MaxInputTokens: 1000, ReserveTokens: 10, TriggerFraction: 0.5, KeepRecentTokens: 100,
+		Enabled: true, MaxInputTokens: 2900, ReserveTokens: 500, TriggerFraction: 0.99, KeepRecentTokens: 100,
 	})
-	cfg.ContextWindow = 2000
+	cfg.ContextWindow = 4000
 	cfg.Trigger = func(context.Context, compaction.TriggerInput) compaction.TriggerDecision {
 		return compaction.TriggerDecision{Decided: true, Compact: false, Reason: "policy prefers a long context"}
 	}
-	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 800)}
+	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 900)}
 
 	events := collectEvents(t, agentLoop(context.Background(), agentCtx, cfg))
 	ce := findCompaction(events)

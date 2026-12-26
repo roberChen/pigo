@@ -2,6 +2,7 @@ package compaction
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/roberChen/pigo/internal/agentcore"
@@ -230,5 +231,79 @@ func TestDefaultCompactionSettings(t *testing.T) {
 	}
 	if !DefaultCompactionSettings.Enabled {
 		t.Fatal("default settings should be enabled")
+	}
+}
+
+// TestWireAwareTokenEstimation pins the OpenAI-wire accounting: historical
+// assistant thinking is not replayed there, so it must not be charged to the
+// next request. Counting it would trigger compaction early and make the context
+// meter announce a size the provider never sees. Anthropic replays thinking,
+// so the default (and replaysThinking=true) keeps counting it.
+func TestWireAwareTokenEstimation(t *testing.T) {
+	thinking := agentcore.AssistantMessage{
+		RoleField: agentcore.RoleAssistant,
+		Content: agentcore.ContentList{
+			agentcore.NewThinkingContent(strings.Repeat("t", 400)), // 100 tokens
+			agentcore.NewTextContent("abcdefgh"),                   // 2 tokens
+		},
+	}
+
+	if got := EstimateTokens(thinking); got != 102 {
+		t.Fatalf("EstimateTokens = %d, want 102 (thinking counted)", got)
+	}
+	if got := EstimateTokensForWire(thinking, true); got != 102 {
+		t.Errorf("replaying wire estimate = %d, want 102", got)
+	}
+	if got := EstimateTokensForWire(thinking, false); got != 2 {
+		t.Errorf("dropping wire estimate = %d, want 2 (thinking not sent)", got)
+	}
+
+	// Per-block estimates follow the same rule.
+	if got := EstimateContentTokens(thinking.Content[0]); got != 100 {
+		t.Errorf("EstimateContentTokens(thinking) = %d, want 100", got)
+	}
+	if got := EstimateContentTokensForWire(thinking.Content[0], false); got != 0 {
+		t.Errorf("dropping wire EstimateContentTokens = %d, want 0", got)
+	}
+
+	// Context totals and post-compaction totals measure the trailing tail the
+	// same way, including when no usage block anchors the list.
+	msgs := []agentcore.Message{userMsg("abcdefgh"), thinking}
+	for _, tc := range []struct {
+		name            string
+		replaysThinking bool
+		want            int
+	}{
+		{"replaying wire", true, 2 + 102},
+		{"dropping wire", false, 2 + 2},
+	} {
+		if got := EstimateContextTokensForWire(msgs, tc.replaysThinking).Tokens; got != tc.want {
+			t.Errorf("%s EstimateContextTokens = %d, want %d", tc.name, got, tc.want)
+		}
+		if got := EstimatePostCompactionTokensForWire(msgs, tc.replaysThinking); got != tc.want {
+			t.Errorf("%s EstimatePostCompactionTokens = %d, want %d", tc.name, got, tc.want)
+		}
+	}
+
+	// A usage anchor still describes the request the wire actually sent; only the
+	// trailing messages after it are estimated with the capability.
+	anchored := []agentcore.Message{
+		userMsg("first"),
+		assistantMsg("reply", &agentcore.Usage{InputTokens: 500, OutputTokens: 100}, agentcore.StopReasonEndTurn),
+		thinking,
+	}
+	if got := EstimateContextTokensForWire(anchored, false).Tokens; got != 600+2 {
+		t.Errorf("anchored dropping wire total = %d, want %d", got, 602)
+	}
+}
+
+// TestCompactionSettingsReplaysThinking checks the inverse helper used by the
+// accounting call sites: the zero value keeps the conservative replay behavior.
+func TestCompactionSettingsReplaysThinking(t *testing.T) {
+	if !(CompactionSettings{}).ReplaysThinking() {
+		t.Error("zero settings must replay thinking")
+	}
+	if (CompactionSettings{DropsThinking: true}).ReplaysThinking() {
+		t.Error("DropsThinking=true must report thinking is not replayed")
 	}
 }

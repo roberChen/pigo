@@ -133,6 +133,12 @@ func PlanCompactionIn(cwd, providerName, model string, opts ...Option) Compactio
 
 	settings := compaction.DefaultCompactionSettings
 	settings.MaxInputTokens = limits.MaxInputTokens
+	// Keep compaction accounting aligned with the request the provider wire
+	// actually sends: on OpenAI Chat Completions and OpenAI Responses historical
+	// assistant thinking is not replayed, so counting it would make compaction
+	// budget for a transcript neither the main conversation nor the summary
+	// carries (and would briefly send the summary over the input ceiling).
+	settings.DropsThinking = !provider.ReplaysThinking(providerName)
 
 	mem := config.CurrentMemory()
 	budget := compaction.InputBudget(window, settings)

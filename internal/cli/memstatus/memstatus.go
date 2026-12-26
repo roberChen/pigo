@@ -121,7 +121,7 @@ func orderedScopes(counts map[memory.Scope]int) []memory.Scope {
 // [checkpoint] ladder and any compact_at/max_context cap, measured against the
 // model's input budget. Recomputing would describe a threshold that never fires.
 func printContextSection(out io.Writer, color bool, msgs agentcore.MessageList, trigger compaction.TriggerDetail) {
-	tokens := compaction.EstimateContextTokens(msgs).Tokens
+	tokens := compaction.EstimateContextTokensForWire(msgs, !trigger.DropsThinking).Tokens
 
 	fmt.Fprintf(out, "%s\n", ui.Colorize(color, ui.Bold, "context:"))
 	if trigger.Window > 0 {

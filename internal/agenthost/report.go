@@ -291,16 +291,6 @@ func subAgentDigest(items []SubAgentSnapshot) uint64 {
 // and the REPL share: session id, message count, estimated token usage,
 // model/provider, creation time and compaction-checkpoint count.
 func renderSession(out io.Writer, header session.SessionHeader, tc *turnConfig, msgs agentcore.MessageList) {
-	tokens := compaction.EstimateContextTokens(msgs).Tokens
-	compactions := 0
-	for _, m := range msgs {
-		if _, ok := m.(agentcore.CompactionMessage); ok {
-			compactions++
-		}
-	}
-	fmt.Fprintf(out, "session:      %s\n", header.ID)
-	fmt.Fprintf(out, "messages:     %d\n", len(msgs))
-	fmt.Fprintf(out, "tokens (est): %d\n", tokens)
 	model, providerName := "", ""
 	if tc != nil {
 		model, providerName = tc.Model, tc.ProviderName
@@ -311,6 +301,26 @@ func renderSession(out io.Writer, header session.SessionHeader, tc *turnConfig, 
 	if providerName == "" {
 		providerName = header.Provider
 	}
+	replaysThinking := true
+	if tc != nil {
+		replaysThinking = tc.Plan.Settings.ReplaysThinking()
+	} else {
+		// No resolved plan (the host has not built a desired config yet): the
+		// session header still names the provider, so derive the wire capability
+		// from it rather than reporting the thinking-inclusive count on an
+		// OpenAI wire.
+		replaysThinking = provider.ReplaysThinking(providerName)
+	}
+	tokens := compaction.EstimateContextTokensForWire(msgs, replaysThinking).Tokens
+	compactions := 0
+	for _, m := range msgs {
+		if _, ok := m.(agentcore.CompactionMessage); ok {
+			compactions++
+		}
+	}
+	fmt.Fprintf(out, "session:      %s\n", header.ID)
+	fmt.Fprintf(out, "messages:     %d\n", len(msgs))
+	fmt.Fprintf(out, "tokens (est): %d\n", tokens)
 	fmt.Fprintf(out, "model:        %s (provider: %s)\n", model, providerName)
 	if !header.CreatedAt.IsZero() {
 		fmt.Fprintf(out, "created:      %s\n", header.CreatedAt.Format(time.RFC3339))

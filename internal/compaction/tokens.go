@@ -43,6 +43,14 @@ type CompactionSettings struct {
 	// per-model compact_at, already resolved to tokens for the model. When > 0 it
 	// caps the trigger as well (the smallest of the three wins). 0 disables it.
 	TriggerTokens int
+	// DropsThinking reports that the provider wire omits historical assistant
+	// thinking blocks from later requests (OpenAI Chat Completions and OpenAI
+	// Responses do; Anthropic Messages replays them). When true, token
+	// estimation, cut-point selection and the summarization transcript skip
+	// thinking blocks, keeping compaction aligned with the request the wire
+	// actually sends. The zero value false means thinking is replayed and
+	// counted — the conservative default for callers that do not know the wire.
+	DropsThinking bool
 }
 
 // DefaultCompactionSettings matches pi's DEFAULT_COMPACTION_SETTINGS, plus the
@@ -54,6 +62,13 @@ var DefaultCompactionSettings = CompactionSettings{
 	KeepRecentTokens: 20000,
 	TriggerFraction:  0.80,
 }
+
+// ReplaysThinking reports whether historical assistant thinking blocks are
+// replayed on the provider wire and must therefore be counted in token
+// estimates and serialized in compaction transcripts. It is the inverse of
+// DropsThinking, so the zero value — the conservative default for callers that
+// do not know the wire — replays and counts thinking.
+func (s CompactionSettings) ReplaysThinking() bool { return !s.DropsThinking }
 
 // estimatedImageChars is the fixed character budget attributed to an image
 // block, matching pi's ESTIMATED_IMAGE_CHARS.
@@ -73,15 +88,28 @@ func ceilDiv(a, b int) int {
 // contentListChars sums the character footprint of a content list, counting
 // text/thinking/toolCall blocks by their text length and each image block as a
 // fixed estimatedImageChars, mirroring pi's estimateTextAndImageContentChars
-// plus its assistant-block handling.
+// plus its assistant-block handling. Thinking blocks are always counted.
 func contentListChars(content agentcore.ContentList) int {
+	return contentListCharsForWire(content, true)
+}
+
+// contentListCharsForWire is contentListChars with a wire capability: when
+// replaysThinking is false the provider's request encoder drops historical
+// assistant thinking blocks (the OpenAI Chat Completions and Responses wires
+// carry only text and tool calls), so a thinking block costs nothing on the
+// next request and is not counted here either. Keeping the estimate aligned
+// with the wire is what stops compaction from budgeting for a transcript the
+// main conversation never sends.
+func contentListCharsForWire(content agentcore.ContentList, replaysThinking bool) int {
 	chars := 0
 	for _, block := range content {
 		switch c := block.(type) {
 		case agentcore.TextContent:
 			chars += len(c.Text)
 		case agentcore.ThinkingContent:
-			chars += len(c.Thinking)
+			if replaysThinking {
+				chars += len(c.Thinking)
+			}
 		case agentcore.ToolCallContent:
 			// name + serialized arguments, matching pi's toolCall accounting.
 			chars += len(c.Name)
@@ -103,19 +131,33 @@ func contentListChars(content agentcore.ContentList) int {
 // EstimateTokens. Live metadata views use this shared seam rather than copying
 // the character, image and rounding rules.
 func EstimateContentTokens(content agentcore.Content) int {
-	return ceilDiv(contentListChars(agentcore.ContentList{content}), charsPerToken)
+	return EstimateContentTokensForWire(content, true)
+}
+
+// EstimateContentTokensForWire estimates one content block for a wire that may
+// or may not replay thinking (see contentListCharsForWire).
+func EstimateContentTokensForWire(content agentcore.Content, replaysThinking bool) int {
+	return ceilDiv(contentListCharsForWire(agentcore.ContentList{content}, replaysThinking), charsPerToken)
 }
 
 // EstimateTokens returns a conservative token estimate for one message using
-// the same character heuristic as pi's estimateTokens (ceil(chars / 4)).
+// the same character heuristic as pi's estimateTokens (ceil(chars / 4)), with
+// thinking blocks counted.
 func EstimateTokens(msg agentcore.Message) int {
+	return EstimateTokensForWire(msg, true)
+}
+
+// EstimateTokensForWire estimates one message's token footprint as the wire
+// will actually carry it: on wires that drop historical thinking (see
+// contentListCharsForWire) a thinking block is not charged to the request.
+func EstimateTokensForWire(msg agentcore.Message, replaysThinking bool) int {
 	switch m := msg.(type) {
 	case agentcore.UserMessage:
-		return ceilDiv(contentListChars(m.Content), charsPerToken)
+		return ceilDiv(contentListCharsForWire(m.Content, replaysThinking), charsPerToken)
 	case agentcore.AssistantMessage:
-		return ceilDiv(contentListChars(m.Content), charsPerToken)
+		return ceilDiv(contentListCharsForWire(m.Content, replaysThinking), charsPerToken)
 	case agentcore.ToolResultMessage:
-		return ceilDiv(contentListChars(m.Content), charsPerToken)
+		return ceilDiv(contentListCharsForWire(m.Content, replaysThinking), charsPerToken)
 	case agentcore.CompactionMessage:
 		// A compaction checkpoint replays as its summary text plus the
 		// user-instruction section; estimate the same rendering the encoder
@@ -166,8 +208,17 @@ type ContextUsageEstimate struct {
 // EstimateContextTokens computes context-token usage for messages, preferring
 // the most recent valid assistant Usage block and estimating only the messages
 // that follow it. When no usage is available it estimates every message. This
-// mirrors pi's estimateContextTokens.
+// mirrors pi's estimateContextTokens. Thinking blocks are counted.
 func EstimateContextTokens(msgs []agentcore.Message) ContextUsageEstimate {
+	return EstimateContextTokensForWire(msgs, true)
+}
+
+// EstimateContextTokensForWire is EstimateContextTokens for a wire that may
+// drop historical thinking blocks (see contentListCharsForWire). The provider
+// Usage anchor already describes the request the wire actually sent, so only
+// the trailing estimate needs the capability; when there is no usage block the
+// whole list is estimated under the same rule.
+func EstimateContextTokensForWire(msgs []agentcore.Message, replaysThinking bool) ContextUsageEstimate {
 	lastIdx := -1
 	var lastUsage agentcore.Usage
 	for i := len(msgs) - 1; i >= 0; i-- {
@@ -179,7 +230,7 @@ func EstimateContextTokens(msgs []agentcore.Message) ContextUsageEstimate {
 	}
 
 	if lastIdx < 0 {
-		estimated := estimateAllTokens(msgs)
+		estimated := estimateAllTokensForWire(msgs, replaysThinking)
 		return ContextUsageEstimate{
 			Tokens:         estimated,
 			UsageTokens:    0,
@@ -191,7 +242,7 @@ func EstimateContextTokens(msgs []agentcore.Message) ContextUsageEstimate {
 	usageTokens := calculateContextTokens(lastUsage)
 	trailing := 0
 	for i := lastIdx + 1; i < len(msgs); i++ {
-		trailing += EstimateTokens(msgs[i])
+		trailing += EstimateTokensForWire(msgs[i], replaysThinking)
 	}
 	return ContextUsageEstimate{
 		Tokens:         usageTokens + trailing,
@@ -205,9 +256,15 @@ func EstimateContextTokens(msgs []agentcore.Message) ContextUsageEstimate {
 // provider usage block. It is the "measure this list as it stands" reading, used
 // when the usage blocks in the list cannot speak for the list's current shape.
 func estimateAllTokens(msgs []agentcore.Message) int {
+	return estimateAllTokensForWire(msgs, true)
+}
+
+// estimateAllTokensForWire is estimateAllTokens for a wire that may drop
+// historical thinking blocks.
+func estimateAllTokensForWire(msgs []agentcore.Message, replaysThinking bool) int {
 	total := 0
 	for _, m := range msgs {
-		total += EstimateTokens(m)
+		total += EstimateTokensForWire(m, replaysThinking)
 	}
 	return total
 }
@@ -230,6 +287,14 @@ func estimateAllTokens(msgs []agentcore.Message) int {
 // EstimateContextTokens prefers that block again from then on.
 func EstimatePostCompactionTokens(msgs []agentcore.Message) int {
 	return estimateAllTokens(msgs)
+}
+
+// EstimatePostCompactionTokensForWire is EstimatePostCompactionTokens for a
+// wire that may drop historical thinking blocks (see
+// contentListCharsForWire): the rebuilt list is measured the way the next
+// request will carry it.
+func EstimatePostCompactionTokensForWire(msgs []agentcore.Message, replaysThinking bool) int {
+	return estimateAllTokensForWire(msgs, replaysThinking)
 }
 
 // InputBudget returns the token budget a request may actually carry for a model.
@@ -288,6 +353,10 @@ type TriggerDetail struct {
 	Point int
 	// Source is the cap that decided Point.
 	Source TriggerSource
+	// DropsThinking mirrors CompactionSettings.DropsThinking: true when the
+	// provider wire omits historical assistant thinking, so displays that
+	// estimate context tokens can align with what the wire actually sends.
+	DropsThinking bool
 }
 
 // ExplainTrigger returns the trigger point and the rule that produced it. It is
@@ -295,11 +364,12 @@ type TriggerDetail struct {
 // number instead of presenting it as arbitrary.
 func ExplainTrigger(contextWindow int, settings CompactionSettings) TriggerDetail {
 	d := TriggerDetail{
-		Window:   contextWindow,
-		Budget:   InputBudget(contextWindow, settings),
-		Reserve:  settings.ReserveTokens,
-		Fraction: settings.TriggerFraction,
-		Source:   TriggerSourceOff,
+		Window:        contextWindow,
+		Budget:        InputBudget(contextWindow, settings),
+		Reserve:       settings.ReserveTokens,
+		Fraction:      settings.TriggerFraction,
+		Source:        TriggerSourceOff,
+		DropsThinking: settings.DropsThinking,
 	}
 	if !settings.Enabled || d.Budget <= 0 {
 		return d

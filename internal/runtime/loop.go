@@ -22,6 +22,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -407,7 +408,7 @@ func afterTurn(ctx context.Context, agentCtx *agentcore.AgentContext, cfg *RunCo
 	// figure. This runs even when auto-compaction is disabled so utilization is
 	// still observable whenever the context window is known.
 	if tel != nil && cfg.ContextWindow > 0 {
-		tokens := estimateContextTokens(agentCtx.Messages)
+		tokens := estimateContextTokens(agentCtx.Messages, cfg.Compaction.ReplaysThinking())
 		tel.recordContext(tokens, cfg.ContextWindow)
 	}
 	if cfg.ShouldStopAfterTurn != nil {
@@ -421,9 +422,14 @@ func afterTurn(ctx context.Context, agentCtx *agentcore.AgentContext, cfg *RunCo
 // it — the window). The estimate is a full walk over every message, so it is
 // measured per turn: with a long history it is the part of a turn that grows even
 // though the reply is short, and /perf's context.estimate row is where that shows.
-func estimateContextTokens(msgs agentcore.MessageList) int {
+//
+// replaysThinking is the provider wire's capability (see
+// compaction.CompactionSettings.DropsThinking): on an OpenAI wire historical
+// thinking never reaches the next request, so counting it here would trigger
+// compaction early and announce a size the provider never sees.
+func estimateContextTokens(msgs agentcore.MessageList, replaysThinking bool) int {
 	start := time.Now()
-	tokens := compaction.EstimateContextTokens(msgs).Tokens
+	tokens := compaction.EstimateContextTokensForWire(msgs, replaysThinking).Tokens
 	perf.Record("context.estimate", time.Since(start))
 	perf.SetGauge("context.messages", int64(len(msgs)))
 	perf.SetGauge("context.tokens", int64(tokens))
@@ -451,7 +457,7 @@ func maybeAutoCompact(ctx context.Context, agentCtx *agentcore.AgentContext, cfg
 	if !cfg.Compaction.Enabled || cfg.ContextWindow <= 0 {
 		return
 	}
-	before := estimateContextTokens(agentCtx.Messages)
+	before := estimateContextTokens(agentCtx.Messages, cfg.Compaction.ReplaysThinking())
 	// Record pre-compaction utilization so the ratio reflects the peak that
 	// triggered (or nearly triggered) compaction even when the summary is read
 	// mid-run. afterTurn overwrites it with the post-settle figure.
@@ -500,6 +506,13 @@ func maybeAutoCompact(ctx context.Context, agentCtx *agentcore.AgentContext, cfg
 			return
 		}
 		if att.err != nil {
+			// A window too small for the fixed summarization prompt cannot be
+			// fixed by retrying: close the compaction state once instead of
+			// spinning against a permanent failure.
+			if errors.Is(att.err, compaction.ErrNoRoomForConversation) {
+				emitFinal(attemptFailure(before, reason, len(agentCtx.Messages), attempt, att.err, false))
+				return
+			}
 			// Report the attempt immediately (Retrying=true) so a front-end can show
 			// the failure without waiting out the backoff, then wait and go again.
 			_ = emit(attemptFailure(before, reason, len(agentCtx.Messages), attempt, att.err, true))
@@ -526,7 +539,7 @@ func maybeAutoCompact(ctx context.Context, agentCtx *agentcore.AgentContext, cfg
 		// Measure the rebuilt list rather than preferring its retained usage block:
 		// that block reports the request before the cut, so it would report the
 		// pre-compaction size back (see compaction.EstimatePostCompactionTokens).
-		after := compaction.EstimatePostCompactionTokens(rebuilt)
+		after := compaction.EstimatePostCompactionTokensForWire(rebuilt, cfg.Compaction.ReplaysThinking())
 		_ = emit(agentcore.CompactionEvent{
 			Reason:          reason,
 			TokensBefore:    before,
@@ -619,7 +632,14 @@ func runCompaction(ctx context.Context, msgs agentcore.MessageList, cfg *RunConf
 			key = dyn
 		}
 	}
-	scfg := provider.StreamConfig{APIKey: key, ThinkingLevel: cfg.ThinkingLevel}
+	// Summarization must not inherit the run's thinking level. On the Anthropic
+	// budget dialect a high thinking budget lifts max_tokens above what the
+	// compaction reserve planned for (think budget + headroom), and the thinking
+	// output can consume the whole reply allowance, leaving the summary empty —
+	// a failure while the ordinary conversation (which has a much larger budget)
+	// still sends. The summary prompt wants a compact structured checkpoint, not
+	// a reasoning pass, so reasoning is explicitly disabled on this call.
+	scfg := provider.StreamConfig{APIKey: key, ThinkingLevel: agentcore.ThinkingOff}
 
 	prior := compaction.PriorCheckpoint(msgs)
 	return compaction.CompactWithProgress(ctx, stream, model, msgs, cfg.Compaction, prior.Index, prior.Details, prior.Summary, prior.UserInstructions, scfg, onProgress)

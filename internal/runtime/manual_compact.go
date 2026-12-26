@@ -68,7 +68,8 @@ func CompactContext(ctx context.Context, msgs agentcore.MessageList, cfg *RunCon
 // the summary's thinking and content blocks while /compact is in flight. The
 // callback runs synchronously on the caller's goroutine.
 func CompactContextWithProgress(ctx context.Context, msgs agentcore.MessageList, cfg *RunConfig, reason string, onProgress func(agentcore.CompactionProgressEvent)) (*ManualCompaction, error) {
-	before := compaction.EstimateContextTokens(msgs).Tokens
+	replaysThinking := cfg.Compaction.ReplaysThinking()
+	before := compaction.EstimateContextTokensForWire(msgs, replaysThinking).Tokens
 	// One attempt, through the same wrapper auto-compaction uses, so a panic in a
 	// summarizer adapter becomes a retryable error here too instead of taking the
 	// front-end process down with it. A manual /compact has no loop to retry
@@ -106,7 +107,7 @@ func CompactContextWithProgress(ctx context.Context, msgs agentcore.MessageList,
 		Event: agentcore.CompactionEvent{
 			Reason:          reason,
 			TokensBefore:    before,
-			TokensAfter:     compaction.EstimatePostCompactionTokens(rebuilt),
+			TokensAfter:     compaction.EstimatePostCompactionTokensForWire(rebuilt, replaysThinking),
 			SummarizedCount: len(msgs) - kept,
 			KeptCount:       kept,
 			Summary:         res.Text(),

@@ -96,7 +96,8 @@ func CompactWithProgress(
 	cfg provider.StreamConfig,
 	onProgress ProgressFunc,
 ) (*CompactionResult, error) {
-	cut := FindCutPoint(msgs, settings.KeepRecentTokens)
+	replaysThinking := !settings.DropsThinking
+	cut := FindCutPointForWire(msgs, settings.KeepRecentTokens, replaysThinking)
 
 	start := prevCompactionIndex + 1
 	if start < 0 {
@@ -123,8 +124,8 @@ func CompactWithProgress(
 	}
 	readFiles, modifiedFiles := computeFileLists(ops)
 
-	out, err := GenerateSummaryOutputWithProgress(ctx, stream, model, toSummarize, settings.ReserveTokens,
-		InputBudget(model.ContextWindow, settings), previousSummary, prevInstructions, cfg, onProgress)
+	out, err := generateSummaryOutputWithProgress(ctx, stream, model, toSummarize, settings.ReserveTokens,
+		InputBudget(model.ContextWindow, settings), previousSummary, prevInstructions, cfg, onProgress, replaysThinking)
 	if err != nil {
 		return nil, err
 	}
@@ -134,7 +135,7 @@ func CompactWithProgress(
 		Summary:          summary,
 		UserInstructions: buildUserInstructions(out, prevInstructions, toSummarize),
 		FirstKeptIndex:   cut.FirstKeptIndex,
-		TokensBefore:     EstimateContextTokens(msgs).Tokens,
+		TokensBefore:     EstimateContextTokensForWire(msgs, replaysThinking).Tokens,
 		Details:          CompactionDetails{ReadFiles: readFiles, ModifiedFiles: modifiedFiles},
 	}, nil
 }

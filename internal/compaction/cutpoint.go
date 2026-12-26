@@ -56,8 +56,18 @@ func findTurnStartIndex(msgs []agentcore.Message, idx int) int {
 // reached it snaps to the nearest valid cut point at or after that message,
 // never splitting a toolCall from its toolResult. This mirrors pi's findCutPoint.
 //
+// Thinking blocks are counted; FindCutPointForWire is the wire-aware variant.
+//
 // When no valid cut point exists, it keeps everything (FirstKeptIndex 0).
 func FindCutPoint(msgs []agentcore.Message, keepRecentTokens int) CutPointResult {
+	return FindCutPointForWire(msgs, keepRecentTokens, true)
+}
+
+// FindCutPointForWire is FindCutPoint with a wire capability: when
+// replaysThinking is false the retained tail is measured as the wire will send
+// it (historical thinking omitted), so a thinking-heavy tail does not shrink
+// the retained window for tokens that never reach the model.
+func FindCutPointForWire(msgs []agentcore.Message, keepRecentTokens int, replaysThinking bool) CutPointResult {
 	cutPoints := findValidCutPoints(msgs)
 	if len(cutPoints) == 0 {
 		return CutPointResult{FirstKeptIndex: 0, TurnStartIndex: -1, IsSplitTurn: false}
@@ -69,7 +79,7 @@ func FindCutPoint(msgs []agentcore.Message, keepRecentTokens int) CutPointResult
 
 	accumulated := 0
 	for i := len(msgs) - 1; i >= 0; i-- {
-		accumulated += EstimateTokens(msgs[i])
+		accumulated += EstimateTokensForWire(msgs[i], replaysThinking)
 		if accumulated >= keepRecentTokens {
 			// Snap to the nearest valid cut point at or after i, so the kept
 			// window starts on a cuttable boundary.

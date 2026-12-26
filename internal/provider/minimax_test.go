@@ -170,3 +170,33 @@ func mustEncodeAnthropic(t *testing.T, req CompletionRequest, dialect string) []
 	}
 	return b
 }
+
+// TestMiniMaxExplicitCapRequestsLowestEffort verifies a capped effort-dialect
+// request with thinking off (what compaction sends: explicit max_tokens,
+// ThinkingLevel off) asks for the lowest effort instead of leaving the
+// always-thinking model at its deepest default, which could spend the whole
+// reply allowance on reasoning and return no text. The caller's cap is still
+// respected, both below and above the generic effort floor.
+func TestMiniMaxExplicitCapRequestsLowestEffort(t *testing.T) {
+	spec, _ := LookupProviderSpec("minimax")
+	for _, capTokens := range []int{4096, 40000} {
+		req := CompletionRequest{Model: "MiniMax-M4", Context: LlmContext{}}
+		req.Config.ThinkingLevel = agentcore.ThinkingOff
+		req.Config.Extra = map[string]any{"max_tokens": capTokens}
+		body := decodeBody(t, mustEncodeAnthropic(t, req, spec.ThinkingDialect))
+
+		if got := body["max_tokens"].(float64); got != float64(capTokens) {
+			t.Errorf("cap %d: max_tokens = %v, want the caller cap", capTokens, got)
+		}
+		out, ok := body["output_config"].(map[string]any)
+		if !ok {
+			t.Fatalf("cap %d: output_config missing for a capped off-level request", capTokens)
+		}
+		if out["effort"] != "low" {
+			t.Errorf("cap %d: effort = %v, want low (closest to off for always-thinking models)", capTokens, out["effort"])
+		}
+		if thinking, ok := body["thinking"].(map[string]any); !ok || thinking["type"] != "adaptive" {
+			t.Errorf("cap %d: thinking = %v, want adaptive", capTokens, body["thinking"])
+		}
+	}
+}

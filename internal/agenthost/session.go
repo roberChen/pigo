@@ -607,7 +607,7 @@ func (h *agentHost) switchSession(resumeID string) (res SessionResult, err error
 	// The context-usage readout belongs to the conversation being entered, not the
 	// one being left: /new resets it to zero, /resume derives it from the resumed
 	// context (a resumed session with checkpoints has a known figure immediately).
-	usage := usageForMessages(b.agentCtx.Messages)
+	usage := usageForMessages(b.agentCtx.Messages, tc.Plan.Settings.ReplaysThinking())
 
 	h.stateMu.Lock()
 	h.binding = b
@@ -837,7 +837,11 @@ func (h *agentHost) settleUsage(b *binding) {
 	if b == nil || b.agentCtx == nil {
 		return
 	}
-	usage := usageForMessages(b.agentCtx.Messages)
+	replaysThinking := true
+	if tc := h.applied.Load(); tc != nil {
+		replaysThinking = tc.Plan.Settings.ReplaysThinking()
+	}
+	usage := usageForMessages(b.agentCtx.Messages, replaysThinking)
 	h.stateMu.Lock()
 	h.usageInfo = usage
 	h.publishSnapshotLocked()
@@ -848,11 +852,19 @@ func (h *agentHost) settleUsage(b *binding) {
 // the one estimator shared by run-end settlement, assembly and the session switch,
 // so those paths cannot report different figures for the same conversation.
 // An empty history yields the zero value (nothing measured yet).
-func usageForMessages(msgs agentcore.MessageList) UsageInfo {
+//
+// replaysThinking defaults to true (count thinking) when no wire capability is
+// supplied; callers that know the model's wire pass it so the readout matches
+// what the provider actually receives.
+func usageForMessages(msgs agentcore.MessageList, replaysThinking ...bool) UsageInfo {
 	if len(msgs) == 0 {
 		return UsageInfo{}
 	}
-	est := compaction.EstimateContextTokens(msgs).Tokens
+	replays := true
+	if len(replaysThinking) > 0 {
+		replays = replaysThinking[0]
+	}
+	est := compaction.EstimateContextTokensForWire(msgs, replays).Tokens
 	usage := UsageInfo{
 		Known:    true,
 		Used:     est,

@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -17,6 +18,12 @@ import (
 	"github.com/roberChen/pigo/internal/agentcore"
 	"github.com/roberChen/pigo/internal/provider"
 )
+
+// ErrNoRoomForConversation marks the permanent case where the model's input
+// budget cannot carry even the fixed summarization prompt plus a short excerpt
+// of the conversation (a window smaller than the prompt itself). Retrying cannot
+// change that, so the auto-compaction retry loop stops instead of spinning.
+var ErrNoRoomForConversation = errors.New("compaction: summarization request has no room for the conversation")
 
 // SUMMARIZATION_SYSTEM_PROMPT instructs the model to only emit the structured
 // summary and never continue the conversation.
@@ -436,11 +443,37 @@ const lastTurnDivider = "--- most recent turn below (the work continues after th
 // whole window is that turn, so a divider above it would separate nothing and is
 // omitted.
 func serializeConversation(msgs []agentcore.Message) string {
-	return strings.Join(conversationParts(msgs), "\n\n")
+	return serializeConversationForWire(msgs, true)
 }
 
-// conversationParts renders each message as one "[Role]: …" line.
+// serializeConversationForWire is serializeConversation for a wire that may or
+// may not replay historical assistant thinking. When replaysThinking is false
+// (the OpenAI Chat Completions and Responses wires carry only text and tool
+// calls), thinking blocks are omitted from the transcript so the summarization
+// request measures the same history the main conversation sends.
+func serializeConversationForWire(msgs []agentcore.Message, replaysThinking bool) string {
+	return strings.Join(conversationPartsForWire(msgs, replaysThinking), "\n\n")
+}
+
+// thinkingMaxChars caps a single assistant message's reasoning in the
+// summarization transcript. Thinking is the most verbose and least durable part
+// of a turn — it can dwarf the answer and tool output it led to — so a
+// reasoning-heavy history would otherwise blow the summarization input budget
+// (and the summary prompt weights the newest turn most). The cap matches
+// toolResultMaxChars; short reasoning is passed through unchanged.
+const thinkingMaxChars = 2000
+
+// conversationParts renders each message as one "[Role]: …" line, counting
+// thinking blocks.
 func conversationParts(msgs []agentcore.Message) []string {
+	return conversationPartsForWire(msgs, true)
+}
+
+// conversationPartsForWire is conversationParts with the wire capability: when
+// replaysThinking is false, assistant thinking blocks are omitted from the
+// transcript (see serializeConversationForWire). Thinking that is included is
+// capped at thinkingMaxChars via truncateForSummary.
+func conversationPartsForWire(msgs []agentcore.Message, replaysThinking bool) []string {
 	lastUser := -1
 	for i, m := range msgs {
 		if u, ok := m.(agentcore.UserMessage); ok && textOf(u.Content) != "" {
@@ -465,13 +498,18 @@ func conversationParts(msgs []agentcore.Message) []string {
 				case agentcore.TextContent:
 					textParts = append(textParts, c.Text)
 				case agentcore.ThinkingContent:
-					thinkingParts = append(thinkingParts, c.Thinking)
+					if replaysThinking {
+						thinkingParts = append(thinkingParts, c.Thinking)
+					}
 				case agentcore.ToolCallContent:
 					toolCalls = append(toolCalls, formatToolCall(c))
 				}
 			}
 			if len(thinkingParts) > 0 {
-				parts = append(parts, "[Assistant thinking]: "+strings.Join(thinkingParts, "\n"))
+				joined := strings.Join(thinkingParts, "\n")
+				if strings.TrimSpace(joined) != "" {
+					parts = append(parts, "[Assistant thinking]: "+truncateForSummary(joined, thinkingMaxChars))
+				}
 			}
 			if len(textParts) > 0 {
 				parts = append(parts, "[Assistant]: "+strings.Join(textParts, "\n"))
@@ -487,13 +525,6 @@ func conversationParts(msgs []agentcore.Message) []string {
 	}
 	return parts
 }
-
-// summaryPromptOverheadTokens is the token allowance for everything in the
-// summarization request that is not the transcript: the system prompt, the
-// template, the <conversation> tags and the previous-summary/instructions blocks.
-// It is deliberately generous (the templates total roughly 2–3K tokens) because
-// underestimating it would let the request itself overrun the model's ceiling.
-const summaryPromptOverheadTokens = 4096
 
 // truncatedWindowMarker is inserted where the oldest part of a transcript was
 // dropped to fit the summarization request. It is explicit — not an ellipsis —
@@ -513,37 +544,108 @@ const truncatedWindowMarker = "[… older messages in this compaction window wer
 // OLDEST messages keeps the newest turn (which the prompt weights most) and lets
 // the rest be summarized; a partial checkpoint is strictly better than none.
 //
-// budgetChars <= 0 means "no bound" (the model's limits are unknown), which is
-// the previous behavior.
+// Thinking blocks are counted; boundConversationForWire is the wire-aware
+// variant. A negative budgetChars means "no bound" (the model's limits are
+// unknown), which is the previous behavior. Zero means "no room": the result is
+// empty rather than an unbounded transcript. When the newest message itself is
+// larger than the budget it is truncated (or, when even the truncation marker
+// does not fit, the head is kept) instead of dropping the whole transcript.
 func boundConversation(msgs []agentcore.Message, budgetChars int) string {
-	parts := conversationParts(msgs)
+	return boundConversationForWire(msgs, budgetChars, true)
+}
+
+// boundConversationForWire is boundConversation with a wire capability: when
+// replaysThinking is false, historical assistant thinking is omitted from the
+// transcript (see conversationPartsForWire), so the serialized size matches what
+// the provider wire carries.
+func boundConversationForWire(msgs []agentcore.Message, budgetChars int, replaysThinking bool) string {
+	parts := conversationPartsForWire(msgs, replaysThinking)
 	joined := strings.Join(parts, "\n\n")
-	if budgetChars <= 0 || len(joined) <= budgetChars {
+	if budgetChars < 0 || len(joined) <= budgetChars {
 		return joined
 	}
-	marker := "\n\n" + truncatedWindowMarker + "\n\n"
+	if len(parts) == 0 || budgetChars == 0 {
+		return ""
+	}
+	newest := parts[len(parts)-1]
+	markerCost := len(truncatedWindowMarker) + 2 // marker plus the "\n\n" separator
+	if markerCost >= budgetChars {
+		// Not even the truncation marker fits: keep the head of the newest part
+		// so the summarizer still sees the freshest content.
+		return truncateToFit(newest, budgetChars)
+	}
+	remaining := budgetChars - markerCost
+	if len(newest) > remaining {
+		return truncatedWindowMarker + "\n\n" + truncateToFit(newest, remaining)
+	}
 	// Keep as much of the tail as the budget allows, at message boundaries, so a
 	// single line is never cut in half.
-	kept, used := 0, len(marker)
-	if used > budgetChars {
-		// Not even the marker fits: report truncation with a bare sentence.
-		return strings.TrimSpace(truncatedWindowMarker)
-	}
-	for i := len(parts) - 1; i >= 0; i-- {
-		cost := len(parts[i])
-		if i != len(parts)-1 {
-			cost += 2 // the "\n\n" separator
-		}
-		if used+cost > budgetChars {
+	kept := []string{newest}
+	used := len(newest)
+	for i := len(parts) - 2; i >= 0; i-- {
+		cost := len(parts[i]) + 2 // the "\n\n" separator
+		if used+cost > remaining {
 			break
 		}
 		used += cost
-		kept++
+		kept = append(kept, parts[i])
 	}
-	if kept == len(parts) {
-		return joined
+	for i, j := 0, len(kept)-1; i < j; i, j = i+1, j-1 {
+		kept[i], kept[j] = kept[j], kept[i]
 	}
-	return strings.TrimSpace(marker) + "\n\n" + strings.Join(parts[len(parts)-kept:], "\n\n")
+	return truncatedWindowMarker + "\n\n" + strings.Join(kept, "\n\n")
+}
+
+// summaryRequestBudgetChars converts the model's input budget and the reserved
+// reply allowance into the character budget for the entire summarization request
+// (system prompt + template + prior checkpoint/instructions + transcript).
+//
+// A negative return means "unbounded" (the model's limits are unknown). Zero
+// means no room: the request must carry as little as possible rather than
+// overflowing the model's ceiling.
+func summaryRequestBudgetChars(inputBudgetTokens, maxTokens int) int {
+	if inputBudgetTokens <= 0 {
+		return -1
+	}
+	if maxTokens < 0 {
+		maxTokens = 0
+	}
+	promptBudget := inputBudgetTokens - maxTokens
+	// Leave one token of slack: message estimates round up per message
+	// (ceil(chars/4)), so a request filled to the last character can estimate
+	// one token over the input budget.
+	if promptBudget > 0 {
+		promptBudget--
+	}
+	if promptBudget < 0 {
+		promptBudget = 0
+	}
+	return promptBudget * charsPerToken
+}
+
+// truncateToFit returns text capped at maxChars, preferring truncateForSummary's
+// keep-both-ends form and falling back to a rune-safe head when the marker it
+// adds would not fit. The result is never longer than maxChars bytes (when
+// maxChars > 0), which is what callers budgeting a request need.
+func truncateToFit(text string, maxChars int) string {
+	if maxChars <= 0 {
+		return ""
+	}
+	if len(text) <= maxChars {
+		return text
+	}
+	// truncateForSummary budgets the kept text, not the marker it inserts
+	// ("\n\n[... N characters truncated ...]\n\n", under 64 bytes for any
+	// plausible length). Reserve that much first so the keep-both-ends form is
+	// actually used when the budget allows it; below that only a head prefix
+	// fits.
+	const markerReserve = 64
+	if maxChars > markerReserve+32 {
+		if out := truncateForSummary(text, maxChars-markerReserve); len(out) <= maxChars {
+			return out
+		}
+	}
+	return runeSafePrefix(text, maxChars)
 }
 
 // formatToolCall renders a tool call as name(key=value, ...) with each value
@@ -762,6 +864,9 @@ func GenerateSummaryOutput(
 // withheld, one catch-up snapshot carrying the final cumulative output is
 // delivered so a live view never stops at an earlier prefix. Neither the
 // returned summary nor the skip semantics depend on the throttle.
+//
+// The transcript is serialized with thinking included; CompactWithProgress uses
+// the wire-aware internal variant when the provider drops historical thinking.
 func GenerateSummaryOutputWithProgress(
 	ctx context.Context,
 	stream provider.StreamFn,
@@ -774,44 +879,139 @@ func GenerateSummaryOutputWithProgress(
 	cfg provider.StreamConfig,
 	onProgress ProgressFunc,
 ) (*SummaryOutput, error) {
+	return generateSummaryOutputWithProgress(ctx, stream, model, msgs, reserveTokens, inputBudgetTokens,
+		previousSummary, prevInstructions, cfg, onProgress, true)
+}
+
+// generateSummaryOutputWithProgress is the shared implementation behind
+// GenerateSummaryOutputWithProgress and CompactWithProgress. replaysThinking is
+// the wire capability: false omits historical assistant thinking from the
+// serialized transcript (see conversationPartsForWire).
+func generateSummaryOutputWithProgress(
+	ctx context.Context,
+	stream provider.StreamFn,
+	model provider.Model,
+	msgs []agentcore.Message,
+	reserveTokens int,
+	inputBudgetTokens int,
+	previousSummary string,
+	prevInstructions *agentcore.UserInstructionBlock,
+	cfg provider.StreamConfig,
+	onProgress ProgressFunc,
+	replaysThinking bool,
+) (*SummaryOutput, error) {
 	base := summarizationPrompt
 	if previousSummary != "" {
 		base = updateSummarizationPrompt
 	}
 	base += PromptInstructionsAddendum
 
+	prevSummary := previousSummary
+	prevInstr := renderPreviousInstructions(prevInstructions)
+	// The fixed part of the request — system prompt, template and section
+	// wrappers — is known before the reply allowance is chosen. It is needed
+	// twice: once to guarantee a little room for the transcript, and once to
+	// split what is left between the prior sections and the new conversation.
+	convWrapper := len("<conversation>\n") + len("\n</conversation>\n\n")
+	fixed := len(SUMMARIZATION_SYSTEM_PROMPT) + len(base) + convWrapper
+	if previousSummary != "" {
+		fixed += len("<previous-summary>\n") + len("\n</previous-summary>\n\n")
+	}
+	if prevInstr != "" {
+		fixed += len("<previous-user-instructions>\n") + len("\n</previous-user-instructions>\n\n")
+	}
+
 	// Bound the summary output to min(0.8*reserveTokens, model max output).
 	maxTokens := (reserveTokens * 8) / 10
+	if maxTokens < 0 {
+		maxTokens = 0
+	}
 	if model.MaxOutputTokens > 0 && model.MaxOutputTokens < maxTokens {
 		maxTokens = model.MaxOutputTokens
 	}
-
-	// The transcript is the request's payload, so it has to fit what is left of
-	// the input budget after the reply allowance and the fixed prompt. A negative
-	// value means "unbounded" (unknown limits); zero means "only the truncation
-	// marker fits", which boundConversation handles.
-	budgetChars := -1
+	// The reply allowance must leave room for the request itself. The default
+	// reserve (16k) is larger than a small model's whole window (an 8k local
+	// model, or a user-declared context_window), and left unclamped the prompt
+	// budget collapses to zero: the summarizer would be asked to fold an empty
+	// conversation and its reply would become the only record of the history.
+	// First guarantee the fixed prompt plus a short excerpt of the newest
+	// conversation; then cap the reply at a third of the input budget so a
+	// normal request keeps at least two thirds for prompt and transcript.
+	const minConversationChars = 256
 	if inputBudgetTokens > 0 {
-		promptBudget := inputBudgetTokens - maxTokens - summaryPromptOverheadTokens
-		if promptBudget < 0 {
-			promptBudget = 0
+		minInputTokens := (fixed + minConversationChars + charsPerToken - 1) / charsPerToken
+		if allowance := inputBudgetTokens - minInputTokens; maxTokens > allowance {
+			maxTokens = allowance
+			if maxTokens < 0 {
+				maxTokens = 0
+			}
 		}
-		budgetChars = promptBudget * charsPerToken
+		if maxTokens > inputBudgetTokens/3 {
+			maxTokens = inputBudgetTokens / 3
+		}
 	}
-	conversation := boundConversation(msgs, budgetChars)
+
+	// Budget the WHOLE request, not just the transcript: the system prompt, the
+	// fixed template, the previous checkpoint and the previous user-instruction
+	// section all travel in the same request. Sizing only the transcript left the
+	// previous summary (which grows over a long session and is re-sent verbatim)
+	// outside the budget, so a large prior checkpoint could push the request over
+	// the model's input ceiling even with a perfectly trimmed transcript.
+	//
+	// A negative budget means "unbounded" (unknown limits); zero means no room.
+	// The previous sections each get a bounded share so they cannot crowd out the
+	// new transcript, and the remainder goes to the transcript itself.
+	conversation := ""
+	budgetChars := summaryRequestBudgetChars(inputBudgetTokens, maxTokens)
+	if budgetChars >= 0 {
+		remaining := budgetChars - fixed
+		if remaining < 0 {
+			remaining = 0
+		}
+		// A quarter for the previous checkpoint and an eighth for the previous
+		// instruction ledger; the rest is the new conversation. These shares are
+		// caps, not reservations: a short prior summary costs only its own length.
+		if maxPrev := remaining / 4; len(prevSummary) > maxPrev {
+			prevSummary = truncateToFit(prevSummary, maxPrev)
+		}
+		if maxInstr := remaining / 8; len(prevInstr) > maxInstr {
+			prevInstr = truncateToFit(prevInstr, maxInstr)
+		}
+		convBudget := remaining - len(prevSummary) - len(prevInstr)
+		// A budget below a short excerpt would silently summarize a truncated
+		// fragment without the dropped-history marker; treat it as no room so
+		// the caller gets the loud error instead of a junk checkpoint.
+		if convBudget < minConversationChars {
+			convBudget = 0
+		}
+		conversation = boundConversationForWire(msgs, convBudget, replaysThinking)
+	} else {
+		conversation = boundConversationForWire(msgs, -1, replaysThinking)
+	}
+	// Never send a summarization request with an empty transcript for a
+	// non-empty window: the model would summarize nothing and its reply would
+	// replace the history with a junk checkpoint. This is reached when the
+	// fixed prompt plus a short excerpt cannot fit the input budget (a window
+	// barely larger than the system prompt); a loud failure is strictly better
+	// than silently losing the conversation.
+	if conversation == "" && len(conversationPartsForWire(msgs, replaysThinking)) > 0 {
+		return nil, fmt.Errorf("%w within the %d-token input budget", ErrNoRoomForConversation, inputBudgetTokens)
+	}
 
 	var b strings.Builder
 	b.WriteString("<conversation>\n")
 	b.WriteString(conversation)
 	b.WriteString("\n</conversation>\n\n")
-	if previousSummary != "" {
+	// A prior section whose share rounded to zero is omitted rather than sent
+	// as an empty tag pair.
+	if prevSummary != "" {
 		b.WriteString("<previous-summary>\n")
-		b.WriteString(previousSummary)
+		b.WriteString(prevSummary)
 		b.WriteString("\n</previous-summary>\n\n")
 	}
-	if prev := renderPreviousInstructions(prevInstructions); prev != "" {
+	if prevInstr != "" {
 		b.WriteString("<previous-user-instructions>\n")
-		b.WriteString(prev)
+		b.WriteString(prevInstr)
 		b.WriteString("\n</previous-user-instructions>\n\n")
 	}
 	b.WriteString(base)

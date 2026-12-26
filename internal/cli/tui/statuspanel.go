@@ -25,6 +25,7 @@ import (
 	"github.com/roberChen/pigo/internal/agentcore"
 	"github.com/roberChen/pigo/internal/cli/ui"
 	"github.com/roberChen/pigo/internal/compaction"
+	"github.com/roberChen/pigo/internal/provider"
 )
 
 // maxStatusPanelRows caps how many data rows a drawer shows at once. A longer
@@ -423,14 +424,16 @@ func (m Model) compactionTrigger() compaction.TriggerDetail {
 	// Fraction, Point and the cap that decided it), projected from the same plan
 	// the loop runs. Rebuilding it here from a second settings source is what
 	// would let the drawer and the loop disagree.
-	b := m.displayModel().Budget
+	shown := m.displayModel()
+	b := shown.Budget
 	return compaction.TriggerDetail{
-		Window:   b.LoopWindow,
-		Budget:   b.InputBudget,
-		Reserve:  b.Reserve,
-		Fraction: b.Fraction,
-		Point:    b.TriggerPoint,
-		Source:   compaction.TriggerSource(b.TriggerSource),
+		Window:        b.LoopWindow,
+		Budget:        b.InputBudget,
+		Reserve:       b.Reserve,
+		Fraction:      b.Fraction,
+		Point:         b.TriggerPoint,
+		Source:        compaction.TriggerSource(b.TriggerSource),
+		DropsThinking: !provider.ReplaysThinking(shown.Provider),
 	}
 }
 

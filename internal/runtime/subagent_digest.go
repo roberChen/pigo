@@ -41,20 +41,22 @@ import (
 	"github.com/roberChen/pigo/internal/compaction"
 )
 
-// metaTokens estimates one content block's footprint with compaction's shared
-// heuristic, so a block's cost cannot drift from the context meter.
-func metaTokens(c agentcore.Content) int {
-	return compaction.EstimateContentTokens(c)
+// metaTokens estimates one content block for this digest's provider wire: on a
+// wire that drops historical thinking, a reasoning block costs nothing on the
+// next request and is not counted here either.
+func (d *subAgentDigest) metaTokens(c agentcore.Content) int {
+	return compaction.EstimateContentTokensForWire(c, d.replaysThinking)
 }
 
-// metaBlock describes one assistant content block as a metadata block. A text
-// block is tagged "text", a reasoning block "thinking", a tool call "tool_call"
-// (carrying the call id and tool name so the later result can land on the same
-// block), an image "image". Detail carries a bounded preview so a renderer can
-// say what the block is about instead of only its type. Seq and Done are filled
-// in by the digest.
-func metaBlock(c agentcore.Content) agentcore.SubAgentBlock {
-	b := agentcore.SubAgentBlock{Tokens: metaTokens(c)}
+// metaBlockForWire describes one assistant content block as a metadata block, priced
+// for this digest's wire: replaysThinking false prices a reasoning block at zero
+// (see CompactionSettings.DropsThinking). A text block is tagged "text", a
+// reasoning block "thinking", a tool call "tool_call" (carrying the call id and
+// tool name so the later result can land on the same block), an image "image".
+// Detail carries a bounded preview so a renderer can say what the block is about
+// instead of only its type. Seq and Done are filled in by the digest.
+func metaBlockForWire(c agentcore.Content, replaysThinking bool) agentcore.SubAgentBlock {
+	b := agentcore.SubAgentBlock{Tokens: compaction.EstimateContentTokensForWire(c, replaysThinking)}
 	switch c := c.(type) {
 	case agentcore.TextContent:
 		// Text and reasoning carry no preview: the inspector reports what a block
@@ -282,6 +284,11 @@ type subAgentDigest struct {
 	activity  string
 	done      bool
 
+	// replaysThinking mirrors CompactionSettings.DropsThinking for the child's
+	// wire: false means historical planning blocks never reach the next request,
+	// so they are not charged to the digest's context estimate.
+	replaysThinking bool
+
 	// owner is assigned by the registry in watchChild before any fit and is read
 	// only while holding mu: fitLiveDigest (child event path) and fitAllLive
 	// (registration changes) run on different goroutines. observe deliberately
@@ -330,8 +337,11 @@ type toolCallEntry struct {
 // content order, and the token accounting is the same context estimate the parent
 // uses for its own meter (compaction.EstimateContextTokens: provider usage of the
 // last assistant turn plus estimates for what follows).
-func newSubAgentDigest(prior agentcore.MessageList, prompt string) *subAgentDigest {
-	d := &subAgentDigest{}
+func newSubAgentDigest(prior agentcore.MessageList, prompt string, replaysThinking ...bool) *subAgentDigest {
+	d := &subAgentDigest{replaysThinking: true}
+	if len(replaysThinking) > 0 {
+		d.replaysThinking = replaysThinking[0]
+	}
 	msgs := make(agentcore.MessageList, 0, len(prior)+1)
 	msgs = append(msgs, prior...)
 	msgs = append(msgs, agentcore.UserMessage{
@@ -341,7 +351,7 @@ func newSubAgentDigest(prior agentcore.MessageList, prompt string) *subAgentDige
 	for _, m := range msgs {
 		d.appendMessage(m)
 	}
-	est := compaction.EstimateContextTokens(msgs)
+	est := compaction.EstimateContextTokensForWire(msgs, d.replaysThinking)
 	d.usage = est.UsageTokens
 	d.trailing = est.TrailingTokens
 	return d
@@ -399,7 +409,7 @@ func (d *subAgentDigest) trackCall(idx int, b agentcore.SubAgentBlock) {
 // re-announcement (the fallback path can report the same call twice).
 func (d *subAgentDigest) toolResult(tr agentcore.ToolResultMessage) (delta int) {
 	detail := toolResultDetail(tr.Content, tr.IsError)
-	cost := compaction.EstimateTokens(tr)
+	cost := compaction.EstimateTokensForWire(tr, d.replaysThinking)
 	if entry, ok := d.toolResults[tr.ToolCallID]; ok && entry.idx < len(d.blocks) {
 		// The same call settled again: replace its outcome, never append a second
 		// block, and keep the call's own Detail (that is what identifies it). The
@@ -459,7 +469,7 @@ func (d *subAgentDigest) appendMessage(m agentcore.Message) {
 	switch msg := m.(type) {
 	case agentcore.UserMessage:
 		for _, c := range msg.Content {
-			b := metaBlock(c)
+			b := metaBlockForWire(c, d.replaysThinking)
 			if b.Kind == agentcore.SubAgentBlockText {
 				// A user block is the delegated prompt, and that prompt is the one
 				// thing that identifies it: unlike the child's own text, whose body
@@ -475,7 +485,7 @@ func (d *subAgentDigest) appendMessage(m agentcore.Message) {
 		}
 	case agentcore.AssistantMessage:
 		for _, c := range msg.Content {
-			b := metaBlock(c)
+			b := metaBlockForWire(c, d.replaysThinking)
 			b.Done = true
 			d.trackCall(d.appendFullBlock(b, fullFromContent(c, b.Kind, true)), b)
 		}
@@ -485,13 +495,14 @@ func (d *subAgentDigest) appendMessage(m agentcore.Message) {
 		// message precedes its result). Accounting is untouched here by design.
 		d.toolResult(msg)
 	case agentcore.CompactionMessage:
+		tokens := compaction.EstimateTokensForWire(msg, d.replaysThinking)
 		d.appendFullBlock(agentcore.SubAgentBlock{
 			Kind:   agentcore.SubAgentBlockCompaction,
-			Tokens: compaction.EstimateTokens(msg),
+			Tokens: tokens,
 			Done:   true,
 		}, agentcore.SubAgentTranscriptBlock{
 			Kind: agentcore.SubAgentBlockCompaction, Text: msg.Summary,
-			Done: true, Tokens: compaction.EstimateTokens(msg),
+			Done: true, Tokens: tokens,
 		})
 	}
 }
@@ -523,7 +534,7 @@ func (d *subAgentDigest) streamAssistant(a agentcore.AssistantMessage) {
 	}
 	d.beginAssistant()
 	for i, c := range a.Content {
-		b := metaBlock(c)
+		b := metaBlockForWire(c, d.replaysThinking)
 		if idx := d.activeBase + i; i < d.activeLen && idx < len(d.blocks) {
 			// Keep the block's identity and anything already merged into it: a
 			// replayed partial must not erase the result that landed on its tool
@@ -532,7 +543,7 @@ func (d *subAgentDigest) streamAssistant(a agentcore.AssistantMessage) {
 			b.Seq = prev.Seq
 			if prev.Result != "" || prev.Failed {
 				b.Result, b.Failed = prev.Result, prev.Failed
-				b.Tokens += prev.Tokens - metaTokens(c)
+				b.Tokens += prev.Tokens - d.metaTokens(c)
 			}
 			d.blocks[idx] = b
 			full := d.fblocks[idx].full
@@ -550,7 +561,7 @@ func (d *subAgentDigest) streamAssistant(a agentcore.AssistantMessage) {
 		d.trackCall(d.appendFullBlock(b, fullFromContent(c, b.Kind, b.Done)), b)
 		d.activeLen = i + 1
 	}
-	d.pending = compaction.EstimateTokens(a)
+	d.pending = compaction.EstimateTokensForWire(a, d.replaysThinking)
 }
 
 // endAssistant lands the finished assistant message: every block of the active
@@ -586,7 +597,7 @@ func (d *subAgentDigest) endAssistant(a agentcore.AssistantMessage) {
 		d.trailing = 0
 		return
 	}
-	d.trailing += compaction.EstimateTokens(a)
+	d.trailing += compaction.EstimateTokensForWire(a, d.replaysThinking)
 }
 
 // digestUsage returns the usage block of an assistant message when it is
@@ -653,7 +664,7 @@ func (d *subAgentDigest) observe(ev agentcore.AgentEvent) {
 			// A producer may report a settled user or checkpoint message directly.
 			// These have no other event, so they are recorded here, in order.
 			d.appendMessage(m)
-			d.trailing += compaction.EstimateTokens(m)
+			d.trailing += compaction.EstimateTokensForWire(m, d.replaysThinking)
 		}
 	case agentcore.ToolExecutionUpdateEvent:
 		if entry := d.toolResults[e.ToolCallID]; entry != nil && entry.idx < len(d.fblocks) {
@@ -691,13 +702,14 @@ func (d *subAgentDigest) observe(ev agentcore.AgentEvent) {
 		d.usage = e.TokensAfter
 		d.trailing = 0
 		d.pending = 0
+		cpTokens := compaction.EstimateTokensForWire(agentcore.CompactionMessage{Summary: e.Summary}, d.replaysThinking)
 		d.appendFullBlock(agentcore.SubAgentBlock{
 			Kind:   agentcore.SubAgentBlockCompaction,
-			Tokens: compaction.EstimateTokens(agentcore.CompactionMessage{Summary: e.Summary}),
+			Tokens: cpTokens,
 			Done:   true,
 		}, agentcore.SubAgentTranscriptBlock{
 			Kind: agentcore.SubAgentBlockCompaction, Text: e.Summary,
-			Done: true, Tokens: compaction.EstimateTokens(agentcore.CompactionMessage{Summary: e.Summary}),
+			Done: true, Tokens: cpTokens,
 		})
 	}
 }

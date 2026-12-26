@@ -273,8 +273,8 @@ func (h *agentHost) rebuild(ctx context.Context) (RebuildResult, error) {
 		return RebuildResult{}, ErrBusy
 	}
 	msgs := b.agentCtx.Messages
-	before := compaction.EstimateContextTokens(msgs).Tokens
 	_, cfg := h.buildConfig(b)
+	before := compaction.EstimateContextTokensForWire(msgs, cfg.Compaction.ReplaysThinking()).Tokens
 	// The rebuild's no-checkpoint fallback runs a summarization call, so it
 	// streams CompactionProgress frames too; a checkpoint load is local and emits
 	// none. Same shape as the manual compact frames: RunID empty, Attempt 1.

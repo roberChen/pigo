@@ -116,9 +116,9 @@ func imageSupportLine(model, providerName string) string {
 // run never uses.
 func printContextStatus(out io.Writer, color bool, host cli.Host) {
 	msgs := host.AgentCtx().Messages
-	tokens := compaction.EstimateContextTokens(msgs).Tokens
 	contextWindow := host.Live().ContextWindow
 	trigger := host.Live().CompactionDetail()
+	tokens := compaction.EstimateContextTokensForWire(msgs, !trigger.DropsThinking).Tokens
 
 	compactions := 0
 	for _, m := range msgs {

@@ -79,9 +79,13 @@ func TestMetaTokens(t *testing.T) {
 		{"image", agentcore.NewImageContent("data", "image/png"), 1200},
 	}
 	for _, c := range cases {
-		if got := metaTokens(c.c); got != c.want {
-			t.Errorf("%s: metaTokens = %d, want %d", c.name, got, c.want)
+		if got := metaBlockForWire(c.c, true).Tokens; got != c.want {
+			t.Errorf("%s: tokens = %d, want %d", c.name, got, c.want)
 		}
+	}
+	// A reasoning block is free on a wire that does not replay thinking.
+	if got := metaBlockForWire(agentcore.NewThinkingContent("abcdefghijkl"), false).Tokens; got != 0 {
+		t.Errorf("thinking on dropping wire = %d, want 0", got)
 	}
 }
 

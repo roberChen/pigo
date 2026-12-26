@@ -110,7 +110,7 @@ func TestAutoCompactionStreamsProgressThroughTheLoop(t *testing.T) {
 		[]string{"## Goal\n", "streamed summary"},
 		"## Goal\nstreamed summary",
 	)
-	cfg.ContextWindow = 2000
+	cfg.ContextWindow = 2700
 	cfg.Compaction = compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100}
 	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 800)}
 
@@ -205,7 +205,7 @@ func TestAutoCompactionRetryAttemptsStampProgress(t *testing.T) {
 		}
 		return okStream(ctx, model, llm, sc)
 	}
-	cfg.ContextWindow = 2000
+	cfg.ContextWindow = 2700
 	cfg.Compaction = compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100}
 	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 800)}
 
@@ -287,7 +287,7 @@ func TestDoneOnlySummarizerEmitsNoProgress(t *testing.T) {
 	})
 	cfg := newRunCfg(main)
 	cfg.SummaryStream = summaryStream("## Goal\ndone-only summary")
-	cfg.ContextWindow = 2000
+	cfg.ContextWindow = 2700
 	cfg.Compaction = compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100}
 	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 800)}
 
@@ -481,7 +481,7 @@ func TestHeadlessStreamJSONEmitsCompactionProgress(t *testing.T) {
 		})
 		cfg := newRunCfg(main)
 		cfg.SummaryStream = summary
-		cfg.ContextWindow = 2000
+		cfg.ContextWindow = 2700
 		cfg.Compaction = compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100}
 		agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 800)}
 		var out bytes.Buffer

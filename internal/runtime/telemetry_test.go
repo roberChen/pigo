@@ -146,7 +146,7 @@ func TestLoopTelemetryCountsCompaction(t *testing.T) {
 	})
 	cfg := newRunCfg(main)
 	cfg.SummaryStream = summaryStream("## Goal\ncompacted")
-	cfg.ContextWindow = 2000
+	cfg.ContextWindow = 2700
 	cfg.Compaction = compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100}
 	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 800)}
 
@@ -158,8 +158,8 @@ func TestLoopTelemetryCountsCompaction(t *testing.T) {
 	if te.CompactionCount != 1 {
 		t.Errorf("telemetry compactionCount = %d, want 1", te.CompactionCount)
 	}
-	if te.ContextWindow != 2000 {
-		t.Errorf("telemetry contextWindow = %d, want 2000", te.ContextWindow)
+	if te.ContextWindow != 2700 {
+		t.Errorf("telemetry contextWindow = %d, want 2700", te.ContextWindow)
 	}
 	if te.ContextUtilization <= 0 {
 		t.Errorf("telemetry contextUtilization = %v, want > 0", te.ContextUtilization)

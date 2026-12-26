@@ -23,7 +23,7 @@ import (
 func manualCompactCfg(summary provider.StreamFn) RunConfig {
 	cfg := newRunCfg(nil)
 	cfg.SummaryStream = summary
-	cfg.ContextWindow = 2000
+	cfg.ContextWindow = 2700
 	cfg.Compaction = compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100}
 	return cfg
 }

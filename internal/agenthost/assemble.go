@@ -185,7 +185,7 @@ func (h *agentHost) assemble(ctx context.Context) error {
 	// The resume hint checks the store (os.Stat), so it is computed before the
 	// lock: a publish never waits on disk I/O.
 	resumeHint := computeResumeHint(h.store, b.header)
-	usage := usageForMessages(b.agentCtx.Messages)
+	usage := usageForMessages(b.agentCtx.Messages, tc.Plan.Settings.ReplaysThinking())
 
 	h.stateMu.Lock()
 	h.binding = b
