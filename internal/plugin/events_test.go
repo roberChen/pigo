@@ -286,3 +286,147 @@ func TestEventPayloadCarriesCompactionSummary(t *testing.T) {
 		t.Errorf("a failed compaction should carry no summary: %+v", failed)
 	}
 }
+
+// TestEventPayloadCompactionProgress pins the plugin payload for a live
+// compaction snapshot: a plugin subscribed to compaction_progress sees the same
+// fields the stream-json envelope carries — the attempt number when the producer
+// counted it, plus whichever of thinking/text is non-empty. An omitted key means
+// "this segment said nothing", never an empty string.
+func TestEventPayloadCompactionProgress(t *testing.T) {
+	full := eventPayload(agentcore.CompactionProgressEvent{
+		Attempt:  2,
+		Thinking: "plan",
+		Text:     "draft",
+	})
+	if full["attempt"] != 2 {
+		t.Errorf("attempt = %v, want 2", full["attempt"])
+	}
+	if full["thinking"] != "plan" {
+		t.Errorf("thinking = %v, want plan", full["thinking"])
+	}
+	if full["text"] != "draft" {
+		t.Errorf("text = %v, want draft", full["text"])
+	}
+	if len(full) != 3 {
+		t.Errorf("payload = %+v, want exactly attempt/thinking/text", full)
+	}
+
+	// An uncounted attempt and silent segments carry no keys at all.
+	empty := eventPayload(agentcore.CompactionProgressEvent{})
+	if len(empty) != 0 {
+		t.Errorf("empty progress payload = %+v, want an empty map", empty)
+	}
+
+	// A reasoning-only snapshot has no text key, and vice versa.
+	thinkOnly := eventPayload(agentcore.CompactionProgressEvent{Attempt: 1, Thinking: "weighing"})
+	if thinkOnly["thinking"] != "weighing" || thinkOnly["attempt"] != 1 {
+		t.Errorf("thinking-only payload = %+v", thinkOnly)
+	}
+	if _, has := thinkOnly["text"]; has {
+		t.Errorf("a silent text segment should be omitted: %+v", thinkOnly)
+	}
+	textOnly := eventPayload(agentcore.CompactionProgressEvent{Attempt: 1, Text: "## Goal"})
+	if _, has := textOnly["thinking"]; has {
+		t.Errorf("a silent thinking segment should be omitted: %+v", textOnly)
+	}
+
+	// The payload is wire-safe: json.Marshal round-trips the three fields.
+	raw, err := json.Marshal(full)
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	if !containsField(raw, "thinking", "plan") || !containsField(raw, "text", "draft") {
+		t.Errorf("marshaled payload = %s, want thinking and text fields", raw)
+	}
+}
+
+// TestEventNotifierDeliversCompactionProgress drives the notifier all the way
+// through a real plugin (manifest subscription → payload → RPC): a plugin that
+// subscribes to compaction_progress receives the snapshot's attempt/thinking/text
+// on the wire, and one that does not subscribe receives nothing for it.
+func TestEventNotifierDeliversCompactionProgress(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell/exec plugin test is unix-oriented")
+	}
+	logPath := filepath.Join(t.TempDir(), "events.log")
+	t.Setenv("PIGO_EVENT_LOG", logPath)
+
+	// The event-logging plugin subscribes to the two compaction event types
+	// instead of the default pair.
+	src := strings.Replace(eventPluginSrc,
+		`"events":["agent_start","tool_execution_end"]`,
+		`"events":["compaction_progress","compaction"]`, 1)
+	if src == eventPluginSrc {
+		t.Fatal("the event plugin's manifest events list moved; update this test")
+	}
+	bin := buildTestPlugin(t, "compaction-watcher", src)
+	p, err := Load(bin, nil, os.Stderr)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	defer p.Close()
+
+	m := &Manager{plugins: []*Plugin{p}}
+	if !m.Subscribers("compaction_progress") {
+		t.Fatal("manager should report a subscriber for compaction_progress")
+	}
+	if m.Subscribers("tool_execution_end") {
+		t.Fatal("manager should report NO subscriber for tool_execution_end")
+	}
+
+	n := NewEventNotifier(m, os.Stderr)
+	if n == nil {
+		t.Fatal("NewEventNotifier should be non-nil with a subscribing plugin")
+	}
+	// Subscribed → delivered with the snapshot fields.
+	n.Handle(agentcore.CompactionProgressEvent{Attempt: 2, Thinking: "plan", Text: "draft"})
+	// A silent segment: the payload omits the empty key rather than sending "".
+	n.Handle(agentcore.CompactionProgressEvent{Attempt: 1, Thinking: "weighing"})
+	// Unsubscribed → dropped.
+	n.Handle(agentcore.ToolExecutionEndEvent{ToolCallID: "c1", ToolName: "grep"})
+
+	var lines []string
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		data, _ := os.ReadFile(logPath)
+		lines = splitNonEmpty(string(data))
+		if len(lines) >= 2 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if len(lines) != 2 {
+		t.Fatalf("want 2 delivered events, got %d: %q", len(lines), lines)
+	}
+	var first EventParams
+	if err := json.Unmarshal([]byte(lines[0]), &first); err != nil {
+		t.Fatalf("decode first event: %v", err)
+	}
+	if first.Type != "compaction_progress" {
+		t.Errorf("first event type = %q, want compaction_progress", first.Type)
+	}
+	if !containsField(first.Data, "thinking", "plan") || !containsField(first.Data, "text", "draft") {
+		t.Errorf("first event data missing thinking/text: %s", first.Data)
+	}
+	var firstData map[string]any
+	if err := json.Unmarshal(first.Data, &firstData); err != nil {
+		t.Fatalf("decode first data: %v", err)
+	}
+	if firstData["attempt"] != float64(2) {
+		t.Errorf("first event attempt = %v, want 2", firstData["attempt"])
+	}
+	var second EventParams
+	if err := json.Unmarshal([]byte(lines[1]), &second); err != nil {
+		t.Fatalf("decode second event: %v", err)
+	}
+	if !containsField(second.Data, "thinking", "weighing") {
+		t.Errorf("second event data missing thinking=weighing: %s", second.Data)
+	}
+	var secondData map[string]any
+	if err := json.Unmarshal(second.Data, &secondData); err != nil {
+		t.Fatalf("decode second data: %v", err)
+	}
+	if _, has := secondData["text"]; has {
+		t.Errorf("a silent text segment should be omitted from the plugin payload: %s", second.Data)
+	}
+}

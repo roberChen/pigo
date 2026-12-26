@@ -246,6 +246,20 @@ func eventEnvelope(ev agentcore.AgentEvent) map[string]any {
 		if e.Attempt > 0 {
 			env["attempt"] = e.Attempt
 		}
+	case agentcore.CompactionProgressEvent:
+		// A cumulative snapshot of a running compaction's summarization stream:
+		// attempt (when counted) plus whichever of thinking/text is non-empty, so
+		// a stream-json consumer can render the summary live without the envelope
+		// growing fields a silent segment does not have.
+		if e.Attempt > 0 {
+			env["attempt"] = e.Attempt
+		}
+		if e.Thinking != "" {
+			env["thinking"] = e.Thinking
+		}
+		if e.Text != "" {
+			env["text"] = e.Text
+		}
 	case agentcore.CompactionEvent:
 		env["reason"] = e.Reason
 		env["tokensBefore"] = e.TokensBefore

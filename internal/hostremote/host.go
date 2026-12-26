@@ -292,6 +292,7 @@ var ErrNotConnected = errors.New("hostremote: client is not connected")
 // holds an agenthost.Host, so a missing method here is a build error rather than
 // a runtime surprise.
 var _ agenthost.Host = (*Host)(nil)
+var _ agenthost.SubAgentTranscriptHost = (*Host)(nil)
 
 // Open attaches to the client's session (resuming SessionID, or creating one)
 // and returns the adapter ready to hand to the TUI.
@@ -1130,6 +1131,23 @@ func (h *Host) ListSessions(ctx context.Context, limit int) ([]agenthost.Session
 		out = append(out, hostconvert.FromWireSessionSummary(r))
 	}
 	return out, nil
+}
+
+// SubAgentTranscript queries the explicitly addressed session. params is built
+// once outside guardLease so a lease-recovery retry cannot silently redirect a
+// query or Release to whichever session became current while it recovered.
+func (h *Host) SubAgentTranscript(ctx context.Context, sessionID, id string, q agentcore.SubAgentTranscriptQuery) (agentcore.SubAgentTranscriptSnapshot, error) {
+	if sessionID == "" {
+		sessionID = h.sessionIDValue()
+	}
+	params := hostwire.ToWireSubAgentTranscriptParams(sessionID, id, q)
+	res, err := guardLease(h, false, callerCtx(ctx), func(c context.Context) (hostapi.WireSubAgentTranscriptResult, error) {
+		return h.client.SubAgentTranscript(c, params)
+	})
+	if err != nil {
+		return agentcore.SubAgentTranscriptSnapshot{}, mapTranscriptError(err)
+	}
+	return hostwire.FromWireSubAgentTranscript(res), nil
 }
 
 // ---------- maintenance ----------

@@ -120,8 +120,11 @@ func (m Model) applyRebuildSnapshot(snap agenthost.RebuildSnapshot) (Model, tea.
 	// who had scrolled up to read stays where they were.
 	follow := m.transcript.follow
 	// A rebuild is authoritative: the compaction banner describes an operation the
-	// host's history no longer carries, so it goes with the transcript.
+	// host's history no longer carries, so it goes with the transcript. No manual
+	// maintenance attempt of the old transcript can still be in flight either, so
+	// the flag is dropped with it rather than left stuck on.
 	m.endCompact()
+	m.manualMaintInFlight = false
 	m.transcript = newTranscript(m.theme)
 	m.transcript.addBanner(renderBanner(m.theme, m.opts.Version, m.snapshot(), m.cwd))
 	if m.readOnly() {
@@ -190,7 +193,7 @@ func (m Model) applyRebuildSnapshot(snap agenthost.RebuildSnapshot) (Model, tea.
 			case "done", "error":
 				// Only a finished call gets its closing frame; a running one stays
 				// open and the live tool.end closes it.
-				m.applyToolEnd(tool.ID, tool.Status != "error", tool.Result, nil)
+				cmds = append(cmds, m.applyToolEnd(tool.ID, tool.Status != "error", tool.Result, nil))
 			}
 		}
 	}
@@ -215,8 +218,9 @@ func (m Model) applyRebuildSnapshot(snap agenthost.RebuildSnapshot) (Model, tea.
 		// a remote host that is the last state the adapter installed under its
 		// lock — so it is safe on every host, and a background child that outlives
 		// the run is still reported and stays.
-		m.refreshLiveChildren()
-		m.retireUnregisteredRows()
+		_, refreshCmd := m.refreshLiveChildren()
+		sweepCmd := m.retireUnregisteredRows()
+		cmds = append(cmds, refreshCmd, sweepCmd)
 		// The ask reader was paused while a panel was open, so re-arm it for the
 		// next request and give the composer the keyboard back, exactly as a clean
 		// run end does. applyRebuildReady batches this with the host frame reader.

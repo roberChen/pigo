@@ -1,0 +1,4 @@
+{
+  "type": "WireCompactionProgressData",
+  "body": {"attempt":1,"thinking":"plan","text":"draft","content":[{"type":"thinking","thinking":"plan"},{"type":"text","text":"draft"}]}
+}

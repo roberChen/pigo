@@ -215,15 +215,18 @@ type Model struct {
 	spinnerArmed bool
 
 	// subagents is the ordered set of live sub-agents dispatched by the `task`
-	// tool (SPEC 4.4, US-006). Rows are refreshed from the session's live-child
-	// registry on the frame clock (never from a per-token event) and retired when
-	// the registry stops reporting them. View renders it as a multi-line panel
-	// just above the spinner; it contributes zero rows when empty.
+	// tool. While non-empty its bounded status area replaces the bottom status
+	// bar; no inline transcript panel is reserved.
 	subagents subagentPanel
-	// liveSeen is the id set of the last live-registry snapshot, used to retire
-	// rows whose child settled (including a synchronous child in an interrupted
-	// run, whose tool end never arrived).
+	// liveSeen is the id set of the last live-registry snapshot. everLive records
+	// every id-bearing observation until retirement, so a fast register+end within
+	// one tick is not mistaken for a never-live startup row.
 	liveSeen map[string]struct{}
+	everLive map[string]bool
+
+	// inspector is the Stage D2 seam for transcript preview/fullscreen state. D1
+	// owns only its target/mode identity, retirement and pin Release commands.
+	inspector subagentInspector
 
 	// pastes stores the full text of collapsed multi-line pastes, keyed by the id
 	// shown in the "[Pasted text #N +M lines]" placeholder left in the composer.
@@ -246,6 +249,21 @@ type Model struct {
 	// compaction is not a tool call, so it has no tool-call id to key on; the
 	// counter keeps each card's transcript-entry and map key unique.
 	compactionSeq int
+
+	// manualMaintInFlight is true while a manual maintenance attempt issued by
+	// this model (/compact, /rebuild, or the sticky Enter-to-retry) is in flight.
+	// /compact and /rebuild run off the tea loop as tea.Cmds, so compactDoneMsg /
+	// rebuildDoneMsg can be folded in before the last CompactionProgress frame of
+	// the same operation — the host's frames travel through a separate buffered
+	// channel read one frame per Update round-trip. Those trailing frames carry an
+	// empty RunID, so without this flag they would resurrect the live compaction
+	// blocks in an idle TUI and leave them there for good. A RunID=="" progress
+	// frame is therefore only accepted while this is true; a non-empty RunID
+	// (automatic compaction) is ordered on one channel and always accepted. Set
+	// where the attempt is dispatched, cleared where it reports back
+	// (compactDoneMsg, rebuildDoneMsg) or where the host snapshot says nothing is
+	// in flight (recoverBusyDisplay, session switch).
+	manualMaintInFlight bool
 
 	// compacting is the sticky compacting state (compactstate.go): once a
 	// compaction starts, the session stays in it until one attempt succeeds. It
@@ -480,6 +498,9 @@ func (m *Model) recoverBusyDisplay() {
 	}
 	switch snap.Operation {
 	case agenthost.OpPrompt, agenthost.OpAutoCompact:
+		// A run (not a manual maintenance command) owns the session, so no manual
+		// /compact or /rebuild is in flight: a stale flag must not survive.
+		m.manualMaintInFlight = false
 		if !m.running {
 			m.running = true
 			beginSpinner()
@@ -493,6 +514,9 @@ func (m *Model) recoverBusyDisplay() {
 		}
 	case agenthost.OpCompactAttempt:
 		m.running = true
+		// The host reports a compaction attempt in flight: its RunID=="" progress
+		// frames belong to it, so accept them.
+		m.manualMaintInFlight = true
 		if !m.compacting.active {
 			m.beginCompact()
 		}
@@ -508,6 +532,9 @@ func (m *Model) recoverBusyDisplay() {
 		// stops, but the session is still gated and the composer must stay in the
 		// waiting-for-retry state.
 		m.running = false
+		// Nothing is in flight between attempts, so no progress frame belongs to a
+		// live manual attempt.
+		m.manualMaintInFlight = false
 		m.spinner.unpin()
 		m.spinner.stop()
 		m.compacting.active = true
@@ -518,18 +545,24 @@ func (m *Model) recoverBusyDisplay() {
 		}
 		m.compacting.lastErr = snap.Gate.LastErr
 	case agenthost.OpReload, agenthost.OpAutoReload:
+		m.manualMaintInFlight = false
 		m.running = true
 		beginSpinner()
 		m.spinner.pin("Reloading configuration")
 	case agenthost.OpRebuild:
+		// The host reports a rebuild in flight: its fallback summarization streams
+		// RunID=="" progress frames, so accept them.
+		m.manualMaintInFlight = true
 		m.running = true
 		beginSpinner()
 		m.spinner.pin("Preparing conversation context")
 	case agenthost.OpMCP:
+		m.manualMaintInFlight = false
 		m.running = true
 		beginSpinner()
 		m.spinner.pin("Switching MCP server")
 	case agenthost.OpFetch, agenthost.OpNewResume:
+		m.manualMaintInFlight = false
 		m.running = true
 		beginSpinner()
 	default:
@@ -550,6 +583,7 @@ func (m *Model) recoverBusyDisplay() {
 			break
 		}
 		m.running = false
+		m.manualMaintInFlight = false
 		m.spinner.unpin()
 		m.spinner.stop()
 		m.compacting = compactState{}
@@ -609,6 +643,7 @@ func (m Model) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 		if !ok {
 			return
 		}
+		mm.reconcileComposerFullscreen()
 		if tick := mm.ensureFrameClock(); tick != nil {
 			if cmd == nil {
 				cmd = tick
@@ -630,7 +665,7 @@ func (m Model) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 			// Width first: the hint bar's row count (and therefore the text area
 			// height) depends on how wide the terminal is.
 			m.input.SetWidth(msg.Width)
-			m.input.SetFullHeight(m.fullscreenRows())
+			m.input.SetFullHeight(m.fullscreenRows(m.bottomChrome(0)))
 		}
 		m.relayout()
 		return m, nil
@@ -656,6 +691,17 @@ func (m Model) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 		return m, nil
 
 	case tea.MouseWheelMsg:
+		// The fullscreen viewer owns the whole mask, so the wheel scrolls its own
+		// bounded body and nothing behind it (spec §8.8/§8.9).
+		if m.inspectorFullscreenVisible() {
+			switch msg.Button {
+			case tea.MouseWheelUp:
+				m.inspectorScroll("wheelUp")
+			case tea.MouseWheelDown:
+				m.inspectorScroll("wheelDown")
+			}
+			return m, nil
+		}
 		// While the /model chooser is up it owns the selection, so the wheel walks
 		// its rows exactly like ↑/↓ instead of scrolling the transcript behind it.
 		if !m.running && m.modelPicker.active {
@@ -693,6 +739,36 @@ func (m Model) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 		// prior one; a bare click (no drag) leaves it empty so it clears the old
 		// highlight without starting a copyable range.
 		if msg.Button == tea.MouseLeft {
+			// A fullscreen viewer owns the whole mask: a click selects nothing,
+			// starts no scrollbar drag and never toggles a card behind it (spec §8.5).
+			if m.inspectorFullscreenVisible() {
+				m.sel = selection{}
+				m.pressedTarget = rowTarget{}
+				m.draggingScrollbar = false
+				return m, nil
+			}
+			if id, ok := m.subagentStatusRowAt(msg.Y); ok && msg.X >= 0 && msg.X < m.contentWidth() {
+				m.sel = selection{}
+				var cmd tea.Cmd
+				if m.inspector.mode == inspectorPreview && m.inspector.targetID == id {
+					cmd = m.closeInspector(retireObserved)
+				} else {
+					cmd = m.openSubagentPreview(id)
+				}
+				m.relayout()
+				return m, cmd
+			}
+			// A click anywhere on the preview drawer opens the fullscreen viewer
+			// (spec §8.7, M-9).
+			if m.subagentPreviewAt(msg.Y) {
+				m.sel = selection{}
+				return m, m.enterInspectorFullscreen()
+			}
+			if m.onBottomStatusArea(msg.X, msg.Y) {
+				// The overflow summary owns its cell but is not a click target.
+				m.sel = selection{}
+				return m, nil
+			}
 			if m.onStatusBar(msg.X, msg.Y) {
 				// A click on a clickable block toggles its drawer; a click on a
 				// display-only block leaves the bar alone. Either way the bar owns the
@@ -707,12 +783,6 @@ func (m Model) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 			if row, ok := m.statusPanelRowAt(msg.Y); ok {
 				m.sel = selection{}
 				return m.activateStatusRow(row)
-			}
-			if id, ok := m.subagentAtScreenY(msg.Y); ok {
-				m.sel = selection{}
-				m.subagents.toggleID(id)
-				m.relayout()
-				return m, nil
 			}
 			if m.onScrollbar(msg.X, msg.Y) {
 				m.draggingScrollbar = true
@@ -889,19 +959,27 @@ func (m Model) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 	case spinnerTickMsg:
 		// Children outlive one foreground stream (background ones outlive every run).
 		// Poll the registry's immutable digests on this existing frame clock; a
-		// settled row is retired and relaid out here, including while idle.
+		// settled row is retired and relaid out here, including while idle. Any
+		// startup row whose grace expired without ever reporting is swept on the
+		// same tick (spec §8.4).
 		m.spinnerArmed = false
-		m.refreshLiveChildren()
-		if !m.running && m.subagents.active() == 0 {
-			return m, nil
+		_, refreshCmd := m.refreshLiveChildren()
+		beforeSweep := m.subagents.active()
+		sweepCmd := m.retireUnregisteredRows()
+		if m.subagents.active() != beforeSweep {
+			m.relayout()
 		}
-		if m.running {
+		inspectCmd := m.inspectorCheckTick()
+		if !m.running && m.subagents.active() == 0 && !m.inspectorNeedsClock() {
+			return m, tea.Batch(refreshCmd, sweepCmd, inspectCmd)
+		}
+		if m.running || m.subagents.active() > 0 {
 			m.spinner.advance()
 		}
 		// Queue drains happen on the run goroutine; refresh the visible pending
 		// preview on the UI clock without sharing mutable queue storage.
 		m.relayout()
-		return m, nil
+		return m, tea.Batch(refreshCmd, sweepCmd, inspectCmd)
 
 	case thinkingDeltaMsg:
 		// Reasoning streams as a dim, capped block above the answer. It is not
@@ -956,6 +1034,19 @@ func (m Model) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 		// Activity-boundary snapshots keep the wire cheap; per-token detail comes
 		// from the live registry on the frame clock. observe also creates a row for
 		// a late/out-of-order first event and ignores settled ids (SPEC 5.4).
+		if msg.id != "" {
+			if m.everLive == nil {
+				m.everLive = make(map[string]bool)
+			}
+			m.everLive[msg.id] = true
+			if m.inspector.targetID == msg.id && m.inspector.terminalErr == subagentNotRegisteredMsg {
+				m.inspector.terminalErr = ""
+				m.inspector.starting = time.Time{}
+			}
+		}
+		if m.subagents.active() == 0 && m.subagents.byID[msg.id] == nil {
+			m.statusPanel.close()
+		}
 		if m.subagents.observe(agentcore.SubAgentProgressEvent{
 			ToolCallID: msg.id, Description: msg.desc, Activity: msg.activity,
 			Tokens: msg.tokens, Blocks: msg.blocks, StartedAt: msg.startedAt,
@@ -965,19 +1056,34 @@ func (m Model) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 		return m, m.waitHostEvent()
 
 	case subagentDoneMsg:
-		// The sub-agent settled: retire its panel row. This is the only retire signal
-		// a background child gets — it outlives the tool call that launched it, so its
-		// progress events are keyed by the job id while that call's toolEndMsg carries
-		// the tool-call id. retire tombstones the id, so a late progress event cannot
-		// resurrect the row.
-		if m.subagents.retire(msg.id) {
+		// The terminal event is live evidence even when registration and settlement
+		// fit between two snapshots. Route every removal through the inspector seam.
+		if msg.id != "" {
+			if m.everLive == nil {
+				m.everLive = make(map[string]bool)
+			}
+			m.everLive[msg.id] = true
+		}
+		before := m.subagents.active()
+		retireCmd := m.onSubagentRetired(msg.id, retireObserved)
+		if m.subagents.active() != before {
 			m.relayout()
 		}
-		return m, m.waitHostEvent()
+		return m, tea.Batch(m.waitHostEvent(), retireCmd)
 
 	case toolEndMsg:
-		m.applyToolEnd(msg.id, msg.ok, msg.result, msg.details)
-		return m, m.waitHostEvent()
+		retireCmd := m.applyToolEnd(msg.id, msg.ok, msg.result, msg.details)
+		return m, tea.Batch(m.waitHostEvent(), retireCmd)
+
+	case subagentTranscriptMsg:
+		// The inspector's response envelope: identity is validated against the
+		// single in-flight request, so a late or switched-away answer is dropped
+		// without touching any state (spec §8.2).
+		return m, m.handleSubagentTranscriptMsg(msg)
+
+	case subagentIndexMsg:
+		// One asynchronously counted row-count batch for the fullscreen viewer.
+		return m, m.handleSubagentIndexMsg(msg)
 
 	case telemetryMsg:
 		// Adopt the run-end summary (authoritative: the loop computed it from the
@@ -990,6 +1096,9 @@ func (m Model) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 		return m, m.waitHostEvent()
 
 	case compactionStartMsg:
+		// A new attempt starts: discard any partial output an earlier attempt (or a
+		// superseded manual compaction) left in the live compaction area.
+		m.transcript.clearCompactionStreaming()
 		m.beginAutomaticCompact(msg.attempt)
 		// The loop is summarizing again. It re-emits this per attempt, so the label
 		// carries the counter rather than restarting at "compacting" each time: a
@@ -999,6 +1108,10 @@ func (m Model) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 		return m, m.waitHostEvent()
 
 	case compactionMsg:
+		// Either way — an intermediate retry report or the final result — the live
+		// partial output is discarded: the retry starts from a clean area, and the
+		// final result is shown as the compaction card.
+		m.transcript.clearCompactionStreaming()
 		if msg.ev.Retrying {
 			m.failAutomaticCompact(msg.ev.Attempt, msg.ev.ErrorMessage)
 			// An intermediate failure: the loop will retry on its own, so the
@@ -1027,6 +1140,16 @@ func (m Model) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 		m.ctxMeter.observeCompaction(msg.ev)
 		m.statusBar.SetContext(m.contextView())
 		m.addCompactionCard(msg.ev)
+		return m, m.waitHostEvent()
+
+	case compactionProgressMsg:
+		// A compaction's summarization stream: write the cumulative snapshot into the
+		// transcript's dedicated live compaction area, which is separate from a
+		// normal turn's streaming assistant/thinking blocks, then keep reading frames.
+		// handleHostEvent has already gated the RunID=="" (manual) case, so anything
+		// reaching here belongs to a live attempt — a message injected directly by a
+		// test is the one path that bypasses that gate.
+		m.transcript.setCompactionProgress(msg.thinking, msg.text)
 		return m, m.waitHostEvent()
 
 	case slashDoneMsg:
@@ -1134,12 +1257,25 @@ func (m Model) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 		return m, focus
 
 	case compactDoneMsg:
-		// One manual /compact attempt reported. Compaction is sticky: a failed or
-		// aborted attempt is NOT an exit from the compacting state — the context is
-		// still over budget, so the next thing the operator could type would go into
-		// a conversation the model cannot fit. The attempt ends (spinner off, no
-		// run in flight) but the state stays on, waiting for Enter to retry or for
-		// one of the exits.
+		// One manual /compact attempt reported. The attempt is no longer in flight,
+		// so any RunID=="" progress frame that arrives after this reply is dropped
+		// rather than allowed to resurrect the live compaction blocks.
+		m.manualMaintInFlight = false
+		// Compaction is sticky: a failed or aborted attempt is NOT an exit from the
+		// compacting state — the context is still over budget, so the next thing the
+		// operator could type would go into a conversation the model cannot fit. The
+		// attempt ends (spinner off, no run in flight) but the state stays on,
+		// waiting for Enter to retry or for one of the exits.
+		//
+		// The live compaction output is dropped here — unless the host refused this
+		// attempt as ErrBusy. A refused attempt never produced, and never owned, any
+		// progress: the live blocks that are up belong to whatever really owns the
+		// session (typically an automatic compaction inside a running turn), so
+		// clearing them would blank a stream that is still going. Success, a no-op
+		// and a genuine failure all own the stream and clear it.
+		if !errors.Is(msg.err, agenthost.ErrBusy) {
+			m.transcript.clearCompactionStreaming()
+		}
 		m.spinner.unpin()
 		m.spinner.stop()
 		m.running = false
@@ -1209,7 +1345,18 @@ func (m Model) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 		return m, nil
 
 	case rebuildDoneMsg:
-		// A manual /rebuild finished: clear the pinned "Preparing conversation
+		// A manual /rebuild finished: the no-checkpoint fallback streams a
+		// summarization call, so any live compaction output is discarded here too,
+		// and the operation is no longer in flight — a trailing RunID=="" progress
+		// frame is dropped instead of re-creating the live blocks. A rebuild the
+		// host refused as ErrBusy owned no stream (an automatic compaction or a run
+		// holds the session), so its live blocks are left alone, exactly as in
+		// compactDoneMsg.
+		m.manualMaintInFlight = false
+		if !errors.Is(msg.err, agenthost.ErrBusy) {
+			m.transcript.clearCompactionStreaming()
+		}
+		// Clear the pinned "Preparing conversation
 		// context…" spinner (no run is pumping, so stop it and drop out of the
 		// running state) and report the outcome. The host already applied the
 		// rebuilt messages on success and flagged them for the next persist (its
@@ -1242,6 +1389,9 @@ func (m Model) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 		return m, nil
 
 	case runEndMsg:
+		// The run is over, so an automatic compaction's live partial output (if the
+		// run was interrupted mid-summary) must not outlive it.
+		m.transcript.clearCompactionStreaming()
 		// End the run state the shared way: release a blocked asker with the
 		// answers its panel holds, deny and close a permission panel, drop the
 		// running flag and park the spinner. The transcript lines below are the
@@ -1250,8 +1400,8 @@ func (m Model) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 		// Rows are keyed by the id the child's registry entry uses. Anything the
 		// live registry no longer reports is settled and must be dropped; a
 		// background child that outlives this run stays.
-		m.refreshLiveChildren()
-		m.retireUnregisteredRows()
+		_, refreshCmd := m.refreshLiveChildren()
+		sweepCmd := m.retireUnregisteredRows()
 		// An automatic compaction belongs to the run loop that owns it: the loop
 		// retries on its own, so a run that has ended ends the gate too — whether it
 		// settled cleanly (the no-op path emits a start and no completion event) or
@@ -1284,7 +1434,7 @@ func (m Model) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 		// there is nothing to schedule here. If this run ended with an ask panel
 		// open, its reader was paused, so re-arm it for the next question and give
 		// the composer the keyboard back.
-		cmds := []tea.Cmd{fetchGitCmd(m.cwd), m.waitHostEvent()}
+		cmds := []tea.Cmd{fetchGitCmd(m.cwd), m.waitHostEvent(), refreshCmd, sweepCmd}
 		cmds = append(cmds, m.resumeOperatorInput(hadPanel)...)
 		return m, tea.Batch(cmds...)
 
@@ -1298,6 +1448,10 @@ func (m Model) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 // newline) to the input editor while idle. Keys are matched via KeyPressMsg
 // .String() so the mapping is terminal-independent.
 func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	m.reconcileComposerFullscreen()
+	// D2 places fullscreen-inspector navigation here, after all blocking layers
+	// and before drawer/preview/status selection. No inspector keys are consumed
+	// by D1's preview-only stub.
 	// A pending question batch is a blocking request from a tool inside the run:
 	// nothing else can proceed until it is answered or cancelled, so its panel
 	// owns the keyboard ahead of every other mode, including the compacting gate.
@@ -1546,6 +1700,14 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 
+	// Priority 7 (spec §8.9): with no blocking layer above it, the fullscreen
+	// inspector owns every key except the global Ctrl+C / Ctrl+D pair. It is
+	// checked after the blocking layers and the slash menu, and before the
+	// status-bar drawer, so a printable key can never reach the composer.
+	if model, cmd, handled := m.handleInspectorFullscreenKey(msg); handled {
+		return model, cmd
+	}
+
 	// An open status-bar drawer owns the navigation keys: ↑/↓ walk its window one
 	// row, PgUp/PgDn a screen, Home/End jump to its first/last row. They are taken
 	// ahead of composer history and transcript paging because the drawer sits on
@@ -1576,20 +1738,15 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 
-	// With an empty composer, ↑/↓ select live sub-agent rows and Enter expands
-	// their message chain (one line per block, detail previews included). Typing a
-	// draft returns arrows to editing.
-	// Esc is the one-key escape back to the composer: with a row selected it drops
-	// the selection AND re-focuses the input box in a single press, so arrowing into
-	// the panel is never a trap. With no selection Esc falls through to its
-	// two-stage interrupt role below. The Value()=="" guard is a safety net for the
-	// rare case where text reached the buffer (e.g. a paste): then arrows edit the
-	// buffer rather than the panel.
-	// While a run streams the composer is disabled, so arrows belong to the panel.
-	// While idle they must keep recalling prompt history unless a row is already
-	// selected (Enter then expands it, Esc leaves the panel).
+	// Priority 9 (spec §8.9): the preview drawer consumes ↑/↓/Enter while the
+	// composer is empty and Esc in every case, but it never takes keys while
+	// the composer is fullscreen (N-9). Anything it does not consume falls
+	// through to the editor, so the drawer is never a keyboard trap.
+	if model, cmd, handled := m.handleInspectorPreviewKey(msg); handled {
+		return model, cmd
+	}
 	panelOwnsArrows := m.running || m.subagents.hasSelection()
-	if panelOwnsArrows && m.subagents.active() > 0 && m.input.Value() == "" {
+	if m.inspector.mode == inspectorNone && panelOwnsArrows && m.subagents.active() > 0 && m.input.Value() == "" {
 		switch msg.String() {
 		case "up":
 			m.subagents.selectUp()
@@ -1600,9 +1757,12 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.relayout()
 			return m, nil
 		case "enter":
-			m.subagents.toggleExpand()
+			var cmd tea.Cmd
+			if m.subagents.hasSelection() {
+				cmd = m.openSubagentPreview(m.subagents.order[m.subagents.selected])
+			}
 			m.relayout()
-			return m, nil
+			return m, cmd
 		case "esc":
 			if m.subagents.hasSelection() {
 				m.subagents.clearSelection()
@@ -1711,7 +1871,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			m.menu.close()
-			m.input.SetFullscreen(true, m.fullscreenRows())
+			m.input.SetFullscreen(true, m.fullscreenRows(m.bottomChrome(0)))
 		}
 		m.relayout()
 		return m, nil
@@ -2153,6 +2313,9 @@ func (m Model) runSlash(line string) (tea.Model, tea.Cmd) {
 		m.spinner.begin(time.Now(), m.thinkingLabel())
 		m.spinner.pin("Compacting conversation (attempt 1)")
 		m.running = true
+		// A manual compaction is in flight: its RunID=="" progress frames belong to
+		// this attempt and may be accepted until compactDoneMsg reports back.
+		m.manualMaintInFlight = true
 		m.relayout()
 		return m, m.compactCmd()
 	}
@@ -2163,6 +2326,16 @@ func (m Model) runSlash(line string) (tea.Model, tea.Cmd) {
 		m.transcript.addUser(line)
 		m.input.Clear()
 		m.menu.close()
+		// Same guard as /compact: a rebuild is a maintenance operation and the
+		// host refuses it while a run is in flight, so say so up front instead of
+		// spinning up the indicator only to be told ErrBusy. Saying it here also
+		// keeps a refused rebuild from ever looking like it owns the compaction
+		// stream a live automatic compaction may be streaming.
+		if m.running {
+			m.transcript.addSystem("(rebuild unavailable while a run is in progress)")
+			m.relayout()
+			return m, nil
+		}
 		if m.h == nil {
 			m.transcript.addSystem("(rebuild unavailable: no active session)")
 			m.relayout()
@@ -2171,6 +2344,9 @@ func (m Model) runSlash(line string) (tea.Model, tea.Cmd) {
 		m.spinner.begin(time.Now(), m.thinkingLabel())
 		m.spinner.pin("Preparing conversation context")
 		m.running = true
+		// Same as /compact: the no-checkpoint fallback streams summarization output
+		// as RunID=="" progress frames, which belong to this attempt.
+		m.manualMaintInFlight = true
 		m.relayout()
 		return m, m.rebuildCmd()
 	}
@@ -2465,7 +2641,7 @@ func (m *Model) ensureFrameClock() tea.Cmd {
 	if m.spinnerArmed {
 		return nil
 	}
-	if !m.spinner.running && m.subagents.active() == 0 {
+	if !m.spinner.running && m.subagents.active() == 0 && !m.inspectorNeedsClock() {
 		return nil
 	}
 	m.spinnerArmed = true
@@ -2684,17 +2860,41 @@ func (m Model) renderContent() string {
 		height = 24
 	}
 
+	layout := m.bottomChromeLayout()
+	// Priority 1 of the render assembly (spec §8.9): a fullscreen inspector with
+	// no blocking layer owns the whole screen. A blocking layer suspends it and
+	// the normal layout below paints instead, bottom area included, so every
+	// reserved row is still painted.
+	if m.inspectorFullscreenVisible() {
+		return m.renderFullscreenInspector(width, height)
+	}
 	status := m.statusBar.Render(width, m.statusPanel.section)
 
-	// The open status-bar drawer is hinged to the bar: it sits between the
-	// composer (and its overlays) and the bar, so a click on a block opens a list
-	// that reads upward from that block. relayout reserves exactly its rows.
+	// The classic open status-bar drawer is hinged to the bar. Sub-agent mode
+	// closes it on entry and allocates the same bottom slot to preview + status.
 	drawer := m.statusPanelView(width)
+	if layout.statusMode {
+		m.statusPanel.close()
+		drawer = ""
+	}
 
-	// In the full-screen layout the composer owns every row above the status bar;
-	// the transcript, spinner, sub-agents and overlays step aside so the draft has
-	// the whole terminal and the hint bar is always visible.
+	// In fullscreen the composer owns every row above the shared bottom chrome;
+	// the status area remains visible. D2 prepends its preview when shown.
 	if m.input.Fullscreen() {
+		if layout.statusMode {
+			bottom := m.renderSubagentStatus(width, layout, time.Now())
+			if layout.previewShown {
+				preview := m.renderSubagentPreview(width, layout)
+				if bottom != "" {
+					return m.clipFrame(m.input.View()+"\n"+preview+"\n"+bottom, m.height)
+				}
+				return m.clipFrame(m.input.View()+"\n"+preview, m.height)
+			}
+			if bottom != "" {
+				return m.clipFrame(m.input.View()+"\n"+bottom, m.height)
+			}
+			return m.clipFrame(m.input.View(), m.height)
+		}
 		if drawer != "" {
 			return m.clipFrame(m.input.View()+"\n"+drawer+"\n"+status, m.height)
 		}
@@ -2723,12 +2923,6 @@ func (m Model) renderContent() string {
 		for i := 0; i < rows; i++ {
 			b.WriteByte('\n')
 		}
-	}
-	// The inspector sits above the spinner/compaction status. It remains visible
-	// while idle when a session-scoped background child is still running.
-	if panel := m.subagents.view(m.theme, width, time.Now()); panel != "" {
-		b.WriteString(panel)
-		b.WriteByte('\n')
 	}
 	if m.running {
 		if line := m.spinner.view(width); line != "" {
@@ -2796,14 +2990,24 @@ func (m Model) renderContent() string {
 	}
 	b.WriteString(input)
 	b.WriteByte('\n')
-	// The status-bar drawer, when open, sits directly above the bar.
-	if drawer != "" {
-		b.WriteString(drawer)
-		b.WriteByte('\n')
+	if layout.statusMode {
+		if layout.previewShown {
+			b.WriteString(m.renderSubagentPreview(width, layout))
+			if layout.statusRows > 0 {
+				b.WriteByte('\n')
+			}
+		}
+		if layout.statusRows > 0 {
+			b.WriteString(m.renderSubagentStatus(width, layout, time.Now()))
+		}
+	} else {
+		// Classic drawer/bar order and bytes are unchanged.
+		if drawer != "" {
+			b.WriteString(drawer)
+			b.WriteByte('\n')
+		}
+		b.WriteString(status)
 	}
-	// The status bar is the final line, pinned to the very bottom of the shell
-	// below the input editor.
-	b.WriteString(status)
 	if sized {
 		return m.clipFrame(b.String(), height)
 	}
@@ -2932,14 +3136,14 @@ func (m *Model) refreshMenu() {
 	m.menu.refresh(m.input.Value(), visibleCommands(m.commands))
 }
 
-// fullscreenRows is the number of terminal rows the full-screen composer may
-// occupy: everything above the status bar and its drawer, which stay visible so
-// the model, context usage and cwd never disappear while editing.
-func (m Model) fullscreenRows() int {
+// fullscreenRows sizes the composer from an already computed bottom layout.
+// fullscreenMinRows remains the intentional tiny-terminal floor; clipping owns
+// the resulting over-tall shell in that explicitly classified case.
+func (m Model) fullscreenRows(layout bottomChromeLayout) int {
 	if m.height <= 0 {
 		return 0
 	}
-	return max(m.height-1-m.statusPanelHeight(), fullscreenMinRows)
+	return max(m.height-layout.totalRows(), fullscreenMinRows)
 }
 
 // relayout re-sizes the transcript to the rows left after reserving the status
@@ -2960,18 +3164,16 @@ func (m *Model) relayout() {
 	// from the rows left above the bar, so it shrinks when a drawer opens and
 	// grows back when it closes.
 	m.input.SetWidth(m.width)
+	layout := m.bottomChromeLayout()
 	if m.input.Fullscreen() {
-		m.input.SetFullHeight(m.fullscreenRows())
+		m.input.SetFullHeight(m.fullscreenRows(layout))
 	}
-	rows := m.height - 1 - m.input.Height() - m.menu.rows() - m.picker.rows() - m.modelPicker.rows() - m.skillPicker.rows() - m.skillArgForm.rows() - m.mcpPicker.rows() - m.skillChipsRows() - m.statusPanelHeight() - m.ask.rows(m.theme, m.width, m.height) - m.permission.rows(m.theme, m.width, m.height) - promptQueueRows(m.queuedPrompts())
+	rows := m.height - m.input.Height() - m.menu.rows() - m.picker.rows() - m.modelPicker.rows() - m.skillPicker.rows() - m.skillArgForm.rows() - m.mcpPicker.rows() - m.skillChipsRows() - layout.totalRows() - m.ask.rows(m.theme, m.width, m.height) - m.permission.rows(m.theme, m.width, m.height) - promptQueueRows(m.queuedPrompts())
 	if m.running || m.compacting.active {
 		// The working spinner — or, between compaction attempts, the row explaining
 		// the stuck compacting state — occupies the row just above the input.
 		rows--
 	}
-	// Live children also render while the foreground run is idle. The panel is
-	// reserved independently so expansion and compaction cannot share one row.
-	rows -= m.subagents.lineCount(m.width)
 	if rows < 0 {
 		rows = 0
 	}
@@ -2990,7 +3192,8 @@ func (m Model) contentWidth() int {
 // onStatusBar reports whether (x, y) is the status bar's own row — the last row of
 // the shell. A press there belongs to the bar's drawers, not to text selection.
 func (m Model) onStatusBar(x, y int) bool {
-	if m.height <= 0 || y != m.height-1 {
+	layout := m.bottomChromeLayout()
+	if layout.statusMode || m.height <= 0 || y != m.height-1 {
 		return false
 	}
 	return x >= 0 && x < m.contentWidth()
@@ -3000,13 +3203,14 @@ func (m Model) onStatusBar(x, y int) bool {
 // open status-bar drawer or to the bar under it. The wheel uses it to decide
 // between scrolling the drawer's window and scrolling the transcript behind it.
 func (m Model) pointerOverStatusPanel(x, y int) bool {
-	if !m.statusPanel.open() || m.height <= 0 {
+	layout := m.bottomChromeLayout()
+	if layout.statusMode || !layout.statusDrawer || m.height <= 0 {
 		return false
 	}
 	if x < 0 || x >= m.contentWidth() {
 		return false
 	}
-	return y >= m.height-1-m.statusPanelHeight() && y <= m.height-1
+	return y >= m.height-layout.totalRows() && y <= m.height-1
 }
 
 // onScrollbar reports whether the terminal cell (x, y) is the transcript's
@@ -3016,6 +3220,10 @@ func (m Model) pointerOverStatusPanel(x, y int) bool {
 // the body or on other chrome are left alone. When the content fits there is no
 // bar (relayout reclaims the column), so it always returns false.
 func (m Model) onScrollbar(x, y int) bool {
+	if m.inspectorFullscreenVisible() {
+		// The fullscreen inspector mask has no transcript scrollbar (spec §8.5).
+		return false
+	}
 	if m.width <= 0 || !m.transcript.overflowing() {
 		return false
 	}
@@ -3072,6 +3280,19 @@ func (m Model) handleHostEvent(ev agenthost.Event) (tea.Model, tea.Cmd) {
 		return m.Update(subagentDoneMsg{id: e.ID})
 	case agenthost.CompactionStart:
 		return m.Update(compactionStartMsg{attempt: e.Attempt})
+	case agenthost.CompactionProgress:
+		// An automatic compaction names its run and its frames are ordered on one
+		// channel with its start/result, so a non-empty RunID is routed
+		// unconditionally. A manual /compact or /rebuild fallback carries an empty
+		// RunID, and its reply (compactDoneMsg / rebuildDoneMsg) is a tea.Cmd reply
+		// racing this frame reader: once the operation has settled, a late frame
+		// would resurrect the live compaction blocks in an idle TUI and leave them
+		// there, so it is dropped — but the reader is still re-armed, because
+		// returning a nil command would break the frame chain.
+		if e.RunID == "" && !m.manualMaintInFlight {
+			return m, m.waitHostEvent()
+		}
+		return m.Update(compactionProgressMsg{attempt: e.Attempt, thinking: e.Thinking, text: e.Text, content: e.Content})
 	case agenthost.Compaction:
 		if e.RunID == "" {
 			// A manual /compact emits its own Compaction frame so a wire observer
@@ -3253,16 +3474,25 @@ func (m *Model) applyToolStart(id, name string, input map[string]any, rawArgs st
 	// A `task` tool call dispatches a sub-agent: open a status-panel row keyed by
 	// the tool-call id (matching the later progress/end events) and record its
 	// start so elapsed can be shown live (SPEC 4.4).
-	if name == "task" {
+	if name == "task" && !processIsolatedTask(input) {
+		if m.subagents.active() == 0 {
+			m.statusPanel.close()
+		}
 		m.subagents.add(id, taskDescription(input), time.Now())
 	}
 	m.relayout() // the new panel/card changes the transcript's available rows
 	return attach
 }
 
-// applyToolEnd closes one tool call's card and retires its attachment and
-// sub-agent row.
-func (m *Model) applyToolEnd(id string, ok bool, result string, details any) {
+func processIsolatedTask(input map[string]any) bool {
+	isolation, _ := input["isolation"].(string)
+	return strings.EqualFold(strings.TrimSpace(isolation), "process")
+}
+
+// applyToolEnd closes one tool call's card and retires its attachment. For an
+// asynchronous task launch it atomically migrates callID -> jobID instead of
+// retiring the still-running child. Any resulting inspector Release is returned.
+func (m *Model) applyToolEnd(id string, ok bool, result string, details any) tea.Cmd {
 	// The call is over: drop the attachment through the one cleanup point, so
 	// the attachment map, the sequence map, the focus stack and the focus itself
 	// move together. This runs whether or not a view stream close arrived: the
@@ -3294,12 +3524,34 @@ func (m *Model) applyToolEnd(id string, ok bool, result string, details any) {
 		}
 		m.transcript.reflow()
 	}
-	// Retire the sub-agent's status-panel row (a no-op for non-task tools whose id
-	// was never added), reclaiming its reserved height. remove tombstones the id,
-	// so progress still in flight cannot resurrect the row.
-	if m.subagents.remove(id) {
+	// A background launch returns its registry id in Details. Migrate before any
+	// ordinary retire path, including when the card lookup was already completed.
+	jobID := agentcore.JobIDFromDetails(details)
+	if card, exists := m.toolCards[id]; exists && card.name == "task" && jobID != "" && jobID != id {
+		if migrated, alreadyRetired := m.subagents.migrateID(id, jobID, time.Now()); migrated {
+			if m.everLive == nil {
+				m.everLive = make(map[string]bool)
+			}
+			m.everLive[jobID] = true
+			// The inspector follows the row: its cached content moves to the job id,
+			// the version is reset and the first fetch goes out at once with the
+			// same watch identity (spec §8.4 M-7, §11.4).
+			migrateCmd := m.migrateInspectorTarget(id, jobID)
+			m.relayout()
+			if alreadyRetired {
+				return tea.Batch(migrateCmd, m.onSubagentRetired(jobID, retireObserved))
+			}
+			return migrateCmd
+		}
+		return nil
+	}
+	// Synchronous completion and launch failure share the one removal entry.
+	before := m.subagents.active()
+	cmd := m.onSubagentRetired(id, retireLaunchFail)
+	if m.subagents.active() != before {
 		m.relayout()
 	}
+	return cmd
 }
 
 // compactCmd runs one manual compaction attempt through the host, off the tea

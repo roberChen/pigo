@@ -39,6 +39,10 @@ const (
 	cardRunning cardState = iota
 	cardSuccess
 	cardWarn
+	// cardInterrupted is a child transcript tool call that never received a
+	// result before its agent stopped. The fullscreen inspector constructs these
+	// cards directly; the main transcript's settled calls still use success/warn.
+	cardInterrupted
 )
 
 // mcpToolNamePrefix is the namespace MCP tools are registered under
@@ -155,6 +159,13 @@ type toolCard struct {
 	// shape also eats the leading indentation that carries Markdown's meaning — so
 	// the Markdown renderer reads this field instead. Only a context block fills it.
 	body string
+
+	// unbounded lifts every line and value budget so the fullscreen inspector
+	// can show the complete call and result (spec §8.8, M-6): previewBudget and
+	// expandedBudget return 0, no section emits an "N more" hint, and no argument
+	// value is clipped. It is only ever set on cards the inspector constructs;
+	// the transcript's own cards keep their budgets byte-for-byte.
+	unbounded bool
 
 	// interactive is true while this front-end is attached to the call, and
 	// focused is true while that attachment owns the keyboard (spec §4.9, P7
@@ -332,6 +343,8 @@ func (c toolCard) statusIcon() string {
 		return "✓"
 	case cardWarn:
 		return "!"
+	case cardInterrupted:
+		return "⊘"
 	default:
 		return "…"
 	}
@@ -344,7 +357,7 @@ func (c toolCard) styledIcon(theme Theme) string {
 	switch c.state {
 	case cardSuccess:
 		return theme.Success.Render(icon)
-	case cardWarn:
+	case cardWarn, cardInterrupted:
 		return theme.Warn.Render(icon)
 	default:
 		return theme.System.Render(icon)
@@ -360,6 +373,11 @@ func (c toolCard) toolFamily() string {
 	}
 	return name
 }
+
+// isTaskDispatch distinguishes the built-in task dispatcher from named sub-agent
+// tools. Named agents are registered under their own names and retain their
+// existing cards even when their argument schemas also contain prompt fields.
+func (c toolCard) isTaskDispatch() bool { return c.toolFamily() == "task" }
 
 // displayName is the name shown in the header: an MCP tool becomes
 // "mcp server/tool", everything else keeps the tool's own name.
@@ -395,13 +413,29 @@ func (c toolCard) render(theme Theme, width int) string {
 	// is composed per row after wrapping: wrapping styled text would count the escape
 	// sequences as columns and break the line early.
 	rendered := c.headerLines(theme, inner)
+	if c.isTaskDispatch() {
+		// Dispatch arguments are already wrapped by taskDispatchLines. They bypass
+		// the ordinary argument budgets so both collapsed and expanded cards show
+		// exactly what was sent to the child, including the complete prompt.
+		for _, ln := range c.taskDispatchLines(inner) {
+			rendered = append(rendered, cardLineStyle(theme, ln.kind).Render(ln.text))
+		}
+		// Keep the dispatch separate from the report (or plain partial result).
+		rendered = append(rendered, "")
+	}
 	if c.markdownBody() {
 		// The report is laid out as Markdown at the card's inner width, then
 		// budgeted: a Markdown rewrite changes how many rows the source occupies, so
 		// the cap has to run afterwards.
 		rendered = append(rendered, c.markdownBodyRows(theme, inner)...)
 	} else {
-		for _, ln := range c.bodyLines(inner) {
+		body := c.bodyLines(inner)
+		if c.isTaskDispatch() {
+			// A plain error or interrupted partial result follows the dispatch;
+			// ordinary argument rendering would duplicate or truncate it.
+			body = c.taskResultLines()
+		}
+		for _, ln := range body {
 			rendered = append(rendered, cardLineStyle(theme, ln.kind).Render(WrapToWidth(ln.text, inner)))
 		}
 	}
@@ -443,6 +477,55 @@ func (c toolCard) renderContext(theme Theme, width int) string {
 	if width < 1 {
 		width = 1
 	}
+	out := c.contextHeaderRows(theme, width)
+
+	// The body is the checkpoint itself, indented under the header. Argument lines
+	// are deliberately not rendered: a context block's only "argument" is the note
+	// that is already spelled out in full in the header, and repeating it as
+	// "note: …" on expansion was pure duplication.
+	//
+	// A failed compaction has no checkpoint to show: the body is the reason the
+	// summarization did not happen, and the requirement is that the operator still
+	// learns it — in the warn color, since it is the one thing worth reading there.
+	bodyWidth := width - 2
+	if bodyWidth < 1 {
+		bodyWidth = 1
+	}
+	if c.markdownBody() {
+		out = append(out, c.contextMarkdownRows(theme, bodyWidth)...)
+		return strings.Join(out, "\n")
+	}
+	out = append(out, c.contextPlainBodyRows(theme, bodyWidth)...)
+	return strings.Join(out, "\n")
+}
+
+// contextPlainBodyRows renders a context card's plain body (a failed
+// compaction's error, or an interrupted checkpoint) indented two columns and
+// warn-colored for a failure. renderContext and cardSections share it.
+func (c toolCard) contextPlainBodyRows(theme Theme, bodyWidth int) []string {
+	if bodyWidth < 1 {
+		bodyWidth = 1
+	}
+	var out []string
+	for _, ln := range c.responseLines() {
+		style := cardLineStyle(theme, ln.kind)
+		if c.state == cardWarn {
+			style = theme.Warn
+		}
+		for _, row := range strings.Split(WrapToWidth(ln.text, bodyWidth), "\n") {
+			out = append(out, style.Render("  "+row))
+		}
+	}
+	return out
+}
+
+// contextHeaderRows renders a context card's header rows: the marker gutter, the
+// context label and, when present, the accounting note. It is the header half of
+// renderContext, shared with cardSections so both paths paint identical rows.
+func (c toolCard) contextHeaderRows(theme Theme, width int) []string {
+	if width < 1 {
+		width = 1
+	}
 	marker := "▸"
 	if c.expanded {
 		marker = "▾"
@@ -470,7 +553,7 @@ func (c toolCard) renderContext(theme Theme, width int) string {
 	}
 
 	rows := strings.Split(WrapToWidth(head, headWidth), "\n")
-	out := make([]string, 0, len(rows)+2)
+	out := make([]string, 0, len(rows))
 	for i, row := range rows {
 		if i == 0 {
 			out = append(out, theme.System.Render(marker)+" "+headStyle.Render(row))
@@ -478,33 +561,7 @@ func (c toolCard) renderContext(theme Theme, width int) string {
 		}
 		out = append(out, "  "+headStyle.Render(row))
 	}
-
-	// The body is the checkpoint itself, indented under the header. Argument lines
-	// are deliberately not rendered: a context block's only "argument" is the note
-	// that is already spelled out in full in the header, and repeating it as
-	// "note: …" on expansion was pure duplication.
-	//
-	// A failed compaction has no checkpoint to show: the body is the reason the
-	// summarization did not happen, and the requirement is that the operator still
-	// learns it — in the warn color, since it is the one thing worth reading there.
-	bodyWidth := width - 2
-	if bodyWidth < 1 {
-		bodyWidth = 1
-	}
-	if c.markdownBody() {
-		out = append(out, c.contextMarkdownRows(theme, bodyWidth)...)
-		return strings.Join(out, "\n")
-	}
-	for _, ln := range c.responseLines() {
-		style := cardLineStyle(theme, ln.kind)
-		if c.state == cardWarn {
-			style = theme.Warn
-		}
-		for _, row := range strings.Split(WrapToWidth(ln.text, bodyWidth), "\n") {
-			out = append(out, style.Render("  "+row))
-		}
-	}
-	return strings.Join(out, "\n")
+	return out
 }
 
 // markdownBody reports whether the body is authored Markdown rather than tool
@@ -516,6 +573,9 @@ func (c toolCard) renderContext(theme Theme, width int) string {
 // rendered as Markdown in the same transcript. A failed compaction is excluded: its
 // body is a single error sentence whose whole job is to appear in the warn color.
 func (c toolCard) markdownBody() bool {
+	if c.state == cardInterrupted {
+		return false
+	}
 	if c.state == cardWarn {
 		// A failed run's body is an error message, not prose to be laid out.
 		return false
@@ -794,6 +854,9 @@ func (c toolCard) viewLines() []cardLine {
 	if c.expanded {
 		limit = cardExpandedLines
 	}
+	if c.unbounded {
+		limit = 0
+	}
 	// The tail is what matters for a live view: a terminal or a long build log is
 	// read from the bottom.
 	clamped, hidden := clampStrings(strings.Split(text, "\n"), limit, true)
@@ -821,6 +884,11 @@ func (c toolCard) argumentLines(inner int) []cardLine {
 	if c.toolFamily() == "todo" {
 		// The checklist below is the arguments; a raw key dump would repeat it.
 		return nil
+	}
+	if c.unbounded {
+		// The inspector shows the whole call: every argument, values untruncated,
+		// no headerOnlyArgs suppression and no "+N more args" hint.
+		return c.expandedArgLines(inner)
 	}
 	if c.expanded {
 		return c.expandedArgLines(inner)
@@ -879,7 +947,11 @@ func (c toolCard) expandedArgLines(inner int) []cardLine {
 			rows = append(rows, "    "+v)
 		}
 	}
-	clamped, hidden := clampStrings(rows, cardExpandedLines, false)
+	limit := cardExpandedLines
+	if c.unbounded {
+		limit = 0
+	}
+	clamped, hidden := clampStrings(rows, limit, false)
 	out := make([]cardLine, 0, len(clamped)+1)
 	for _, row := range clamped {
 		out = append(out, cardLine{text: row, kind: lineDim})
@@ -906,6 +978,111 @@ func (c toolCard) expandedKeys() []string {
 		rest = append(rest, k)
 	}
 	return append(lead, rest...)
+}
+
+// taskDispatchKeys is the stable order of the built-in task dispatcher's known
+// parameters. Only keys actually present in the call are rendered; unknown keys
+// follow these in lexical order so future dispatcher options remain auditable.
+var taskDispatchKeys = [...]string{
+	"mode", "prompt", "description",
+	"agent", "model", "provider", "thinking_level", "isolation", "timeout",
+	"context_window", "session_id", "tools", "system_prompt",
+}
+
+// taskDispatchLines renders the literal task call in full, without the ordinary
+// input line or value budgets. The returned rows are already wrapped to inner;
+// multi-line values have their own four-column gutter so hard breaks and blank
+// lines survive both collapsed and expanded rendering.
+func (c toolCard) taskDispatchLines(inner int) []cardLine {
+	if c.rawArgs != "" {
+		// Unlike rawArgLines, a dispatch payload is never capped at 6/400 rows.
+		out := []cardLine{{text: "args (unparsed)", kind: lineDim}}
+		for _, row := range strings.Split(strings.TrimRight(c.rawArgs, "\n"), "\n") {
+			wrapped := WrapToWidth(row, maxInt(inner-2, 1))
+			for _, line := range strings.Split(wrapped, "\n") {
+				out = append(out, cardLine{text: "  " + line, kind: lineBad})
+			}
+		}
+		return out
+	}
+	if len(c.input) == 0 {
+		return nil
+	}
+
+	known := make(map[string]bool, len(taskDispatchKeys))
+	keys := make([]string, 0, len(c.input))
+	for _, key := range taskDispatchKeys {
+		known[key] = true
+		if _, ok := c.input[key]; ok {
+			keys = append(keys, key)
+		}
+	}
+	var unknown []string
+	for key := range c.input {
+		if !known[key] {
+			unknown = append(unknown, key)
+		}
+	}
+	sort.Strings(unknown)
+	keys = append(keys, unknown...)
+
+	var out []cardLine
+	for _, key := range keys {
+		value := c.input[key]
+		if text, ok := value.(string); ok && strings.Contains(text, "\n") {
+			// Remove only redundant terminal newlines. Interior blank lines and
+			// every leading space on each source line are part of the prompt.
+			text = strings.TrimRight(text, "\n")
+			out = append(out, cardLine{text: "  " + key + ":", kind: lineDim})
+			for _, sourceLine := range strings.Split(text, "\n") {
+				wrapped := WrapToWidth(sourceLine, maxInt(inner-4, 1))
+				for _, line := range strings.Split(wrapped, "\n") {
+					out = append(out, cardLine{text: "    " + line, kind: lineDim})
+				}
+			}
+			continue
+		}
+
+		text, ok := value.(string)
+		if !ok {
+			raw, err := json.Marshal(value)
+			if err != nil {
+				// Decoded JSON values marshal successfully. Retain a visible value
+				// for hand-built cards rather than silently dropping the key.
+				raw = []byte(fmt.Sprintf("%v", value))
+			}
+			text = string(raw)
+		}
+		prefix := "  " + key + ": "
+		if ui.Width(prefix) >= inner {
+			// At very small widths even a long key can consume the whole row.
+			// Wrap the key normally, then put its value in the value gutter.
+			out = append(out, cardLine{text: "  " + key + ":", kind: lineDim})
+			for _, line := range strings.Split(WrapToWidth(text, maxInt(inner-4, 1)), "\n") {
+				out = append(out, cardLine{text: "    " + line, kind: lineDim})
+			}
+			continue
+		}
+		wrapped := WrapToWidth(text, inner-ui.Width(prefix))
+		for i, line := range strings.Split(wrapped, "\n") {
+			if i > 0 {
+				prefix = strings.Repeat(" ", ui.Width("  "+key+": "))
+			}
+			out = append(out, cardLine{text: prefix + line, kind: lineDim})
+		}
+	}
+	return out
+}
+
+// taskResultLines is the non-Markdown half of a dispatch card. Arguments have
+// already been emitted by taskDispatchLines; this retains live views, a plain
+// error/partial result, and any reported diff without repeating the arguments.
+func (c toolCard) taskResultLines() []cardLine {
+	var out []cardLine
+	out = append(out, c.viewLines()...)
+	out = append(out, c.responseLines()...)
+	out = append(out, c.diffLines()...)
+	return out
 }
 
 // argValueRows formats one argument value as wrapped rows, untruncated. A string is
@@ -936,7 +1113,11 @@ func (c toolCard) rawArgLines(inner int) []cardLine {
 	out := []cardLine{{text: "args (unparsed)", kind: lineDim}}
 	rows := strings.Split(strings.TrimRight(c.rawArgs, "\n"), "\n")
 	limit := cardPreviewLines
-	if c.expanded {
+	if c.unbounded {
+		// Unbounded raw arguments are shown in full: no row ceiling and therefore
+		// no "… N more lines" hint (spec §8.8, n-13).
+		limit = 0
+	} else if c.expanded {
 		limit = cardExpandedLines
 		for i, row := range rows {
 			rows[i] = WrapToWidth(row, maxInt(inner-2, 20))
@@ -960,6 +1141,11 @@ func (c toolCard) rawArgLines(inner int) []cardLine {
 // headerOnlyArgs returns the argument keys already represented in the header, so
 // the card body does not repeat them.
 func (c toolCard) headerOnlyArgs() map[string]bool {
+	if c.unbounded {
+		// The inspector's card shows every argument explicitly (spec §8.8): no key
+		// is suppressed as "already in the header".
+		return nil
+	}
 	// The header leads with the call's description, so that is the one argument it
 	// has already shown; every real argument follows in the body. Without a
 	// description the header falls back to the salient argument, which is then the
@@ -1039,9 +1225,12 @@ func (c toolCard) todoLines() []cardLine {
 	if c.expanded {
 		limit = cardExpandedLines
 	}
+	if c.unbounded {
+		limit = 0
+	}
 	out := make([]cardLine, 0, len(items)+2)
 	for i, item := range items {
-		if i >= limit {
+		if limit > 0 && i >= limit {
 			out = append(out, cardLine{text: fmt.Sprintf("… %d more items · Ctrl+O", len(items)-i), kind: lineDim})
 			break
 		}
@@ -1112,6 +1301,10 @@ func (c toolCard) hiddenHint(hidden int) string {
 // tool: command output and sub-agent reports get more room than a file or MCP
 // result, because that is where the answer usually is.
 func (c toolCard) previewBudget() int {
+	if c.unbounded {
+		// Zero means "no limit" to clampStrings and the section builders.
+		return 0
+	}
 	switch c.toolFamily() {
 	case "bash", "bash_output", "bash_jobs":
 		return cardBashLines
@@ -1128,6 +1321,9 @@ func (c toolCard) previewBudget() int {
 // expandedBudget is how many response lines the card shows once expanded. Only
 // the sub-agent report is capped below the generic ceiling; see cardTaskExpanded.
 func (c toolCard) expandedBudget() int {
+	if c.unbounded {
+		return 0
+	}
 	switch c.toolFamily() {
 	case "task", "task_output":
 		return cardTaskExpanded
@@ -1146,8 +1342,11 @@ func (c toolCard) diffLines() []cardLine {
 	if c.expanded {
 		limit = cardExpandedLines
 	}
+	if c.unbounded {
+		limit = 0
+	}
 	hidden := 0
-	if len(dl) > limit {
+	if limit > 0 && len(dl) > limit {
 		hidden = len(dl) - limit
 		dl = dl[:limit]
 	}
@@ -1367,4 +1566,472 @@ func parseToolResult(result string) []respNode {
 		nodes = append(nodes, respNode{text: ln[leading:], depth: leading / 2})
 	}
 	return nodes
+}
+
+// ---------------------------------------------------------------------------
+// Sectioned view (spec §8.8, Stage D2a)
+// ---------------------------------------------------------------------------
+
+// cardSections returns the card's content as an ordered list of independently
+// bounded row sources: header, dispatch/args, body (plain or Markdown), diff,
+// todo, view and (when it carries rows) footer. Concatenating every section's
+// rows yields the rows the card paints inside its border; for a context card
+// (compaction) `inner` is the card width renderContext receives, because a
+// context card has no border to subtract.
+//
+// The fullscreen inspector renders an `unbounded` card through this view
+// instead of render(): small sections stay class-1 cached rows while a
+// multi-megabyte prompt, response, diff or report becomes a segmented source
+// that keeps only an index, so the card never materialises as one row array
+// (spec §8.8). Bounded cards reuse the existing budgeted helpers verbatim, so
+// their sections match the transcript's rendering byte for byte.
+func (c toolCard) cardSections(theme Theme, inner int) []cardSection {
+	if inner < 1 {
+		inner = 1
+	}
+	if c.contextText() {
+		return c.contextSections(theme, inner)
+	}
+	return c.borderedSections(theme, inner)
+}
+
+// newCardRowSource composes a card's sections behind one row source.
+func newCardRowSource(theme Theme, card *toolCard, inner int) *cardRowSource {
+	return newSectionsRowSource(card.cardSections(theme, inner))
+}
+
+// cardLinesRowSource wraps already rendered rows (nil for an empty section).
+func cardLinesRowSource(rows []string) blockRowSource {
+	if len(rows) == 0 {
+		return nil
+	}
+	return newRowsCacheSource(rows)
+}
+
+// cardLinesJoinedText joins card lines back into source text so a segmented row
+// source can wrap them (each source line is wrapped independently, which is
+// what the card's per-line wrapping does).
+func cardLinesJoinedText(lines []cardLine) string {
+	if len(lines) == 0 {
+		return ""
+	}
+	texts := make([]string, len(lines))
+	for i, ln := range lines {
+		texts[i] = ln.text
+	}
+	return strings.Join(texts, "\n")
+}
+
+// renderCardLines renders card lines the way the bordered body does: each line
+// wrapped to inner and styled as a whole, then split into display rows so the
+// joined result is byte-identical.
+func renderCardLines(theme Theme, lines []cardLine, inner int) []string {
+	out := make([]string, 0, len(lines))
+	for _, ln := range lines {
+		rendered := cardLineStyle(theme, ln.kind).Render(WrapToWidth(ln.text, inner))
+		out = append(out, strings.Split(rendered, "\n")...)
+	}
+	return out
+}
+
+// contextSections builds the sectioned view of a context card (a compaction
+// checkpoint or its error), matching renderContext row for row.
+func (c toolCard) contextSections(theme Theme, width int) []cardSection {
+	sections := []cardSection{{
+		name: "header",
+		kind: cardSectionHeader,
+		rows: newRowsCacheSource(c.contextHeaderRows(theme, width)),
+	}}
+	bodyWidth := width - 2
+	if bodyWidth < 1 {
+		bodyWidth = 1
+	}
+	switch {
+	case c.markdownBody() && c.unbounded:
+		// Full checkpoint Markdown, canonical segmented source, indented two
+		// columns like contextMarkdownRows.
+		sections = append(sections, cardSection{
+			name: "body",
+			kind: cardSectionBody,
+			rows: newPrefixRowSource(newMarkdownRowSource(theme, c.body, bodyWidth), "  "),
+		})
+	case c.markdownBody():
+		sections = append(sections, cardSection{
+			name: "body",
+			kind: cardSectionBody,
+			rows: newRowsCacheSource(c.contextMarkdownRows(theme, bodyWidth)),
+		})
+	case c.unbounded:
+		style := rowStyleBody
+		if c.state == cardWarn {
+			style = rowStyleWarn
+		}
+		sections = append(sections, cardSection{
+			name: "body",
+			kind: cardSectionBody,
+			rows: newPrefixedTextRowSource(theme, cardLinesJoinedText(c.responseLines()), bodyWidth, style, "  "),
+		})
+	default:
+		sections = append(sections, cardSection{
+			name: "body",
+			kind: cardSectionBody,
+			rows: newRowsCacheSource(c.contextPlainBodyRows(theme, bodyWidth)),
+		})
+	}
+	return sections
+}
+
+// borderedSections builds the sectioned view of a bordered card, matching the
+// rows render() paints inside the border.
+func (c toolCard) borderedSections(theme Theme, inner int) []cardSection {
+	sections := []cardSection{{
+		name: "header",
+		kind: cardSectionHeader,
+		rows: newRowsCacheSource(c.headerLines(theme, inner)),
+	}}
+	if c.isTaskDispatch() {
+		var args blockRowSource
+		if c.unbounded {
+			args = c.taskDispatchRowsSource(theme, inner)
+		} else {
+			args = cardLinesRowSource(renderCardLines(theme, c.taskDispatchLines(inner), inner))
+		}
+		if args != nil {
+			sections = append(sections, cardSection{name: "args", kind: cardSectionArgs, rows: args})
+		}
+		// The blank row render() keeps between the dispatch and the report.
+		sections = append(sections, cardSection{name: "spacer", kind: cardSectionFooter, rows: newRowsCacheSource([]string{""})})
+		if c.markdownBody() {
+			sections = append(sections, cardSection{name: "body", kind: cardSectionBody, rows: c.markdownBodyRowsSource(theme, inner)})
+			return sections
+		}
+		if src := c.viewSectionRows(theme, inner); src != nil {
+			sections = append(sections, cardSection{name: "view", kind: cardSectionView, rows: src})
+		}
+		if src := c.bodySectionRows(theme, inner); src != nil {
+			sections = append(sections, cardSection{name: "body", kind: cardSectionBody, rows: src})
+		}
+		if src := c.diffSectionRows(theme, inner); src != nil {
+			sections = append(sections, cardSection{name: "diff", kind: cardSectionDiff, rows: src})
+		}
+		return sections
+	}
+	if c.markdownBody() {
+		sections = append(sections, cardSection{name: "body", kind: cardSectionBody, rows: c.markdownBodyRowsSource(theme, inner)})
+		return sections
+	}
+	// A plain card's bodyLines order: arguments, todo, view, response, diff.
+	if src := c.argsSectionRows(theme, inner); src != nil {
+		sections = append(sections, cardSection{name: "args", kind: cardSectionArgs, rows: src})
+	}
+	if src := c.todoSectionRows(theme, inner); src != nil {
+		sections = append(sections, cardSection{name: "todo", kind: cardSectionTodo, rows: src})
+	}
+	if src := c.viewSectionRows(theme, inner); src != nil {
+		sections = append(sections, cardSection{name: "view", kind: cardSectionView, rows: src})
+	}
+	if src := c.bodySectionRows(theme, inner); src != nil {
+		sections = append(sections, cardSection{name: "body", kind: cardSectionBody, rows: src})
+	}
+	if src := c.diffSectionRows(theme, inner); src != nil {
+		sections = append(sections, cardSection{name: "diff", kind: cardSectionDiff, rows: src})
+	}
+	return sections
+}
+
+// argsSectionRows builds the argument section. Bounded cards keep the existing
+// budgets; an unbounded card builds the section from the source so a huge value
+// never becomes one row array.
+func (c toolCard) argsSectionRows(theme Theme, inner int) blockRowSource {
+	if c.unbounded {
+		return c.argumentRowsSource(theme, inner)
+	}
+	return cardLinesRowSource(renderCardLines(theme, c.argumentLines(inner), inner))
+}
+
+// todoSectionRows builds the todo checklist section.
+func (c toolCard) todoSectionRows(theme Theme, inner int) blockRowSource {
+	if c.unbounded {
+		return c.todoRowsSource(theme, inner)
+	}
+	return cardLinesRowSource(renderCardLines(theme, c.todoLines(), inner))
+}
+
+// viewSectionRows builds the live ToolView section.
+func (c toolCard) viewSectionRows(theme Theme, inner int) blockRowSource {
+	if c.unbounded {
+		return c.viewRowsSource(theme, inner)
+	}
+	return cardLinesRowSource(renderCardLines(theme, c.viewLines(), inner))
+}
+
+// bodySectionRows builds the response section.
+func (c toolCard) bodySectionRows(theme Theme, inner int) blockRowSource {
+	if c.unbounded {
+		return c.responseRowsSource(theme, inner)
+	}
+	return cardLinesRowSource(renderCardLines(theme, c.responseLines(), inner))
+}
+
+// diffSectionRows builds the diff section.
+func (c toolCard) diffSectionRows(theme Theme, inner int) blockRowSource {
+	if c.unbounded {
+		return c.diffRowsSource(theme, inner)
+	}
+	return cardLinesRowSource(renderCardLines(theme, c.diffLines(), inner))
+}
+
+// markdownBodyRowsSource builds the Markdown body section. Unbounded cards use
+// the canonical fence-safe segmented source, indented two columns like
+// markdownBodyRows; bounded cards keep the 10/40-line report budgets.
+func (c toolCard) markdownBodyRowsSource(theme Theme, inner int) blockRowSource {
+	if c.unbounded {
+		return newPrefixRowSource(newMarkdownRowSource(theme, c.markdownSource(), inner), "  ")
+	}
+	return cardLinesRowSource(c.markdownBodyRows(theme, inner))
+}
+
+// argValueText renders one argument value as text: a string verbatim, anything
+// else as JSON. An empty value renders as `""` so the card still shows the key
+// carried a value, matching argValueRows.
+func argValueText(v any) string {
+	var text string
+	switch t := v.(type) {
+	case string:
+		text = t
+	default:
+		if raw, err := json.Marshal(v); err == nil {
+			text = string(raw)
+		} else {
+			text = fmt.Sprintf("%v", v)
+		}
+	}
+	if text == "" {
+		return `""`
+	}
+	return strings.TrimRight(text, "\n")
+}
+
+// argumentRowsSource builds an unbounded argument section from the source
+// values: every key is shown (no headerOnlyArgs suppression), no value is
+// clipped and no "+N more" hint is emitted. Multi-line and over-width values
+// keep a hanging gutter and are segmented when large.
+func (c toolCard) argumentRowsSource(theme Theme, inner int) blockRowSource {
+	if c.rawArgs != "" {
+		return newSectionsRowSource([]cardSection{
+			{name: "args-heading", kind: cardSectionArgs, rows: newRowsCacheSource([]string{styleRow(theme, rowStyleSystem, "args (unparsed)")})},
+			{name: "args-raw", kind: cardSectionArgs, rows: newPrefixedTextRowSource(theme, strings.TrimRight(c.rawArgs, "\n"), maxInt(inner-2, 1), rowStyleError, "  ")},
+		})
+	}
+	if len(c.input) == 0 || c.toolFamily() == "todo" {
+		return nil
+	}
+	var sections []cardSection
+	for _, k := range c.expandedKeys() {
+		prefix := "  " + k + ": "
+		text := argValueText(c.input[k])
+		if ui.Width(prefix) >= inner {
+			// Even a key alone can consume a narrow row: wrap the key, then put
+			// the value in its own gutter.
+			sections = append(sections,
+				cardSection{name: "arg-key-" + k, kind: cardSectionArgs, rows: newRowsCacheSource([]string{styleRow(theme, rowStyleSystem, "  "+k+":")})},
+				cardSection{name: "arg-val-" + k, kind: cardSectionArgs, rows: newPrefixedTextRowSource(theme, text, maxInt(inner-4, 1), rowStyleSystem, "    ")},
+			)
+			continue
+		}
+		wrapWidth := inner - ui.Width(prefix)
+		if wrappedRowCount(sanitizeTerminal(text), effectiveWrapWidth(wrapWidth)) <= 1 {
+			innerSrc := newStyledTextRowSource(theme, text, wrapWidth, rawStyler())
+			sections = append(sections, cardSection{
+				name: "arg-" + k,
+				kind: cardSectionArgs,
+				rows: newHangingPrefixRowSource(innerSrc, prefix, strings.Repeat(" ", ui.Width(prefix)), constantStyler(theme, rowStyleSystem)),
+			})
+			continue
+		}
+		sections = append(sections,
+			cardSection{name: "arg-key-" + k, kind: cardSectionArgs, rows: newRowsCacheSource([]string{styleRow(theme, rowStyleSystem, "  "+k+":")})},
+			cardSection{name: "arg-val-" + k, kind: cardSectionArgs, rows: newPrefixedTextRowSource(theme, text, wrapWidth, rowStyleSystem, "    ")},
+		)
+	}
+	if len(sections) == 0 {
+		return nil
+	}
+	return newSectionsRowSource(sections)
+}
+
+// todoRowsSource builds an unbounded checklist: every item, no "… N more
+// items" hint, the same per-status styling and the progress footer.
+func (c toolCard) todoRowsSource(theme Theme, inner int) blockRowSource {
+	if c.toolFamily() != "todo" {
+		return nil
+	}
+	items := parseTodoItems(c.input)
+	if len(items) == 0 {
+		return nil
+	}
+	lines := make([]string, 0, len(items))
+	for _, item := range items {
+		mark := "[ ]"
+		switch item.Status {
+		case agenttool.TodoCompleted:
+			mark = "[x]"
+		case agenttool.TodoInProgress:
+			mark = "[~]"
+		}
+		lines = append(lines, mark+" "+item.Content)
+	}
+	styler := func(row string) string {
+		switch {
+		case strings.HasPrefix(row, "[x]"):
+			return styleRow(theme, rowStyleSystem, row)
+		case strings.HasPrefix(row, "[~]"):
+			return styleRow(theme, rowStyleAccent, row)
+		default:
+			return styleRow(theme, rowStyleBody, row)
+		}
+	}
+	return newSectionsRowSource([]cardSection{
+		{name: "todo-items", kind: cardSectionTodo, rows: newStyledTextRowSource(theme, strings.Join(lines, "\n"), inner, styler)},
+		{name: "todo-footer", kind: cardSectionTodo, rows: newRowsCacheSource([]string{styleRow(theme, rowStyleSystem, fmt.Sprintf("%d/%d completed", countTodoDone(items), len(items)))})},
+	})
+}
+
+// viewRowsSource builds an unbounded live-view section: the attachment notes
+// plus the view's full text, with no line budget or "earlier lines" hint.
+func (c toolCard) viewRowsSource(theme Theme, inner int) blockRowSource {
+	if c.viewText == "" && !c.interactive {
+		return nil
+	}
+	var sections []cardSection
+	var notes []string
+	switch {
+	case c.focused:
+		notes = append(notes, styleRow(theme, rowStyleAccent, "interactive · keys go to this tool · Esc leaves"))
+	case c.interactive:
+		notes = append(notes, styleRow(theme, rowStyleAccent, "attached · view only"))
+	}
+	if len(notes) > 0 {
+		sections = append(sections, cardSection{name: "view-notes", kind: cardSectionView, rows: newRowsCacheSource(notes)})
+	}
+	if text := strings.TrimRight(c.viewText, "\n"); text != "" {
+		sections = append(sections, cardSection{name: "view-text", kind: cardSectionView, rows: newTextRowSource(theme, text, inner, rowStyleBody)})
+	}
+	if len(sections) == 0 {
+		return nil
+	}
+	return newSectionsRowSource(sections)
+}
+
+// responseRowsSource builds an unbounded response section: the whole response,
+// segmented when large, with the same body/warn styling as the transcript.
+func (c toolCard) responseRowsSource(theme Theme, inner int) blockRowSource {
+	if c.toolFamily() == "todo" || len(c.response) == 0 {
+		return nil
+	}
+	lines := c.responseLines()
+	if len(lines) == 0 {
+		return nil
+	}
+	kind := lineBody
+	if c.state == cardWarn && c.toolFamily() != "bash" && c.toolFamily() != "bash_output" {
+		kind = lineBad
+	}
+	return newTextRowSource(theme, cardLinesJoinedText(lines), inner, rowStyleForCardLine(kind))
+}
+
+// diffRowsSource builds an unbounded diff section: the "diff" heading plus
+// every diff line, keeping the unified-diff palette per row and never emitting
+// the omitted-lines hint.
+func (c toolCard) diffRowsSource(theme Theme, inner int) blockRowSource {
+	if c.diff == "" {
+		return nil
+	}
+	dl := strings.Split(strings.TrimRight(c.diff, "\n"), "\n")
+	lines := make([]string, len(dl))
+	for i, ln := range dl {
+		lines[i] = "  " + ln
+	}
+	styler := func(row string) string {
+		return cardLineStyle(theme, diffLineKind(strings.TrimLeft(row, " "))).Render(row)
+	}
+	body := newStyledTextRowSource(theme, strings.Join(lines, "\n"), inner, styler)
+	return newSectionsRowSource([]cardSection{
+		{name: "diff-header", kind: cardSectionDiff, rows: newRowsCacheSource([]string{styleRow(theme, rowStyleSystem, "diff")})},
+		{name: "diff-body", kind: cardSectionDiff, rows: body},
+	})
+}
+
+// taskDispatchRowsSource builds an unbounded task dispatch section from the
+// literal arguments: the complete parameter list in the stable dispatch order,
+// with no line or value budget. A multi-line prompt or system prompt becomes a
+// segmented source, so an enormous prompt is never materialised as rows.
+func (c toolCard) taskDispatchRowsSource(theme Theme, inner int) blockRowSource {
+	if c.rawArgs != "" {
+		return newSectionsRowSource([]cardSection{
+			{name: "dispatch-heading", kind: cardSectionArgs, rows: newRowsCacheSource([]string{styleRow(theme, rowStyleSystem, "args (unparsed)")})},
+			{name: "dispatch-raw", kind: cardSectionArgs, rows: newPrefixedTextRowSource(theme, strings.TrimRight(c.rawArgs, "\n"), maxInt(inner-2, 1), rowStyleError, "  ")},
+		})
+	}
+	if len(c.input) == 0 {
+		return nil
+	}
+	known := make(map[string]bool, len(taskDispatchKeys))
+	keys := make([]string, 0, len(c.input))
+	for _, key := range taskDispatchKeys {
+		known[key] = true
+		if _, ok := c.input[key]; ok {
+			keys = append(keys, key)
+		}
+	}
+	var unknown []string
+	for key := range c.input {
+		if !known[key] {
+			unknown = append(unknown, key)
+		}
+	}
+	sort.Strings(unknown)
+	keys = append(keys, unknown...)
+
+	var sections []cardSection
+	for _, key := range keys {
+		value := c.input[key]
+		if text, ok := value.(string); ok && strings.Contains(text, "\n") {
+			// Only redundant terminal newlines go; interior blank lines and every
+			// leading space on each source line are part of the prompt.
+			text = strings.TrimRight(text, "\n")
+			sections = append(sections,
+				cardSection{name: "dispatch-" + key, kind: cardSectionArgs, rows: newRowsCacheSource([]string{styleRow(theme, rowStyleSystem, "  "+key+":")})},
+				cardSection{name: "dispatch-" + key + "-body", kind: cardSectionArgs, rows: newPrefixedTextRowSource(theme, text, maxInt(inner-4, 1), rowStyleSystem, "    ")},
+			)
+			continue
+		}
+		text, ok := value.(string)
+		if !ok {
+			raw, err := json.Marshal(value)
+			if err != nil {
+				raw = []byte(fmt.Sprintf("%v", value))
+			}
+			text = string(raw)
+		}
+		prefix := "  " + key + ": "
+		if ui.Width(prefix) >= inner {
+			sections = append(sections,
+				cardSection{name: "dispatch-" + key, kind: cardSectionArgs, rows: newRowsCacheSource([]string{styleRow(theme, rowStyleSystem, "  "+key+":")})},
+				cardSection{name: "dispatch-" + key + "-body", kind: cardSectionArgs, rows: newPrefixedTextRowSource(theme, text, maxInt(inner-4, 1), rowStyleSystem, "    ")},
+			)
+			continue
+		}
+		wrapWidth := inner - ui.Width(prefix)
+		innerSrc := newStyledTextRowSource(theme, text, wrapWidth, rawStyler())
+		sections = append(sections, cardSection{
+			name: "dispatch-" + key,
+			kind: cardSectionArgs,
+			rows: newHangingPrefixRowSource(innerSrc, prefix, strings.Repeat(" ", ui.Width(prefix)), constantStyler(theme, rowStyleSystem)),
+		})
+	}
+	if len(sections) == 0 {
+		return nil
+	}
+	return newSectionsRowSource(sections)
 }

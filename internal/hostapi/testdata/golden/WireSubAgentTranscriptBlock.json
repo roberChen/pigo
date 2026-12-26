@@ -1,0 +1,4 @@
+{
+  "type": "WireSubAgentTranscriptBlock",
+  "body": {"seq":3,"rev":9,"kind":"tool_call","toolCallId":"c1","toolName":"read","text":"note","textStart":2,"textPresent":true,"textMore":true,"args":"{\"path\":\"a\"}","argsStart":1,"argsPresent":true,"argsMore":true,"result":"contents","resultStart":3,"resultPresent":true,"resultMore":true,"diff":"patch","diffStart":4,"diffPresent":true,"diffMore":true,"imageMime":"image/png","imageBytes":42,"failed":false,"done":true,"resultDone":true,"interrupted":false,"tokens":12,"more":true,"omitted":true,"omittedReason":"spool unavailable","liveCapped":true}
+}

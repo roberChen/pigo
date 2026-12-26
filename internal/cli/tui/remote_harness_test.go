@@ -456,6 +456,8 @@ func hostEventKind(ev agenthost.Event) string {
 		return "subagent.end"
 	case agenthost.CompactionStart:
 		return "compaction.start"
+	case agenthost.CompactionProgress:
+		return "compaction.progress"
 	case agenthost.Compaction:
 		return "compaction"
 	case agenthost.Telemetry:

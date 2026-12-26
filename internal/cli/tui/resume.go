@@ -253,6 +253,7 @@ func (m Model) submitSessionPick() (tea.Model, tea.Cmd) {
 }
 
 func (m Model) resumeSession(id string) (tea.Model, tea.Cmd) {
+	oldSID := m.currentSessionID()
 	// The host persists the outgoing session's unsaved tail before switching (a
 	// no-op when everything was already written) and reports a save failure
 	// alongside the switch, so switching never drops a turn silently.
@@ -262,10 +263,10 @@ func (m Model) resumeSession(id string) (tea.Model, tea.Cmd) {
 		m.relayout()
 		return m, nil
 	}
-	m = m.swapToSession(res)
+	m, swapCmd := m.swapToSession(oldSID, res)
 	m.transcript.addSystem(sessionSwitchedNote(res, len(res.View.History), m.cwd))
 	m.relayout()
-	return m, m.input.Focus()
+	return m, tea.Batch(swapCmd, m.input.Focus())
 }
 
 // swapToSession resets the screen for the session the host just switched to.
@@ -274,7 +275,18 @@ func (m Model) resumeSession(id string) (tea.Model, tea.Cmd) {
 // dropped, while the session itself (tools, hooks, memory, skills, the slash
 // catalog) already came from the host's new binding. A failure to save the
 // outgoing session is reported without blocking the switch.
-func (m Model) swapToSession(res agenthost.SessionResult) Model {
+func (m Model) swapToSession(oldSID string, res agenthost.SessionResult) (Model, tea.Cmd) {
+	// Capture Release while the old target/watch identity is intact, and address
+	// the explicitly captured old session even though the host has already moved.
+	// The condition is the target identity, not the mode: an open target with a
+	// minted watchID owes the host a Release regardless of preview/fullscreen.
+	var rel tea.Cmd
+	if m.inspector.targetID != "" {
+		m.inspector.pinSeq++
+		rel = m.releaseSubAgentPin(oldSID, m.inspector.targetID, m.inspector.watchID, m.inspector.pinSeq)
+	}
+	m.resetSubagentInspector()
+	m.inspector.sessionGen++
 	m.endCompact()
 	m.transcript = newTranscript(m.theme)
 	m.transcript.addBanner(renderBanner(m.theme, m.opts.Version, res.View.Snapshot, m.cwd))
@@ -290,11 +302,16 @@ func (m Model) swapToSession(res agenthost.SessionResult) Model {
 	m.pressedTarget = rowTarget{}
 	m.draggingScrollbar = false
 	m.subagents = subagentPanel{}
+	m.liveSeen = nil
+	m.everLive = nil
 	m.sel = selection{}
 	m.picker.close()
 	m.modelPicker.close()
 	m.menu.close()
 	m.running = false
+	// A session switch leaves the previous session's conversation behind, so no
+	// manual compaction or rebuild of it can still be in flight here.
+	m.manualMaintInFlight = false
 	m.queueItems = nil
 	m.spinner.stop()
 	// The command catalog and the configuration generation belong to the session
@@ -325,5 +342,8 @@ func (m Model) swapToSession(res agenthost.SessionResult) Model {
 	if res.PreviousSaveErr != nil {
 		m.transcript.addSystem("Session save failed: " + res.PreviousSaveErr.Error())
 	}
-	return m
+	// A local jobs registry survives /new and /resume. Re-adopt its still-running
+	// children immediately so the replacement status area appears in this frame.
+	_, refreshCmd := m.refreshLiveChildren()
+	return m, tea.Batch(rel, refreshCmd)
 }

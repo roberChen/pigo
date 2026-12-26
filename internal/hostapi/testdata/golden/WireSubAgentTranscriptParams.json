@@ -1,0 +1,4 @@
+{
+  "type": "WireSubAgentTranscriptParams",
+  "body": {"sessionId":"s1","id":"sa1","rev":8,"instance":2,"known":[{"seq":3,"rev":9,"textLen":12,"argsLen":8,"resultLen":20,"diffLen":4}],"cursor":"cursor-1","pageBytes":65536,"watchId":"watch-1","pin":true,"release":false,"pinSeq":4}
+}

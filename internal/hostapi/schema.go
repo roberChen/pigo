@@ -50,6 +50,7 @@ var MethodTable = []MethodSpec{
 	{Method: MethodSessionSkillDetail, Params: "WireSkillDetailParams", Result: "WireSkillDetailResult"},
 	{Method: MethodSessionComposePrompt, Params: "WireComposePromptParams", Result: "WireComposedPrompt"},
 	{Method: MethodSessionInvoke, Params: "WireSessionInvokeParams", Result: "WireOutcome", Permission: "owner+invoke+allowlist"},
+	{Method: MethodSessionSubagentTranscript, Params: "WireSubAgentTranscriptParams", Result: "WireSubAgentTranscriptResult", Permission: "owner or history"},
 
 	{Method: MethodToolAttach, Params: "WireToolAttachParams", Result: "WireToolAttachment", Permission: "owner+tools.attach"},
 	{Method: MethodToolInput, Params: "WireToolInputParams", Result: "WireToolInputResult", Permission: "owner+tools.attach"},
@@ -109,7 +110,7 @@ func EventTable() []EventSpec {
 	order := []string{
 		EventTypeRunStarted, EventTypeTextDelta, EventTypeThinkingDelta, EventTypeTurnEnd,
 		EventTypeToolStart, EventTypeToolEnd, EventTypeSubAgentProgress, EventTypeSubAgentEnd,
-		EventTypeCompactionStart, EventTypeCompaction, EventTypeTelemetry, EventTypeDone,
+		EventTypeCompactionStart, EventTypeCompactionProgress, EventTypeCompaction, EventTypeTelemetry, EventTypeDone,
 		EventTypeNotice, EventTypeQueueUpdate, EventTypeReloadNotice, EventTypeSessionClosed,
 	}
 	out := make([]EventSpec, 0, len(order))
@@ -216,21 +217,22 @@ var HostMethodWireMap = map[string]string{
 // event type. ViewChanged is internal-only (LocalEventTypes) and produced no
 // wire frame.
 var HostEventTypeMap = map[string]string{
-	"RunStarted":       EventTypeRunStarted,
-	"TextDelta":        EventTypeTextDelta,
-	"ThinkingDelta":    EventTypeThinkingDelta,
-	"TurnEnd":          EventTypeTurnEnd,
-	"ToolStart":        EventTypeToolStart,
-	"ToolEnd":          EventTypeToolEnd,
-	"SubAgentProgress": EventTypeSubAgentProgress,
-	"SubAgentEnd":      EventTypeSubAgentEnd,
-	"CompactionStart":  EventTypeCompactionStart,
-	"Compaction":       EventTypeCompaction,
-	"Telemetry":        EventTypeTelemetry,
-	"Done":             EventTypeDone,
-	"Notice":           EventTypeNotice,
-	"QueueUpdate":      EventTypeQueueUpdate,
-	"ReloadNotice":     EventTypeReloadNotice,
+	"RunStarted":         EventTypeRunStarted,
+	"TextDelta":          EventTypeTextDelta,
+	"ThinkingDelta":      EventTypeThinkingDelta,
+	"TurnEnd":            EventTypeTurnEnd,
+	"ToolStart":          EventTypeToolStart,
+	"ToolEnd":            EventTypeToolEnd,
+	"SubAgentProgress":   EventTypeSubAgentProgress,
+	"SubAgentEnd":        EventTypeSubAgentEnd,
+	"CompactionStart":    EventTypeCompactionStart,
+	"CompactionProgress": EventTypeCompactionProgress,
+	"Compaction":         EventTypeCompaction,
+	"Telemetry":          EventTypeTelemetry,
+	"Done":               EventTypeDone,
+	"Notice":             EventTypeNotice,
+	"QueueUpdate":        EventTypeQueueUpdate,
+	"ReloadNotice":       EventTypeReloadNotice,
 }
 
 // LocalEventTypes are agenthost.Event types that never produce a wire frame:

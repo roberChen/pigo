@@ -62,6 +62,10 @@ func goldenExamples() []goldenExample {
 		{"WireToolAttachParams", `{"sessionId":"s1","callId":"c1"}`},
 		{"WireToolInputParams", `{"sessionId":"s1","attachmentId":"a1","inputSeq":1,"input":{"k":true}}`},
 		{"WireToolDetachParams", `{"sessionId":"s1","attachmentId":"a1"}`},
+		{"WireSubAgentBlockVersion", `{"seq":3,"rev":9,"textLen":12,"argsLen":8,"resultLen":20,"diffLen":4}`},
+		{"WireSubAgentTranscriptParams", `{"sessionId":"s1","id":"sa1","rev":8,"instance":2,"known":[{"seq":3,"rev":9,"textLen":12,"argsLen":8,"resultLen":20,"diffLen":4}],"cursor":"cursor-1","pageBytes":65536,"watchId":"watch-1","pin":true,"release":false,"pinSeq":4}`},
+		{"WireSubAgentTranscriptBlock", `{"seq":3,"rev":9,"kind":"tool_call","toolCallId":"c1","toolName":"read","text":"note","textStart":2,"textPresent":true,"textMore":true,"args":"{\"path\":\"a\"}","argsStart":1,"argsPresent":true,"argsMore":true,"result":"contents","resultStart":3,"resultPresent":true,"resultMore":true,"diff":"patch","diffStart":4,"diffPresent":true,"diffMore":true,"imageMime":"image/png","imageBytes":42,"failed":false,"done":true,"resultDone":true,"interrupted":false,"tokens":12,"more":true,"omitted":true,"omittedReason":"spool unavailable","liveCapped":true}`},
+		{"WireSubAgentTranscriptResult", `{"id":"sa1","instance":2,"description":"inspect","activity":"Reading","tokens":12,"startedAt":"2026-01-02T03:04:05Z","rev":9,"done":true,"unchanged":false,"resync":true,"blocks":[{"seq":3,"rev":9,"kind":"text","text":"complete"}],"hasMore":true,"nextCursor":"cursor-2","pinned":true}`},
 
 		{"WireHostStatus", `{"pid":1,"build":"dev","startedAt":"2026-01-02T03:04:05Z","sessions":2,"socket":"/tmp/h.sock","daemon":true}`},
 		{"WireEventTicket", `{"ticket":"tk","expiresAt":"2026-01-02T03:04:05Z","sessionId":"s1","subscriptionId":"sub-1","role":"owner"}`},
@@ -109,6 +113,7 @@ func goldenExamples() []goldenExample {
 		{"WireSubAgentProgressData", `{"id":"sa1","desc":"scan","activity":"reading","tokens":10,"blocks":[{"seq":1,"kind":"text","detail":"..."}]}`},
 		{"WireSubAgentEndData", `{"id":"sa1"}`},
 		{"WireCompactionStartData", `{"attempt":1,"reason":"auto","tokensBefore":100}`},
+		{"WireCompactionProgressData", `{"attempt":1,"thinking":"plan","text":"draft","content":[{"type":"thinking","thinking":"plan"},{"type":"text","text":"draft"}]}`},
 		{"WireDoneData", `{"error":{"code":1019,"message":"run failed"}}`},
 		{"WireNoticeData", `{"rev":3,"text":"hook blocked prompt"}`},
 		{"WireQueuedPrompt", `{"id":1,"text":"next","display":"next","content":[{"type":"text","text":"next"}]}`},

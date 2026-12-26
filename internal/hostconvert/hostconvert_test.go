@@ -32,6 +32,7 @@ func TestEveryAgentHostEventHasAWireFrame(t *testing.T) {
 		{agenthost.SubAgentProgress{RunID: "r1", ID: "a1"}, hostapi.EventTypeSubAgentProgress},
 		{agenthost.SubAgentEnd{RunID: "r1", ID: "a1"}, hostapi.EventTypeSubAgentEnd},
 		{agenthost.CompactionStart{RunID: "r1", Attempt: 1}, hostapi.EventTypeCompactionStart},
+		{agenthost.CompactionProgress{RunID: "r1", Attempt: 1}, hostapi.EventTypeCompactionProgress},
 		{agenthost.Compaction{RunID: "r1"}, hostapi.EventTypeCompaction},
 		{agenthost.Telemetry{RunID: "r1"}, hostapi.EventTypeTelemetry},
 		{agenthost.Done{RunID: "r1"}, hostapi.EventTypeDone},
@@ -90,6 +91,8 @@ func TestEventRoundTrip(t *testing.T) {
 			Blocks: []agentcore.SubAgentBlock{{Seq: 1, Kind: "tool", ToolName: "bash"}}},
 		agenthost.SubAgentEnd{RunID: "r1", ID: "a1"},
 		agenthost.CompactionStart{RunID: "r1", Attempt: 2, Reason: "auto", TokensBefore: 100},
+		agenthost.CompactionProgress{RunID: "r1", Attempt: 2, Thinking: "plan", Text: "draft",
+			Content: agentcore.ContentList{agentcore.NewThinkingContent("plan"), agentcore.NewTextContent("draft")}},
 		agenthost.Compaction{RunID: "r1", Ev: agentcore.CompactionEvent{
 			Reason: "auto", TokensBefore: 100, TokensAfter: 40, SummarizedCount: 3, KeptCount: 1, Attempt: 1,
 		}},
@@ -297,6 +300,8 @@ func typeName(v any) string {
 		return "subagent.end"
 	case agenthost.CompactionStart:
 		return "compaction.start"
+	case agenthost.CompactionProgress:
+		return "compaction.progress"
 	case agenthost.Compaction:
 		return "compaction"
 	case agenthost.Telemetry:

@@ -57,6 +57,21 @@ type lineWindow struct {
 
 	// yOffset is the index of the first visible row.
 	yOffset int
+
+	// Inspector window state (spec §8.2/§8.8, helpers in rowsource.go). The
+	// fullscreen viewer does not keep the whole log: rows holds only the global
+	// rows [offset-margin, offset+viewport+margin), rowStart is the global index
+	// of rows[0], total is the global row count and valid reports that rows
+	// matches the current offset/total. When follow is true new content keeps
+	// the tail visible. The transcript fields above are untouched by all of
+	// this, so both users share one type without interfering.
+	offset   int
+	margin   int
+	total    int
+	viewport int
+	rowStart int
+	follow   bool
+	valid    bool
 }
 
 // SetLines replaces the window's rows. Unlike viewport.SetContent it neither

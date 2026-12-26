@@ -85,13 +85,13 @@ type compactionAttempt struct {
 // mandatory rather than best-effort, so a panic here would otherwise take down
 // the whole run and lose the session, when the only thing that failed was one
 // attempt at summarizing.
-func attemptCompaction(ctx context.Context, msgs agentcore.MessageList, cfg *RunConfig) (att compactionAttempt) {
+func attemptCompaction(ctx context.Context, msgs agentcore.MessageList, cfg *RunConfig, onProgress compaction.ProgressFunc) (att compactionAttempt) {
 	defer func() {
 		if r := recover(); r != nil {
 			att = compactionAttempt{err: panicError(r)}
 		}
 	}()
-	res, err := runCompaction(ctx, msgs, cfg)
+	res, err := runCompaction(ctx, msgs, cfg, onProgress)
 	if err != nil {
 		return compactionAttempt{err: err}
 	}

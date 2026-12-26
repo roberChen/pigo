@@ -100,6 +100,33 @@ final, err := runtime.DrainStream(ctx, stream, handler) // 消费者，永远 dr
 - 后台 sub-agent（`mode: "async"`）通过 `runtime.SubAgentJobs` 注册表把结果从 follow-up seam 送回主会话。
 - 门控工具在 `BeforeToolCall` 上串联：trust 优先、hooks 其后，`--approve` 不能放宽注册层的工具边界。
 
+### 4.1 子 Agent 可观测性：状态区、按需转录与实例 spool
+
+子 agent 的展示分成两层，各自有独立的数据通路与生命周期（规格：`tasks/spec-tui-subagent-display.md`）：
+
+```
+(1) 状态区（只含运行中）
+   runtime subAgentDigest ──► SubAgentProgressEvent ──► TUI subagentPanel（metadata 行）
+        │                         + SubAgentsSnapshot ──► 状态区（运行中时替换底部状态栏）
+        │
+        │  (2) 按需完整转录（打开预览/全屏时；Pin=true, WatchID 会话级稳定）
+        ▼
+   SubAgentJobs.Transcript(ctx,id,q) ◄── agenthost.SubAgentTranscriptHost（可选接口，不在 Host 36 方法内）
+        │                                        ▲
+        │ 本地直连（ctx 可中止读）                │ hostremote（RPC：有界 Known/cursor/pageBytes/watchId/pin/pinSeq/release）
+        ▼                                        │
+   digest/spool ◄─ 不可变 pinned 快照（仅元数据+spoolRef）── page ──► hostmanager op ──► session.subagentTranscript
+        │                                        │
+        └─ 增量合并 blocks（append/replace） ──► TUI subagentInspector + viewStore（RAM 8 MiB + 临时文件 32 MiB）
+                                                 ├► 预览抽屉（前 previewContentRows 行）
+                                                 └► 全屏查看器（blockRowSource 分段/分节 + lineWindow ≤3×viewport+2）
+```
+
+- **状态区**沿用现有的轻量 metadata 进度（`SubAgentProgressEvent` / `SubAgentsSnapshot`），每帧刷新成本与子 agent 数量成正比，不搬运正文；运行中子 agent 存在时底部状态栏整块被替换（原状态栏字段仍在后台更新，最后一个结束后逐字节恢复）。
+- **完整转录只在预览/全屏打开时按需拉取**：`session.subagentTranscript` 是 v2 只读方法，不进事件流、不占回放环；授权与 `session.history` 相同（owner 或持显式 `history` 能力的 observer），不新增 capability 字符串。请求带 `rev` + `instance` + 有界 `Known`（≤16 块版本）做 delta，或带不可变快照 `cursor` 分页；任何需要多页的响应都升级为 pinned 全量快照（`Resync=true`），客户端用 pending 累积、只接受匹配游标与身份的续页，收齐末页才提交。每页预算按最终返回 snapshot 的精确 JSON 字节测量（`pageBytes` 夹在 `[64 KiB, min(1 MiB, maxFrameBytes-512, maxHistoryPageBytes)]`），hostmanager 再用 64 字节占位 id 检查真实 `hostapi.Response` 整帧加换行 ≤ `maxFrameBytes`。
+- **实例 spool 与内存预算**：`subAgentDigest`（`internal/runtime/subagent_digest.go`）在事件路径上维护每个 live 子 agent 的完整块，不读 `childCtx.Messages`（避免与子 loop 并发）；每实例驻留上限 `min(32 MiB, 128 MiB/n)`，超出的**已落定**块整块写入会话 spool 并释放内存、可完整读回；活跃块实时预览单块 ≤ 2 MiB 并置 `LiveCapped`，落定事件（`MessageEnd`/`ToolExecutionEnd`）以权威完整内容替换并清除该标志。spool 每会话配额 256 MiB（`SubAgentTranscriptSpoolQuota`），其中 64 MiB 保留给 retired 冻结与分页快照（`SpoolReserve`）；配额按当前占用计，记录删除即扣减；spool 归属实例，`Release` 只清该 `watchId` 的 pin 与快照、绝不删除 spool。`SubAgentJobs` 保留最近结束子 agent 的最终快照（有界 4 项 / 60s / 16 MiB），pin 按 `watchId` 归属（60s，最多 8 个活跃查看者，满则拒绝 newcomer 且不驱逐既有）。
+- **TUI 侧存储与渲染**：`viewStore`（`internal/cli/tui/viewstore.go`）给每个被查看目标硬上界 8 MiB RAM + 32 MiB 临时文件溢出（单块上限 8 MiB，超限诚实置本地 `omitted`），同一时刻全局至多 1 个分页 pending store，view LRU 4，合计磁盘 ≤ 160 MiB（`viewsMaxDisk`）并在提交/LRU 时强制淘汰；`rowsource`（`internal/cli/tui/rowsource.go`）把每块映射为有界 `blockRowSource`（小块缓存 ≤2048 行/块、每 view ≤8192 行；大块按 16 KiB 源字节切在 wrap 行边界分段；Markdown/toolCard 按围栏安全边界分节，全屏 `lineWindow` 只留 ≤ `3×viewport+2` 行），异步索引命令只收不可变字符串头别名与纯值请求、只返回计数。投影/事件/视图/上下文的权限与顺序契约不变：TUI 只读投影，`viewStore` 与行缓存由 tea 主 goroutine 独占，命令绝不并发访问。
+
 ## 5. 测试地图
 
 | 关注点 | 入口 |
@@ -205,6 +232,7 @@ token 文件    server.token (0600)  token 文件  server.token (owner-only DACL
 | `session.setThinking` / `session.setMCP` | 推理级别与 MCP 开关（同样支持 pending） |
 | `session.fetchModels` / `session.listModels` / `session.listSkills` / `session.skillDetail` / `session.composePrompt` | 模型与技能查询、提示词模板组装 |
 | `session.invoke` | 调用斜杠命令 / 控制操作（owner + `invoke` 能力；HTTP 上还需 `--http-invoke-allow` 首 token 白名单，`/sh` 再要 `--http-allow-shell`，`/trust` 永不可达） |
+| `session.subagentTranscript` | 可选能力（`agenthost.SubAgentTranscriptHost`，不在 `Host` 的 36 方法里；不新增 capability 字符串，权限同 `session.history`）：按需拉取子 agent 完整转录（delta / 不可变分页 / 最终快照、pin 与 Release） |
 | `permission.request`（反向） | 服务端 → 客户端：非信任目录的副作用工具确认；id 带 `srv-` 前缀 |
 | `ask.request`（反向） | 服务端 → 客户端：`question` 工具提问；id 带 `srv-` 前缀 |
 
@@ -214,7 +242,7 @@ token 文件    server.token (0600)  token 文件  server.token (owner-only DACL
 
 所有事件都是 `method:"event"` 通知（无 `id`），由 `WireEvent.Type` 区分。分两类，**永不混流**：
 
-- **有序号事件**（带 `epoch` + `seq`，`seq` 在 epoch 内从 1 连续递增，跨 turn / 压缩 / 重连都不重置，进入会话回放环）：`run.started`、`text.delta`、`thinking.delta`、`turn.end`、`tool.start`、`tool.end`、`subagent.progress`、`subagent.end`、`compaction.start`、`compaction`、`telemetry`、`done`、`notice`、`queue.update`、`reload.notice`、`session.closed`。
+- **有序号事件**（带 `epoch` + `seq`，`seq` 在 epoch 内从 1 连续递增，跨 turn / 压缩 / 重连都不重置，进入会话回放环）：`run.started`、`text.delta`、`thinking.delta`、`turn.end`、`tool.start`、`tool.end`、`subagent.progress`、`subagent.end`、`compaction.start`、`compaction.progress`、`compaction`、`telemetry`、`done`、`notice`、`queue.update`、`reload.notice`、`session.closed`。
 - **无序号 control 通知**（无 `epoch`/`seq`，不进回放，可重复、幂等）：`state.changed`、`resync.required`、`stream.ready`、`tool.view`、`tool.closed`、`server.shutdown`。
 
 `epoch` 在会话重开（或宿主重启后恢复同一持久化会话）时更换，客户端据此走完整重建、不把旧 `Last-Event-ID` 接到新 epoch。回放环与订阅队列都有界（默认 4096 条 / 8 MiB）：慢订阅者只会被摘除该 `(lease, session)` 订阅并收到 `resync.required`，同连接其它会话与正在跑的 run 不受影响；`session.resume` 的 `eventsTruncated` 只在增量回放被淘汰时置位（`afterSeq=0` 的完整重建返回 history 页时仅作诊断）。反向请求（`permission.request` / `ask.request`）不在事件流里，走同一条有序控制流、独立队列。
@@ -285,6 +313,8 @@ hostmanager.Manager          —— 唯一的业务入口（internal/hostmanager
 同一个 TUI、同一个 host 契约，中间只多一个适配器。`internal/hostremote.Host` 把一个已经 `hello` 过的 `hostclient.Client` 实现成 `agenthost.Host`：投影（`Snapshot` / `Commands` / `Skills` / `SessionView` / `HistorySnapshot`）读本地缓存，写操作走 RPC，事件流由 pump goroutine 喂进 `Events()`，`ask.request` / `permission.request` 反向请求交给构造时传入的 `Prompter` / `Approver`，`tool.attach` / `tool.input` / `tool.detach` 走附件通道，完整重建时把一个权威快照（已提交历史 + 未完成那一轮的尾巴）放进 `Rebuilds()`，并在事件流里按序插入一个 `RebuildReady` 帧来定位这次重置。入口在 `cmd/pigo/attachtui.go`：`hostclient.Connect`（连接参数与行式客户端同源，`hostcmd.ClientOptions`）→ `hostremote.Open`（决定 `session.create` 还是 `session.resume`，拿到角色、历史与第一条订阅）→ `tui.RunWithHost`（与 `tui.Run` 共用同一条 `runWithHost` 尾巴：diag collector、Bubble Tea 程序、`Close` 宽限、resume 提示）。本地与远程因此共用一份模型与一套面板，差异全部收在适配器里。
 
 两条路径对 TUI 是**可选能力**，不是核心契约的一部分：`historyRebuildHost`（`Rebuilds() <-chan agenthost.RebuildSnapshot`，resync.go）与 `readOnlyHost`（`ReadOnly() bool`，readonly.go）。本地 `agenthost` 与所有测试用宿主都不实现它们、也从不发 `RebuildReady` 帧，所以本地 TUI 的行为一个字节都没变，重建与只读这两件事只有远程才发生。
+
+子 agent 完整转录查询是第三条可选能力：`agenthost.SubAgentTranscriptHost`（不嵌入 `Host`，不改 36 方法冻结面），本地 `*agentHost` 与 `hostremote.Host` 都实现它；`hostremote` 用显式 `sessionId` 经 `hostclient.SubAgentTranscript` 调用 `session.subagentTranscript`，并把 wire 错误按专用 `mapTranscriptError` 分类（`ERR_NOT_FOUND` 按 `data.reason` 区分 `subagent_not_found` / `transcript_cursor_expired`；`ERR_PAYLOAD_TOO_LARGE`、本地 preflight 与 `context` 取消/超时各自映射，不并入 `ERR_NO_SUCH_CALL`）。缺失该能力的旧宿主由 TUI 一次性探测并缓存 `unsupported`，显示固定降级提示，状态区照常显示。
 
 - **重建即重置**：远程事件流会用完回放窗口，`resync.required` 或溢出之后 `hostremote` 重新 `session.resume`；游标作废（换 epoch / 回放被截断 / 适配器自己的队列或缓冲丢了帧，此时游标已越过那一帧、增量回放补不回来）时它要权威历史，并把**一个**快照（`agenthost.RebuildSnapshot`：已提交的 `History` + 未完成那一轮的 `Tail`，后者的正文/思考是累计值、工具是当前状态）放进 `Rebuilds()`，同时在有序事件流里插一个 `agenthost.RebuildReady` 帧。界面在事件流里走到该帧时按 `Generation` 取出对应快照，一次性把对话区替换成「历史 + 尾巴」（系统横幅与只读提示一并补上，卡片索引、上下文计费、状态栏计数重新播种）：帧之前的任何事件都被替换覆盖、不会叠加重发，帧之后的事件都落在这份状态上继续——旧设计里「事件通道 + `Rebuilds()` 两个独立读者」的竞态因此被消掉，历史与未完成轮次不重复、不丢失；未完成轮次的流式文本/思考重建为同一个 stream cursor，下一条 live delta 继续往里追加（不会开出第二个 assistant 块），历史里已有的工具卡不会被快照尾巴再插一张。适配器把 `Tail` 收进「已经给过前端什么」的记录，后续 live delta 因此只发增量。只有增量重建（游标仍有效、回放覆盖）才继续按差值合成 partial——那条路径事件仍按序走同一个通道，不需要重置。投递闸门（gate）任一时刻只有一个拥有者：attach / 切换会话，或者一次重建（无论由后台 resync 循环还是由前台 lease 恢复直接调用——`rebuild()` 自己持锁并在第一次网络调用之前关闸）。闸门关闭期间到达的有序帧全部进有界 `pending` 缓冲、绝不直接投递；闸门重开时（重建提交之后或 attach 落定游标之后）按同一条排序规则重放过缓冲——游标内的是重复、连续的照常投递、缺口或换 epoch 触发下一轮 resync，缓冲里的帧不会被静默丢弃，所以 live 帧既不会越过快照让游标回滚，`RebuildReady` 栅栏也一定落在所有重建后帧之前。重建单飞：重建期间到来的请求记成恰好一轮后续（`resyncAgain`），循环在成功一轮后立即执行下一轮（不计入失败三次的预算、也不退避），直接重建则在收尾时把它提升为新的 resync 循环；attach 期间到来的请求同样延后，由 `applyAttach` 开闸后调度。`pending` 缓冲溢出丢帧时既置 `forceHistory` 也排下一轮强制历史重建（`resyncAgain`），否则被丢掉的尾巴（尤其是 `Done`）永远不会被补回。丢帧标记（`forceHistory`）只在权威历史真正提交、快照发布的那一刻才被消费：重建中途失败（resume / subscribe / history 分页出错）保持置位，重试仍请求历史；重建期间又丢了帧会让代数递增，旧快照的清零被跳过、留到下一轮重建再请求历史——丢掉的帧不会因一次失败的重试或并发的再次丢帧而被永久漏掉。快照的尾巴按 live 流的块序还原（思考在正文之前），流式 token 估计在铺尾巴前归零，不会把旧前缀重复计入。快照同时是运行状态的权威：没有活动尾巴（`Tail` 为 nil 或 `RunID` 为空）说明宿主在该点没有在飞 run，界面若还在显示一轮运行就按一次干净的 `Done` 收尾——释放卡住的答题/权限面板（答题回当前答案、权限拒绝）、清掉 `running` 并停住 spinner，但不编造错误行（帧丢失可能恰好吞掉了那轮的 `Done`）；快照之后才开始的 run 以栅栏后的 `RunStarted` 帧重新武装。会话切换与在飞重建互斥且有代际保护：`sessionGen` 在建立会话时递增，重建在每一处写入前复核会话代际与会话 id，被切换取代时以 `errRebuildSuperseded` 干净退出（不写新会话的缓存/游标/快照/栅栏）；循环所有权令牌 `loopGen` 孤立旧循环，失败收尾用 `resyncReqGen` 区分并保留重建期间新到的请求（提升为一轮全新预算的循环）；闸门拥有者显式区分 attach / 重建 / 死闸门，循环耗尽三次预算后闸门保持关闭并只上报一次 `could not resynchronize`，新的溢出或 `resync.required` 触发会复活一轮新循环，且提升与复活都在同一 `seqMu` 持有内关闸、无开闸窗口；`applyAttach` 订阅失败时把会话交给同一协调器治愈（Open 的失败不治愈，随后关闭）。已知窗口：适配器在自身 attach 后 2s（`selfResyncWindow`）内忽略 `replaced`/`detached` 的 `resync.required`（避免自喂食重建循环）；若这 2s 内真被他人抢占，2s 窗口内不自动重同步，最坏情况是延迟到下一次会话写/重新 attach 时才被 `ERR_FORBIDDEN` 暴露（不会静默丢数据；不声称 renew 会报错、不声称自动重同步）。
 - **只读观察者**：`session.resume` 在 auto 模式下对观察者 token（或已被别人拥有的会话）会回 `ERR_FORBIDDEN`，适配器于是退回 `mode=observer` 重试一次（有 `history` 能力才要历史），并把 host 授予的角色记下来供 `ReadOnly()` 使用。界面据此在顶部写明只读、本地拒绝提交（不送去 host 撞 `ERR_FORBIDDEN`，也不回显一条没人回答的用户消息）、Esc 直接退出而不是取消别人的轮次；`Close` 时观察者的 `session.close` 同样会被拒，适配器改为 `session.detach`——只读观察者的退出绝不会关掉属主的会话。观察者的重建也用 `mode=observer`，否则它自己的 resync 会撞上同一条 `ERR_FORBIDDEN`。

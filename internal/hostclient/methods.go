@@ -97,6 +97,15 @@ func (c *Client) HistoryPage(ctx context.Context, params hostapi.WireSessionHist
 	return out, err
 }
 
+// SubAgentTranscript fetches one delta or immutable page of a sub-agent's full
+// transcript (session.subagentTranscript). The caller supplies the explicit
+// session address, all known versions and pin sequencing fields.
+func (c *Client) SubAgentTranscript(ctx context.Context, params hostapi.WireSubAgentTranscriptParams) (hostapi.WireSubAgentTranscriptResult, error) {
+	var out hostapi.WireSubAgentTranscriptResult
+	err := c.CallInto(ctx, hostapi.MethodSessionSubagentTranscript, params, &out)
+	return out, err
+}
+
 // maxHistoryPages bounds FetchHistory so a host that keeps answering
 // complete=false cannot spin the caller forever.
 const maxHistoryPages = 1000

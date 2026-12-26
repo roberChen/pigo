@@ -388,6 +388,9 @@ func (s *tuiCanonState) event(ev agenthost.Event) (string, bool) {
 	case agenthost.CompactionStart:
 		return fmt.Sprintf("compaction.start run=%s attempt=%d reason=%q tokensBefore=%d",
 			s.run(e.RunID), e.Attempt, e.Reason, e.TokensBefore), true
+	case agenthost.CompactionProgress:
+		return fmt.Sprintf("compaction.progress run=%s attempt=%d thinking=%q text=%q content=%s",
+			s.run(e.RunID), e.Attempt, e.Thinking, e.Text, s.content(e.Content)), true
 	case agenthost.Compaction:
 		return fmt.Sprintf("compaction run=%s reason=%q before=%d after=%d summarized=%d kept=%d err=%q summary=%q attempt=%d retrying=%v",
 			s.run(e.RunID), e.Ev.Reason, e.Ev.TokensBefore, e.Ev.TokensAfter, e.Ev.SummarizedCount, e.Ev.KeptCount,

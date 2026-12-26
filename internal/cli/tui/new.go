@@ -36,16 +36,17 @@ func (m Model) newSession(line string) (tea.Model, tea.Cmd) {
 		m.relayout()
 		return m, nil
 	}
+	oldSID := m.currentSessionID()
 	res, err := m.h.NewSession(context.Background())
 	if err != nil {
 		m.transcript.addSystem(m.sessionErrorMessage("new session", err))
 		m.relayout()
 		return m, nil
 	}
-	m = m.swapToSession(res)
+	m, swapCmd := m.swapToSession(oldSID, res)
 	m.transcript.addSystem(fmt.Sprintf("new session %s (empty)", res.View.Snapshot.Session.ID))
 	m.relayout()
-	return m, m.input.Focus()
+	return m, tea.Batch(swapCmd, m.input.Focus())
 }
 
 // trimSlashArg returns the argument written after the command, without the leading

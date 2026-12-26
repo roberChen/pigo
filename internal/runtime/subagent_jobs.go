@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/roberChen/pigo/internal/agentcore"
@@ -78,6 +79,41 @@ type SubAgentJobs struct {
 	// child never pays for per-delta copies or wire events.
 	live      map[string]*liveChild
 	liveOrder []string
+
+	// Full transcript state is separate from background job lifecycle. Instance
+	// spools belong to watchChild instances, never to a viewer or its pin.
+	instanceSeq     uint64
+	snapSeq         uint64
+	pins            map[string]pinRecord
+	pinSeqSeen      map[string]pinSeen
+	releasedAt      map[string]releasedMark
+	retired         map[string]*retiredChild
+	retiredOrder    []string
+	snapshots       map[string]*pinnedSnapshot
+	snapOrder       []string
+	spools          map[uint64]*transcriptSpool
+	spoolIndex      map[spoolKey]*spoolRef
+	transcriptSlots chan struct{}
+
+	// Test seams and bounded registry-wide spool configuration. Zero values use
+	// the production defaults. All fields below except the atomically readable
+	// probes are protected by mu.
+	now                 func() time.Time
+	spoolRoot           string
+	spoolDir            string
+	spoolBytes          int64
+	spoolQuota          int64
+	spoolReserve        int64
+	childBudget         int
+	aggregateBudget     int
+	activeBlockCap      int
+	spoolDirLock        *spoolFileLock
+	spoolClosed         bool
+	spoolRemoveAll      func(string) error
+	pendingSpoolRemoves map[string]struct{}
+	pendingCompactions  map[uint64]struct{}
+	spoolReads          atomic.Int64
+	spoolWrites         atomic.Int64
 }
 
 // liveChild is one running child's inspector metadata.
@@ -92,7 +128,15 @@ type liveChild struct {
 // NewSubAgentJobs returns an empty session-scoped registry.
 func NewSubAgentJobs() *SubAgentJobs {
 	base, stop := context.WithCancel(context.Background())
-	return &SubAgentJobs{jobs: make(map[string]*subAgentJob), live: make(map[string]*liveChild), changed: make(chan struct{}), base: base, stop: stop}
+	return &SubAgentJobs{
+		jobs: make(map[string]*subAgentJob), live: make(map[string]*liveChild),
+		changed: make(chan struct{}), base: base, stop: stop,
+		pins: make(map[string]pinRecord), pinSeqSeen: make(map[string]pinSeen),
+		releasedAt: make(map[string]releasedMark), retired: make(map[string]*retiredChild),
+		snapshots: make(map[string]*pinnedSnapshot), spools: make(map[uint64]*transcriptSpool),
+		spoolIndex:      make(map[spoolKey]*spoolRef),
+		transcriptSlots: make(chan struct{}, agentcore.SubAgentTranscriptSlots),
+	}
 }
 
 // Shutdown cancels every background job belonging to this session. It is a
@@ -125,6 +169,7 @@ func (r *SubAgentJobs) ShutdownAndWait(ctx context.Context) error {
 	}
 	r.Shutdown()
 	r.mu.Lock()
+	r.ensureTranscriptMapsLocked()
 	jobs := make([]*subAgentJob, 0, len(r.order))
 	for _, id := range r.order {
 		if job, ok := r.jobs[id]; ok {
@@ -133,11 +178,17 @@ func (r *SubAgentJobs) ShutdownAndWait(ctx context.Context) error {
 	}
 	r.mu.Unlock()
 	if len(jobs) == 0 {
+		// Sync children never register in r.jobs, but they still create an
+		// instance spool when they retire. ShutdownTranscript is idempotent and
+		// independent of job cancellation, so the no-async-job path must not
+		// leak the spool directory and its sibling lock.
+		r.ShutdownTranscript()
 		return nil
 	}
 	if !r.waitJobs(ctx, jobs) {
 		return fmt.Errorf("runtime: sub-agent jobs did not settle before shutdown: %w", ctx.Err())
 	}
+	r.ShutdownTranscript()
 	return nil
 }
 
@@ -347,42 +398,128 @@ func (r *SubAgentJobs) watchChild(id, desc string, started time.Time, digest *su
 		return
 	}
 	r.mu.Lock()
+	r.ensureTranscriptMapsLocked()
+	now := r.nowLocked()
+	r.pruneLocked(now)
+	if old := r.retired[id]; old != nil {
+		r.removeRetiredLocked(id)
+	}
+	// Cursors name immutable snapshots, so a reused public id invalidates all of
+	// that id's old pages while deliberately retaining pins for the new instance.
+	for key, snap := range r.snapshots {
+		if snap.targetID == id {
+			r.removeSnapshotLocked(key)
+		}
+	}
+	if old := r.live[id]; old != nil {
+		delete(r.live, id)
+	}
+	r.instanceSeq++
+	instance := r.instanceSeq
+	digest.setInstance(instance)
+	digest.setOwner(r)
+	digest.setIdentity(desc, started)
+	digest.noteActivity("Starting")
 	if _, exists := r.live[id]; !exists {
 		r.liveOrder = append(r.liveOrder, id)
 	}
-	r.live[id] = &liveChild{id: id, desc: desc, started: started, activity: "Starting", digest: digest}
+	r.live[id] = &liveChild{id: id, desc: transcriptMeta(desc), started: started, activity: "Starting", digest: digest}
 	r.mu.Unlock()
+	r.removeSpoolPaths()
+	r.fitAllLive()
 }
 
 // setChildActivity records the last meaningful phase for the inspector and the
-// activity-boundary event the child emits alongside it.
+// activity-boundary event the child emits alongside it. Digest metadata is the
+// single source for both LiveSnapshot and Transcript.
 func (r *SubAgentJobs) setChildActivity(id, activity string) {
 	if r == nil || activity == "" {
 		return
 	}
 	r.mu.Lock()
 	if c := r.live[id]; c != nil {
+		activity = transcriptMeta(activity)
 		c.activity = activity
+		c.digest.noteActivity(activity)
 	}
 	r.mu.Unlock()
 }
 
-// unwatchChild removes a settled child so the next UI refresh retires its row.
+// unwatchChild atomically marks the digest done before moving its metadata into
+// the retired cache. Freezing bodies into the instance spool happens outside the
+// registry lock, and the retired item is published only after that freeze.
 func (r *SubAgentJobs) unwatchChild(id string) {
 	if r == nil {
 		return
 	}
 	r.mu.Lock()
-	if _, ok := r.live[id]; ok {
-		delete(r.live, id)
-		for i, v := range r.liveOrder {
-			if v == id {
-				r.liveOrder = append(r.liveOrder[:i], r.liveOrder[i+1:]...)
-				break
-			}
+	c := r.live[id]
+	if c == nil {
+		r.mu.Unlock()
+		return
+	}
+	c.digest.markDone()
+	state := c.digest.transcriptState()
+	delete(r.live, id)
+	for i, v := range r.liveOrder {
+		if v == id {
+			r.liveOrder = append(r.liveOrder[:i], r.liveOrder[i+1:]...)
+			break
 		}
 	}
+	now := r.nowLocked()
+	retired := &retiredChild{
+		id: id, instance: state.instance, rev: state.rev, blocks: state.blocks,
+		desc: state.desc, activity: state.activity, tokens: state.tokens,
+		startedAt: state.startedAt, retiredAt: now, expiresAt: now.Add(agentcore.SubAgentRetiredTTL),
+	}
 	r.mu.Unlock()
+
+	r.freezeRetired(retired)
+
+	r.mu.Lock()
+	if current := r.live[id]; current == nil {
+		r.retired[id] = retired
+		r.retiredOrder = append(r.retiredOrder, id)
+		r.pruneLocked(now)
+	} else {
+		// A same-id run replaced this instance while the freeze was in flight.
+		// Its watchChild removed the old public id; do not resurrect stale data.
+		r.releaseInstanceSpoolLocked(retired.instance)
+	}
+	r.mu.Unlock()
+	r.removeSpoolPaths()
+	r.fitAllLive()
+}
+
+func (r *SubAgentJobs) fitLiveDigest(id string, digest *subAgentDigest) {
+	r.mu.Lock()
+	child := r.live[id]
+	if child == nil || child.digest != digest {
+		r.mu.Unlock()
+		return
+	}
+	cap := r.childCapLocked(len(r.live))
+	r.mu.Unlock()
+	digest.fit(cap)
+}
+
+func (r *SubAgentJobs) fitAllLive() {
+	r.mu.Lock()
+	n := len(r.live)
+	fits := make([]digestFit, 0, n)
+	for _, child := range r.live {
+		fits = append(fits, digestFit{digest: child.digest, cap: r.childCapLocked(n)})
+	}
+	r.mu.Unlock()
+	for _, fit := range fits {
+		fit.digest.fit(fit.cap)
+	}
+}
+
+type digestFit struct {
+	digest *subAgentDigest
+	cap    int
 }
 
 // LiveSnapshot returns one immutable inspector snapshot of every running child,

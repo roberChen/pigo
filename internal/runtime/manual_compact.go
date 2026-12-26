@@ -59,6 +59,15 @@ type ManualCompaction struct {
 // The caller must guarantee no run is in flight: during a run the pump goroutine
 // owns the message list, so compacting it from elsewhere is a data race.
 func CompactContext(ctx context.Context, msgs agentcore.MessageList, cfg *RunConfig, reason string) (*ManualCompaction, error) {
+	return CompactContextWithProgress(ctx, msgs, cfg, reason, nil)
+}
+
+// CompactContextWithProgress is CompactContext plus live progress:
+// onProgress (when non-nil) receives each cumulative summarization snapshot as
+// a CompactionProgressEvent stamped with Attempt 1, so a front-end can render
+// the summary's thinking and content blocks while /compact is in flight. The
+// callback runs synchronously on the caller's goroutine.
+func CompactContextWithProgress(ctx context.Context, msgs agentcore.MessageList, cfg *RunConfig, reason string, onProgress func(agentcore.CompactionProgressEvent)) (*ManualCompaction, error) {
 	before := compaction.EstimateContextTokens(msgs).Tokens
 	// One attempt, through the same wrapper auto-compaction uses, so a panic in a
 	// summarizer adapter becomes a retryable error here too instead of taking the
@@ -66,7 +75,7 @@ func CompactContext(ctx context.Context, msgs agentcore.MessageList, cfg *RunCon
 	// behind, but the caller does: the TUI keeps the session in its compacting
 	// state and offers another attempt, and the REPL reports the failure to a user
 	// who can re-run the command.
-	att := attemptCompaction(ctx, msgs, cfg)
+	att := attemptCompaction(ctx, msgs, cfg, stampCompactionProgress(1, onProgress))
 	if att.err != nil {
 		return nil, att.err
 	}

@@ -78,6 +78,23 @@ func eventPayload(ev agentcore.AgentEvent) map[string]any {
 		return map[string]any{"toolCallId": e.ToolCallID, "toolName": e.ToolName}
 	case agentcore.ToolExecutionEndEvent:
 		return map[string]any{"toolCallId": e.ToolCallID, "toolName": e.ToolName, "isError": e.IsError}
+	case agentcore.CompactionProgressEvent:
+		// A cumulative snapshot of a running compaction's summarization stream.
+		// The field selection mirrors the stream-json envelope (see
+		// runtime.headless.eventEnvelope): the attempt number when the producer
+		// counted it, plus whichever of thinking/text is non-empty — an omitted
+		// key is a silent segment, not an empty one.
+		p := map[string]any{}
+		if e.Attempt > 0 {
+			p["attempt"] = e.Attempt
+		}
+		if e.Thinking != "" {
+			p["thinking"] = e.Thinking
+		}
+		if e.Text != "" {
+			p["text"] = e.Text
+		}
+		return p
 	case agentcore.CompactionEvent:
 		p := map[string]any{
 			"reason":          e.Reason,

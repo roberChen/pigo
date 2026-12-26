@@ -485,7 +485,15 @@ func maybeAutoCompact(ctx context.Context, agentCtx *agentcore.AgentContext, cfg
 		// in-progress indicator while the summarization request — an LLM call that
 		// blocks the loop — is in flight.
 		_ = emit(agentcore.CompactionStartEvent{Reason: reason, TokensBefore: before, Attempt: attempt})
-		att := attemptCompaction(ctx, agentCtx.Messages, cfg)
+		// Every summarization snapshot is forwarded as a cumulative progress event
+		// stamped with this attempt, so a front-end can tell which attempt is
+		// streaming and discard the partial output of a failed one. The callback
+		// runs synchronously on the drain goroutine; emit honors cancellation.
+		attemptNum := attempt
+		prog := stampCompactionProgress(attemptNum, func(ev agentcore.CompactionProgressEvent) {
+			_ = emit(ev)
+		})
+		att := attemptCompaction(ctx, agentCtx.Messages, cfg, prog)
 		if att.err == nil && att.noop {
 			// Nothing to summarize (the cut point left no prefix). Retrying cannot
 			// change that, so this is not a failure to retry.
@@ -593,7 +601,7 @@ func lastAssistantUsage(msgs agentcore.MessageList) *agentcore.Usage {
 // re-compaction consolidates the existing summary and continues the
 // user-instruction ledger instead of starting over from nothing — see
 // compaction.Compact's prevCompactionIndex/prevInstructions arguments.
-func runCompaction(ctx context.Context, msgs agentcore.MessageList, cfg *RunConfig) (*compaction.CompactionResult, error) {
+func runCompaction(ctx context.Context, msgs agentcore.MessageList, cfg *RunConfig, onProgress compaction.ProgressFunc) (*compaction.CompactionResult, error) {
 	stream := cfg.SummaryStream
 	if stream == nil {
 		stream = cfg.Stream
@@ -614,7 +622,25 @@ func runCompaction(ctx context.Context, msgs agentcore.MessageList, cfg *RunConf
 	scfg := provider.StreamConfig{APIKey: key, ThinkingLevel: cfg.ThinkingLevel}
 
 	prior := compaction.PriorCheckpoint(msgs)
-	return compaction.Compact(ctx, stream, model, msgs, cfg.Compaction, prior.Index, prior.Details, prior.Summary, prior.UserInstructions, scfg)
+	return compaction.CompactWithProgress(ctx, stream, model, msgs, cfg.Compaction, prior.Index, prior.Details, prior.Summary, prior.UserInstructions, scfg, onProgress)
+}
+
+// stampCompactionProgress adapts the compaction package's SummaryProgress
+// callback to the runtime event shape, filling in the attempt number. A nil
+// onProgress yields a nil callback, which makes the summarizer emit nothing, so
+// callers that do not render live output pay no cost and see no events.
+func stampCompactionProgress(attempt int, onProgress func(agentcore.CompactionProgressEvent)) compaction.ProgressFunc {
+	if onProgress == nil {
+		return nil
+	}
+	return func(p compaction.SummaryProgress) {
+		onProgress(agentcore.CompactionProgressEvent{
+			Attempt:  attempt,
+			Thinking: p.Thinking,
+			Text:     p.Text,
+			Content:  p.Content,
+		})
+	}
 }
 
 // writeCompactionCheckpoint persists the just-produced compaction summary as a

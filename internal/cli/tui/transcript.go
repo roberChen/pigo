@@ -126,6 +126,15 @@ type transcript struct {
 	// reasoning deltas, or -1 when none is streaming. The block keeps its text after
 	// the turn ends; only the live index is reset.
 	activeThinking int
+	// compactThinking and compactText index the two dedicated blocks that render
+	// a live compaction summary's streamed output (thinking first, then the
+	// summary text), or -1 when nothing is streaming. They are deliberately
+	// separate from activeAssistant/activeThinking so a compaction's output never
+	// disturbs a normal turn's streaming blocks; clearCompactionStreaming removes
+	// them when the compaction settles, and the final display stays the
+	// compaction card.
+	compactThinking int
+	compactText     int
 
 	// follow is the stick-to-bottom intent: while true, every reflow snaps the
 	// viewport to the newest line so streamed output stays visible. It is set
@@ -204,6 +213,8 @@ func newTranscript(theme Theme) transcript {
 		theme:           theme,
 		activeAssistant: -1,
 		activeThinking:  -1,
+		compactThinking: -1,
+		compactText:     -1,
 		paint:           &paintRows{},
 	}
 }
@@ -336,6 +347,139 @@ func (t *transcript) endThinking() {
 	blk.stream.reset()
 	blk.renderOK = false
 	t.activeThinking = -1
+}
+
+// setCompactionProgress writes one cumulative compaction-summary snapshot into
+// the dedicated live compaction blocks, creating each block on its first
+// non-empty content. The thinking block (role roleThinking, id "compact-think")
+// is created first; the assistant text block is created after it, so the
+// summary reads reasoning-then-answer like a normal reply even if a provider
+// ever sends text before thinking. Each block keeps its own stream cursor, so a
+// snapshot costs one suffix ingest and the usual O(delta) re-wrap.
+//
+// These blocks are scratch space for the live view only: they are removed by
+// clearCompactionStreaming when the compaction settles, and never become a
+// finalized turn.
+func (t *transcript) setCompactionProgress(thinking, text string) {
+	if thinking != "" && t.compactThinking < 0 {
+		blk := transcriptBlock{role: roleThinking, id: "compact-think", stream: streamRender{raw: true}}
+		if t.compactText >= 0 {
+			// Text already created the assistant block at compactText; insert the
+			// thinking block just before it so the order stays thinking-then-text.
+			t.insertBlock(t.compactText, blk)
+			t.compactThinking = t.compactText - 1
+		} else {
+			t.blocks = append(t.blocks, blk)
+			t.compactThinking = len(t.blocks) - 1
+		}
+	}
+	if text != "" && t.compactText < 0 {
+		t.blocks = append(t.blocks, transcriptBlock{role: roleAssistant})
+		t.compactText = len(t.blocks) - 1
+	}
+	// Compaction snapshots are sparse (throttled) and cumulative, and a provider
+	// may rewrite its output to a longer non-prefix text between two snapshots;
+	// ingestSnapshot resets the cursor in that case so the live block shows the
+	// new text whole instead of gluing it onto the replaced prefix.
+	if t.compactThinking >= 0 {
+		t.blocks[t.compactThinking].stream.ingestSnapshot(thinking)
+	}
+	if t.compactText >= 0 {
+		t.blocks[t.compactText].stream.ingestSnapshot(text)
+	}
+	t.reflow()
+}
+
+// insertBlock inserts blk at index i, shifting every streaming block index that
+// pointed at or past i and dropping the assembled row cache (row offsets moved).
+func (t *transcript) insertBlock(i int, blk transcriptBlock) {
+	if i < 0 {
+		i = 0
+	}
+	if i > len(t.blocks) {
+		i = len(t.blocks)
+	}
+	t.blocks = append(t.blocks, transcriptBlock{})
+	copy(t.blocks[i+1:], t.blocks[i:])
+	t.blocks[i] = blk
+	bump := func(idx *int) {
+		if *idx >= i {
+			*idx++
+		}
+	}
+	bump(&t.activeAssistant)
+	bump(&t.activeThinking)
+	bump(&t.compactThinking)
+	bump(&t.compactText)
+	t.resetRows()
+}
+
+// clearCompactionStreaming discards the live compaction streaming blocks (if
+// any), remapping the streaming indices and dropping the row cache so every
+// remaining block's row offset is recomputed. It is called whenever a compaction
+// attempt starts or settles — start, retry, final, manual done, rebuild done and
+// run end — because the partial output must never outlive the attempt it
+// belonged to. A transcript with no live compaction blocks is left untouched.
+func (t *transcript) clearCompactionStreaming() {
+	remove := map[int]bool{}
+	if t.compactThinking >= 0 {
+		remove[t.compactThinking] = true
+	}
+	if t.compactText >= 0 {
+		remove[t.compactText] = true
+	}
+	if len(remove) == 0 {
+		return
+	}
+	kept := make([]transcriptBlock, 0, len(t.blocks)-len(remove))
+	for i, blk := range t.blocks {
+		if remove[i] {
+			continue
+		}
+		kept = append(kept, blk)
+	}
+	t.blocks = kept
+	adjust := func(idx *int) {
+		if *idx < 0 {
+			return
+		}
+		if remove[*idx] {
+			*idx = -1
+			return
+		}
+		off := 0
+		for r := range remove {
+			if r < *idx {
+				off++
+			}
+		}
+		*idx -= off
+	}
+	adjust(&t.activeAssistant)
+	adjust(&t.activeThinking)
+	t.compactThinking = -1
+	t.compactText = -1
+	t.resetRows()
+	t.reflow()
+}
+
+// isAssistantStream reports whether block i is an assistant text block that is
+// still streaming: the live turn's answer or the compaction summary's text.
+func (t *transcript) isAssistantStream(i int) bool {
+	return i >= 0 && (i == t.activeAssistant || i == t.compactText)
+}
+
+// isThinkingStream reports whether block i is a thinking block that is still
+// streaming: the live turn's reasoning or the compaction summary's reasoning.
+func (t *transcript) isThinkingStream(i int) bool {
+	return i >= 0 && (i == t.activeThinking || i == t.compactThinking)
+}
+
+// isStreaming reports whether block i is one of the four live streaming blocks.
+// Every layout path that special-cases a streaming block goes through this, so
+// the compaction blocks render exactly like a normal turn's blocks.
+func (t *transcript) isStreaming(i int) bool {
+	return t.isAssistantStream(i) || t.isThinkingStream(i)
 }
 
 // addSystem appends a system / meta notice (used for run lifecycle and other
@@ -798,7 +942,7 @@ func (t *transcript) assemble(width int) {
 		blk.placedWidth = t.width
 		blk.placedRev = t.renderRev(i)
 		blk.placedRenderLen = len(blk.rendered)
-		blk.placedStreaming = i == t.activeAssistant || i == t.activeThinking
+		blk.placedStreaming = t.isStreaming(i)
 		blk.placedExpanded = blk.expanded
 		blk.placedTextLen = len(blk.text)
 		if blk.placedStreaming {
@@ -839,7 +983,7 @@ func (t *transcript) rowsCurrent(i int) bool {
 	if blk.placedWidth != t.width {
 		return false
 	}
-	if i == t.activeAssistant || i == t.activeThinking {
+	if t.isStreaming(i) {
 		// The expand flag is part of a thinking block's layout (it selects how many
 		// rows the tail shows), and it does not move the cursor.
 		return blk.placedStreaming && blk.placedTextLen == blk.stream.len() &&
@@ -865,7 +1009,7 @@ func (t *transcript) blockRows(i int) []string {
 		return nil
 	}
 	blk := &t.blocks[i]
-	if i == t.activeAssistant {
+	if t.isAssistantStream(i) {
 		rows := blk.stream.sync(t.theme.Assistant, t.width)
 		// The cursor's rows are the block's render: publish them as the cache (so
 		// the height arithmetic reads the same rows the log got) and mark it
@@ -874,7 +1018,7 @@ func (t *transcript) blockRows(i int) []string {
 		t.publishStreamRows(blk, rows)
 		return rows
 	}
-	if i == t.activeThinking {
+	if t.isThinkingStream(i) {
 		// Reasoning is laid out against the content width minus the two-column
 		// indent its rows carry, exactly as renderThinking wraps it; the cursor
 		// produces those rows and the header/elision note are laid over them.
@@ -923,7 +1067,7 @@ func (t *transcript) blockView(i int) string {
 	if i < 0 || i >= len(t.blocks) {
 		return ""
 	}
-	if i == t.activeAssistant || i == t.activeThinking {
+	if t.isStreaming(i) {
 		return strings.Join(t.blockRows(i), "\n")
 	}
 	if t.renderCurrent(i) {
@@ -950,7 +1094,7 @@ func (t *transcript) blockView(i int) string {
 // part of the key — otherwise the streaming rows would outlive the turn. Every
 // text change clears renderOK, so the text itself needs no revision number.
 func (t *transcript) renderRev(i int) int {
-	if i == t.activeAssistant || i == t.activeThinking {
+	if t.isStreaming(i) {
 		return -1
 	}
 	if blk := &t.blocks[i]; blk.card != nil {

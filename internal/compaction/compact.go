@@ -74,6 +74,28 @@ func Compact(
 	prevInstructions *agentcore.UserInstructionBlock,
 	cfg provider.StreamConfig,
 ) (*CompactionResult, error) {
+	return CompactWithProgress(ctx, stream, model, msgs, settings, prevCompactionIndex, prevDetails, previousSummary, prevInstructions, cfg, nil)
+}
+
+// CompactWithProgress is Compact plus live progress: onProgress (when non-nil)
+// receives the summarization stream's cumulative snapshots while the summary is
+// generated (see GenerateSummaryOutputWithProgress). It is the entry point the
+// loop and the manual /compact path use to stream a summary's thinking and
+// content blocks to a front-end; Compact delegates with a nil callback so its
+// signature stays unchanged.
+func CompactWithProgress(
+	ctx context.Context,
+	stream provider.StreamFn,
+	model provider.Model,
+	msgs []agentcore.Message,
+	settings CompactionSettings,
+	prevCompactionIndex int,
+	prevDetails *CompactionDetails,
+	previousSummary string,
+	prevInstructions *agentcore.UserInstructionBlock,
+	cfg provider.StreamConfig,
+	onProgress ProgressFunc,
+) (*CompactionResult, error) {
 	cut := FindCutPoint(msgs, settings.KeepRecentTokens)
 
 	start := prevCompactionIndex + 1
@@ -101,8 +123,8 @@ func Compact(
 	}
 	readFiles, modifiedFiles := computeFileLists(ops)
 
-	out, err := GenerateSummaryOutput(ctx, stream, model, toSummarize, settings.ReserveTokens,
-		InputBudget(model.ContextWindow, settings), previousSummary, prevInstructions, cfg)
+	out, err := GenerateSummaryOutputWithProgress(ctx, stream, model, toSummarize, settings.ReserveTokens,
+		InputBudget(model.ContextWindow, settings), previousSummary, prevInstructions, cfg, onProgress)
 	if err != nil {
 		return nil, err
 	}

@@ -1656,7 +1656,8 @@ func (s *session) handleEvent(ev agenthost.Event) {
 		diag.Diagf("acp: session %s: reload notice ignored: %s", s.id, e.Text)
 	default:
 		// ViewChanged, QueueUpdate, SubAgentProgress, SubAgentEnd,
-		// CompactionStart, Compaction: deliberately not mapped in the baseline
+		// CompactionStart, CompactionProgress, Compaction: deliberately not
+		// mapped in the baseline
 		// (spec §3.6).
 	}
 }

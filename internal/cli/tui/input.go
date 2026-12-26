@@ -450,8 +450,19 @@ func (in input) View() string {
 		return view
 	}
 	hint := lipgloss.NewStyle().Foreground(lipgloss.Color(colorGray))
+	// Keep the full-screen composer's rendered rows equal to fullRows even at the
+	// fullscreenMinRows floor: two rules plus at least one editing row leave
+	// fullRows-3 rows for hints, so a tiny screen shows fewer hint lines instead
+	// of overflowing the frame by one (M-10 explicit tiny-terminal class).
+	hintLines := in.hintLines()
+	if allowance := in.fullRows - 3; allowance < len(hintLines) {
+		if allowance < 0 {
+			allowance = 0
+		}
+		hintLines = hintLines[:allowance]
+	}
 	var b strings.Builder
-	for _, line := range in.hintLines() {
+	for _, line := range hintLines {
 		b.WriteByte('\n')
 		b.WriteString(hint.Render(truncateWidth(line, in.width)))
 	}

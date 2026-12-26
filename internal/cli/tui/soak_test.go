@@ -980,14 +980,14 @@ func (c *tuiSoakCycle) checkView() {
 			c.t.Fatalf("soak tui: assembly overflows the terminal by %d rows while relayout reserved %d transcript rows (w=%d h=%d running=%v compact=%+v panel=%v panelHeight=%d ch=%d queueRows=%d sub=%d askRows=%d focus=%q): %s",
 				overflow, c.m.transcript.viewportHeight(), c.m.width, c.m.height, c.m.running, c.m.compacting,
 				c.m.statusPanel.section, c.m.statusPanelHeight(), c.m.input.Height(), promptQueueRows(c.m.queuedPrompts()),
-				c.m.subagents.lineCount(c.m.width), c.m.ask.rows(c.m.theme, c.m.width, c.m.height), c.m.focusCall,
+				c.m.bottomChromeHeight(), c.m.ask.rows(c.m.theme, c.m.width, c.m.height), c.m.focusCall,
 				strings.Join(parts, " "))
 		}
 	}
 	if c.m.width > 0 && c.m.height > 0 && len(rows) != c.m.height {
 		parts := []string{
 			fmt.Sprintf("transcript=%d", strings.Count(c.m.transcript.view(), "\n")+1),
-			fmt.Sprintf("subagents=%d", strings.Count(c.m.subagents.view(c.m.theme, c.m.width, time.Now()), "\n")+1),
+			fmt.Sprintf("subagents=%d", strings.Count(c.m.renderSubagentStatus(c.m.width, c.m.bottomChromeLayout(), time.Now()), "\n")+1),
 			fmt.Sprintf("ask=%d", strings.Count(c.m.ask.view(c.m.theme, c.m.width, c.m.height), "\n")+1),
 			fmt.Sprintf("picker=%d", strings.Count(c.m.picker.view(c.m.width), "\n")+1),
 			fmt.Sprintf("model=%d", strings.Count(c.m.modelPicker.view(c.m.width), "\n")+1),
@@ -1009,7 +1009,7 @@ func (c *tuiSoakCycle) checkView() {
 		c.t.Fatalf("soak tui: frame has %d rows, want %d (w=%d h=%d running=%v compact=%+v panel=%v panelRows=%d panelHeight=%d vp=%d ch=%d menuRows=%d queueRows=%d sub=%d askRows=%d picker=%d model=%d skill=%d arg=%d mcp=%d chips=%d focus=%q) components: %s",
 			len(rows), c.m.height, c.m.width, c.m.height, c.m.running, c.m.compacting, c.m.statusPanel.section,
 			len(c.m.statusPanelRows()), c.m.statusPanelHeight(), c.m.transcript.viewportHeight(), c.m.input.Height(),
-			c.m.menu.rows(), promptQueueRows(c.m.queuedPrompts()), c.m.subagents.lineCount(c.m.width), c.m.ask.rows(c.m.theme, c.m.width, c.m.height),
+			c.m.menu.rows(), promptQueueRows(c.m.queuedPrompts()), c.m.bottomChromeHeight(), c.m.ask.rows(c.m.theme, c.m.width, c.m.height),
 			c.m.picker.rows(), c.m.modelPicker.rows(), c.m.skillPicker.rows(), c.m.skillArgForm.rows(), c.m.mcpPicker.rows(), c.m.skillChipsRows(), c.m.focusCall,
 			strings.Join(parts, " "))
 	}

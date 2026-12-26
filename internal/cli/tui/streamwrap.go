@@ -96,6 +96,38 @@ func (s *streamRender) ingest(text string) {
 	}
 }
 
+// ingestSnapshot feeds a cumulative snapshot that may have been rewritten to a
+// longer non-prefix text, as a throttled compaction stream can be: the provider
+// may replace its answer wholesale, or a skipped partial may jump past a prefix
+// the consumer never saw. Unlike ingest — the hot path for per-delta turn
+// updates, where checking the prefix on every delta would make the stream
+// quadratic — this entry point verifies the held buffer is still a prefix of
+// text and resets the cursor otherwise, so a block never shows the old prefix
+// glued to the new text. It is only used for the sparse compaction snapshots,
+// where one O(len) comparison per snapshot costs nothing.
+func (s *streamRender) ingestSnapshot(text string) {
+	if s.consumed > 0 && (s.consumed > len(text) || !hasBytePrefix(s.buf, text)) {
+		s.reset()
+	}
+	if len(text) > s.consumed {
+		s.append(text[s.consumed:])
+	}
+}
+
+// hasBytePrefix reports whether text starts with buf, without allocating a copy
+// of the buffer.
+func hasBytePrefix(buf []byte, text string) bool {
+	if len(text) < len(buf) {
+		return false
+	}
+	for i, b := range buf {
+		if text[i] != b {
+			return false
+		}
+	}
+	return true
+}
+
 // rowsFor ingests text (only the part past what it has already seen) and returns
 // the block's display rows at width. It is the whole-text entry point: the TUI
 // feeds through append and only this file's tests call it directly.

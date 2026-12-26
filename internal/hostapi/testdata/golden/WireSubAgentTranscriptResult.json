@@ -1,0 +1,4 @@
+{
+  "type": "WireSubAgentTranscriptResult",
+  "body": {"id":"sa1","instance":2,"description":"inspect","activity":"Reading","tokens":12,"startedAt":"2026-01-02T03:04:05Z","rev":9,"done":true,"unchanged":false,"resync":true,"blocks":[{"seq":3,"rev":9,"kind":"text","text":"complete"}],"hasMore":true,"nextCursor":"cursor-2","pinned":true}
+}

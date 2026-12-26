@@ -1,10 +1,6 @@
-// This file implements the live sub-agent inspector. Rows show elapsed time,
-// current child-context tokens and the latest block's one-line summary; expansion
-// exposes the message chain, one line per user/thinking/text/tool-call/compaction
-// block. Each line carries a bounded Detail preview (file name, command, opening
-// words) and a tool call carries its own result on the same line, so a call and
-// its output are never two rows. Full message bodies, reasoning and tool output
-// stay in the child.
+// This file owns sub-agent metadata rows, stable dispatch order and keyboard
+// selection. Bottom status rendering lives in subagentstatus.go; the preview and
+// fullscreen transcript inspector live in subagentinspect.go.
 package tui
 
 import (
@@ -15,10 +11,6 @@ import (
 	"github.com/roberChen/pigo/internal/agentcore"
 )
 
-const (
-	maxExpandedLines = 12
-)
-
 // subagentRow is keyed by the parent call id (sync) or job id (async).
 type subagentRow struct {
 	id       string
@@ -27,6 +19,13 @@ type subagentRow struct {
 	tokens   int
 	start    time.Time
 	blocks   []agentcore.SubAgentBlock
+
+	// program/agent provide a useful fallback when Description is empty.
+	program string
+	agent   string
+	// provisionalUntil protects a starting or newly migrated asynchronous row
+	// from the run-end sweep. Observed live progress clears the grace deadline.
+	provisionalUntil time.Time
 }
 
 type subagentPanel struct {
@@ -36,7 +35,6 @@ type subagentPanel struct {
 	retired   map[string]struct{}
 	selecting bool
 	selected  int
-	expanded  bool
 }
 
 // sanitizeRowText makes a description or activity safe to paint on exactly one
@@ -57,6 +55,9 @@ func sanitizeRowText(s string) string {
 }
 
 func (p *subagentPanel) add(id, desc string, now time.Time) {
+	if id == "" {
+		return
+	}
 	if p.byID == nil {
 		p.byID = make(map[string]*subagentRow)
 	}
@@ -65,9 +66,10 @@ func (p *subagentPanel) add(id, desc string, now time.Time) {
 	if row, ok := p.byID[id]; ok {
 		row.desc = desc
 		row.start = now
+		row.provisionalUntil = now.Add(startupGrace)
 		return
 	}
-	p.byID[id] = &subagentRow{id: id, desc: desc, start: now}
+	p.byID[id] = &subagentRow{id: id, desc: desc, start: now, provisionalUntil: now.Add(startupGrace)}
 	p.order = append(p.order, id)
 }
 
@@ -100,6 +102,10 @@ func (p *subagentPanel) observe(ev agentcore.SubAgentProgressEvent, now time.Tim
 	}
 	if !exists || !row.start.Equal(start) {
 		row.start = start
+		changed = true
+	}
+	if !row.provisionalUntil.IsZero() {
+		row.provisionalUntil = time.Time{}
 		changed = true
 	}
 	if desc := sanitizeRowText(ev.Description); desc != "" && desc != row.desc {
@@ -142,8 +148,13 @@ func blocksEqual(a, b []agentcore.SubAgentBlock) bool {
 	return true
 }
 
-func (p *subagentPanel) remove(id string) bool {
-	p.markRetired(id)
+// detachRow removes a row while optionally tombstoning its id. Keeping the
+// tombstone decision here explicit is what lets an expired startup sweep remove
+// a row without declaring a late-registering child dead.
+func (p *subagentPanel) detachRow(id string, tombstone bool) bool {
+	if tombstone {
+		p.markRetired(id)
+	}
 	if _, ok := p.byID[id]; !ok {
 		return false
 	}
@@ -162,6 +173,7 @@ func (p *subagentPanel) remove(id string) bool {
 	return true
 }
 
+func (p *subagentPanel) remove(id string) bool { return p.detachRow(id, true) }
 func (p *subagentPanel) retire(id string) bool { return p.remove(id) }
 
 func (p *subagentPanel) markRetired(id string) {
@@ -171,16 +183,15 @@ func (p *subagentPanel) markRetired(id string) {
 	p.retired[id] = struct{}{}
 }
 
-func (p *subagentPanel) active() int { return len(p.order) }
+func (p subagentPanel) active() int { return len(p.order) }
 
-func (p *subagentPanel) hasSelection() bool {
+func (p subagentPanel) hasSelection() bool {
 	return p.selecting && p.selected >= 0 && p.selected < len(p.order)
 }
 
 func (p *subagentPanel) clearSelection() {
 	p.selecting = false
 	p.selected = 0
-	p.expanded = false
 }
 
 func (p *subagentPanel) selectUp() {
@@ -193,7 +204,6 @@ func (p *subagentPanel) selectUp() {
 	} else if p.selected > 0 {
 		p.selected--
 	}
-	p.expanded = false
 }
 
 func (p *subagentPanel) selectDown() {
@@ -206,189 +216,59 @@ func (p *subagentPanel) selectDown() {
 	} else if p.selected < len(p.order)-1 {
 		p.selected++
 	}
-	p.expanded = false
 }
 
-func (p *subagentPanel) toggleExpand() {
-	if p.hasSelection() {
-		p.expanded = !p.expanded
+// migrateID atomically changes a launching call id into its background job id.
+// Selection is index-based and therefore follows the row without moving.
+func (p *subagentPanel) migrateID(oldID, newID string, now time.Time) (migrated, alreadyRetired bool) {
+	if oldID == "" || newID == "" || oldID == newID {
+		return false, false
 	}
-}
-
-// toggleID implements mouse expansion and preserves the keyboard selection.
-func (p *subagentPanel) toggleID(id string) bool {
-	for i, candidate := range p.order {
-		if candidate != id {
-			continue
+	oldRow, exists := p.byID[oldID]
+	if !exists {
+		return false, false
+	}
+	_, alreadyRetired = p.retired[newID]
+	p.markRetired(oldID)
+	if newRow, ok := p.byID[newID]; ok {
+		// Prefer metadata observed under the registered job id; fill gaps from the
+		// launching row. The existing job row retains its dispatch position.
+		if newRow.desc == "" {
+			newRow.desc = oldRow.desc
 		}
-		if p.selecting && p.selected == i && p.expanded {
-			p.expanded = false
-			return true
+		if newRow.activity == "" {
+			newRow.activity = oldRow.activity
 		}
-		p.selecting = true
-		p.selected = i
-		p.expanded = true
-		return true
-	}
-	return false
-}
-
-func (p *subagentPanel) expandedID() string {
-	if p.expanded && p.hasSelection() {
-		return p.order[p.selected]
-	}
-	return ""
-}
-
-func (p subagentPanel) lineCount(width int) int {
-	if len(p.order) == 0 || width <= 0 {
-		return 0
-	}
-	n := len(p.order)
-	if p.expanded && p.hasSelection() {
-		if row := p.byID[p.order[p.selected]]; row != nil {
-			n += len(p.expandedLines(row, width))
+		if newRow.start.IsZero() {
+			newRow.start = oldRow.start
 		}
+		if newRow.tokens == 0 {
+			newRow.tokens = oldRow.tokens
+		}
+		if len(newRow.blocks) == 0 {
+			newRow.blocks = append([]agentcore.SubAgentBlock(nil), oldRow.blocks...)
+		}
+		newRow.provisionalUntil = now.Add(startupGrace)
+		p.detachRow(oldID, true)
+		return true, alreadyRetired
 	}
-	return n
-}
 
-func (p subagentPanel) view(theme Theme, width int, now time.Time) string {
-	if len(p.order) == 0 || width <= 0 {
-		return ""
-	}
-	lines := make([]string, 0, len(p.order)+1)
+	oldRow.id = newID
+	oldRow.provisionalUntil = now.Add(startupGrace)
+	p.byID[newID] = oldRow
+	delete(p.byID, oldID)
 	for i, id := range p.order {
-		row := p.byID[id]
-		if row == nil {
-			continue
-		}
-		cursored := p.selecting && i == p.selected
-		lines = append(lines, TruncateToWidth(row.render(theme, now, cursored, cursored && p.expanded), width))
-		if cursored && p.expanded {
-			for _, line := range p.expandedLines(row, width) {
-				lines = append(lines, theme.System.Render(line))
-			}
+		if id == oldID {
+			p.order[i] = newID
+			break
 		}
 	}
-	return strings.Join(lines, "\n")
-}
-
-// expandedLines returns exactly one line per visible block, plus an omission
-// marker. Metadata is deliberately short enough to avoid wrapping content.
-func (p subagentPanel) expandedLines(row *subagentRow, width int) []string {
-	const indent = "  "
-	if len(row.blocks) == 0 {
-		return []string{indent + "(no message blocks yet)"}
-	}
-	lines := make([]string, 0, min(len(row.blocks), maxExpandedLines)+1)
-	omitted := 0
-	start := 0
-	if len(row.blocks) > maxExpandedLines {
-		// Reserve one of the capped rows for the omission marker itself.
-		start = len(row.blocks) - maxExpandedLines + 1
-		omitted = start
-	}
-	if omitted > 0 {
-		lines = append(lines, fmt.Sprintf("%s… %d earlier blocks", indent, omitted))
-	}
-	for _, block := range row.blocks[start:] {
-		lines = append(lines, indent+formatSubAgentBlock(block))
-	}
-	for i := range lines {
-		lines[i] = TruncateToWidth(lines[i], width)
-	}
-	return lines
-}
-
-// subAgentBlockLabel names a block's kind the way a reader thinks of it: a tool
-// call carries the tool that is running, so "tool read" reads as one action
-// rather than an opaque "tool_call".
-func subAgentBlockLabel(block agentcore.SubAgentBlock) string {
-	switch block.Kind {
-	case agentcore.SubAgentBlockToolCall:
-		return "tool " + block.ToolName
-	case agentcore.SubAgentBlockToolResult:
-		// Only an orphan result reaches here: a result with a call is merged onto
-		// the call's own line by the digest.
-		return "result " + block.ToolName
-	case agentcore.SubAgentBlockThinking:
-		// The inspector is a cost view, not a second transcript: reasoning is
-		// summarized as "thinking" plus its token cost, never as its text.
-		return "thinking"
-	default:
-		return strings.ReplaceAll(block.Kind, "_", " ")
-	}
-}
-
-// formatSubAgentBlock renders one chain line: sequence, what the block is, the
-// bounded detail that makes it recognizable (the file, the command, the opening
-// words of a message), the tool outcome when it has one, and the token cost.
-//
-// A tool call and its result are one line: the call's Detail says what ran and
-// the trailing "→ …" / "✗ …" says how it ended, so a reader never has to match a
-// call row against a separate result row.
-func formatSubAgentBlock(block agentcore.SubAgentBlock) string {
-	line := fmt.Sprintf("%03d %s", block.Seq, subAgentBlockLabel(block))
-	// A text or reasoning block shows its cost and nothing else: the child's words
-	// stay in the child's session, so the inspector stays a scan of "what ran, what
-	// it cost" rather than a second, truncated transcript.
-	costOnly := block.Kind == agentcore.SubAgentBlockText || block.Kind == agentcore.SubAgentBlockThinking
-	if detail := sanitizeRowText(block.Detail); detail != "" && !costOnly {
-		line += "  " + detail
-	}
-	switch block.Kind {
-	case agentcore.SubAgentBlockToolCall, agentcore.SubAgentBlockToolResult:
-		// A tool row leads with the call's description (its Detail) and its cost.
-		// Only a failure adds anything: repeating "→ ok" on every successful call
-		// was noise, and the output body is the child's, not this view's.
-		if block.Done && block.Failed {
-			line += "  ✗"
-			if result := sanitizeRowText(block.Result); result != "" {
-				line += " " + result
-			}
-		}
-	}
-	// A running tool is marked; a streaming text/thinking block is not, because its
-	// cost is the whole signal and an ellipsis next to a lone "· 17 tok" reads as a
-	// truncated body rather than as progress.
-	if !block.Done && block.Kind != agentcore.SubAgentBlockUser && !costOnly {
-		line += " …"
-	}
-	if block.Tokens > 0 {
-		line += " · " + humanizeInt(block.Tokens) + " tok"
-	}
-	return line
-}
-
-// statusRowAt maps a painted panel screen row back to its child id.
-func (p subagentPanel) statusRowAt(row, width int) (string, bool) {
-	if row < 0 {
-		return "", false
-	}
-	for i, id := range p.order {
-		if row == 0 {
-			return id, true
-		}
-		row--
-		if p.selecting && p.selected == i && p.expanded {
-			r := p.byID[id]
-			if r == nil {
-				continue
-			}
-			n := len(p.expandedLines(r, width))
-			if row < n {
-				return id, true
-			}
-			row -= n
-		}
-	}
-	return "", false
+	return true, alreadyRetired
 }
 
 // latestDetail returns the subject of the most recent block that has one: the
 // file being edited, the command being run, the opening words of the answer. It
-// is what turns the collapsed row from "Editing" into "Editing internal/x.go".
+// is what turns the status row from "Editing" into "Editing internal/x.go".
 func (r subagentRow) latestDetail() string {
 	for i := len(r.blocks) - 1; i >= 0; i-- {
 		b := r.blocks[i]
@@ -406,32 +286,43 @@ func (r subagentRow) latestDetail() string {
 	return ""
 }
 
-func (r subagentRow) render(theme Theme, now time.Time, selected, expanded bool) string {
-	var head strings.Builder
-	if expanded {
-		head.WriteString("▾")
-	} else {
-		head.WriteString("▸")
+// subAgentBlockLabel names a block's kind the way a reader thinks of it. These
+// metadata helpers stay available to D2; they do not imply inline expansion.
+func subAgentBlockLabel(block agentcore.SubAgentBlock) string {
+	switch block.Kind {
+	case agentcore.SubAgentBlockToolCall:
+		return "tool " + block.ToolName
+	case agentcore.SubAgentBlockToolResult:
+		return "result " + block.ToolName
+	case agentcore.SubAgentBlockThinking:
+		return "thinking"
+	default:
+		return strings.ReplaceAll(block.Kind, "_", " ")
 	}
-	if desc := sanitizeRowText(r.desc); desc != "" {
-		fmt.Fprintf(&head, " %s ·", desc)
+}
+
+// formatSubAgentBlock renders a bounded metadata summary. D2's full transcript
+// inspector uses full blocks instead; this helper never becomes a bottom row.
+func formatSubAgentBlock(block agentcore.SubAgentBlock) string {
+	line := fmt.Sprintf("%03d %s", block.Seq, subAgentBlockLabel(block))
+	costOnly := block.Kind == agentcore.SubAgentBlockText || block.Kind == agentcore.SubAgentBlockThinking
+	if detail := sanitizeRowText(block.Detail); detail != "" && !costOnly {
+		line += "  " + detail
 	}
-	activity := sanitizeRowText(r.activity)
-	if detail := r.latestDetail(); detail != "" && !strings.Contains(activity, detail) {
-		// "Editing" + "internal/x.go" reads as "Editing internal/x.go", which is
-		// the whole point of the collapsed row: what, not just which phase.
-		activity = strings.TrimSpace(activity + " " + detail)
+	switch block.Kind {
+	case agentcore.SubAgentBlockToolCall, agentcore.SubAgentBlockToolResult:
+		if block.Done && block.Failed {
+			line += "  ✗"
+			if result := sanitizeRowText(block.Result); result != "" {
+				line += " " + result
+			}
+		}
 	}
-	fmt.Fprintf(&head, " %s", activity)
-	stats := formatElapsed(now.Sub(r.start))
-	if r.tokens > 0 {
-		stats += " · " + humanizeInt(r.tokens) + " tok"
+	if !block.Done && block.Kind != agentcore.SubAgentBlockUser && !costOnly {
+		line += " …"
 	}
-	headStyle := theme.Spinner
-	cursor := "  "
-	if selected {
-		headStyle = theme.Accent
-		cursor = theme.Accent.Render("❯ ")
+	if block.Tokens > 0 {
+		line += " · " + humanizeInt(block.Tokens) + " tok"
 	}
-	return cursor + headStyle.Render(head.String()) + " " + theme.System.Render("("+stats+")")
+	return line
 }

@@ -38,6 +38,8 @@ import (
 //	SubAgentProgressEvent               -> SubAgentProgress
 //	SubAgentEndEvent                    -> SubAgentEnd
 //	CompactionStartEvent                -> CompactionStart{Attempt, Reason, TokensBefore}
+//	CompactionProgressEvent             -> CompactionProgress{Attempt, Thinking,
+//	                                       Text, Content} (content deep-copied)
 //	CompactionEvent                     -> Compaction{Ev}
 //	TelemetryEvent                      -> Telemetry{Ev}
 //	AgentStartEvent / AgentEndEvent /
@@ -179,6 +181,16 @@ func (t *translator) OnEvent(ev agentcore.AgentEvent) {
 			t.onCompactionStart(e.Attempt)
 		}
 		t.emit(CompactionStart{RunID: t.runID, Attempt: e.Attempt, Reason: e.Reason, TokensBefore: e.TokensBefore})
+	case agentcore.CompactionProgressEvent:
+		// A cumulative summarization snapshot: the content list is deep-copied at
+		// the boundary like every other frame payload, so the front-end owns it.
+		t.emit(CompactionProgress{
+			RunID:    t.runID,
+			Attempt:  e.Attempt,
+			Thinking: e.Thinking,
+			Text:     e.Text,
+			Content:  cloneContentList(e.Content),
+		})
 	case agentcore.CompactionEvent:
 		// A successful compaction (no error, not a retry, something folded) is
 		// the only thing that rewrites the context into checkpoint + tail, so it

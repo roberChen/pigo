@@ -458,6 +458,12 @@ func (s *canonState) event(ev hostapi.WireEvent) string {
 			return fmt.Sprintf("compaction.start run=%s attempt=%d reason=%q tokensBefore=%d",
 				s.run(ev.RunID), d.Attempt, d.Reason, d.TokensBefore)
 		})
+	case hostapi.EventTypeCompactionProgress:
+		var d hostapi.WireCompactionProgressData
+		return s.must(ev, &d, func() string {
+			return fmt.Sprintf("compaction.progress run=%s attempt=%d thinking=%q text=%q content=%s",
+				s.run(ev.RunID), d.Attempt, d.Thinking, d.Text, s.content(d.Content))
+		})
 	case hostapi.EventTypeSessionClosed:
 		var d hostapi.WireSessionClosedData
 		return s.must(ev, &d, func() string { return fmt.Sprintf("session.closed reason=%s", d.Reason) })

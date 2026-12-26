@@ -682,6 +682,11 @@ func streamRun(ctx context.Context, out io.Writer, deps replDeps, prompt string)
 	if deps.dispatcher != nil {
 		hookEvent = hooks.NewHookNotifier(deps.dispatcher, deps.hookDeps.SessionID, deps.hookDeps.ProjectDir).Handle
 	}
+	// Live rendering of an automatic compaction's summary stream: cumulative
+	// snapshots print only their new suffix, and the cursors reset whenever an
+	// attempt starts or reports its result.
+	var compactStream compactionStream
+	compactStream.out = out
 	_, err = runtime.DrainStream(ctx, stream, runtime.StreamHandler{
 		OnEvent: func(ev agentcore.AgentEvent) {
 			// First call the notifier if present.
@@ -697,17 +702,13 @@ func streamRun(ctx context.Context, out io.Writer, deps replDeps, prompt string)
 				hookEvent(ev)
 			}
 			// Surface auto-compaction progress: a "Compacting conversation…" line
-			// when it starts, then the compaction report when it finishes — the
-			// accounting plus the checkpoint body that replaced the summarized
-			// turns, so it is visible without opening checkpoint.md. Manual
-			// /compact prints its own report via runManualCompact (it bypasses
-			// the loop), so only threshold/overflow events reach here.
-			switch e := ev.(type) {
-			case agentcore.CompactionStartEvent:
-				fmt.Fprintln(out, ui.Colorize(ui.Enabled(), ui.Dim, "Compacting conversation…"))
-			case agentcore.CompactionEvent:
-				ui.RenderCompaction(out, e)
-			}
+			// when it starts, the summary's thinking/content blocks as they stream
+			// (CompactionProgressEvent), then the compaction report when it finishes —
+			// the accounting plus the checkpoint body that replaced the summarized
+			// turns, so it is visible without opening checkpoint.md. Manual /compact
+			// prints its own report via runManualCompact (it bypasses the loop), so
+			// only threshold/overflow events reach here.
+			compactStream.event(ev)
 		},
 		OnText: func(delta string) {
 			reply.WriteString(delta)
@@ -1186,7 +1187,12 @@ func runManualCompact(out io.Writer, deps replDeps) {
 	// and the reserve math are the same ones the automatic path uses.
 	run.AttachCompaction(&cfg, deps.live.Compaction)
 	fmt.Fprintln(out, ui.Colorize(ui.Enabled(), ui.Dim, "Compacting conversation…"))
-	res, err := runtime.CompactContext(context.Background(), deps.agentCtx.Messages, &cfg, "manual")
+	// The summarization call streams its cumulative snapshots, so the summary's
+	// reasoning and content blocks appear live above the final report.
+	stream := compactionStream{out: out}
+	res, err := runtime.CompactContextWithProgress(context.Background(), deps.agentCtx.Messages, &cfg, "manual",
+		func(ev agentcore.CompactionProgressEvent) { stream.progress(ev.Thinking, ev.Text) })
+	stream.finish()
 	if err != nil {
 		fmt.Fprintf(out, "compaction failed: %v (context left unchanged)\n", err)
 		return
@@ -1244,7 +1250,12 @@ func runManualRebuild(out io.Writer, deps replDeps) {
 	memoryRoot := deps.memoryRoot
 
 	fmt.Fprintln(out, ui.Colorize(ui.Enabled(), ui.Dim, "Preparing conversation context…"))
-	res, err := runtime.RebuildFromCheckpoint(context.Background(), msgs, deps.header.ID, memoryRoot, &cfg, nil)
+	// Only the no-checkpoint fallback calls the model, so only that path streams;
+	// the callback prints the same suffix output the automatic path uses.
+	stream := compactionStream{out: out}
+	res, err := runtime.RebuildFromCheckpointWithProgress(context.Background(), msgs, deps.header.ID, memoryRoot, &cfg, nil,
+		func(ev agentcore.CompactionProgressEvent) { stream.progress(ev.Thinking, ev.Text) })
+	stream.finish()
 	if err != nil {
 		fmt.Fprintf(out, "rebuild failed: %v (context left unchanged)\n", err)
 		return

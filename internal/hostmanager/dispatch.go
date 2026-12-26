@@ -45,6 +45,8 @@ func (m *Manager) dispatch(ctx context.Context, lease *Lease, method string, par
 		return m.opSessionState(lease, params)
 	case hostapi.MethodSessionHistory:
 		return m.opSessionHistory(lease, params)
+	case hostapi.MethodSessionSubagentTranscript:
+		return m.opSessionSubagentTranscript(ctx, lease, params)
 	case hostapi.MethodSessionView:
 		return m.opSessionView(lease, params)
 	case hostapi.MethodSessionReport:

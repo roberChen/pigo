@@ -142,6 +142,15 @@ func ToWireEvent(in EventInput, ev agenthost.Event) (hostapi.WireEvent, bool) {
 			Reason:       e.Reason,
 			TokensBefore: e.TokensBefore,
 		})
+	case agenthost.CompactionProgress:
+		wire.Type = hostapi.EventTypeCompactionProgress
+		wire.RunID = e.RunID
+		wire.Data = mustMarshal(hostapi.WireCompactionProgressData{
+			Attempt:  e.Attempt,
+			Thinking: e.Thinking,
+			Text:     e.Text,
+			Content:  hostwire.ToWireContentList(e.Content),
+		})
 	case agenthost.Compaction:
 		wire.Type = hostapi.EventTypeCompaction
 		wire.RunID = e.RunID
@@ -450,6 +459,23 @@ func FromWireEvent(w hostapi.WireEvent) (agenthost.Event, bool, error) {
 			Attempt:      d.Attempt,
 			Reason:       d.Reason,
 			TokensBefore: d.TokensBefore,
+		}, true, nil
+
+	case hostapi.EventTypeCompactionProgress:
+		var d hostapi.WireCompactionProgressData
+		if err := decodeData(w, &d); err != nil {
+			return nil, false, err
+		}
+		content, err := hostwire.ToAgentContentList(d.Content)
+		if err != nil {
+			return nil, false, err
+		}
+		return agenthost.CompactionProgress{
+			RunID:    w.RunID,
+			Attempt:  d.Attempt,
+			Thinking: d.Thinking,
+			Text:     d.Text,
+			Content:  content,
 		}, true, nil
 
 	case hostapi.EventTypeCompaction:

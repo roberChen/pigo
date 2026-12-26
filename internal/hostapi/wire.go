@@ -67,6 +67,10 @@ const (
 	MethodSessionSkillDetail   = "session.skillDetail"
 	MethodSessionComposePrompt = "session.composePrompt"
 	MethodSessionInvoke        = "session.invoke"
+	// MethodSessionSubagentTranscript is the optional-host, history-gated full
+	// transcript pull. It intentionally has no HostMethodWireMap entry because
+	// the frozen agenthost.Host interface does not contain this optional seam.
+	MethodSessionSubagentTranscript = "session.subagentTranscript"
 
 	MethodToolAttach = "tool.attach"
 	MethodToolInput  = "tool.input"
@@ -79,22 +83,23 @@ const (
 
 // Wire event type discriminants carried by WireEvent.Type (§4.4).
 const (
-	EventTypeRunStarted       = "run.started"
-	EventTypeTextDelta        = "text.delta"
-	EventTypeThinkingDelta    = "thinking.delta"
-	EventTypeTurnEnd          = "turn.end"
-	EventTypeToolStart        = "tool.start"
-	EventTypeToolEnd          = "tool.end"
-	EventTypeSubAgentProgress = "subagent.progress"
-	EventTypeSubAgentEnd      = "subagent.end"
-	EventTypeCompactionStart  = "compaction.start"
-	EventTypeCompaction       = "compaction"
-	EventTypeTelemetry        = "telemetry"
-	EventTypeDone             = "done"
-	EventTypeNotice           = "notice"
-	EventTypeQueueUpdate      = "queue.update"
-	EventTypeReloadNotice     = "reload.notice"
-	EventTypeSessionClosed    = "session.closed"
+	EventTypeRunStarted         = "run.started"
+	EventTypeTextDelta          = "text.delta"
+	EventTypeThinkingDelta      = "thinking.delta"
+	EventTypeTurnEnd            = "turn.end"
+	EventTypeToolStart          = "tool.start"
+	EventTypeToolEnd            = "tool.end"
+	EventTypeSubAgentProgress   = "subagent.progress"
+	EventTypeSubAgentEnd        = "subagent.end"
+	EventTypeCompactionStart    = "compaction.start"
+	EventTypeCompactionProgress = "compaction.progress"
+	EventTypeCompaction         = "compaction"
+	EventTypeTelemetry          = "telemetry"
+	EventTypeDone               = "done"
+	EventTypeNotice             = "notice"
+	EventTypeQueueUpdate        = "queue.update"
+	EventTypeReloadNotice       = "reload.notice"
+	EventTypeSessionClosed      = "session.closed"
 	// Control notifications (no seq, not replayed).
 	EventTypeStateChanged   = "state.changed"
 	EventTypeResyncRequired = "resync.required"

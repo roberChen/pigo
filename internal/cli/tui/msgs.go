@@ -77,6 +77,40 @@ type subagentProgressMsg struct {
 // signal that retires it.
 type subagentDoneMsg struct{ id string }
 
+// subagentTranscriptMsg is the D2 response envelope. req is the immutable
+// identity captured when the request was issued, allowing late responses to be
+// discarded by session/target generation and request id. D1 defines the shape so
+// lifecycle and Release commands already share the same request type.
+type subagentTranscriptMsg struct {
+	req  transcriptRequest
+	snap agentcore.SubAgentTranscriptSnapshot
+	err  error
+}
+
+// subagentIndexMsg carries one asynchronously counted block-row batch. The
+// indexing command receives immutable string headers and returns counts only;
+// applying seq/target identity to a view is Stage D2's responsibility.
+//
+// Stage D2b adds the per-block identity of one batch: seqs[i] carries blockRevs[i]
+// (the block rev the count was computed for) and chunkRows[i] (its rendered row
+// count). A block whose identity, call-site generation or rev no longer matches
+// is discarded and re-dispatched by the next render (spec §8.8, K7-3).
+type subagentIndexMsg struct {
+	req        transcriptRequest
+	targetID   string
+	sessionGen uint64
+	targetGen  uint64
+	seq        int
+	rev        uint64
+	width      int
+	chunkRows  []int
+	totalRows  int
+	done       bool
+	err        error
+	seqs       []int
+	blockRevs  []uint64
+}
+
 // telemetryMsg carries the run's end-of-run telemetry summary.
 type telemetryMsg struct{ ev agentcore.TelemetryEvent }
 
@@ -89,6 +123,19 @@ type telemetryMsg struct{ ev agentcore.TelemetryEvent }
 // only saw attempt 3 would look like it restarted: the model keeps one
 // indicator and reads the counter instead.
 type compactionStartMsg struct{ attempt int }
+
+// compactionProgressMsg carries one cumulative snapshot of a compaction's
+// summarization stream (translated from agenthost.CompactionProgress): the
+// reasoning and answer text produced so far plus the ordered provider content
+// blocks. attempt is the loop's 1-based counter for an automatic compaction and
+// 1 for a manual one. It feeds the transcript's dedicated live compaction area;
+// the final display remains the compaction card.
+type compactionProgressMsg struct {
+	attempt  int
+	thinking string
+	text     string
+	content  agentcore.ContentList
+}
 
 // compactionMsg signals that the loop compacted the context window. It carries
 // the CompactionEvent as-is (like telemetryMsg) so the model can both shrink the

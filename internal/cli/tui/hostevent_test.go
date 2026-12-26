@@ -341,7 +341,8 @@ func TestOnlyTheFrameChainArmsTheReader(t *testing.T) {
 	wantCases := []string{
 		"thinkingDeltaMsg", "textDeltaMsg", "turnEndMsg", "toolStartMsg",
 		"subagentProgressMsg", "subagentDoneMsg", "toolEndMsg",
-		"telemetryMsg", "compactionStartMsg", "compactionMsg", "runEndMsg",
+		"telemetryMsg", "compactionStartMsg", "compactionProgressMsg",
+		"compactionMsg", "runEndMsg",
 	}
 	sort.Strings(wantCases)
 	gotCases := append([]string(nil), armedCases...)

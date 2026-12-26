@@ -2221,7 +2221,8 @@ func (a *attacher) renderLocked(ev hostapi.WireEvent) {
 		a.tr.userCommitCounted = true
 	case hostapi.EventTypeQueueUpdate,
 		hostapi.EventTypeSubAgentProgress, hostapi.EventTypeSubAgentEnd,
-		hostapi.EventTypeCompactionStart, hostapi.EventTypeTelemetry:
+		hostapi.EventTypeCompactionStart, hostapi.EventTypeCompactionProgress,
+		hostapi.EventTypeTelemetry:
 		// Nothing to draw in a line client; the authoritative transcript is on
 		// disk and the busy ones are the TUI's business.
 	default:

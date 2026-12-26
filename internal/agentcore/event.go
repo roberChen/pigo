@@ -26,6 +26,7 @@ const (
 	EventToolExecutionEnd    = "tool_execution_end"
 	EventCompaction          = "compaction"
 	EventCompactionStart     = "compaction_start"
+	EventCompactionProgress  = "compaction_progress"
 	EventTelemetry           = "telemetry"
 	EventSubAgentProgress    = "subagent_progress"
 	EventSubAgentEnd         = "subagent_end"
@@ -154,6 +155,29 @@ type CompactionStartEvent struct {
 	// An automatic compaction re-emits this event for each retry, so a front-end
 	// can show that it is still on the same compaction rather than restarting one.
 	Attempt int
+}
+
+// CompactionProgressEvent carries a cumulative snapshot of the summarization
+// stream a compaction (automatic or manual) is producing, so a front-end can
+// render the summary's thinking and content blocks live instead of waiting for
+// the CompactionEvent. It is emitted only from provider partial events, never
+// from a terminal done event.
+//
+// Every field is cumulative: Thinking and Text are the whole reasoning/answer
+// text produced so far, and Content is the ordered provider block snapshot
+// (deep-copied before the event is emitted).
+type CompactionProgressEvent struct {
+	// Attempt is the 1-based compaction attempt this snapshot belongs to,
+	// matching CompactionStartEvent.Attempt and CompactionEvent.Attempt. Zero
+	// means the producer did not count and should be read as the first attempt.
+	Attempt int
+	// Thinking is the concatenated reasoning text so far.
+	Thinking string
+	// Text is the concatenated answer text so far.
+	Text string
+	// Content is the ordered provider content blocks the snapshot was derived
+	// from, deep-copied so a consumer cannot alias the provider's partial.
+	Content ContentList
 }
 
 // SubAgentProgressEvent carries structured progress from a running sub-agent
@@ -292,6 +316,7 @@ func (ToolExecutionUpdateEvent) isAgentEvent() {}
 func (ToolExecutionEndEvent) isAgentEvent()    {}
 func (CompactionEvent) isAgentEvent()          {}
 func (CompactionStartEvent) isAgentEvent()     {}
+func (CompactionProgressEvent) isAgentEvent()  {}
 func (TelemetryEvent) isAgentEvent()           {}
 func (SubAgentProgressEvent) isAgentEvent()    {}
 func (SubAgentEndEvent) isAgentEvent()         {}
@@ -308,6 +333,7 @@ func (ToolExecutionUpdateEvent) EventType() string { return EventToolExecutionUp
 func (ToolExecutionEndEvent) EventType() string    { return EventToolExecutionEnd }
 func (CompactionEvent) EventType() string          { return EventCompaction }
 func (CompactionStartEvent) EventType() string     { return EventCompactionStart }
+func (CompactionProgressEvent) EventType() string  { return EventCompactionProgress }
 func (TelemetryEvent) EventType() string           { return EventTelemetry }
 func (SubAgentProgressEvent) EventType() string    { return EventSubAgentProgress }
 func (SubAgentEndEvent) EventType() string         { return EventSubAgentEnd }

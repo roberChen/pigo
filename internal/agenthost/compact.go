@@ -181,11 +181,37 @@ func (h *agentHost) compact(ctx context.Context) (CompactResult, error) {
 		return CompactResult{}, ErrBusy
 	}
 	_, cfg := h.buildConfig(b)
-	res, err := runtime.CompactContext(ctx, b.agentCtx.Messages, &cfg, "manual")
+	// Manual compaction streams its summarization output as CompactionProgress
+	// frames (RunID empty: it belongs to no run; Attempt always 1) so a front-end
+	// renders the summary live exactly as it does an automatic one. No
+	// CompactionStart is emitted: the local TUI treats that frame as the start of
+	// an automatic compaction and would hijack its sticky manual state.
+	//
+	// The observer chain is snapshotted before the summarization starts, so the
+	// same snapshot serves both the progress callback and the terminal report
+	// below: a plugin subscribed to compaction_progress hears about a manual
+	// compaction too, in the same observe-then-frame order the automatic path
+	// keeps (turn.go passes every event to hs.onEvent before translating it).
+	// hs is a value copy taken under stateMu, so calling its callback or h.emit
+	// never holds the lock. A hook notifier ignores this event type; a plugin
+	// event notifier delivers it to its subscribers.
+	hs := h.hookSurfaceSnapshot(b)
+	progress := func(ev agentcore.CompactionProgressEvent) {
+		if hs.onEvent != nil {
+			hs.onEvent(ev)
+		}
+		h.emit(CompactionProgress{
+			RunID:    "",
+			Attempt:  1,
+			Thinking: ev.Thinking,
+			Text:     ev.Text,
+			Content:  cloneContentList(ev.Content),
+		})
+	}
+	res, err := runtime.CompactContextWithProgress(ctx, b.agentCtx.Messages, &cfg, "manual", progress)
 	if err != nil {
 		return CompactResult{}, err
 	}
-	hs := h.hookSurfaceSnapshot(b)
 	ev := res.Event
 	if res.NoOp {
 		// Nothing was rewritten: the history and ViewRev stay untouched, but the
@@ -249,7 +275,27 @@ func (h *agentHost) rebuild(ctx context.Context) (RebuildResult, error) {
 	msgs := b.agentCtx.Messages
 	before := compaction.EstimateContextTokens(msgs).Tokens
 	_, cfg := h.buildConfig(b)
-	res, err := runtime.RebuildFromCheckpoint(ctx, msgs, b.header.ID, b.memoryRoot, &cfg, nil)
+	// The rebuild's no-checkpoint fallback runs a summarization call, so it
+	// streams CompactionProgress frames too; a checkpoint load is local and emits
+	// none. Same shape as the manual compact frames: RunID empty, Attempt 1.
+	// The progress also goes through the observer chain first (same reason and
+	// same order as the manual compact path above): the snapshot is taken before
+	// the fallback starts and, as in compact(), the rebuild never reports through
+	// hs.onEvent itself — only the progress callback does.
+	hs := h.hookSurfaceSnapshot(b)
+	progress := func(ev agentcore.CompactionProgressEvent) {
+		if hs.onEvent != nil {
+			hs.onEvent(ev)
+		}
+		h.emit(CompactionProgress{
+			RunID:    "",
+			Attempt:  1,
+			Thinking: ev.Thinking,
+			Text:     ev.Text,
+			Content:  cloneContentList(ev.Content),
+		})
+	}
+	res, err := runtime.RebuildFromCheckpointWithProgress(ctx, msgs, b.header.ID, b.memoryRoot, &cfg, nil, progress)
 	if err != nil {
 		return RebuildResult{}, err
 	}

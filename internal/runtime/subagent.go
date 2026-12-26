@@ -797,6 +797,9 @@ func (t *SubAgentTool) runChild(ctx context.Context, spec SubAgentSpec, emitID, 
 	if parentEmit != nil || job != nil || spec.Jobs != nil {
 		h.OnEvent = func(ev agentcore.AgentEvent) {
 			digest.observe(ev)
+			if spec.Jobs != nil {
+				spec.Jobs.fitLiveDigest(emitID, digest)
+			}
 			act := activityOf(ev)
 			if act == "" {
 				return

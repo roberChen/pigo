@@ -40,43 +40,45 @@ var ControlEventTypes = map[string]bool{
 
 // SequencedEventTypes is the frozen set of sequenced event types (§4.4).
 var SequencedEventTypes = map[string]bool{
-	EventTypeRunStarted:       true,
-	EventTypeTextDelta:        true,
-	EventTypeThinkingDelta:    true,
-	EventTypeTurnEnd:          true,
-	EventTypeToolStart:        true,
-	EventTypeToolEnd:          true,
-	EventTypeSubAgentProgress: true,
-	EventTypeSubAgentEnd:      true,
-	EventTypeCompactionStart:  true,
-	EventTypeCompaction:       true,
-	EventTypeTelemetry:        true,
-	EventTypeDone:             true,
-	EventTypeNotice:           true,
-	EventTypeQueueUpdate:      true,
-	EventTypeReloadNotice:     true,
-	EventTypeSessionClosed:    true,
+	EventTypeRunStarted:         true,
+	EventTypeTextDelta:          true,
+	EventTypeThinkingDelta:      true,
+	EventTypeTurnEnd:            true,
+	EventTypeToolStart:          true,
+	EventTypeToolEnd:            true,
+	EventTypeSubAgentProgress:   true,
+	EventTypeSubAgentEnd:        true,
+	EventTypeCompactionStart:    true,
+	EventTypeCompactionProgress: true,
+	EventTypeCompaction:         true,
+	EventTypeTelemetry:          true,
+	EventTypeDone:               true,
+	EventTypeNotice:             true,
+	EventTypeQueueUpdate:        true,
+	EventTypeReloadNotice:       true,
+	EventTypeSessionClosed:      true,
 }
 
 // EventDataTypes maps each sequenced event type to the DTO that populates
 // WireEvent.Data (§4.4/§4.9). It is the schema table used by the guard tests.
 var EventDataTypes = map[string]string{
-	EventTypeRunStarted:       "WireRunStartedData",
-	EventTypeTextDelta:        "WireTextDeltaData",
-	EventTypeThinkingDelta:    "WireThinkingDeltaData",
-	EventTypeTurnEnd:          "WireTurnEndData",
-	EventTypeToolStart:        "WireToolStartData",
-	EventTypeToolEnd:          "WireToolEndData",
-	EventTypeSubAgentProgress: "WireSubAgentProgressData",
-	EventTypeSubAgentEnd:      "WireSubAgentEndData",
-	EventTypeCompactionStart:  "WireCompactionStartData",
-	EventTypeCompaction:       "WireCompactionEvent",
-	EventTypeTelemetry:        "WireTelemetryEvent",
-	EventTypeDone:             "WireDoneData",
-	EventTypeNotice:           "WireNoticeData",
-	EventTypeQueueUpdate:      "WireQueueUpdateData",
-	EventTypeReloadNotice:     "WireReloadNoticeData",
-	EventTypeSessionClosed:    "WireSessionClosedData",
+	EventTypeRunStarted:         "WireRunStartedData",
+	EventTypeTextDelta:          "WireTextDeltaData",
+	EventTypeThinkingDelta:      "WireThinkingDeltaData",
+	EventTypeTurnEnd:            "WireTurnEndData",
+	EventTypeToolStart:          "WireToolStartData",
+	EventTypeToolEnd:            "WireToolEndData",
+	EventTypeSubAgentProgress:   "WireSubAgentProgressData",
+	EventTypeSubAgentEnd:        "WireSubAgentEndData",
+	EventTypeCompactionStart:    "WireCompactionStartData",
+	EventTypeCompactionProgress: "WireCompactionProgressData",
+	EventTypeCompaction:         "WireCompactionEvent",
+	EventTypeTelemetry:          "WireTelemetryEvent",
+	EventTypeDone:               "WireDoneData",
+	EventTypeNotice:             "WireNoticeData",
+	EventTypeQueueUpdate:        "WireQueueUpdateData",
+	EventTypeReloadNotice:       "WireReloadNoticeData",
+	EventTypeSessionClosed:      "WireSessionClosedData",
 }
 
 // ControlDataTypes maps each control notification type to its data DTO.
@@ -164,6 +166,17 @@ type WireCompactionStartData struct {
 	Attempt      int    `json:"attempt"`
 	Reason       string `json:"reason,omitempty"`
 	TokensBefore int    `json:"tokensBefore,omitempty"`
+}
+
+// WireCompactionProgressData is the compaction.progress payload: a cumulative
+// snapshot of the summarization stream a compaction is producing, so a wire
+// client can render the summary's thinking and content blocks live. Content is
+// the ordered provider blocks and is always an array, never null.
+type WireCompactionProgressData struct {
+	Attempt  int             `json:"attempt"`
+	Thinking string          `json:"thinking,omitempty"`
+	Text     string          `json:"text,omitempty"`
+	Content  WireContentList `json:"content"`
 }
 
 // WireDoneData is the done payload. Error maps cancel→1015 / run failure→1019;

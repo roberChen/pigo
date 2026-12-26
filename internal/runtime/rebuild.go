@@ -107,6 +107,22 @@ func RebuildFromCheckpoint(
 	cfg *RunConfig,
 	waitForCheckpoint func(),
 ) (*RebuildResult, error) {
+	return RebuildFromCheckpointWithProgress(ctx, msgs, sessionID, memoryRoot, cfg, waitForCheckpoint, nil)
+}
+
+// RebuildFromCheckpointWithProgress is RebuildFromCheckpoint plus live
+// progress for the no-checkpoint fallback: when no persisted checkpoint exists
+// the rebuild runs the lossy compaction path, and onProgress (when non-nil)
+// receives each cumulative summarization snapshot as a CompactionProgressEvent
+// stamped with Attempt 1. The checkpoint load path is local and emits nothing.
+func RebuildFromCheckpointWithProgress(
+	ctx context.Context,
+	msgs agentcore.MessageList,
+	sessionID, memoryRoot string,
+	cfg *RunConfig,
+	waitForCheckpoint func(),
+	onProgress func(agentcore.CompactionProgressEvent),
+) (*RebuildResult, error) {
 	if waitForCheckpoint != nil {
 		waitForCheckpoint()
 	}
@@ -121,8 +137,9 @@ func RebuildFromCheckpoint(
 		return rebuildFromLoadedCheckpoint(msgs, cp, tokensBefore, now), nil
 	}
 
-	// No checkpoint: fall back to the ordinary lossy compaction path.
-	res, err := runCompaction(ctx, msgs, cfg)
+	// No checkpoint: fall back to the ordinary lossy compaction path. Only this
+	// path talks to the model, so it is the only one that can stream progress.
+	res, err := runCompaction(ctx, msgs, cfg, stampCompactionProgress(1, onProgress))
 	if err != nil {
 		return nil, err
 	}

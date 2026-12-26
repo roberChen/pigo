@@ -187,6 +187,44 @@ interactive REPL/TUI.
   distillation all show it. `/compact` and auto-compaction now continue from the
   last checkpoint in context, so a manual compaction after an auto one
   consolidates rather than restarts the ledger.
+- **A compaction now streams the summary as it is written instead of sitting
+  silent until it finishes.** The summarization request is an LLM call like any
+  other, but its reasoning and answer used to be invisible until the whole
+  checkpoint landed, leaving "Compacting conversation…" as a black box while a
+  long session was condensed. Every changed partial the summary stream produces
+  is now published as a cumulative `CompactionProgressEvent` (`thinking` + `text`
+  + the ordered content snapshot, deep-copied; stamped with the 1-based
+  `attempt`). Automatic compaction forwards it from the loop (each retry starts
+  its own attempt), and `/compact` and `/rebuild`'s no-checkpoint fallback pass
+  the same snapshots through `CompactContextWithProgress` /
+  `RebuildFromCheckpointWithProgress`. Front-ends render it live: the TUI shows
+  the reasoning-then-answer in two dedicated streaming blocks that never disturb
+  a normal reply, and discards them whenever the attempt starts or settles (new
+  attempt, retry report, final result, manual done, rebuild done, run end) so the
+  final display stays the compaction card; the REPL prints only the new suffix of
+  each snapshot (reasoning dim, answer plain) after `Compacting conversation…`,
+  then starts the existing accounting report on a fresh line — `/compact` and
+  `/rebuild` do the same. `stream-json` gains a `compaction_progress` event
+  (`attempt` when counted, plus whichever of `thinking`/`text` is non-empty), and
+  the plugin `OnEvent` payload carries the same fields — the manual `/compact`
+  and `/rebuild` fallback progress is handed to the session's observer chain
+  before its frame, so a subscribed plugin sees those snapshots too. The
+  cumulative snapshots are thinned by a doubling threshold once they pass 4 KiB
+  of snapshot weight (`thinking + text + content`, so pure text counts twice) or
+  8 published frames (only a snapshot at least twice the last published size, or
+  one the provider rewrote shorter, goes out): a 16 KiB summary streamed as 2000
+  deltas would otherwise push ~32 MB of cumulative text through the host wire and
+  its bounded replay ring. When the stream ends with a changed snapshot still
+  withheld, one catch-up snapshot carrying the full cumulative output is
+  published so a live view never stops at an earlier prefix. An ordinary short
+  summary still publishes every change, and the throttle changes neither the
+  summary nor any terminal event. Nothing changes for a provider that only returns a finished message (no
+  partial events, no progress events), and the terminal `compaction`
+  event/report keeps its previous shape. Host protocol v2 adds the sequenced
+  `compaction.progress` frame (`WireCompactionProgressData{attempt, thinking?,
+  text?, content}`) for remote front-ends; manual `/compact` and `/rebuild`
+  frames carry an empty `runId` and `attempt: 1` (the terminal manual
+  `compaction` event still reports the producer-uncounted `attempt: 0`).
 - **`/perf` says which stage is slow instead of leaving it to guesswork.** "Output
   gets slower once the conversation is long" is usually not the provider: every
   streamed delta re-renders the whole transcript, and that cost grows with the
@@ -356,6 +394,72 @@ interactive REPL/TUI.
   - `hostclient` gains typed `AttachTool` / `ToolInput` / `DetachTool` /
     `IssueToken` wrappers, and the remote TUI adapter (`internal/hostremote`)
     drives tool cards over the attachment channel.
+- **Sub-agent observability: status area, preview drawer and full-screen
+  transcript viewer.** A running sub-agent used to be a floating inline list of
+  metadata rows with no way to see what it actually wrote; now the harness has
+  three layers with separate data paths and lifetimes (`tasks/spec-tui-subagent-display.md`):
+  - A **status area replaces the bottom status bar** while any sub-agent is
+    running — one row per sub-agent (dispatch order, spinner, index/total,
+    description, current activity such as `Editing internal/auth.go`, elapsed
+    time and context tokens, up to six rows plus a non-clickable `… N more
+    running` summary; narrow terminals drop optional columns in a fixed order
+    without splitting CJK/emoji). A finished sub-agent's row is removed
+    immediately, and once the last one goes the original status bar returns
+    byte-for-byte (its model/thinking/context/file fields kept updating in the
+    background throughout). Explicitly process-isolated `task` calls create no
+    row and cannot be viewed; a task resolved to process implicitly is demoted
+    to "unregistered" after a 5s startup grace rather than faking a transcript.
+  - The **`task` tool card** now lists every argument that was actually
+    dispatched — `mode`, `prompt`, `description`, `agent`, `model`, `provider`,
+    `thinking_level`, `isolation`, `timeout`, `context_window`, `session_id`,
+    `tools`, `system_prompt` and any unknown key — verbatim and unclipped, in
+    both collapsed and expanded states, with the report still rendered as
+    Markdown under a 10/40-line budget; named sub-agent cards keep their old
+    rendering, and an unparseable argument JSON is shown raw.
+  - Clicking a status row (or selecting one with `↑`/`↓` and pressing `Enter`
+    while the composer is empty) opens a **preview drawer** above the status
+    area showing the header metadata and the first rows of the transcript, then
+    `Enter` (or a click on the drawer) opens a **full-screen viewer** with the
+    same block styles as the main agent (user input, thinking, Markdown, tool
+    cards, diffs, todos, compaction checkpoints, image placeholders) but none
+    of the main transcript's row/argument/omission budgets. `Tab`/`Shift+Tab`
+    cycles live sub-agents, arrows/`PgUp`/`PgDn`/`Home`/`End` and the wheel
+    scroll (tail-follow resumes at `End` and pauses on scroll-up), blocking
+    overlays (ask/permission/compacting/picker/menu/tool view) suspend the
+    viewer until they close, and `Esc` backs out to the preview or exits. A
+    finished sub-agent is fetched one last time and frozen only when the viewer
+    is open at the moment it ends; there is no reopen entry after closing.
+  - The full transcript is fetched **on demand** over a new read-only v2 method
+    `session.subagentTranscript` via the optional interface
+    `agenthost.SubAgentTranscriptHost` (the frozen 36-method `Host` interface is
+    unchanged, and there is no new capability string — authorization matches
+    `session.history`: owner, or an observer granted the explicit `history`
+    capability). Requests carry a bounded `Known` block list (≤16) plus `rev`/
+    `instance` for deltas, or an immutable snapshot `cursor` for paging; any
+    multi-page response is a pinned snapshot accumulated client-side and
+    committed only on its last page, with per-page budgets measured against the
+    exact serialized JSON and a whole-frame `maxFrameBytes` check in the
+    manager. Errors stay classified (`subagent_not_found` vs
+    `transcript_cursor_expired`, `payload_too_large`, cancellation/deadline) and
+    an old host answers `ERR_UNSUPPORTED`, which the TUI probes once and turns
+    into a fixed degradation notice (the status area still works).
+  - The runtime keeps full blocks per live sub-agent in `subAgentDigest` on the
+    event path (never reading `childCtx.Messages`), bounded to
+    `min(32 MiB, 128 MiB/n)` resident per instance and spilling settled blocks
+    to a per-session instance spool with a 256 MiB quota (64 MiB reserved for
+    retired final snapshots and paging snapshots); a live block's preview is
+    capped at 2 MiB and flagged `LiveCapped` until its authoritative settled
+    event replaces it. Retired sub-agents keep a bounded final snapshot (4
+    entries / 60s / 16 MiB) pinned per `watchId` (60s, 8 viewers, newcomer
+    rejected rather than evicting), and `Release` only drops that `watchId`'s
+    pin and snapshots — never the spool. On the TUI side every viewed target is
+    hard-bounded to 8 MiB RAM plus a 32 MiB `0600` temp-file overflow (8 MiB
+    per block, 4 views + at most 1 paging store, ≤160 MiB disk with LRU
+    eviction), rendered through bounded `blockRowSource` row sources (≤2048
+    cached rows per block, ≤8192 per view, 16 KiB source-chunk segmentation for
+    large blocks and fence-safe sections for Markdown/tool cards) with a
+    full-screen `lineWindow` of at most `3×viewport+2` rows; anything dropped is
+    labeled honestly as `omitted`, never fabricated.
 
 ### Changed
 - **`pigo serve --approve` applies to local socket sessions only, and now says so

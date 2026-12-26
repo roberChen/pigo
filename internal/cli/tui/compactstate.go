@@ -270,6 +270,9 @@ func (m Model) retryCompaction() (tea.Model, tea.Cmd) {
 	m.compacting.attempt++
 	m.compacting.lastErr = ""
 	m.running = true
+	// Another manual attempt is in flight, so its RunID=="" progress frames are
+	// accepted again until this attempt reports back.
+	m.manualMaintInFlight = true
 	m.spinner.begin(time.Now(), m.thinkingLabel())
 	m.spinner.pin(fmt.Sprintf("Compacting conversation (attempt %d)", m.compacting.attempt))
 	m.relayout()

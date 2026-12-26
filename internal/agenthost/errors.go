@@ -54,3 +54,17 @@ var (
 // tool types. Do not replace this with a new errors.New: a second value would
 // break errors.Is for every tool that matches the sentinel from its own side.
 var ErrDetached = agentcore.ErrDetached
+
+var (
+	// Transcript lookup sentinels are the very same agentcore values, so a
+	// caller can match errors across the local host and runtime without a
+	// string comparison or a second, incompatible sentinel.
+	ErrNoSuchSubAgent          = agentcore.ErrNoSuchSubAgent
+	ErrTranscriptCursorExpired = agentcore.ErrTranscriptCursorExpired
+	ErrTranscriptTooLarge      = agentcore.ErrTranscriptTooLarge
+
+	// These two conditions belong to the optional host capability rather than
+	// to a transcript registry, so agenthost owns their definitions.
+	ErrTranscriptUnsupported = errors.New("agenthost: sub-agent transcript unsupported")
+	ErrTranscriptForbidden   = errors.New("agenthost: sub-agent transcript forbidden")
+)

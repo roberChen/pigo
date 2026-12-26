@@ -251,6 +251,32 @@ func TestTypedWrappersSendTheRightMethodParamsAndDecodeTheResult(t *testing.T) {
 			},
 		},
 		{
+			name: "SubAgentTranscript", method: hostapi.MethodSessionSubagentTranscript,
+			wantParams: map[string]any{
+				"sessionId": "s-1", "id": "job-1", "rev": float64(7), "instance": float64(2),
+				"known":  []any{map[string]any{"seq": float64(3), "rev": float64(8), "textLen": float64(12)}},
+				"cursor": "cur-1", "pageBytes": float64(65536), "watchId": "watch-1",
+				"pin": true, "release": true, "pinSeq": float64(9),
+			},
+			result: `{"id":"job-1","instance":2,"description":"inspect","activity":"reading","tokens":12,"startedAt":"2023-11-14T22:13:20Z","rev":8,"done":true,"resync":true,"blocks":[{"seq":3,"rev":8,"kind":"text","text":"full","omitted":true,"omittedReason":"quota","liveCapped":true}],"hasMore":true,"nextCursor":"cur-2","pinned":true}`,
+			call: func(ctx context.Context, c *Client) (any, error) {
+				return c.SubAgentTranscript(ctx, hostapi.WireSubAgentTranscriptParams{
+					SessionID: "s-1", ID: "job-1", Rev: 7, Instance: 2,
+					Known:  []hostapi.WireSubAgentBlockVersion{{Seq: 3, Rev: 8, TextLen: 12}},
+					Cursor: "cur-1", PageBytes: 65536, WatchID: "watch-1", Pin: true, Release: true, PinSeq: 9,
+				})
+			},
+			verify: func(t *testing.T, got any) {
+				res := got.(hostapi.WireSubAgentTranscriptResult)
+				if res.ID != "job-1" || res.Instance != 2 || res.Rev != 8 || !res.Done || !res.Resync || !res.HasMore || !res.Pinned || res.NextCursor != "cur-2" {
+					t.Fatalf("SubAgentTranscript = %+v", res)
+				}
+				if len(res.Blocks) != 1 || res.Blocks[0].Text != "full" || !res.Blocks[0].Omitted || !res.Blocks[0].LiveCapped || res.StartedAt.IsZero() {
+					t.Fatalf("SubAgentTranscript block/time = %+v / %v", res.Blocks, res.StartedAt)
+				}
+			},
+		},
+		{
 			name: "ListSessions", method: hostapi.MethodSessionList,
 			wantParams: map[string]any{"limit": float64(25)},
 			result:     `{"sessions":[{"id":"s-1","cwd":"/w","model":"m","preview":"hello","updatedAt":"2023-11-14T22:13:20Z"}]}`,

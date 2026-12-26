@@ -118,6 +118,22 @@ type CompactionStart struct {
 	TokensBefore int
 }
 
+// CompactionProgress carries a cumulative snapshot of a compaction's
+// summarization stream so a front-end can render the summary's thinking and
+// content blocks live, before the matching Compaction frame lands.
+//
+// Attempt is the loop's 1-based counter for an automatic attempt, or 1 for a
+// manual /compact or /rebuild fallback. RunID is empty for a manual operation
+// (it belongs to no run), and the frame is still routed to the transcript so a
+// manual compaction streams exactly like an automatic one.
+type CompactionProgress struct {
+	RunID    string
+	Attempt  int
+	Thinking string
+	Text     string
+	Content  agentcore.ContentList
+}
+
 // Compaction reports a compaction result or retry.
 type Compaction struct {
 	RunID string
@@ -188,19 +204,20 @@ type QueuedPrompt struct {
 	Display string
 }
 
-func (RunStarted) isHostEvent()       {}
-func (TextDelta) isHostEvent()        {}
-func (ThinkingDelta) isHostEvent()    {}
-func (TurnEnd) isHostEvent()          {}
-func (ToolStart) isHostEvent()        {}
-func (ToolEnd) isHostEvent()          {}
-func (SubAgentProgress) isHostEvent() {}
-func (SubAgentEnd) isHostEvent()      {}
-func (CompactionStart) isHostEvent()  {}
-func (Compaction) isHostEvent()       {}
-func (Telemetry) isHostEvent()        {}
-func (Done) isHostEvent()             {}
-func (Notice) isHostEvent()           {}
-func (QueueUpdate) isHostEvent()      {}
-func (ReloadNotice) isHostEvent()     {}
-func (ViewChanged) isHostEvent()      {}
+func (RunStarted) isHostEvent()         {}
+func (TextDelta) isHostEvent()          {}
+func (ThinkingDelta) isHostEvent()      {}
+func (TurnEnd) isHostEvent()            {}
+func (ToolStart) isHostEvent()          {}
+func (ToolEnd) isHostEvent()            {}
+func (SubAgentProgress) isHostEvent()   {}
+func (SubAgentEnd) isHostEvent()        {}
+func (CompactionStart) isHostEvent()    {}
+func (CompactionProgress) isHostEvent() {}
+func (Compaction) isHostEvent()         {}
+func (Telemetry) isHostEvent()          {}
+func (Done) isHostEvent()               {}
+func (Notice) isHostEvent()             {}
+func (QueueUpdate) isHostEvent()        {}
+func (ReloadNotice) isHostEvent()       {}
+func (ViewChanged) isHostEvent()        {}

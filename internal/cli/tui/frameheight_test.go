@@ -14,6 +14,7 @@ package tui
 // rows each component renders and say whether the pre-clip assembly fits.
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -130,6 +131,95 @@ func TestFrameHeightClipsOverloadedChrome(t *testing.T) {
 
 // TestClipFrameToHeight pins the helper's exact behaviour: no-op when the frame
 // fits, and top-trim to the requested row count when it does not.
+func TestFrameHeightSubagentStatusMatrix(t *testing.T) {
+	for _, fullscreen := range []bool{false, true} {
+		for _, count := range []int{1, 7} {
+			for height := 0; height <= 15; height++ {
+				name := fmt.Sprintf("fullscreen=%v/agents=%d/height=%d", fullscreen, count, height)
+				t.Run(name, func(t *testing.T) {
+					m := statusTestModel(t, 80, height, count)
+					if fullscreen {
+						m.input.SetFullscreen(true, m.fullscreenRows(m.bottomChrome(0)))
+						m.relayout()
+					}
+					layout := m.bottomChromeLayout()
+					assembly, parts := frameAssemblyRows(&m)
+					if got := strings.Join(parts, " "); strings.Contains(got, "reserved=painted-violation") {
+						t.Fatalf("reserved != painted: %s", got)
+					}
+					// Explicit classification (spec 8.1 / 12.1): the composer alone
+					// can exceed the terminal (inline: composer taller than height;
+					// fullscreen: fullscreenMinRows floor). Those overflow the frame and
+					// are handled by clipFrameToHeight; only the fitting classes assert
+					// overflow == 0.
+					otherFixed := m.input.Height() + m.bottomChromeFixedRows()
+					overloadedInline := !fullscreen && otherFixed > height
+					tinyFullscreen := fullscreen && height < layout.totalRows()+fullscreenMinRows
+					if !overloadedInline && !tinyFullscreen && assembly > height {
+						t.Fatalf("assembly=%d height=%d chrome=%+v parts=%s", assembly, height, layout, strings.Join(parts, " "))
+					}
+					if tinyFullscreen && assembly < height {
+						t.Fatalf("tiny fullscreen classification disappeared: assembly=%d height=%d chrome=%+v", assembly, height, layout)
+					}
+					rows := screenRows(m)
+					if height > 0 && len(rows) != height {
+						t.Fatalf("painted rows=%d want=%d", len(rows), height)
+					}
+					if layout.statusRows > 0 && height > 0 {
+						if id, ok := m.subagentStatusRowAt(height - 1 - layout.overflowRow); !ok || id == "" {
+							t.Fatalf("last visible status row not clickable at clipped bottom: id=%q ok=%v layout=%+v", id, ok, layout)
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestFrameHeightSubagentPreviewQueueAndPendingOverlay(t *testing.T) {
+	for _, fullscreen := range []bool{false, true} {
+		m := statusTestModel(t, 80, 15, 7)
+		m.queueItems = []agenthost.QueuedPrompt{{ID: 1, Text: "first"}, {ID: 2, Text: "second"}}
+		m.openSubagentPreview("job-7")
+		m.ask = newAskPrompt([]agentcore.AskQuestion{{Question: "Continue?", Options: []string{"yes", "no"}}}, nil)
+		m.reconcileComposerFullscreen()
+		m.relayout()
+		if fullscreen {
+			// reconciliation must force the draft back inline under a blocking layer
+			m.input.SetFullscreen(false, 0)
+		}
+		layout := m.bottomChromeLayout()
+		if !layout.previewShown && !layout.previewHidden {
+			t.Fatal("preview state vanished rather than being shown or explicitly hidden")
+		}
+		if _, parts := frameAssemblyRows(&m); strings.Contains(strings.Join(parts, " "), "reserved=painted-violation") {
+			t.Fatalf("pending overlay left bottom reservation unpainted: %s", strings.Join(parts, " "))
+		}
+		if got := len(screenRows(m)); got != 15 {
+			t.Fatalf("pending overlay frame rows=%d want 15", got)
+		}
+	}
+}
+
+func TestFrameHeightBlockingOverlayExitsFullscreenAndPaintsBottom(t *testing.T) {
+	m := statusTestModel(t, 80, 12, 7)
+	m.input.SetValue("draft survives")
+	m.input.SetFullscreen(true, m.fullscreenRows(m.bottomChrome(0)))
+	m.openSubagentPreview("job-7")
+	m.relayout()
+	m.ask = newAskPrompt([]agentcore.AskQuestion{{Question: "Continue?", Options: []string{"yes", "no"}}}, nil)
+	m.reconcileComposerFullscreen()
+	if m.input.Fullscreen() || m.input.Value() != "draft survives" {
+		t.Fatalf("fullscreen reconciliation lost mode/draft: fullscreen=%v value=%q", m.input.Fullscreen(), m.input.Value())
+	}
+	if _, parts := frameAssemblyRows(&m); strings.Contains(strings.Join(parts, " "), "reserved=painted-violation") {
+		t.Fatalf("blocking overlay bottom reservation mismatch: %s", strings.Join(parts, " "))
+	}
+	if got := len(screenRows(m)); got != 12 {
+		t.Fatalf("frame rows=%d want 12", got)
+	}
+}
+
 func TestClipFrameToHeight(t *testing.T) {
 	if got := clipFrameToHeight("a\nb\nc", 5); got != "a\nb\nc" {
 		t.Errorf("fitting frame changed: %q", got)

@@ -1,7 +1,7 @@
 package agenthost
 
 // Tests for the sealed event face (event.go): every frame satisfies Event, the
-// interface cannot be implemented outside this package, all seventeen frames
+// interface cannot be implemented outside this package, all eighteen frames
 // exist, and the fields the translation and the front-ends depend on are
 // present with the right types.
 
@@ -13,7 +13,7 @@ import (
 	"github.com/roberChen/pigo/internal/agentcore"
 )
 
-// Compile-time proof that each of the twelve run-scoped, three session-scoped
+// Compile-time proof that each of the thirteen run-scoped, three session-scoped
 // and two internal / adapter-only (ViewChanged, RebuildReady) frames satisfies
 // Event. A frame that loses its isHostEvent marker stops compiling here.
 var (
@@ -26,6 +26,7 @@ var (
 	_ Event = SubAgentProgress{}
 	_ Event = SubAgentEnd{}
 	_ Event = CompactionStart{}
+	_ Event = CompactionProgress{}
 	_ Event = Compaction{}
 	_ Event = Telemetry{}
 	_ Event = Done{}
@@ -64,18 +65,18 @@ func TestP1_EventSealed(t *testing.T) {
 		}
 	})
 
-	t.Run("seventeen frames", func(t *testing.T) {
+	t.Run("eighteen frames", func(t *testing.T) {
 		runScoped := []Event{
 			RunStarted{}, TextDelta{}, ThinkingDelta{}, TurnEnd{},
 			ToolStart{}, ToolEnd{}, SubAgentProgress{}, SubAgentEnd{},
-			CompactionStart{}, Compaction{}, Telemetry{}, Done{},
+			CompactionStart{}, CompactionProgress{}, Compaction{}, Telemetry{}, Done{},
 		}
 		sessionScoped := []Event{Notice{}, QueueUpdate{}, ReloadNotice{}}
 		// ViewChanged is the host's internal history projection; RebuildReady is
 		// the remote adapter's in-band rebuild fence (rebuild.go).
 		internal := []Event{ViewChanged{}, RebuildReady{}}
-		if len(runScoped) != 12 {
-			t.Fatalf("run-scoped frames = %d, want 12", len(runScoped))
+		if len(runScoped) != 13 {
+			t.Fatalf("run-scoped frames = %d, want 13", len(runScoped))
 		}
 		if len(sessionScoped) != 3 {
 			t.Fatalf("session-scoped frames = %d, want 3", len(sessionScoped))
@@ -95,8 +96,8 @@ func TestP1_EventSealed(t *testing.T) {
 				t.Fatalf("frame %s does not implement Event", name)
 			}
 		}
-		if len(seen) != 17 {
-			t.Fatalf("distinct frames = %d, want 17", len(seen))
+		if len(seen) != 18 {
+			t.Fatalf("distinct frames = %d, want 18", len(seen))
 		}
 	})
 
@@ -182,6 +183,11 @@ func TestP1_EventSealed(t *testing.T) {
 		}
 		if f, ok := reflect.TypeOf(SubAgentProgress{}).FieldByName("Blocks"); !ok || f.Type != reflect.TypeOf([]agentcore.SubAgentBlock(nil)) {
 			t.Fatalf("SubAgentProgress.Blocks = %+v, want []agentcore.SubAgentBlock", f)
+		}
+		// CompactionProgress carries a cumulative snapshot: the content blocks
+		// travel as an agentcore.ContentList, never a pointer the host still owns.
+		if f, ok := reflect.TypeOf(CompactionProgress{}).FieldByName("Content"); !ok || f.Type != reflect.TypeOf(agentcore.ContentList(nil)) {
+			t.Fatalf("CompactionProgress.Content = %+v, want agentcore.ContentList", f)
 		}
 	})
 }

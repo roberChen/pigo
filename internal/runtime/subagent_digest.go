@@ -35,6 +35,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/roberChen/pigo/internal/agentcore"
 	"github.com/roberChen/pigo/internal/compaction"
@@ -230,7 +231,12 @@ func toolResultDetail(content agentcore.ContentList, isError bool) string {
 // pattern the run telemetry accumulator uses for the parallel tool-batch
 // goroutines.
 type subAgentDigest struct {
-	mu     sync.Mutex
+	mu sync.Mutex
+	// fitMu serializes fit passes over this digest: the child's event path and
+	// registry-wide refits (watchChild/unwatchChild) can call fit concurrently,
+	// and two passes interleaving spill decisions would both pick the same
+	// oldest block. Order: fitMu -> mu; mu is never held while waiting on fitMu.
+	fitMu  sync.Mutex
 	blocks []agentcore.SubAgentBlock
 	// seq is the last Seq handed out; Seq is global across the whole chain so a
 	// consumer can key a block by it instead of by position.
@@ -263,6 +269,50 @@ type subAgentDigest struct {
 	// landed marks that the last assistant message has ended. A repeated start or
 	// update before the next turn opens would otherwise append a duplicate region.
 	landed bool
+
+	// fblocks mirrors blocks one-for-one while retaining authoritative full
+	// bodies. The old blocks slice remains the bounded wire/progress view.
+	fblocks  []digestBlock
+	rev      uint64
+	instance uint64
+	bytes    int
+
+	desc      string
+	startedAt time.Time
+	activity  string
+	done      bool
+
+	// owner is assigned by the registry in watchChild before any fit and is read
+	// only while holding mu: fitLiveDigest (child event path) and fitAllLive
+	// (registration changes) run on different goroutines. observe deliberately
+	// does not call fit: registry-fit scheduling keeps spool I/O outside child
+	// events.
+	owner *SubAgentJobs
+	spool *transcriptSpool
+	// releasedRefs queues spool refs whose instance ownership was dropped under
+	// d.mu; observe drains them after unlocking so the registry lock is never
+	// taken in the inverted d.mu -> r.mu order.
+	releasedRefs []*spoolRef
+}
+
+// digestBlock is the full-content counterpart of one bounded metadata block.
+// Base revisions/lengths describe the oldest revision from which each field has
+// grown only by prefix extension; non-prefix writes reset that base.
+type digestBlock struct {
+	meta agentcore.SubAgentBlock
+	full agentcore.SubAgentTranscriptBlock
+
+	textBaseRev, argsBaseRev, resultBaseRev, diffBaseRev uint64
+	textBaseLen, argsBaseLen, resultBaseLen, diffBaseLen int
+	spilled                                              *spoolRef
+	esc                                                  escLen
+}
+
+type escLen struct {
+	rev                                          uint64
+	valid                                        bool
+	textLen, argsLen, resultLen, diffLen         int
+	textSpans, argsSpans, resultSpans, diffSpans []escSpan
 }
 
 // toolCallEntry is one tracked tool call: where its block sits in the chain, what
@@ -303,7 +353,26 @@ func (d *subAgentDigest) appendBlock(b agentcore.SubAgentBlock) int {
 	d.seq++
 	b.Seq = d.seq
 	d.blocks = append(d.blocks, b)
-	return len(d.blocks) - 1
+	full := agentcore.SubAgentTranscriptBlock{
+		Seq: b.Seq, Kind: b.Kind, ToolCallID: b.ToolCallID, ToolName: b.ToolName,
+		Failed: b.Failed, Done: b.Done, Tokens: b.Tokens,
+	}
+	if b.Kind == agentcore.SubAgentBlockImage {
+		full.ImageMime = b.Detail
+	}
+	fb := digestBlock{meta: b, full: full}
+	d.fblocks = append(d.fblocks, fb)
+	idx := len(d.blocks) - 1
+	d.touchBlock(idx)
+	return idx
+}
+
+// appendFullBlock is the common append entry for bodies that need more than the
+// bounded metadata projection. The metadata and full block remain one chain.
+func (d *subAgentDigest) appendFullBlock(b agentcore.SubAgentBlock, full agentcore.SubAgentTranscriptBlock) int {
+	idx := d.appendBlock(b)
+	d.setWholeBlock(idx, full)
+	return idx
 }
 
 // trackCall records that the block at idx is a tool call, so the result that
@@ -343,9 +412,20 @@ func (d *subAgentDigest) toolResult(tr agentcore.ToolResultMessage) (delta int) 
 		b.Done = true
 		b.Tokens = entry.callTokens + cost
 		d.blocks[entry.idx] = b
+		full := d.fblocks[entry.idx].full
+		full.Result = agentcore.ProjectToolResultText(tr.Content)
+		full.Diff, _ = agentcore.DetailsDiff(tr.Details)
+		full.Failed = tr.IsError
+		full.Done = true
+		full.ResultDone = true
+		full.Interrupted = false
+		full.LiveCapped = false
+		full.Tokens = b.Tokens
+		d.setWholeBlock(entry.idx, full)
+		d.fblocks[entry.idx].meta = b
 		return delta
 	}
-	idx := d.appendBlock(agentcore.SubAgentBlock{
+	idx := d.appendFullBlock(agentcore.SubAgentBlock{
 		Kind:       agentcore.SubAgentBlockToolResult,
 		ToolCallID: tr.ToolCallID,
 		ToolName:   tr.ToolName,
@@ -353,7 +433,14 @@ func (d *subAgentDigest) toolResult(tr agentcore.ToolResultMessage) (delta int) 
 		Failed:     tr.IsError,
 		Tokens:     cost,
 		Done:       true,
+	}, agentcore.SubAgentTranscriptBlock{
+		Kind: agentcore.SubAgentBlockToolResult, ToolCallID: tr.ToolCallID, ToolName: tr.ToolName,
+		Result: agentcore.ProjectToolResultText(tr.Content), Failed: tr.IsError,
+		Done: true, ResultDone: true, Tokens: cost,
 	})
+	if diff, ok := agentcore.DetailsDiff(tr.Details); ok {
+		d.setField(idx, transcriptFieldDiff, diff, true)
+	}
 	if d.toolResults == nil {
 		d.toolResults = make(map[string]*toolCallEntry)
 	}
@@ -384,13 +471,13 @@ func (d *subAgentDigest) appendMessage(m agentcore.Message) {
 				}
 			}
 			b.Done = true
-			d.appendBlock(b)
+			d.appendFullBlock(b, fullFromContent(c, b.Kind, true))
 		}
 	case agentcore.AssistantMessage:
 		for _, c := range msg.Content {
 			b := metaBlock(c)
 			b.Done = true
-			d.trackCall(d.appendBlock(b), b)
+			d.trackCall(d.appendFullBlock(b, fullFromContent(c, b.Kind, true)), b)
 		}
 	case agentcore.ToolResultMessage:
 		// A settled transcript's result merges onto its call block when the call
@@ -398,10 +485,13 @@ func (d *subAgentDigest) appendMessage(m agentcore.Message) {
 		// message precedes its result). Accounting is untouched here by design.
 		d.toolResult(msg)
 	case agentcore.CompactionMessage:
-		d.appendBlock(agentcore.SubAgentBlock{
+		d.appendFullBlock(agentcore.SubAgentBlock{
 			Kind:   agentcore.SubAgentBlockCompaction,
 			Tokens: compaction.EstimateTokens(msg),
 			Done:   true,
+		}, agentcore.SubAgentTranscriptBlock{
+			Kind: agentcore.SubAgentBlockCompaction, Text: msg.Summary,
+			Done: true, Tokens: compaction.EstimateTokens(msg),
 		})
 	}
 }
@@ -445,9 +535,19 @@ func (d *subAgentDigest) streamAssistant(a agentcore.AssistantMessage) {
 				b.Tokens += prev.Tokens - metaTokens(c)
 			}
 			d.blocks[idx] = b
+			full := d.fblocks[idx].full
+			full.Tokens = b.Tokens
+			d.setWholeBlock(idx, full)
+			incoming := fullFromContent(c, b.Kind, b.Done)
+			d.setField(idx, transcriptFieldText, incoming.Text, false)
+			d.setField(idx, transcriptFieldArgs, incoming.Args, false)
+			if b.Kind == agentcore.SubAgentBlockImage {
+				d.setImage(idx, incoming.ImageMime, incoming.ImageBytes)
+			}
+			d.fblocks[idx].meta = b
 			continue
 		}
-		d.trackCall(d.appendBlock(b), b)
+		d.trackCall(d.appendFullBlock(b, fullFromContent(c, b.Kind, b.Done)), b)
 		d.activeLen = i + 1
 	}
 	d.pending = compaction.EstimateTokens(a)
@@ -466,6 +566,16 @@ func (d *subAgentDigest) endAssistant(a agentcore.AssistantMessage) {
 	d.streamAssistant(a)
 	for i := d.activeBase; i < len(d.blocks); i++ {
 		d.blocks[i].Done = true
+		full := d.fblocks[i].full
+		full.Done = true
+		full.LiveCapped = false
+		if i-d.activeBase < len(a.Content) {
+			authoritative := fullFromContent(a.Content[i-d.activeBase], full.Kind, true)
+			full.Text = authoritative.Text
+			full.Args = authoritative.Args
+		}
+		d.setWholeBlock(i, full)
+		d.fblocks[i].meta = d.blocks[i]
 	}
 	d.active = false
 	d.activeLen = 0
@@ -504,7 +614,17 @@ func (d *subAgentDigest) observe(ev agentcore.AgentEvent) {
 		return
 	}
 	d.mu.Lock()
-	defer d.mu.Unlock()
+	defer func() {
+		refs := d.releasedRefs
+		d.releasedRefs = nil
+		owner := d.owner
+		d.mu.Unlock()
+		if owner != nil {
+			for _, ref := range refs {
+				owner.releaseInstanceRef(ref)
+			}
+		}
+	}()
 	switch e := ev.(type) {
 	case agentcore.TurnStartEvent:
 		// A new turn may legitimately send a message that looks like the last one.
@@ -535,12 +655,25 @@ func (d *subAgentDigest) observe(ev agentcore.AgentEvent) {
 			d.appendMessage(m)
 			d.trailing += compaction.EstimateTokens(m)
 		}
+	case agentcore.ToolExecutionUpdateEvent:
+		if entry := d.toolResults[e.ToolCallID]; entry != nil && entry.idx < len(d.fblocks) {
+			full := d.fblocks[entry.idx].full
+			if full.Kind == agentcore.SubAgentBlockToolCall && !full.ResultDone {
+				d.setField(entry.idx, transcriptFieldResult, agentcore.ProjectToolResultText(e.PartialResult.Content), false)
+				diff, _ := agentcore.DetailsDiff(e.PartialResult.Details)
+				d.setField(entry.idx, transcriptFieldDiff, diff, false)
+				full = d.fblocks[entry.idx].full
+				full.Failed = false
+				d.setWholeBlock(entry.idx, full)
+			}
+		}
 	case agentcore.ToolExecutionEndEvent:
 		tr := agentcore.ToolResultMessage{
 			RoleField:  agentcore.RoleToolResult,
 			ToolCallID: e.ToolCallID,
 			ToolName:   e.ToolName,
 			Content:    e.Result.Content,
+			Details:    e.Result.Details,
 			IsError:    e.IsError,
 		}
 		// The result lands on the call's own block; delta is the context cost it
@@ -548,7 +681,7 @@ func (d *subAgentDigest) observe(ev agentcore.AgentEvent) {
 		// re-announces the same call).
 		d.trailing += d.toolResult(tr)
 	case agentcore.CompactionEvent:
-		if e.ErrorMessage != "" || e.TokensAfter <= 0 {
+		if !compactionAccepted(e) {
 			// A failed or no-op compaction left the context as it was: nothing to
 			// record, and re-reporting the unchanged size would look like progress.
 			return
@@ -558,10 +691,13 @@ func (d *subAgentDigest) observe(ev agentcore.AgentEvent) {
 		d.usage = e.TokensAfter
 		d.trailing = 0
 		d.pending = 0
-		d.appendBlock(agentcore.SubAgentBlock{
+		d.appendFullBlock(agentcore.SubAgentBlock{
 			Kind:   agentcore.SubAgentBlockCompaction,
 			Tokens: compaction.EstimateTokens(agentcore.CompactionMessage{Summary: e.Summary}),
 			Done:   true,
+		}, agentcore.SubAgentTranscriptBlock{
+			Kind: agentcore.SubAgentBlockCompaction, Text: e.Summary,
+			Done: true, Tokens: compaction.EstimateTokens(agentcore.CompactionMessage{Summary: e.Summary}),
 		})
 	}
 }

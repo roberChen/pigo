@@ -6,6 +6,7 @@
 package compaction
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -617,6 +618,109 @@ func GenerateSummary(
 	return out.Summary, nil
 }
 
+// SummaryProgress is one cumulative snapshot of the summarization stream: the
+// reasoning and answer text produced so far plus the ordered provider blocks
+// they came from. Front-ends render it live so a compaction summary streams
+// like any other reply instead of appearing only once it is finished.
+//
+// Every field is cumulative, not a delta, and Content is a deep copy owned by
+// the callback: the drain goroutine never hands out a slice it will mutate.
+type SummaryProgress struct {
+	// Thinking is the concatenation of every thinking block, in order.
+	Thinking string
+	// Text is the concatenation of every text block, in order.
+	Text string
+	// Content is the ordered provider content snapshot (thinking/text blocks at
+	// least) the snapshot was derived from, deep-copied.
+	Content agentcore.ContentList
+}
+
+// ProgressFunc receives cumulative summarization snapshots. It is called
+// synchronously on the goroutine draining the provider stream, only when a
+// snapshot changed and was not throttled away (see progressEagerBytes), and
+// never from a terminal done event. When the stream ends with a snapshot still
+// held back by the throttle, one final catch-up snapshot carrying the full
+// cumulative output is delivered before the callback stops.
+type ProgressFunc func(SummaryProgress)
+
+// Publishing every changed partial costs O(n²) bytes, because every snapshot is
+// cumulative: a 16 KiB summary streamed in 2000 deltas would put ~32 MB through
+// the host wire and its bounded replay ring (8 MiB), evicting the run's own
+// frames and forcing reconnecting clients into a full rebuild. The two constants
+// below are the "doubling threshold" ladder internal/runtime/subagent.go already
+// uses for cumulative progress, and they cap the total at O(final size).
+//
+// A summarization stream that stays small — both under progressEagerBytes and
+// within progressEagerSnapshots published snapshots, which covers every ordinary
+// summary and every existing expectation about its frame sequence — is passed
+// through unchanged; past that, one snapshot per doubling of the running size
+// goes out.
+//
+// Why a count as well as a byte budget: an eager phase bounded by bytes alone
+// still emits one snapshot per provider delta until the running size crosses the
+// budget, so an 8-byte-per-delta stream would publish ~4096/8 = 512 snapshots
+// (≈1 MB, 65× the finished summary) before the ladder even engaged. Bounding the
+// eager burst at progressEagerSnapshots is what makes the total O(final size)
+// for small deltas too.
+const (
+	// progressEagerBytes is the largest snapshot that may be published eagerly.
+	progressEagerBytes = 4096
+	// progressEagerSnapshots is the burst budget: how many snapshots may go out
+	// before the ladder alone decides. Every snapshot published in the eager
+	// phase counts, so a stream of a handful of small changes is untouched.
+	progressEagerSnapshots = 8
+)
+
+// progressThrottled reports whether a snapshot should be withheld: emitted is
+// how many snapshots have been published so far, prevEmitSize is the size of the
+// last published one, and next is the size of the candidate.
+//
+// While the stream is small every change goes out. Past that, a snapshot ships
+// only when it has at least doubled since the last published one, or when it
+// shrank — a shorter rewrite or reset is something the previous frame cannot be
+// extended to carry, so it is never swallowed. A rewrite of the same length or
+// slightly longer is held back like any other increment until the next doubling;
+// the catch-up snapshot emitted when the stream ends guarantees the consumer's
+// last view is the full cumulative output either way.
+func progressThrottled(emitted, prevEmitSize, next int) bool {
+	if emitted < progressEagerSnapshots && next <= progressEagerBytes {
+		return false
+	}
+	if next < prevEmitSize {
+		return false
+	}
+	return next < 2*prevEmitSize
+}
+
+// contentLen is the byte weight of a content snapshot: the text of every text
+// and thinking block, the raw arguments of every tool call, and the payload of
+// every image. Unknown block kinds count as zero — they cannot be rendered
+// anyway, so they must not drive the threshold ladder.
+func contentLen(list agentcore.ContentList) int {
+	n := 0
+	for _, c := range list {
+		switch v := c.(type) {
+		case agentcore.TextContent:
+			n += len(v.Text)
+		case agentcore.ThinkingContent:
+			n += len(v.Thinking)
+		case agentcore.ToolCallContent:
+			n += len(v.Arguments)
+		case agentcore.ImageContent:
+			n += len(v.Data)
+		}
+	}
+	return n
+}
+
+// progressSize is the wire weight of one snapshot: its reasoning, its answer,
+// and its content blocks. Thinking and Text are derived from Content, so this
+// over-counts a block that appears in both; that only makes the ladder trip
+// slightly earlier, which is the safe direction for a bound.
+func progressSize(p SummaryProgress) int {
+	return len(p.Thinking) + len(p.Text) + contentLen(p.Content)
+}
+
 // GenerateSummaryOutput is GenerateSummary plus the user-instruction digest: the
 // same single request, the same single response, split into its two halves.
 //
@@ -624,6 +728,9 @@ func GenerateSummary(
 // embedded in the prompt so the model consolidates rather than restarts, which is
 // what makes the digest cumulative across compactions. Passing nil is the first
 // compaction of a session (or an older checkpoint that predates the section).
+//
+// It delegates to GenerateSummaryOutputWithProgress with a nil progress
+// callback, so callers that do not render live output keep their signature.
 func GenerateSummaryOutput(
 	ctx context.Context,
 	stream provider.StreamFn,
@@ -634,6 +741,38 @@ func GenerateSummaryOutput(
 	previousSummary string,
 	prevInstructions *agentcore.UserInstructionBlock,
 	cfg provider.StreamConfig,
+) (*SummaryOutput, error) {
+	return GenerateSummaryOutputWithProgress(ctx, stream, model, msgs, reserveTokens, inputBudgetTokens, previousSummary, prevInstructions, cfg, nil)
+}
+
+// GenerateSummaryOutputWithProgress is GenerateSummaryOutput plus live progress:
+// onProgress (when non-nil) is called with a cumulative SummaryProgress
+// snapshot for every changed partial event the summarizer stream produces, so a
+// front-end can render the summary's thinking and content blocks as they stream.
+//
+// Progress is derived only from the provider's partial events (start, thinking,
+// text, tool-call). A terminal done event never produces a snapshot — a fake or
+// non-streaming provider that only emits a done event remains silent, exactly as
+// before — and an unchanged snapshot is skipped so a provider that resends the
+// same partial twice costs nothing. Past progressEagerBytes (4096) or
+// progressEagerSnapshots (8) the snapshots are additionally thinned by a doubling
+// threshold (see progressThrottled), so a long summary costs O(final size) bytes
+// on the wire instead of O(n²); a stream that stays under the thresholds
+// publishes every change. When the drain loop ends with a changed snapshot still
+// withheld, one catch-up snapshot carrying the final cumulative output is
+// delivered so a live view never stops at an earlier prefix. Neither the
+// returned summary nor the skip semantics depend on the throttle.
+func GenerateSummaryOutputWithProgress(
+	ctx context.Context,
+	stream provider.StreamFn,
+	model provider.Model,
+	msgs []agentcore.Message,
+	reserveTokens int,
+	inputBudgetTokens int,
+	previousSummary string,
+	prevInstructions *agentcore.UserInstructionBlock,
+	cfg provider.StreamConfig,
+	onProgress ProgressFunc,
 ) (*SummaryOutput, error) {
 	base := summarizationPrompt
 	if previousSummary != "" {
@@ -703,7 +842,84 @@ func GenerateSummaryOutput(
 	// Drain events so the stream's result is populated, then read the final
 	// message. Failures ride the stream as a terminal message per the provider
 	// contract, so inspect StopReason rather than only the returned error.
-	for range s.Events() {
+	//
+	// The drain is also where live progress comes from: every partial event
+	// carries the whole assistant message as it stands, so a snapshot can be
+	// derived from it without any extra state. The terminal done event is
+	// deliberately not a progress source, so a provider that only returns the
+	// finished message emits nothing (the previous behavior).
+	var (
+		last     SummaryProgress
+		haveLast bool
+		// lastEmitSize is the size of the last snapshot actually handed to the
+		// callback; the doubling ladder in progressThrottled is measured against
+		// it, while change detection stays measured against last. A changed
+		// snapshot that the ladder holds back still updates last (it is no longer
+		// news) but not lastEmitSize, so the next partial is compared with what
+		// the consumer really has.
+		lastEmitSize int
+		// emitted counts the snapshots actually published, so the eager burst
+		// budget (progressEagerSnapshots) is independent of how many throttled
+		// partials were skipped.
+		emitted int
+		// pendingFinal is set when a changed snapshot was withheld by the
+		// throttle and cleared whenever a snapshot is published. A stream that
+		// ends with it set gets one catch-up snapshot of last, so the consumer's
+		// final view is the full cumulative output and not an earlier prefix.
+		pendingFinal bool
+	)
+	for ev := range s.Events() {
+		if onProgress == nil {
+			continue
+		}
+		var partial agentcore.AssistantMessage
+		switch e := ev.(type) {
+		case provider.StreamThinkingEvent:
+			partial = e.Partial
+		case provider.StreamTextEvent:
+			partial = e.Partial
+		case provider.StreamStartEvent:
+			partial = e.Partial
+		case provider.StreamToolCallEvent:
+			partial = e.Partial
+		default:
+			// StreamDoneEvent / StreamErrorEvent: terminal, never progress.
+			continue
+		}
+		snap := summarizeProgress(partial.Content)
+		if snap.Thinking == "" && snap.Text == "" && len(snap.Content) == 0 {
+			continue // ignore an empty initial snapshot
+		}
+		if haveLast && snap.Thinking == last.Thinking && snap.Text == last.Text && contentListEqual(snap.Content, last.Content) {
+			continue
+		}
+		last = snap
+		haveLast = true
+		size := progressSize(snap)
+		if progressThrottled(emitted, lastEmitSize, size) {
+			pendingFinal = true
+			continue // ladders hold this one back; the next doubling will ship it
+		}
+		lastEmitSize = size
+		emitted++
+		pendingFinal = false
+		// Hand out a second deep copy: the callback owns what it receives and
+		// cannot alias the snapshot kept for the next comparison.
+		onProgress(SummaryProgress{
+			Thinking: snap.Thinking,
+			Text:     snap.Text,
+			Content:  cloneProgressContent(snap.Content),
+		})
+	}
+	// Catch-up: the stream ended on a changed snapshot the throttle withheld, so
+	// publish it now. A done-only provider never set haveLast and stays silent;
+	// an ordinary short stream published its last change eagerly and is a no-op.
+	if onProgress != nil && pendingFinal && haveLast {
+		onProgress(SummaryProgress{
+			Thinking: last.Thinking,
+			Text:     last.Text,
+			Content:  cloneProgressContent(last.Content),
+		})
 	}
 	final, resErr := s.Result(ctx)
 	if resErr != nil {
@@ -781,4 +997,80 @@ func asciiIndexFold(s, substr string) int {
 		}
 	}
 	return -1
+}
+
+// summarizeProgress derives a cumulative snapshot from a partial assistant
+// message's content list: thinking blocks concatenated in order, text blocks
+// concatenated in order, and a deep copy of the ordered blocks themselves.
+func summarizeProgress(content agentcore.ContentList) SummaryProgress {
+	return SummaryProgress{
+		Thinking: agentcore.ThinkingText(content),
+		Text:     agentcore.ContentToText(content),
+		Content:  cloneProgressContent(content),
+	}
+}
+
+// cloneProgressContent deep-copies a content list so a snapshot handed to a
+// progress callback shares no mutable bytes with the provider's partial
+// message. The compaction package cannot import internal/agenthost (that would
+// be an import cycle), so it keeps its own small copy of the rule: value blocks
+// are copied by value, and the one block that owns bytes
+// (ToolCallContent.Arguments) has them copied.
+func cloneProgressContent(list agentcore.ContentList) agentcore.ContentList {
+	if list == nil {
+		return nil
+	}
+	out := make(agentcore.ContentList, len(list))
+	for i, c := range list {
+		switch v := c.(type) {
+		case agentcore.ToolCallContent:
+			if v.Arguments != nil {
+				v.Arguments = append(json.RawMessage(nil), v.Arguments...)
+			}
+			out[i] = v
+		case agentcore.TextContent, agentcore.ThinkingContent, agentcore.ImageContent:
+			out[i] = v
+		default:
+			out[i] = c
+		}
+	}
+	return out
+}
+
+// contentListEqual compares two content snapshots block by block, treating a
+// nil and an empty list as equal. It is what lets progress skip an unchanged
+// snapshot without hashing strings or allocating.
+func contentListEqual(a, b agentcore.ContentList) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !contentEqual(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// contentEqual compares two content blocks of the kinds the summarizer stream
+// produces. Unknown kinds compare unequal, which is conservative: it forces the
+// snapshot through rather than swallowing a change.
+func contentEqual(a, b agentcore.Content) bool {
+	switch x := a.(type) {
+	case agentcore.TextContent:
+		y, ok := b.(agentcore.TextContent)
+		return ok && x == y
+	case agentcore.ThinkingContent:
+		y, ok := b.(agentcore.ThinkingContent)
+		return ok && x == y
+	case agentcore.ToolCallContent:
+		y, ok := b.(agentcore.ToolCallContent)
+		return ok && x.Type == y.Type && x.ID == y.ID && x.Name == y.Name &&
+			x.ThoughtSignature == y.ThoughtSignature && bytes.Equal(x.Arguments, y.Arguments)
+	case agentcore.ImageContent:
+		y, ok := b.(agentcore.ImageContent)
+		return ok && x == y
+	default:
+		return false
+	}
 }

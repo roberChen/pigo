@@ -49,7 +49,8 @@ func wireDTORegistry() map[string]reflect.Type {
 		WireSessionSetThinkingParams{}, WireSessionSetMCPParams{}, WireSkillDetailParams{},
 		WireComposePromptParams{}, WireSessionInvokeParams{}, WireEventTicketParams{},
 		WireIssueTokenParams{}, WireToolAttachParams{}, WireToolInputParams{},
-		WireToolDetachParams{},
+		WireToolDetachParams{}, WireSubAgentTranscriptParams{}, WireSubAgentBlockVersion{},
+		WireSubAgentTranscriptBlock{}, WireSubAgentTranscriptResult{},
 		// method results
 		WireHelloResult{}, WireHostStatus{}, WireEventTicket{}, WireIssueTokenResult{},
 		WireDetachResult{}, WireSessionDetachResult{}, WireShutdownResult{},
@@ -62,6 +63,7 @@ func wireDTORegistry() map[string]reflect.Type {
 		WireEvent{}, WireRunStartedData{}, WireTextDeltaData{}, WireThinkingDeltaData{},
 		WireTurnEndData{}, WireToolStartData{}, WireToolEndData{}, WireSubAgentBlock{},
 		WireSubAgentProgressData{}, WireSubAgentEndData{}, WireCompactionStartData{},
+		WireCompactionProgressData{},
 		WireDoneData{}, WireNoticeData{}, WireQueuedPrompt{}, WireQueueUpdateData{},
 		WireReloadNoticeData{}, WireSessionClosedData{}, WireStateChangedData{},
 		WireResyncRequiredData{}, WireStreamReadyData{}, WireToolViewData{},

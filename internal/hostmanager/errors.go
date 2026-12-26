@@ -8,6 +8,7 @@
 package hostmanager
 
 import (
+	"context"
 	"errors"
 
 	"github.com/roberChen/pigo/internal/agenthost"
@@ -46,6 +47,25 @@ func hostError(err error) error {
 		return hostapi.NewError(hostapi.ErrCodeNoSuchCall, "no such tool call")
 	case errors.Is(err, agenthost.ErrDetached):
 		return hostapi.NewError(hostapi.ErrCodeDetached, "the attachment was detached")
+	case errors.Is(err, context.Canceled):
+		return hostapi.NewError(hostapi.ErrCodeCancelled, "the request was cancelled")
+	case errors.Is(err, context.DeadlineExceeded):
+		return hostapi.NewError(hostapi.ErrCodeDeadline, "the request deadline was exceeded")
+	case errors.Is(err, agenthost.ErrNoSuchSubAgent):
+		return hostapi.NewErrorData(hostapi.ErrCodeNotFound, "sub-agent not found",
+			map[string]string{"reason": hostapi.SubAgentReasonNotFound})
+	case errors.Is(err, agenthost.ErrTranscriptCursorExpired):
+		return hostapi.NewErrorData(hostapi.ErrCodeNotFound, "transcript cursor expired",
+			map[string]string{"reason": hostapi.SubAgentReasonCursorExpired})
+	case errors.Is(err, agenthost.ErrTranscriptTooLarge):
+		return hostapi.NewErrorData(hostapi.ErrCodePayloadTooLarge,
+			"sub-agent transcript fragment exceeds frame limit",
+			map[string]string{"reason": hostapi.SubAgentReasonPayloadTooLarge})
+	case errors.Is(err, agenthost.ErrTranscriptUnsupported):
+		return hostapi.NewError(hostapi.ErrCodeUnsupported,
+			"sub-agent transcript is not supported by this host")
+	case errors.Is(err, agenthost.ErrTranscriptForbidden):
+		return hostapi.NewError(hostapi.ErrCodeForbidden, "sub-agent transcript is forbidden")
 	// Configuration values the host cannot resolve are the caller's mistake, not
 	// an internal failure: a model id with no provider (or an empty one) and a
 	// thinking level outside the seven-value enum both answer invalid-params

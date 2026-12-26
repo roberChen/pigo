@@ -282,9 +282,9 @@ func TestModelSubagentPanelLifecycle(t *testing.T) {
 	if row := m.subagents.byID["task-1"]; row == nil || row.activity != "Editing" {
 		t.Fatalf("row after progress = %+v, want activity=Editing", row)
 	}
-	// The collapsed inspector uses a disclosure triangle and live activity.
-	if view := m.View().Content; !strings.Contains(view, "▸ build parser") || !strings.Contains(view, "Editing") {
-		t.Errorf("view missing panel line: %q", view)
+	// The running child replaces the bottom status bar with a numbered status row.
+	if view := m.View().Content; !strings.Contains(view, "1/1 · build parser") || !strings.Contains(view, "Editing") {
+		t.Errorf("view missing status line: %q", view)
 	}
 
 	// A non-task tool must not open a panel row.
@@ -297,8 +297,8 @@ func TestModelSubagentPanelLifecycle(t *testing.T) {
 	if got := m.subagents.active(); got != 0 {
 		t.Errorf("active after task end = %d, want 0", got)
 	}
-	if view := m.View().Content; strings.Contains(view, "▸ build parser") {
-		t.Errorf("view still shows retired panel line: %q", view)
+	if view := m.View().Content; strings.Contains(view, "1/1 · build parser") {
+		t.Errorf("view still shows retired status line: %q", view)
 	}
 }
 
@@ -358,8 +358,8 @@ func TestModelSubagentPanelHeightReservation(t *testing.T) {
 
 	m = apply(t, m, toolStartMsg{id: "t1", name: "task", input: map[string]any{"description": "a"}})
 	m = apply(t, m, toolStartMsg{id: "t2", name: "task", input: map[string]any{"description": "b"}})
-	if got := m.transcript.viewportHeight(); got != base-2 {
-		t.Errorf("transcript height with 2 panel rows = %d, want %d (base %d - 2)", got, base-2, base)
+	if got := m.transcript.viewportHeight(); got != base-1 {
+		t.Errorf("transcript height with 2 bottom status rows = %d, want %d (base %d - 1)", got, base-1, base)
 	}
 	// Every rendered frame stays exactly Height rows tall regardless of the panel.
 	if got := strings.Count(m.View().Content, "\n"); got != 19 {
@@ -387,22 +387,18 @@ func TestModelSubagentPanelNavigation(t *testing.T) {
 	}
 	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyDown})
 
-	// Enter expands the selected row into one metadata line per block.
+	// Enter establishes the preview target. D2 supplies transcript content; D1
+	// never paints bounded metadata as inline transcript rows.
 	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
-	if got := m.subagents.expandedID(); got != "b" {
-		t.Fatalf("expandedID after enter = %q, want b", got)
+	if got := m.inspector.targetID; got != "b" || m.inspector.mode != inspectorPreview {
+		t.Fatalf("preview after enter: mode=%v target=%q, want preview/b", m.inspector.mode, got)
 	}
 	content := stripANSI(m.renderContent())
-	if !strings.Contains(content, "002 thinking") || !strings.Contains(content, "004 tool edit") {
-		t.Errorf("expanded render missing block metadata:\n%s", content)
+	if !strings.Contains(content, "❯ 2/2 · task B") {
+		t.Errorf("selected status row missing:\n%s", content)
 	}
-	// The inspector is a cost view, not a second transcript: the child's own
-	// words — the thinking and text blocks' Detail in inspectorBlocks — stay in
-	// the child's session and must never be rendered.
-	for _, leaked := range []string{"the tokenizer drops EOF", "I'll update the lexer"} {
-		if strings.Contains(content, leaked) {
-			t.Errorf("expanded render leaked child text %q:\n%s", leaked, content)
-		}
+	if strings.Contains(content, "002 thinking") || strings.Contains(content, "004 tool edit") {
+		t.Errorf("inline expansion returned:\n%s", content)
 	}
 
 	// Esc collapses/clears the selection and does NOT quit (no quit command).
@@ -551,7 +547,7 @@ func TestModelSubagentBackgroundJobRetires(t *testing.T) {
 	if got := m.subagents.active(); got != 0 {
 		t.Fatalf("active after the background child settled = %d, want 0", got)
 	}
-	if view := screenTextOf(m); strings.Contains(view, "▸ bg work") {
+	if view := screenTextOf(m); strings.Contains(view, "1/1 · bg work") {
 		t.Errorf("view still paints the settled sub-agent row:\n%s", view)
 	}
 
