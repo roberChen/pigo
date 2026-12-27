@@ -25,6 +25,30 @@ import (
 // change that, so the auto-compaction retry loop stops instead of spinning.
 var ErrNoRoomForConversation = errors.New("compaction: summarization request has no room for the conversation")
 
+// ErrSummaryTruncated marks a summarization response that hit the output cap
+// (StopReasonLength) or the hard checkpoint-size ceiling. It is permanent after
+// one strict retry: a truncated or oversized checkpoint must never be installed.
+var ErrSummaryTruncated = errors.New("compaction: summary output exceeded budget")
+
+const (
+	// maxSummaryOutputTokens is the soft target for the summarization reply: a
+	// checkpoint that stays under it is cheap to re-send on every later turn.
+	maxSummaryOutputTokens = 8192
+	// hardSummaryOutputTokens is the hard ceiling enforced even when a provider
+	// ignores max_tokens.
+	hardSummaryOutputTokens = 12288
+	// maxSummaryBytes is the last-line runtime guard against a provider that
+	// ignores max_tokens entirely (64 KiB UTF-8). It is a safety limit, not a
+	// normal target.
+	maxSummaryBytes = 64 * 1024
+	// maxFileListChars caps each <read-files>/<modified-files> block in the
+	// assembled checkpoint.
+	maxFileListChars = 6000
+	// maxInstructionDigestChars caps the model-written standing-instruction digest
+	// so it cannot crowd out the technical summary.
+	maxInstructionDigestChars = 6000
+)
+
 // SUMMARIZATION_SYSTEM_PROMPT instructs the model to only emit the structured
 // summary and never continue the conversation.
 //
@@ -99,9 +123,9 @@ First, work through the conversation in a private analysis pass:
 <analysis>
 Walk the messages in order. Track what the user asked for, what was actually executed and what its output said, what was tried and did not work (with the reason), what was decided and why, and what is still unresolved. Be precise about what was verified versus what was merely intended.
 
-Then, separately, list every fact the work DISCOVERED — each thing that cost a read, a grep, a search or a command to learn: which file actually holds a symbol, what a struct's fields are called, how a function decides its branch, which of two similarly named files is the live one, what a config key really does, which command with which flags was the one that worked, what an error message means in this codebase. For each, note where it was found (path + symbol or line) and how it was verified. This list is the most expensive thing in the conversation to re-derive, so it must survive verbatim.
+Then, separately, list every fact the work DISCOVERED — each thing that cost a read, a grep, a search or a command to learn: which file actually holds a symbol, what a struct's fields are called, how a function decides its branch, which of two similarly named files is the live one, what a config key really does, which command with which flags was the one that worked, what an error message means in this codebase. For each, note where it was found (path + symbol or line) and how it was verified. Prioritize the discoveries that the current task still depends on; deduplicate restatements and keep only what the next reader cannot cheaply re-read.
 
-The transcript may contain a line starting with "--- most recent turn below": everything after it is the turn the work is currently on, so give it full resolution and let everything before it be compressed to what it explains about that turn — except the discoveries above, which never get compressed away. This block is discarded by the harness — use it to get the summary right; do not write it for a reader.
+The transcript may contain a line starting with "--- most recent turn below": everything after it is the turn the work is currently on, so give it full resolution and let everything before it be compressed to what it explains about that turn — while the active request, its constraints, blockers and next steps come first. This block is discarded by the harness — use it to get the summary right; do not write it for a reader.
 </analysis>
 
 Then, after the closing </analysis> tag, write the summary itself in this EXACT format:
@@ -153,13 +177,30 @@ RULES:
 - Report evidence, not intention. "Tests pass" only when a run's output said so; otherwise "tests not run" or "tests failing with …". Never list work as Done because it was discussed, planned, or attempted — only because it was performed and checked.
 - Preserve exact literals: file paths, directory restrictions, function and variable names, commands incl. flags, error messages, URLs, API shapes, versions, numbers.
 - Carry the user's prohibitions and explicit "do not" rules word for word into Constraints & Preferences.
-- The next reader must not have to rediscover anything you already know. Every fact that took a read, a grep or a command to establish belongs in this summary: the file a symbol really lives in, the shape of a type, why a branch exists, which of two candidate files is the live one, what an error message means here. Missing it means the next turn redoes the same search, spends the same tokens, and may conclude something different. A discovery is never the line to cut for length; a pleasantry or a restated tool output is.
+- Keep discoveries that still affect the work so the next reader need not rediscover them: the file holding a symbol, a type's shape, why a branch exists, which candidate file is live, what an error means. Drop restatements and cheaply re-readable facts; never sacrifice the current task for history.
+- This checkpoint is re-sent every turn, so it has a bounded token and byte budget. Prioritize: (1) current request, constraints and acceptance; (2) in-progress state, blockers, next steps; (3) files being modified and verification; (4) active decisions; (5) done work as a one-line ledger; (6) only still-relevant discoveries.
 - Prefer the map to the narrative. "internal/cli/run/run.go builds the tool set in SetupEnv" is worth more than a paragraph saying tools get built. Give the location, the symbol and the fact, not the story of finding them.
 - Record what was RULED OUT as clearly as what was chosen, including how it was ruled out (the grep that found nothing, the file that does not hold the symbol, the call that panics). A dead end that is not written down gets walked again.
-- The last turn is the one being continued, so summarize it at full resolution even if the rest is compressed to a line each. Its result, its failure, and the exact thing it revealed come first in Critical Context. Older turns earn space by what they explain about it.
+- The last turn is the one being continued, so summarize it at full resolution even if the rest is compressed to a line each. Its result, its failure, and the exact thing it revealed come first in Critical Context. Older turns earn space only by what they explain about the current task.
 - Make Next Steps start with the single next action, concrete enough to execute without re-reading anything above — name the file and the symbol it lands in. Do not restate finished work as pending.
-- Be dense and specific. Drop pleasantries, restated tool output, and anything the sections above already imply. If a section is empty, write "(none)" rather than padding it or dropping the heading.
-- Keep each section concise. Preserve exact file paths, function names, and error messages. Concise means no wasted words, never missing facts: when length is a problem, compress the prose, never the discoveries.`
+- Be dense and specific. Drop pleasantries, restated tool output, and anything the sections above already imply. If a section is empty, write "(none)" rather than padding it or dropping the heading. Stay concise enough to fit the checkpoint budget without dropping the current task or its constraints.
+- Keep each section concise. Preserve exact file paths, function names, and error messages. Concise means no wasted words: when length is a problem, compress the prose and drop low-value history, never the current task.`
+
+// strictSummaryAddendum is appended to the template on the single strict retry
+// after a truncated or oversized summary. It asks the model to sacrifice
+// low-value history explicitly rather than repeat the first failure.
+const strictSummaryAddendum = `
+
+STRICT LENGTH RETRY: your previous summary exceeded the output budget. Produce a shorter checkpoint now. Compress or drop low-value history: background narrative, repeated discoveries, completed detail, and long code maps. Keep, in this order: the current request and its constraints, in-progress work and next steps, blockers and failing errors, files currently being modified, active decisions. A shorter checkpoint that preserves the current task is required.`
+
+// strictSummaryAddendumShort is the compact form used when the window is too
+// small for the full addendum plus a usable transcript. Without this a strict
+// retry on a tiny window would fail with ErrNoRoomForConversation before the
+// model was ever asked, making the retry useless exactly where truncation is
+// most likely.
+const strictSummaryAddendumShort = `
+
+STRICT LENGTH RETRY: produce a shorter checkpoint now; keep the current request and constraints, in-progress work, next steps and blockers.`
 
 // updateSummarizationPrompt incorporates new messages into an existing summary
 // (pi's UPDATE_SUMMARIZATION_PROMPT, extended with the same rules).
@@ -172,21 +213,19 @@ const updateSummarizationPrompt = `The messages above are NEW conversation messa
 First, work through the new messages in a private analysis pass:
 
 <analysis>
-What did the new messages establish? What changed since the previous summary — which items moved to done, which new work started, what failed and why, what decision was made? Above all: what did they DISCOVER that the previous summary does not already contain — a file that turned out to hold the symbol, the real shape of a type, a config key's actual effect, the command with the flags that worked, what an error means here? Each of those cost a read or a run to learn and would cost the same again. Compare against <previous-summary> so nothing already recorded is lost or duplicated. If the transcript contains a line starting with "--- most recent turn below", everything after it is the turn in progress: that is the part the next reader picks up, so it gets the detail. This block is discarded by the harness.
+What did the new messages establish? What changed since the previous summary — items moved to done, work started, failures and their reasons, decisions? What did they DISCOVER that the previous summary lacks — the file holding a symbol, a type's shape, a config key's effect, the command that worked, what an error means here? Compare against <previous-summary> to avoid losing or duplicating facts. If the transcript contains a line starting with "--- most recent turn below", everything after it is the turn in progress: that is what the next reader picks up, so it gets the detail. This block is discarded by the harness.
 </analysis>
 
 Then, after the closing </analysis> tag, output the updated summary in the same EXACT format as the previous one.
 
 Update the existing structured summary with new information. RULES:
-- PRESERVE all existing information from the previous summary
-- ADD new progress, decisions, and context from the new messages
-- UPDATE the Progress section: move items from "In Progress" to "Done" when completed
-- UPDATE "Next Steps" based on what was accomplished
-- PRESERVE exact file paths, function names, and error messages
-- PRESERVE every discovered fact in Files & Code Map and Critical Context. These entries are what the next reader would otherwise have to rediscover with the same reads and commands, so they are the LAST thing to drop, not the first — compress the prose around them, never them.
-- ADD each new discovery to Files & Code Map: the file that turned out to hold the symbol, the shape of a type, the region being worked on, the file checked and ruled out (say so — "not here, it is in X" prevents the repeat search).
-- The newest messages are the ones being continued, so they get full resolution even if older sections are compressed to a line each: their result or failure, and the exact thing they revealed, move to the top of Critical Context. Retire an older entry only when a new one explains it, never merely to save space.
-- If something is no longer relevant, you may remove it — but "no longer the current task" is not "no longer relevant": a fact about the code stays useful for the rest of the session.
+- KEEP what still matters for the current task; deduplicate and compress the rest. The checkpoint is re-sent every turn, so it has a bounded token and byte budget.
+- PRIORITIZE: (1) current request, constraints and acceptance; (2) in-progress state, blockers, next steps; (3) files being modified and verification; (4) active decisions; (5) done work as a one-line ledger; (6) only still-relevant discoveries.
+- ADD new progress, decisions and context; UPDATE "Next Steps" and move finished items to "Done".
+- PRESERVE exact file paths, function names and error messages.
+- KEEP still-relevant discoveries so the next reader need not rediscover them: the file holding a symbol, a type's shape, the active region, the file ruled out. Drop restatements and cheaply re-readable facts; never sacrifice the current task for history.
+- ADD each new discovery to Files & Code Map; keep proven dead ends and ruled-out files so they are not retried.
+- The newest messages get full resolution even if older sections compress to a line each: their result or failure and what it revealed move to the top of Critical Context.
 
 Ground every claim in the conversation. Never invent a file, command, output or outcome, and never mark work Done because it was discussed rather than performed and checked. Report evidence, not intention. When the new messages contradict the previous summary, the new messages are what actually happened — correct the summary instead of carrying both.
 
@@ -212,7 +251,7 @@ Use this EXACT format:
 - **[Decision]**: [Brief rationale] (preserve all previous, add new)
 
 ## Files & Code Map
-- [path/to/file.go — what it is FOR, the symbols that matter, the region being worked on; "(read)" or "(modified: what changed)". Preserve every previous line and add what the new messages discovered or ruled out.]
+- [path/to/file.go — what it is FOR, the symbols that matter, the region being worked on; "(read)" or "(modified: what changed)". Keep still-relevant lines; add what the new messages discovered or ruled out.]
 
 ## Errors & Failed Attempts
 - [Preserve previous failures so they are not retried; add new ones with their error text]
@@ -308,19 +347,83 @@ func computeFileLists(ops FileOperations) (readFiles, modifiedFiles []string) {
 }
 
 // formatFileOperations renders the file lists as <read-files>/<modified-files>
-// metadata blocks appended to a summary, or "" when both lists are empty.
+// metadata blocks appended to a summary, or "" when both lists are empty. Each
+// block is capped at maxFileListChars with a deterministic "… (+K more)" marker
+// so a long session's path lists cannot blow the checkpoint budget.
 func formatFileOperations(readFiles, modifiedFiles []string) string {
 	var sections []string
 	if len(readFiles) > 0 {
-		sections = append(sections, "<read-files>\n"+strings.Join(readFiles, "\n")+"\n</read-files>")
+		sections = append(sections, capFileListBlock("read-files", readFiles))
 	}
 	if len(modifiedFiles) > 0 {
-		sections = append(sections, "<modified-files>\n"+strings.Join(modifiedFiles, "\n")+"\n</modified-files>")
+		sections = append(sections, capFileListBlock("modified-files", modifiedFiles))
 	}
 	if len(sections) == 0 {
 		return ""
 	}
 	return "\n\n" + strings.Join(sections, "\n\n")
+}
+
+// capFileListBlock renders one <tag>…</tag> file-list block, shortening the list
+// from the tail when the block would exceed maxFileListChars. The marker names
+// how many entries were omitted so the model knows the list is partial.
+func capFileListBlock(tag string, files []string) string {
+	render := func(kept []string, omitted int) string {
+		var b strings.Builder
+		b.WriteString("<")
+		b.WriteString(tag)
+		b.WriteString(">\n")
+		if len(kept) > 0 {
+			b.WriteString(strings.Join(kept, "\n"))
+			b.WriteString("\n")
+		}
+		if omitted > 0 {
+			b.WriteString(fmt.Sprintf("… (+%d more)\n", omitted))
+		}
+		b.WriteString("</")
+		b.WriteString(tag)
+		b.WriteString(">")
+		return b.String()
+	}
+	fits := func(kept int) bool {
+		return utf8.RuneCountInString(render(files[:kept], len(files)-kept)) <= maxFileListChars
+	}
+	if fits(len(files)) {
+		return render(files, 0)
+	}
+	empty := render(nil, len(files))
+	if utf8.RuneCountInString(empty) > maxFileListChars {
+		return truncateRunes(empty, maxFileListChars)
+	}
+	// The rendered block grows with the number of kept entries, so binary search
+	// for the largest prefix that fits rather than re-rendering once per file.
+	lo, hi := 0, len(files)
+	for lo < hi {
+		mid := (lo + hi + 1) / 2
+		if fits(mid) {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	return render(files[:lo], len(files)-lo)
+}
+
+// truncateRunes returns text capped at n runes, never splitting a multi-byte
+// character. It is used where a cap is expressed in characters rather than
+// bytes.
+func truncateRunes(text string, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	r := []rune(text)
+	if len(r) <= n {
+		return text
+	}
+	if n == 1 {
+		return "…"
+	}
+	return string(r[:n-1]) + "…"
 }
 
 // toolResultMaxChars caps a tool result's serialized text in the summarization
@@ -880,7 +983,49 @@ func GenerateSummaryOutputWithProgress(
 	onProgress ProgressFunc,
 ) (*SummaryOutput, error) {
 	return generateSummaryOutputWithProgress(ctx, stream, model, msgs, reserveTokens, inputBudgetTokens,
-		previousSummary, prevInstructions, cfg, onProgress, true)
+		previousSummary, prevInstructions, cfg, onProgress, true, false, 0)
+}
+
+// computeSummaryMaxTokens derives the summarization reply allowance from the
+// reserve, the model's own cap, the remaining input budget after the fixed
+// prompt, and the hard checkpoint ceiling. The result is always >= 0.
+func computeSummaryMaxTokens(reserveTokens, inputBudgetTokens, fixedChars, modelMaxOutput int) int {
+	maxTokens := (reserveTokens * 8) / 10
+	if maxTokens < 0 {
+		maxTokens = 0
+	}
+	if modelMaxOutput > 0 && modelMaxOutput < maxTokens {
+		maxTokens = modelMaxOutput
+	}
+	if maxTokens > hardSummaryOutputTokens {
+		maxTokens = hardSummaryOutputTokens
+	}
+	if inputBudgetTokens > 0 {
+		const minConversationChars = 256
+		minInputTokens := (fixedChars + minConversationChars + charsPerToken - 1) / charsPerToken
+		if allowance := inputBudgetTokens - minInputTokens; maxTokens > allowance {
+			maxTokens = allowance
+			if maxTokens < 0 {
+				maxTokens = 0
+			}
+		}
+		if maxTokens > inputBudgetTokens/3 {
+			maxTokens = inputBudgetTokens / 3
+		}
+	}
+	return maxTokens
+}
+
+// checkSummaryBudget enforces the hard token and byte ceiling on a finished
+// checkpoint text. It returns ErrSummaryTruncated when the text is too large.
+func checkSummaryBudget(text string) error {
+	if len(text) > maxSummaryBytes {
+		return fmt.Errorf("%w: %d bytes exceeds %d", ErrSummaryTruncated, len(text), maxSummaryBytes)
+	}
+	if tokens := ceilDiv(len(text), charsPerToken); tokens > hardSummaryOutputTokens {
+		return fmt.Errorf("%w: ~%d tokens exceeds %d", ErrSummaryTruncated, tokens, hardSummaryOutputTokens)
+	}
+	return nil
 }
 
 // generateSummaryOutputWithProgress is the shared implementation behind
@@ -899,6 +1044,8 @@ func generateSummaryOutputWithProgress(
 	cfg provider.StreamConfig,
 	onProgress ProgressFunc,
 	replaysThinking bool,
+	strict bool,
+	capOverride int,
 ) (*SummaryOutput, error) {
 	base := summarizationPrompt
 	if previousSummary != "" {
@@ -913,22 +1060,36 @@ func generateSummaryOutputWithProgress(
 	// twice: once to guarantee a little room for the transcript, and once to
 	// split what is left between the prior sections and the new conversation.
 	convWrapper := len("<conversation>\n") + len("\n</conversation>\n\n")
-	fixed := len(SUMMARIZATION_SYSTEM_PROMPT) + len(base) + convWrapper
+	fixedWithoutAddendum := len(SUMMARIZATION_SYSTEM_PROMPT) + len(base) + convWrapper
 	if previousSummary != "" {
-		fixed += len("<previous-summary>\n") + len("\n</previous-summary>\n\n")
+		fixedWithoutAddendum += len("<previous-summary>\n") + len("\n</previous-summary>\n\n")
 	}
 	if prevInstr != "" {
-		fixed += len("<previous-user-instructions>\n") + len("\n</previous-user-instructions>\n\n")
+		fixedWithoutAddendum += len("<previous-user-instructions>\n") + len("\n</previous-user-instructions>\n\n")
 	}
+	baseLenBeforeStrict := len(base)
+	if strict {
+		// On a tiny window the full addendum can push the fixed prompt past the
+		// point where even a short transcript fits; fall back to the compact form
+		// so the retry still reaches the model.
+		useShort := false
+		if inputBudgetTokens > 0 {
+			const minConversationChars = 256
+			fullFixed := fixedWithoutAddendum + len(strictSummaryAddendum)
+			fullMax := computeSummaryMaxTokens(reserveTokens, inputBudgetTokens, fullFixed, model.MaxOutputTokens)
+			if b := summaryRequestBudgetChars(inputBudgetTokens, fullMax); b >= 0 && b-fullFixed < minConversationChars {
+				useShort = true
+			}
+		}
+		if useShort {
+			base += strictSummaryAddendumShort
+		} else {
+			base += strictSummaryAddendum
+		}
+	}
+	fixed := fixedWithoutAddendum + (len(base) - baseLenBeforeStrict)
 
-	// Bound the summary output to min(0.8*reserveTokens, model max output).
-	maxTokens := (reserveTokens * 8) / 10
-	if maxTokens < 0 {
-		maxTokens = 0
-	}
-	if model.MaxOutputTokens > 0 && model.MaxOutputTokens < maxTokens {
-		maxTokens = model.MaxOutputTokens
-	}
+	// Bound the summary output to min(0.8*reserveTokens, model max output, hard cap).
 	// The reply allowance must leave room for the request itself. The default
 	// reserve (16k) is larger than a small model's whole window (an 8k local
 	// model, or a user-declared context_window), and left unclamped the prompt
@@ -938,17 +1099,9 @@ func generateSummaryOutputWithProgress(
 	// conversation; then cap the reply at a third of the input budget so a
 	// normal request keeps at least two thirds for prompt and transcript.
 	const minConversationChars = 256
-	if inputBudgetTokens > 0 {
-		minInputTokens := (fixed + minConversationChars + charsPerToken - 1) / charsPerToken
-		if allowance := inputBudgetTokens - minInputTokens; maxTokens > allowance {
-			maxTokens = allowance
-			if maxTokens < 0 {
-				maxTokens = 0
-			}
-		}
-		if maxTokens > inputBudgetTokens/3 {
-			maxTokens = inputBudgetTokens / 3
-		}
+	maxTokens := computeSummaryMaxTokens(reserveTokens, inputBudgetTokens, fixed, model.MaxOutputTokens)
+	if capOverride > 0 && capOverride < maxTokens {
+		maxTokens = capOverride
 	}
 
 	// Budget the WHOLE request, not just the transcript: the system prompt, the
@@ -1130,6 +1283,8 @@ func generateSummaryOutputWithProgress(
 		return nil, fmt.Errorf("compaction: summarization aborted: %s", final.ErrorMessage)
 	case agentcore.StopReasonError:
 		return nil, fmt.Errorf("compaction: summarization failed: %s", final.ErrorMessage)
+	case agentcore.StopReasonLength:
+		return nil, fmt.Errorf("%w: summarization stopped at the output limit", ErrSummaryTruncated)
 	}
 
 	raw := textOf(final.Content)
@@ -1142,6 +1297,10 @@ func generateSummaryOutputWithProgress(
 		// The model emitted only the instruction block. Keep the raw text so the
 		// checkpoint is never empty, and let the digest through as well.
 		summary = strings.TrimSpace(raw)
+	}
+	combined := summary + "\n" + instructions
+	if err := checkSummaryBudget(combined); err != nil {
+		return nil, err
 	}
 	return &SummaryOutput{Summary: summary, Instructions: instructions, InstructionsFound: found}, nil
 }

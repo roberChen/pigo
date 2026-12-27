@@ -131,6 +131,11 @@ func encodeOpenAIRequest(req CompletionRequest) ([]byte, error) {
 	if tools := encodeOpenAITools(req.Context.Tools); len(tools) > 0 {
 		body["tools"] = tools
 	}
+	// Forward an explicit output cap (compaction's summarization budget) so
+	// gateways cannot ignore it and return an unbounded summary.
+	if maxTok := maxOutputTokensFor(req); maxTok > 0 {
+		body["max_tokens"] = maxTok
+	}
 	return json.Marshal(body)
 }
 

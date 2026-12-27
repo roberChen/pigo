@@ -117,6 +117,11 @@ func replaySideHistory(out io.Writer, side *agentcore.AgentContext, base int) {
 	for _, msg := range side.Messages[base:] {
 		switch m := msg.(type) {
 		case agentcore.UserMessage:
+			if m.IsCompactionCarryForward() {
+				// View-layer copy of an earlier request: skip it so the side replay
+				// does not present it as a fresh prompt (the model still sees it).
+				continue
+			}
 			fmt.Fprintf(out, "%s %s\n", ui.Colorize(ui.Enabled(), ui.Dim, "you:"), agentcore.ContentToText(m.Content))
 		case agentcore.AssistantMessage:
 			if text := agentcore.ContentToText(m.Content); text != "" {

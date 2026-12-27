@@ -8,7 +8,9 @@ package compaction
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/roberChen/pigo/internal/agentcore"
 	"github.com/roberChen/pigo/internal/provider"
@@ -43,6 +45,12 @@ type CompactionResult struct {
 	TokensBefore int
 	// Details holds the file operations extracted from the compacted range.
 	Details CompactionDetails
+	// CarryForward is the durable task anchor inserted after the checkpoint when
+	// the retained tail contains no anchorable user message. It is a deep copy of
+	// the newest real request in the summarized window (or a legacy fallback
+	// derived from the prior verbatim ledger), marked with the carry-forward
+	// origin so it is not treated as a fresh human prompt.
+	CarryForward *agentcore.UserMessage
 }
 
 // Compact prepares and generates a compaction over msgs. It cuts at
@@ -107,6 +115,12 @@ func CompactWithProgress(
 		// Nothing new to summarize.
 		return nil, nil
 	}
+	if moved, ok := adjustCutForAnchor(msgs, start, cut, settings.KeepRecentTokens, replaysThinking); ok {
+		cut = moved
+	}
+	if start >= cut.FirstKeptIndex {
+		return nil, nil
+	}
 	toSummarize := msgs[start:cut.FirstKeptIndex]
 
 	// Seed file ops from the previous compaction, then fold in this range.
@@ -124,20 +138,43 @@ func CompactWithProgress(
 	}
 	readFiles, modifiedFiles := computeFileLists(ops)
 
-	out, err := generateSummaryOutputWithProgress(ctx, stream, model, toSummarize, settings.ReserveTokens,
-		InputBudget(model.ContextWindow, settings), previousSummary, prevInstructions, cfg, onProgress, replaysThinking)
+	fileOps := formatFileOperations(readFiles, modifiedFiles)
+	attempt := func(strict bool) (*CompactionResult, error) {
+		capOverride := 0
+		if strict {
+			// The strict retry never widens the reply cap: min(soft target, first cap).
+			capOverride = maxSummaryOutputTokens
+		}
+		out, err := generateSummaryOutputWithProgress(ctx, stream, model, toSummarize, settings.ReserveTokens,
+			InputBudget(model.ContextWindow, settings), previousSummary, prevInstructions, cfg, onProgress, replaysThinking, strict, capOverride)
+		if err != nil {
+			return nil, err
+		}
+		summary := out.Summary + fileOps
+		instructions := buildUserInstructions(out, prevInstructions, toSummarize)
+		// Check the final assembled checkpoint (summary + file lists + rendered
+		// instructions), not just the raw model reply.
+		if err := checkSummaryBudget(agentcore.CompactionMessage{Summary: summary, UserInstructions: instructions}.Text()); err != nil {
+			return nil, err
+		}
+		carry := selectCarryForward(msgs, start, cut.FirstKeptIndex, prevInstructions)
+		return &CompactionResult{
+			Summary:          summary,
+			UserInstructions: instructions,
+			FirstKeptIndex:   cut.FirstKeptIndex,
+			TokensBefore:     EstimateContextTokensForWire(msgs, replaysThinking).Tokens,
+			Details:          CompactionDetails{ReadFiles: readFiles, ModifiedFiles: modifiedFiles},
+			CarryForward:     carry,
+		}, nil
+	}
+	res, err := attempt(false)
+	if errors.Is(err, ErrSummaryTruncated) {
+		res, err = attempt(true)
+	}
 	if err != nil {
 		return nil, err
 	}
-	summary := out.Summary + formatFileOperations(readFiles, modifiedFiles)
-
-	return &CompactionResult{
-		Summary:          summary,
-		UserInstructions: buildUserInstructions(out, prevInstructions, toSummarize),
-		FirstKeptIndex:   cut.FirstKeptIndex,
-		TokensBefore:     EstimateContextTokensForWire(msgs, replaysThinking).Tokens,
-		Details:          CompactionDetails{ReadFiles: readFiles, ModifiedFiles: modifiedFiles},
-	}, nil
+	return res, nil
 }
 
 // Prior is the state a re-compaction continues from: the last checkpoint already
@@ -199,6 +236,9 @@ func buildUserInstructions(out *SummaryOutput, prev *agentcore.UserInstructionBl
 	if !out.InstructionsFound && prev != nil {
 		digest = strings.TrimSpace(prev.Summary)
 	}
+	if utf8.RuneCountInString(digest) > maxInstructionDigestChars {
+		digest = truncateRunes(digest, maxInstructionDigestChars)
+	}
 	verbatim := ExtractUserInstructions(window)
 	block := &agentcore.UserInstructionBlock{Summary: digest, Verbatim: verbatim}
 	if block.IsEmpty() {
@@ -240,8 +280,79 @@ func (r *CompactionResult) Text() string {
 // keeping context continuous while staying within the window. Mirrors pi's
 // post-compact context reconstruction (summary entry + retained tail).
 func (r *CompactionResult) RebuildContext(msgs []agentcore.Message, now int64) agentcore.MessageList {
-	out := make(agentcore.MessageList, 0, len(msgs)-r.FirstKeptIndex+1)
+	start := r.FirstKeptIndex
+	if start < 0 {
+		start = 0
+	}
+	if start > len(msgs) {
+		start = len(msgs)
+	}
+	tail := msgs[start:]
+	hasAnchor := HasAnchorableUser(tail)
+	capHint := len(tail) + 1
+	if r.CarryForward != nil && !hasAnchor {
+		capHint++
+	}
+	out := make(agentcore.MessageList, 0, capHint)
 	out = append(out, r.Message(now))
-	out = append(out, msgs[r.FirstKeptIndex:]...)
+	if r.CarryForward != nil && !hasAnchor {
+		if _, ok := AnchorableUser(*r.CarryForward); ok {
+			// Copy again on every rebuild so repeated RebuildContext calls never
+			// share mutable content slices with the result or with each other.
+			out = append(out, CarryForwardUser(*r.CarryForward))
+		}
+	}
+	out = append(out, tail...)
 	return out
+}
+
+// adjustCutForAnchor implements the limited B2-lite rule: when the retained tail
+// has no anchorable user message, move the cut forward to the newest anchorable
+// user message in the summarized window if keeping msgs[u:] still fits the
+// recent-token budget. Keeping the whole current turn is cheaper and lossless
+// compared with inserting a copied prompt. Cases that must not move: no recent
+// budget configured, the tail already has an anchor, the anchor is the first
+// summarized message (the move would be a no-op), or the retained tail would
+// exceed the budget (a huge tool turn must not be kept unconditionally).
+func adjustCutForAnchor(msgs []agentcore.Message, start int, cut CutPointResult, keepRecentTokens int, replaysThinking bool) (CutPointResult, bool) {
+	if keepRecentTokens <= 0 {
+		return cut, false
+	}
+	if HasAnchorableUser(msgs[cut.FirstKeptIndex:]) {
+		return cut, false
+	}
+	_, relIdx, ok := LatestAnchorableUser(msgs[start:cut.FirstKeptIndex])
+	if !ok {
+		return cut, false
+	}
+	anchorIdx := start + relIdx
+	if anchorIdx <= start || anchorIdx >= cut.FirstKeptIndex {
+		return cut, false
+	}
+	retained := 0
+	for _, m := range msgs[anchorIdx:] {
+		retained += EstimateTokensForWire(m, replaysThinking)
+		if retained > keepRecentTokens {
+			return cut, false
+		}
+	}
+	cut.FirstKeptIndex = anchorIdx
+	cut.TurnStartIndex = -1
+	cut.IsSplitTurn = false
+	return cut, true
+}
+
+// selectCarryForward chooses the durable task anchor for a compaction result:
+// nil when the retained tail already contains one; otherwise a deep copy of the
+// newest anchorable user message in the summarized window msgs[start:kept]; a
+// legacy fallback from the previous verbatim ledger when the window has none.
+func selectCarryForward(msgs []agentcore.Message, start, kept int, prevInstructions *agentcore.UserInstructionBlock) *agentcore.UserMessage {
+	if HasAnchorableUser(msgs[kept:]) {
+		return nil
+	}
+	if u, _, ok := LatestAnchorableUser(msgs[start:kept]); ok {
+		cp := CarryForwardUser(u)
+		return &cp
+	}
+	return LegacyAnchorFromVerbatim(prevInstructions)
 }

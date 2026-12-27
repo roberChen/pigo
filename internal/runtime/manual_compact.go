@@ -18,9 +18,11 @@ package runtime
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/roberChen/pigo/internal/agentcore"
 	"github.com/roberChen/pigo/internal/compaction"
+	"github.com/roberChen/pigo/internal/session"
 )
 
 // ManualCompaction is the outcome of one manual compaction.
@@ -38,6 +40,10 @@ type ManualCompaction struct {
 	// NoOp is true when there was nothing to summarize (an empty history, or a cut
 	// point that left no prefix). The context is then unchanged.
 	NoOp bool
+	// Result is the raw compaction result (nil on no-op/error) so a host that
+	// controls install/persist ordering can write the checkpoint file only after
+	// both succeeded.
+	Result *compaction.CompactionResult
 }
 
 // CompactContext performs one manual compaction of msgs under cfg, the way the
@@ -70,6 +76,17 @@ func CompactContext(ctx context.Context, msgs agentcore.MessageList, cfg *RunCon
 func CompactContextWithProgress(ctx context.Context, msgs agentcore.MessageList, cfg *RunConfig, reason string, onProgress func(agentcore.CompactionProgressEvent)) (*ManualCompaction, error) {
 	replaysThinking := cfg.Compaction.ReplaysThinking()
 	before := compaction.EstimateContextTokensForWire(msgs, replaysThinking).Tokens
+	// Persist the live context before summarizing, exactly as the automatic path
+	// does: the current user request must be durable before it can be folded into
+	// a checkpoint, and a persistence failure aborts before any model call.
+	persisted := -1
+	if cfg.BeforeCompaction != nil {
+		p, err := cfg.BeforeCompaction(ctx, msgs)
+		if err != nil {
+			return nil, fmt.Errorf("compaction: persist before compaction: %w", err)
+		}
+		persisted = p
+	}
 	// One attempt, through the same wrapper auto-compaction uses, so a panic in a
 	// summarizer adapter becomes a retryable error here too instead of taking the
 	// front-end process down with it. A manual /compact has no loop to retry
@@ -95,20 +112,28 @@ func CompactContextWithProgress(ctx context.Context, msgs agentcore.MessageList,
 			},
 		}, nil
 	}
+	if persisted >= 0 && res.FirstKeptIndex > persisted {
+		return nil, fmt.Errorf("%w: compaction cut %d exceeds persisted %d", session.ErrCompactionCutUnsaved, res.FirstKeptIndex, persisted)
+	}
 	// Persist the checkpoint before rewriting the context: a crash after applying
 	// the rebuilt list would otherwise leave the session on disk with the old,
 	// unfolded history and no record of the summary that replaced it.
-	writeCompactionCheckpoint(ctx, msgs, res, cfg)
+	if !cfg.DeferCheckpointWrite {
+		writeCompactionCheckpoint(ctx, msgs, res, cfg)
+	}
 
 	rebuilt := res.RebuildContext(msgs, nowMillis())
-	kept := len(rebuilt) - 1
+	// A carry-forward anchor is not a retained original message; count the cut
+	// point and the raw retained tail.
+	kept := len(msgs) - res.FirstKeptIndex
 	return &ManualCompaction{
 		Messages: rebuilt,
+		Result:   res,
 		Event: agentcore.CompactionEvent{
 			Reason:          reason,
 			TokensBefore:    before,
 			TokensAfter:     compaction.EstimatePostCompactionTokensForWire(rebuilt, replaysThinking),
-			SummarizedCount: len(msgs) - kept,
+			SummarizedCount: res.FirstKeptIndex,
 			KeptCount:       kept,
 			Summary:         res.Text(),
 		},

@@ -282,11 +282,18 @@ func (p agentPlan) spec(bc agentBuildContext) runtime.SubAgentSpec {
 	}
 	if p.Isolation == runtime.SubAgentIsolationProcess {
 		spec.Isolation = runtime.SubAgentIsolationProcess
+		// Forward the resolved window and compaction policy too: the child's
+		// environment is scrubbed and it resolves its own config layers, so
+		// without this a process child could compact against different settings
+		// or a window from a [[models]] declaration it cannot see than the
+		// in-process path.
+		processPlan := PlanCompaction(p.ProviderName, p.Model, WithContextWindow(p.ContextWindow))
 		spec.Process = runtime.SubAgentProcessConfig{
 			Model:         p.Model,
 			BaseURL:       bc.baseURL,
 			Protocol:      bc.protocol,
-			ContextWindow: p.ContextWindow,
+			ContextWindow: processPlan.ContextWindow,
+			Compaction:    &processPlan.Settings,
 		}
 	}
 	return spec

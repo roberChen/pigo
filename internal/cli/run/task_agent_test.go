@@ -240,6 +240,23 @@ func TestTaskResolveProcessIsolationCarriesWindow(t *testing.T) {
 	if spec.Process.ContextWindow != 400_000 {
 		t.Errorf("Process.ContextWindow = %d, want the override forwarded", spec.Process.ContextWindow)
 	}
+	if spec.Process.Compaction == nil {
+		t.Error("Process.Compaction = nil, want the resolved policy forwarded")
+	}
+
+	// Without an explicit override the resolved window (from the model table /
+	// [[models]] declaration) must still be forwarded: the subprocess cannot see
+	// the parent's config layers.
+	noOverride, err := newTaskResolver(taskTestContext(t)).resolve(runtime.SubAgentOverrides{
+		Model:     "deepseek/deepseek-chat",
+		Isolation: "process",
+	})
+	if err != nil {
+		t.Fatalf("resolve without override: %v", err)
+	}
+	if noOverride.Process.ContextWindow <= 0 {
+		t.Errorf("Process.ContextWindow = %d without override, want the resolved window", noOverride.Process.ContextWindow)
+	}
 }
 
 // TestTaskResolveContinuationKeepsAgentName verifies a continuation that omits

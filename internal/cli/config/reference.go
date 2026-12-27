@@ -105,7 +105,7 @@ var agentFieldDocs = []fieldDoc{
 	{"model", "string", "Model for the child; empty inherits the parent's."},
 	{"provider", "string", "Provider that serves model; empty infers it from the id (an id nothing identifies falls back to OpenRouter)."},
 	{"thinking_level", "string", "Reasoning effort for the child; empty inherits the run default."},
-	{"isolation", "string", "goroutine (default) or process (no session continuation, no background)."},
+	{"isolation", "string", "goroutine (default) or process (subprocess; no background/async mode, sync runs still persist and continue their session)."},
 	{"timeout_seconds", "int", "Per-run execution cap; 0 means no cap."},
 	{"context_window", "int", "Context window (tokens) the child compacts against, overriding the model's resolved window; 0 means use the model's."},
 	{"inherit_hooks", "bool", "Also run the global/project hook set inside this agent (default false)."},

@@ -71,11 +71,23 @@ const (
 	// UserMessageOriginGoalContinuation marks the autonomous-mode nudge injected
 	// each turn to keep a /goal run going.
 	UserMessageOriginGoalContinuation = "goal_continuation"
+	// UserMessageOriginCompactionCarryForward marks the durable task anchor a
+	// compaction inserts after a checkpoint so the active context keeps the real
+	// user request. It is synthetic (Origin != "") so it is never re-recorded in
+	// the verbatim ledger or rendered as a freshly typed human prompt; replay
+	// layers skip it because the original request is already in the history.
+	UserMessageOriginCompactionCarryForward = "compaction_carry_forward"
 )
 
 // IsSynthetic reports whether the harness rather than the human produced this
 // user turn. Callers use it to render the turn as a note instead of a prompt.
 func (m UserMessage) IsSynthetic() bool { return m.Origin != "" }
+
+// IsCompactionCarryForward reports whether this user turn is a durable anchor
+// inserted by compaction rather than a fresh human prompt.
+func (m UserMessage) IsCompactionCarryForward() bool {
+	return m.Origin == UserMessageOriginCompactionCarryForward
+}
 
 // AssistantMessage is a model response. Content may hold text/thinking/toolCall
 // blocks. StopReason follows pi's set (end_turn/tool_use/length/error/aborted).
@@ -139,7 +151,8 @@ type CompactionMessage struct {
 	// checkpoint to the session tree at the last summarized entry instead of
 	// rewriting the session, so the conversation it summarizes stays on disk.
 	// Zero means "not recorded" (an older file, or a checkpoint built without a
-	// cut point) and makes persistence fall back to a linear rewrite.
+	// cut point); persisting such a context is refused rather than silently
+	// rewritten (see session.ErrCompactionCutUnsaved).
 	CoveredMessages int `json:"coveredMessages,omitempty"`
 	// Details is opaque at this layer (the compaction package owns its shape);
 	// kept as raw JSON so agentcore stays free of a compaction dependency.

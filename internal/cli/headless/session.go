@@ -91,6 +91,10 @@ type headlessSession struct {
 	// persisted is the number of agentCtx.Messages already on disk before the
 	// run; persist appends only Messages[persisted:] as a new branch.
 	persisted int
+	// compacted marks that the live context was rewritten by a compaction and
+	// must be persisted through the checkpoint path even when a carry-forward
+	// anchor keeps its length unchanged. Cleared by a successful persist.
+	compacted bool
 	// model/provider are the model and provider the run actually used, refreshed
 	// onto the header before persisting so a resumed run does not write back the
 	// original session's stale values (matching the REPL, repl.go persistTurn).
@@ -121,8 +125,12 @@ func openHeadlessSession(resumeID, model, providerName, sysPrompt string) (agent
 		if h.IsSubAgent() {
 			return nil, headlessSession{}, fmt.Errorf("session %s: %w", resumeID, session.ErrNotResumableSubAgent)
 		}
-		msgs := session.MessagesSinceLastCompaction(session.Messages(path))
-		curLeaf := session.TipLeaf(path)
+		resumed, rerr := session.ResumeContext(store, h, session.TipLeaf(path), session.Messages(path))
+		if rerr != nil {
+			return nil, headlessSession{}, rerr
+		}
+		msgs := resumed.Messages
+		curLeaf := resumed.Leaf
 		// A resumed header keeps its own SystemPrompt when present so the run is
 		// faithful to the original session.
 		if h.SystemPrompt == "" {
@@ -167,7 +175,7 @@ func (hs *headlessSession) persist(agentCtx *agentcore.AgentContext) error {
 	// append-a-tail branch model no longer holds. Clamping the cursor would make
 	// the tail empty and silently drop the whole turn from the session file;
 	// persist the compacted context instead, exactly as the REPL and TUI do.
-	if hs.persisted > len(agentCtx.Messages) {
+	if hs.compacted || hs.persisted > len(agentCtx.Messages) {
 		hs.header.Model = hs.model
 		hs.header.Provider = hs.provider
 		leaf, err := cli.PersistCompactedContext(hs.store, hs.header, hs.curLeaf, agentCtx.Messages)
@@ -177,6 +185,7 @@ func (hs *headlessSession) persist(agentCtx *agentcore.AgentContext) error {
 		hs.header.UpdatedAt = time.Now().UTC()
 		hs.curLeaf = leaf
 		hs.persisted = len(agentCtx.Messages)
+		hs.compacted = false
 		return nil
 	}
 	tail := agentCtx.Messages[hs.persisted:]
@@ -188,9 +197,11 @@ func (hs *headlessSession) persist(agentCtx *agentcore.AgentContext) error {
 	hs.header.Model = hs.model
 	hs.header.Provider = hs.provider
 	hs.header.UpdatedAt = time.Now().UTC()
-	if _, err := hs.store.AppendBranch(hs.header, hs.curLeaf, tail); err != nil {
+	leaf, err := hs.store.AppendBranch(hs.header, hs.curLeaf, tail)
+	if err != nil {
 		return err
 	}
+	hs.curLeaf = leaf
 	hs.persisted = len(agentCtx.Messages)
 	return nil
 }

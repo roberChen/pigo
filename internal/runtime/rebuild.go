@@ -19,9 +19,12 @@ package runtime
 
 import (
 	"context"
+	"fmt"
+	"strings"
 
 	"github.com/roberChen/pigo/internal/agentcore"
 	"github.com/roberChen/pigo/internal/compaction"
+	"github.com/roberChen/pigo/internal/session"
 )
 
 // RebuildResult describes the outcome of a context rebuild. Messages is the
@@ -50,6 +53,10 @@ type RebuildResult struct {
 	// NoOp is true when nothing changed: no checkpoint existed and there was
 	// nothing to compact (an empty summarization range).
 	NoOp bool
+	// Result is the raw compaction result for the no-checkpoint fallback (nil on
+	// a loaded checkpoint or no-op), so a host can write checkpoint.md only after
+	// installing and persisting the rebuilt context.
+	Result *compaction.CompactionResult
 }
 
 // Event renders the rebuild as a CompactionEvent so consumers that already
@@ -140,6 +147,16 @@ func RebuildFromCheckpointWithProgress(
 
 	// No checkpoint: fall back to the ordinary lossy compaction path. Only this
 	// path talks to the model, so it is the only one that can stream progress.
+	// Persist the live context before summarizing, exactly as /compact does: the
+	// cut point must not exceed what is durable on disk.
+	persisted := -1
+	if cfg.BeforeCompaction != nil {
+		p, err := cfg.BeforeCompaction(ctx, msgs)
+		if err != nil {
+			return nil, fmt.Errorf("compaction: persist before compaction: %w", err)
+		}
+		persisted = p
+	}
 	res, err := runCompaction(ctx, msgs, cfg, stampCompactionProgress(1, onProgress))
 	if err != nil {
 		return nil, err
@@ -154,16 +171,19 @@ func RebuildFromCheckpointWithProgress(
 			NoOp:         true,
 		}, nil
 	}
+	if persisted >= 0 && res.FirstKeptIndex > persisted {
+		return nil, fmt.Errorf("%w: compaction cut %d exceeds persisted %d", session.ErrCompactionCutUnsaved, res.FirstKeptIndex, persisted)
+	}
 	rebuilt := res.RebuildContext(msgs, now)
-	kept := len(rebuilt) - 1
 	return &RebuildResult{
 		Messages:        rebuilt,
 		FromCheckpoint:  false,
 		Watermark:       res.FirstKeptIndex,
-		SummarizedCount: len(msgs) - kept,
-		KeptCount:       kept,
+		SummarizedCount: res.FirstKeptIndex,
+		KeptCount:       len(msgs) - res.FirstKeptIndex,
 		TokensBefore:    tokensBefore,
 		TokensAfter:     compaction.EstimatePostCompactionTokensForWire(rebuilt, replaysThinking),
+		Result:          res,
 	}, nil
 }
 
@@ -173,6 +193,9 @@ func RebuildFromCheckpointWithProgress(
 // verbatim. It reuses compaction.CompactionResult.RebuildContext so the summary
 // message is shaped exactly like a compaction checkpoint.
 func rebuildFromLoadedCheckpoint(msgs agentcore.MessageList, cp *Checkpoint, tokensBefore int, now int64, replaysThinking bool) *RebuildResult {
+	// Clamp the persisted watermark to the live context unconditionally: even an
+	// empty context must collapse to w=0 rather than reporting a stale count that
+	// would make a later AppendCompactedContext refuse the checkpoint.
 	w := cp.Watermark
 	if w < 0 {
 		w = 0
@@ -180,21 +203,62 @@ func rebuildFromLoadedCheckpoint(msgs agentcore.MessageList, cp *Checkpoint, tok
 	if w > len(msgs) {
 		w = len(msgs)
 	}
+	summary, instructions := cp.Summary, cp.UserInstructions
+	if len(msgs) > 0 {
+		if leading, ok := msgs[0].(agentcore.CompactionMessage); ok {
+			// The active context already begins with a checkpoint: fold THAT
+			// checkpoint (w = 1) and ignore a possibly stale watermark measured
+			// against the full history. Its summary and instruction ledger are
+			// the live ones; checkpoint.md is written best-effort and may lag
+			// behind after a failed write, so preferring the in-context text
+			// avoids silently downgrading the checkpoint on /rebuild.
+			w = 1
+			if strings.TrimSpace(leading.Summary) != "" || leading.UserInstructions != nil {
+				summary = leading.Summary
+				instructions = leading.UserInstructions
+			}
+		}
+	}
 	res := &compaction.CompactionResult{
-		Summary:          cp.Summary,
-		UserInstructions: cp.UserInstructions,
+		Summary:          summary,
+		UserInstructions: instructions,
 		FirstKeptIndex:   w,
 		TokensBefore:     tokensBefore,
+		// A loaded checkpoint may be replayed over either the full history or an
+		// already-compacted active context. Normalize to at most one anchor:
+		// keep the tail's own anchorable user, else copy the newest one from the
+		// folded prefix, else fall back to the last verbatim request.
+		CarryForward: rebuildCarryForward(msgs, w, instructions),
 	}
 	rebuilt := res.RebuildContext(msgs, now)
-	kept := len(rebuilt) - 1
 	return &RebuildResult{
 		Messages:        rebuilt,
 		FromCheckpoint:  true,
 		Watermark:       w,
 		SummarizedCount: w,
-		KeptCount:       kept,
+		KeptCount:       len(msgs) - w,
 		TokensBefore:    tokensBefore,
 		TokensAfter:     compaction.EstimatePostCompactionTokensForWire(rebuilt, replaysThinking),
 	}
+}
+
+// rebuildCarryForward selects the single durable anchor for a checkpoint rebuild:
+// nil when the retained tail already contains an anchorable user message;
+// otherwise a copy of the newest anchorable user in the folded prefix, falling
+// back to the last verbatim request of the previous checkpoint.
+func rebuildCarryForward(msgs agentcore.MessageList, w int, prev *agentcore.UserInstructionBlock) *agentcore.UserMessage {
+	if w > len(msgs) {
+		w = len(msgs)
+	}
+	if w < 0 {
+		w = 0
+	}
+	if compaction.HasAnchorableUser(msgs[w:]) {
+		return nil
+	}
+	if u, _, ok := compaction.LatestAnchorableUser(msgs[:w]); ok {
+		cp := compaction.CarryForwardUser(u)
+		return &cp
+	}
+	return compaction.LegacyAnchorFromVerbatim(prev)
 }

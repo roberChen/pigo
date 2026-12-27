@@ -364,8 +364,14 @@ func firstLineOfText(s string) string {
 
 // withAsker installs the REPL asker on the turn's context, so the question tool
 // can reach the operator. It is a tiny wrapper that keeps streamRun readable.
-func withAsker(ctx context.Context, out io.Writer, deps replDeps) context.Context {
+//
+// The closure runs on the question tool's goroutine while the loop goroutine may
+// update deps' session cursors, so it must not copy the whole replDeps value.
+// Only the immutable input reader and confirmation mutex are snapshotted here;
+// askUserREPL reads nothing else.
+func withAsker(ctx context.Context, out io.Writer, deps *replDeps) context.Context {
+	askDeps := replDeps{confirmMu: deps.confirmMu, in: deps.in}
 	return agentcore.WithAskUser(ctx, func(_ context.Context, req agentcore.AskRequest) (agentcore.AskResponse, error) {
-		return askUserREPL(out, deps, req)
+		return askUserREPL(out, askDeps, req)
 	})
 }

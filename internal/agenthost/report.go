@@ -368,6 +368,8 @@ func (r *reportHost) CurLeaf() string                    { return r.in.curLeaf }
 func (r *reportHost) SetCurLeaf(id string)               { r.in.curLeaf = id }
 func (r *reportHost) Persisted() int                     { return r.in.persisted }
 func (r *reportHost) SetPersisted(n int)                 { r.in.persisted = n }
+func (r *reportHost) Compacted() bool                    { return r.in.compacted }
+func (r *reportHost) SetCompacted(v bool)                { r.in.compacted = v }
 func (r *reportHost) LastBtw() *agentcore.AgentContext   { return nil }
 func (r *reportHost) SetLastBtw(*agentcore.AgentContext) {}
 func (r *reportHost) LastBtwBase() int                   { return 0 }

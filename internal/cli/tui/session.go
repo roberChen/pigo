@@ -69,6 +69,14 @@ func seedTranscript(t *transcript, history []agentcore.Message) *toolCard {
 	for _, m := range history {
 		switch msg := m.(type) {
 		case agentcore.UserMessage:
+			// The durable compaction anchor copies an earlier request. On a resumed
+			// session the original is in the replayed prefix; after an in-session
+			// compaction the summarized prefix is deliberately not replayed. Either
+			// way, rendering the copy would duplicate the prompt as a dim synthetic
+			// note — replay is view-only, and the model still receives the anchor.
+			if msg.IsCompactionCarryForward() {
+				continue
+			}
 			if text := agentcore.ContentToText(msg.Content); text != "" {
 				// A harness-injected turn (a finished background sub-agent's report)
 				// is not something the human said: replay it as a dim note so a

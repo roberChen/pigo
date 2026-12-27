@@ -806,27 +806,18 @@ func (h *agentHost) persist() error {
 }
 
 // persistCompacted writes a context that begins with a compaction checkpoint.
-// It attaches the checkpoint to the session tree when it records a cut point,
-// and falls back to a linear Save (with the cursor recomputed from the file)
-// when it does not.
+// It attaches the checkpoint to the session tree at its recorded cut point; a
+// checkpoint that cannot be attached is an error (there is no linear-rewrite
+// fallback, which could branch off the wrong node or discard unpersisted turns).
 func (h *agentHost) persistCompacted(store SessionStore, header session.SessionHeader, curLeaf string, msgs agentcore.MessageList) (string, error) {
 	leaf, appended, err := store.AppendCompactedContext(header, curLeaf, msgs)
 	if err != nil {
 		return "", err
 	}
-	if appended {
-		return leaf, nil
+	if !appended {
+		return "", fmt.Errorf("agenthost: compaction checkpoint could not be attached at leaf %q", curLeaf)
 	}
-	if err := store.Save(header, msgs); err != nil {
-		return "", err
-	}
-	// The rewritten file is linear: its tip is the last entry, which is also the
-	// leaf the next turn descends from. A read failure leaves the cursor empty
-	// rather than failing the save that already succeeded.
-	if _, entries, err := store.LoadEntries(header.ID); err == nil {
-		return session.TipLeaf(entries), nil
-	}
-	return "", nil
+	return leaf, nil
 }
 
 // settleUsage computes the run's context usage once, at the end of the run, and

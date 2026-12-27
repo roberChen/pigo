@@ -50,6 +50,44 @@ type AnthropicDecoder struct {
 	// shared turn keeps production order; this map only routes deltas.
 	refs map[int]*anthropicBlockRef
 	done bool // message_stop / done already emitted
+	// usage accumulates each Anthropic usage component separately across
+	// message_start and message_delta. The protocol reports input_tokens excluding
+	// cache read/creation tokens, so the full prompt is their sum; keeping the
+	// components avoids letting a later event that omits cache fields zero them.
+	usage anthropicUsageComponents
+}
+
+// anthropicUsageComponents holds the per-component usage totals seen so far on
+// one stream. A field is updated only when the wire reports a non-zero value.
+type anthropicUsageComponents struct {
+	input, output, cacheCreation, cacheRead int
+}
+
+func (a *anthropicUsageComponents) merge(u *anthropicUsage) {
+	if u == nil {
+		return
+	}
+	// Keep the largest value seen for each component: an event that carries only
+	// a partial input count (or omits a cache field) must never shrink a total
+	// already reported by message_start.
+	if u.InputTokens > a.input {
+		a.input = u.InputTokens
+	}
+	if u.OutputTokens > a.output {
+		a.output = u.OutputTokens
+	}
+	if u.CacheCreationInputTokens > a.cacheCreation {
+		a.cacheCreation = u.CacheCreationInputTokens
+	}
+	if u.CacheReadInputTokens > a.cacheRead {
+		a.cacheRead = u.CacheReadInputTokens
+	}
+}
+
+// totalInput is the full prompt size Anthropic bills and evaluates against the
+// context window: uncached input plus cache creation and cache read tokens.
+func (a anthropicUsageComponents) totalInput() int {
+	return a.input + a.cacheCreation + a.cacheRead
 }
 
 // NewAnthropicDecoder builds a fresh decoder for one streamed response.
@@ -114,12 +152,14 @@ type anthropicEvent struct {
 	} `json:"error"`
 }
 
-// anthropicUsage is the token usage block. cache_creation_input_tokens and
-// cache_read_input_tokens are already counted in input_tokens by the API, so
-// they are not added again here; only the wire names are accepted.
+// anthropicUsage is the token usage block. Anthropic's input_tokens EXCLUDES
+// cache_creation_input_tokens and cache_read_input_tokens; the full prompt is
+// the sum of all three, so the decoder adds them for pigo's Usage.InputTokens.
 type anthropicUsage struct {
-	InputTokens  int `json:"input_tokens"`
-	OutputTokens int `json:"output_tokens"`
+	InputTokens              int `json:"input_tokens"`
+	OutputTokens             int `json:"output_tokens"`
+	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+	CacheReadInputTokens     int `json:"cache_read_input_tokens"`
 }
 
 // Decode turns one Anthropic SSE data payload into zero or more StreamEvents.
@@ -196,7 +236,8 @@ func (d *AnthropicDecoder) onMessageStart(ev anthropicEvent) []StreamEvent {
 		d.turn.responseID = ev.Message.ID
 		d.turn.responseModel = ev.Message.Model
 		if ev.Message.Usage != nil {
-			d.turn.usage(ev.Message.Usage.InputTokens, ev.Message.Usage.OutputTokens)
+			d.usage.merge(ev.Message.Usage)
+			d.turn.usage(d.usage.totalInput(), d.usage.output)
 		}
 	}
 	return []StreamEvent{StreamStartEvent{Partial: d.turn.message()}}
@@ -320,8 +361,11 @@ func (d *AnthropicDecoder) onMessageDelta(ev anthropicEvent) []StreamEvent {
 		d.turn.stop(ev.Delta.StopReason)
 	}
 	if ev.Usage != nil {
-		// message_delta reports cumulative output tokens (and sometimes input).
-		d.turn.usage(ev.Usage.InputTokens, ev.Usage.OutputTokens)
+		// message_delta reports cumulative output tokens and may repeat input or
+		// cache components; merge component-wise so an omitted field never
+		// clears a value reported by message_start.
+		d.usage.merge(ev.Usage)
+		d.turn.usage(d.usage.totalInput(), d.usage.output)
 	}
 	// No standalone event kind for usage/stop-reason accumulation; the values
 	// surface in the terminal done message.

@@ -58,7 +58,8 @@ type AgentConfig struct {
 	// scoped to this agent.
 	ContextWindow int
 	// Isolation selects how the child runs: "goroutine" (default, in-process) or
-	// "process" (a `pigo --subagent-rpc` subprocess; no session continuation).
+	// "process" (a `pigo --subagent-rpc` subprocess; async mode is unavailable,
+	// while sync runs still persist and continue their child session).
 	Isolation string
 	// TimeoutSeconds bounds one child run. Zero means no per-agent cap.
 	TimeoutSeconds int

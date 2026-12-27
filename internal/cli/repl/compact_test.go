@@ -35,7 +35,7 @@ func TestManualCompactReplacesContext(t *testing.T) {
 	deps.agentCtx.Messages = fatHistory(40, 4000)
 
 	var out bytes.Buffer
-	runManualCompact(&out, deps)
+	runManualCompact(&out, &deps)
 
 	if p.calls != 1 {
 		t.Errorf("provider calls = %d, want 1 (the summarization)", p.calls)
@@ -73,7 +73,7 @@ func TestManualCompactNothingToDo(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	runManualCompact(&out, deps)
+	runManualCompact(&out, &deps)
 
 	if p.calls != 0 {
 		t.Errorf("provider calls = %d, want 0 (nothing to summarize)", p.calls)

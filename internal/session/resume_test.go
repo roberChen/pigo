@@ -5,6 +5,9 @@
 package session
 
 import (
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -182,42 +185,41 @@ func TestAppendCompactedContextKeepsHistory(t *testing.T) {
 	}
 }
 
-// TestAppendCompactedContextFallsBack verifies the cases where the checkpoint cannot
-// be attached (no covered count, or a prefix that is not on the path) report
-// "not appended" so the caller rewrites instead of corrupting the tree.
-func TestAppendCompactedContextFallsBack(t *testing.T) {
+// TestAppendCompactedContextRefusesInvalidCut verifies the checkpoint is attached
+// only when its cut point lies inside the persisted active path. Invalid calls
+// return an ErrCompactionCutUnsaved wrapped error, report "not appended", and
+// leave the session file unchanged — there is no clamp or rewrite fallback that
+// could branch off the wrong node or discard unpersisted messages.
+func TestAppendCompactedContextRefusesInvalidCut(t *testing.T) {
 	store := newTestStore(t)
 	header, entries := saveLinear(t, store, userMsg("one"), assistantMsg("two"))
 
-	if _, appended, err := store.AppendCompactedContext(header, TipLeaf(entries), agentcore.MessageList{
-		compactedMsg("no count", 0), entries[1].Message,
-	}); err != nil || appended {
-		t.Errorf("a checkpoint without a covered count should not be attached (appended=%v, err=%v)", appended, err)
+	checkRefused := func(label string, leaf string, msgs agentcore.MessageList) {
+		t.Helper()
+		before, _ := os.ReadFile(filepath.Join(store.Dir(), FileName(header.ID)))
+		gotLeaf, appended, err := store.AppendCompactedContext(header, leaf, msgs)
+		if err == nil || !errors.Is(err, ErrCompactionCutUnsaved) {
+			t.Errorf("%s: err = %v, want ErrCompactionCutUnsaved", label, err)
+		}
+		if appended || gotLeaf != "" {
+			t.Errorf("%s: appended=%v leaf=%q, want false and empty", label, appended, gotLeaf)
+		}
+		after, _ := os.ReadFile(filepath.Join(store.Dir(), FileName(header.ID)))
+		if string(after) != string(before) {
+			t.Errorf("%s: invalid cut modified the session file", label)
+		}
 	}
-	// An over-count (a compaction that summarized messages of the turn in progress,
-	// never persisted) clamps to the last persisted entry instead of rewriting: those
-	// messages were never in the file, so nothing is lost.
-	leaf, appended, err := store.AppendCompactedContext(header, TipLeaf(entries), agentcore.MessageList{
+
+	checkRefused("no covered count", TipLeaf(entries), agentcore.MessageList{
+		compactedMsg("no count", 0), entries[1].Message,
+	})
+	checkRefused("over-count", TipLeaf(entries), agentcore.MessageList{
 		compactedMsg("over-counted", 99), entries[1].Message,
 	})
-	if err != nil {
-		t.Fatalf("over-counted append: %v", err)
-	}
-	if !appended {
-		t.Error("an over-counted checkpoint should clamp and append, not force a rewrite")
-	}
-	_, path, err := store.LoadPath(header.ID)
-	if err != nil {
-		t.Fatalf("LoadPath: %v", err)
-	}
-	if got := path[len(path)-1].ID; got != leaf {
-		t.Errorf("path tip = %q, want the appended leaf %q", got, leaf)
-	}
-	if _, appended, err := store.AppendCompactedContext(header, TipLeaf(entries), agentcore.MessageList{
-		entries[0].Message,
-	}); err != nil || appended {
-		t.Errorf("a context without a checkpoint should not be attached (appended=%v, err=%v)", appended, err)
-	}
+	checkRefused("no checkpoint", TipLeaf(entries), agentcore.MessageList{entries[0].Message})
+	checkRefused("empty", TipLeaf(entries), nil)
+	checkRefused("empty path", "", agentcore.MessageList{compactedMsg("s", 1)})
+	checkRefused("wrong leaf", "missing-leaf", agentcore.MessageList{compactedMsg("s", 1)})
 }
 
 // TestAppendCompactedContextAfterResume verifies a second compaction attaches at
@@ -297,4 +299,221 @@ func TestAppendCompactedContextAfterResume(t *testing.T) {
 	if len(all) < len(entries)+len(first)+len(second) {
 		t.Errorf("file holds %d entries, want at least %d", len(all), len(entries)+len(first)+len(second))
 	}
+}
+
+// TestAppendCompactedContextForkIsolation verifies a forked session attaches a
+// compaction checkpoint into its own file without touching the source session,
+// and drops nothing: the summarized prefix stays on the fork's disk.
+func TestAppendCompactedContextForkIsolation(t *testing.T) {
+	store := newTestStore(t)
+	header, entries := saveLinear(t, store, userMsg("one"), assistantMsg("two"), userMsg("three"))
+	sourceLeaf := TipLeaf(entries)
+	sourceBefore, err := os.ReadFile(filepath.Join(store.Dir(), FileName(header.ID)))
+	if err != nil {
+		t.Fatalf("read source file: %v", err)
+	}
+
+	forkHeader, forkEntries, err := store.Fork(header.ID, sourceLeaf, time.Now().UTC().Add(time.Hour))
+	if err != nil {
+		t.Fatalf("Fork: %v", err)
+	}
+	if len(forkEntries) != len(entries) {
+		t.Fatalf("fork entries = %d, want %d (full clone)", len(forkEntries), len(entries))
+	}
+
+	leaf, appended, err := store.AppendCompactedContext(forkHeader, sourceLeaf, agentcore.MessageList{
+		compactedMsg("summary on fork", 2), entries[2].Message,
+	})
+	if err != nil || !appended {
+		t.Fatalf("fork attach with its own leaf: appended=%v err=%v", appended, err)
+	}
+	// The fork's active path now starts at its own checkpoint and keeps history.
+	_, path, err := store.LoadPath(forkHeader.ID)
+	if err != nil {
+		t.Fatalf("LoadPath fork: %v", err)
+	}
+	if got := path[len(path)-1].ID; got != leaf {
+		t.Errorf("fork path tip = %q, want %q", got, leaf)
+	}
+	if _, ok := path[2].Message.(agentcore.CompactionMessage); !ok {
+		t.Errorf("fork checkpoint should follow the summarized prefix, got %T at index 2", path[2].Message)
+	}
+	ctx := MessagesSinceLastCompaction(Messages(path))
+	if len(ctx) != 2 {
+		t.Fatalf("fork resumed context = %d messages, want 2 (checkpoint + kept)", len(ctx))
+	}
+	// The source session is untouched by the fork's compaction write.
+	sourceAfter, err := os.ReadFile(filepath.Join(store.Dir(), FileName(header.ID)))
+	if err != nil {
+		t.Fatalf("read source file after fork attach: %v", err)
+	}
+	if string(sourceAfter) != string(sourceBefore) {
+		t.Error("attaching a checkpoint on the fork modified the source session file")
+	}
+}
+
+// TestAppendCompactedContextStaleBranchCutRefused verifies a cut that reaches
+// past the stale sibling branch named by leafID is refused instead of being
+// clamped to that branch's tip: attaching there would fold messages that belong
+// to a different branch's context.
+func TestAppendCompactedContextStaleBranchCutRefused(t *testing.T) {
+	store := newTestStore(t)
+	header, entries := saveLinear(t, store, userMsg("main-one"), assistantMsg("main-two"), userMsg("main-three"))
+	staleLeaf := TipLeaf(entries)
+
+	// Create an active sibling branch two entries long; the old three-entry
+	// branch becomes an abandoned sibling.
+	if _, err := store.AppendBranch(header, entries[0].ID, agentcore.MessageList{
+		agentcore.UserMessage{RoleField: agentcore.RoleUser, Content: agentcore.ContentList{agentcore.NewTextContent("branch prompt")}},
+	}); err != nil {
+		t.Fatalf("AppendBranch: %v", err)
+	}
+
+	before, err := os.ReadFile(filepath.Join(store.Dir(), FileName(header.ID)))
+	if err != nil {
+		t.Fatalf("read session file: %v", err)
+	}
+	// The stale branch holds 3 entries; covered=4 would reach past its tip.
+	gotLeaf, appended, err := store.AppendCompactedContext(header, staleLeaf, agentcore.MessageList{
+		compactedMsg("stale branch summary", 4), entries[2].Message,
+	})
+	if err == nil || !errors.Is(err, ErrCompactionCutUnsaved) {
+		t.Fatalf("err = %v, want ErrCompactionCutUnsaved for a cut past the stale branch", err)
+	}
+	if appended || gotLeaf != "" {
+		t.Errorf("appended=%v leaf=%q, want false and empty", appended, gotLeaf)
+	}
+	after, err := os.ReadFile(filepath.Join(store.Dir(), FileName(header.ID)))
+	if err != nil {
+		t.Fatalf("read session file after refusal: %v", err)
+	}
+	if string(after) != string(before) {
+		t.Error("a refused stale-branch cut modified the session file")
+	}
+}
+
+// TestResumeContextAnchorsLegacyCheckpoint verifies a resumed context that starts
+// at a checkpoint whose tail has no user turn gains exactly one carry-forward
+// anchor — copied from the newest real request before the checkpoint, or from
+// the checkpoint's last verbatim request when the prefix has none. The anchor is
+// appended under the checkpoint so the on-disk active path carries it, and a
+// second resume is a no-op.
+func TestResumeContextAnchorsLegacyCheckpoint(t *testing.T) {
+	t.Run("anchor copied from prefix request and persisted", func(t *testing.T) {
+		store := newTestStore(t)
+		header, entries := saveLinear(t, store,
+			userMsg("ORIGINAL_REQUEST"),
+			assistantMsg("work"),
+			compactedMsg("summary", 2),
+			assistantMsg("tail reply"),
+		)
+		resumed, err := ResumeContext(store, header, TipLeaf(entries), Messages(entries))
+		if err != nil {
+			t.Fatalf("ResumeContext: %v", err)
+		}
+		if len(resumed.Messages) != 3 {
+			t.Fatalf("resumed context = %d messages, want checkpoint + anchor + tail: %+v", len(resumed.Messages), resumed.Messages)
+		}
+		if _, ok := resumed.Messages[0].(agentcore.CompactionMessage); !ok {
+			t.Fatalf("context[0] = %T, want checkpoint", resumed.Messages[0])
+		}
+		anchor, ok := resumed.Messages[1].(agentcore.UserMessage)
+		if !ok || !anchor.IsCompactionCarryForward() || agentcore.ContentToText(anchor.Content) != "ORIGINAL_REQUEST" {
+			t.Fatalf("context[1] = %#v, want carry-forward copy of ORIGINAL_REQUEST", resumed.Messages[1])
+		}
+		if resumed.Leaf == TipLeaf(entries) {
+			t.Error("ResumeContext did not advance the leaf past the synthesized anchor")
+		}
+		// The persisted active path now holds checkpoint -> anchor -> tail.
+		_, path, err := store.LoadPath(header.ID)
+		if err != nil {
+			t.Fatalf("LoadPath: %v", err)
+		}
+		if got := len(path); got != 5 {
+			t.Fatalf("active path = %d entries, want 5 (2 summarized + checkpoint + anchor + tail): %+v", got, path)
+		}
+		for _, e := range path {
+			if u, ok := e.Message.(agentcore.UserMessage); ok && u.IsCompactionCarryForward() {
+				if got := agentcore.ContentToText(u.Content); got != "ORIGINAL_REQUEST" {
+					t.Errorf("persisted anchor = %q, want ORIGINAL_REQUEST", got)
+				}
+			}
+		}
+		// A second resume is a no-op: the tail already carries the anchor.
+		_, entries2, err := store.LoadPath(header.ID)
+		if err != nil {
+			t.Fatalf("LoadPath second: %v", err)
+		}
+		again, err := ResumeContext(store, header, TipLeaf(entries2), Messages(entries2))
+		if err != nil {
+			t.Fatalf("second ResumeContext: %v", err)
+		}
+		if len(again.Messages) != 3 || again.Leaf != resumed.Leaf {
+			t.Fatalf("second resume = (%d messages, leaf %q), want unchanged (3, %q)", len(again.Messages), again.Leaf, resumed.Leaf)
+		}
+		n := 0
+		for _, m := range again.Messages {
+			if u, ok := m.(agentcore.UserMessage); ok && u.IsCompactionCarryForward() {
+				n++
+			}
+		}
+		if n != 1 {
+			t.Errorf("carry-forward anchors after second resume = %d, want 1", n)
+		}
+	})
+
+	t.Run("legacy verbatim fallback when prefix has no user", func(t *testing.T) {
+		store := newTestStore(t)
+		cp := agentcore.CompactionMessage{
+			RoleField:       agentcore.RoleCompaction,
+			Summary:         "summary",
+			CoveredMessages: 2,
+			UserInstructions: &agentcore.UserInstructionBlock{
+				Verbatim: []string{"first ask", "LAST_VERBATIM_ASK"},
+			},
+		}
+		header, entries := saveLinear(t, store, assistantMsg("a"), assistantMsg("b"), cp, assistantMsg("tail"))
+		resumed, err := ResumeContext(store, header, TipLeaf(entries), Messages(entries))
+		if err != nil {
+			t.Fatalf("ResumeContext: %v", err)
+		}
+		if len(resumed.Messages) != 3 {
+			t.Fatalf("resumed context = %d messages, want checkpoint + anchor + tail", len(resumed.Messages))
+		}
+		u, ok := resumed.Messages[1].(agentcore.UserMessage)
+		if !ok || !u.IsCompactionCarryForward() || agentcore.ContentToText(u.Content) != "LAST_VERBATIM_ASK" {
+			t.Fatalf("anchor = %#v, want the last verbatim request", resumed.Messages[1])
+		}
+	})
+
+	t.Run("tail with real user suppresses anchor", func(t *testing.T) {
+		store := newTestStore(t)
+		header, entries := saveLinear(t, store,
+			userMsg("old ask"), compactedMsg("summary", 1), userMsg("KEPT_TAIL_ASK"), assistantMsg("reply"),
+		)
+		resumed, err := ResumeContext(store, header, TipLeaf(entries), Messages(entries))
+		if err != nil {
+			t.Fatalf("ResumeContext: %v", err)
+		}
+		if resumed.Leaf != TipLeaf(entries) {
+			t.Error("anchor-free resume must not rewrite the session")
+		}
+		for _, m := range resumed.Messages {
+			if u, ok := m.(agentcore.UserMessage); ok && u.IsCompactionCarryForward() {
+				t.Fatalf("tail already had a real user but ResumeContext inserted an anchor: %+v", resumed.Messages)
+			}
+		}
+	})
+
+	t.Run("uncompacted history is returned whole", func(t *testing.T) {
+		store := newTestStore(t)
+		header, entries := saveLinear(t, store, userMsg("one"), assistantMsg("two"))
+		resumed, err := ResumeContext(store, header, TipLeaf(entries), Messages(entries))
+		if err != nil {
+			t.Fatalf("ResumeContext: %v", err)
+		}
+		if len(resumed.Messages) != 2 || resumed.Leaf != TipLeaf(entries) {
+			t.Fatalf("uncompacted resume = (%d messages, leaf %q), want 2 and unchanged", len(resumed.Messages), resumed.Leaf)
+		}
+	})
 }

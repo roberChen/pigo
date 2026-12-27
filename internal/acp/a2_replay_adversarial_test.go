@@ -442,3 +442,28 @@ func TestA2ReplayUserImageAndOriginShareOneMessageID(t *testing.T) {
 		t.Errorf("second chunk = %v, want an image block", got[1]["content"])
 	}
 }
+
+// TestA2ReplaySkipsCarryForwardAnchor pins the compaction-continuity replay
+// deviation: a carry-forward anchor copies a request that is already present
+// earlier in the history, so replaying it would duplicate the prompt as a
+// second user_message_chunk.
+func TestA2ReplaySkipsCarryForwardAnchor(t *testing.T) {
+	hist := agentcore.MessageList{
+		agentcore.UserMessage{Content: agentcore.ContentList{agentcore.TextContent{Text: "ORIGINAL_REQUEST"}}},
+		agentcore.AssistantMessage{Content: agentcore.ContentList{agentcore.TextContent{Text: "answer"}}},
+		agentcore.CompactionMessage{Summary: "summary", CoveredMessages: 2},
+		agentcore.UserMessage{Origin: agentcore.UserMessageOriginCompactionCarryForward,
+			Content: agentcore.ContentList{agentcore.TextContent{Text: "ORIGINAL_REQUEST"}}},
+		agentcore.AssistantMessage{Content: agentcore.ContentList{agentcore.TextContent{Text: "after"}}},
+	}
+	got := replayUpdates(t, hist)
+	userChunks := 0
+	for _, u := range got {
+		if updateKindOf(u) == UpdateUserMessageChunk && updateTextOf(u) == "ORIGINAL_REQUEST" {
+			userChunks++
+		}
+	}
+	if userChunks != 1 {
+		t.Fatalf("ORIGINAL_REQUEST user chunks = %d, want 1 (anchor must be skipped): %v", userChunks, got)
+	}
+}

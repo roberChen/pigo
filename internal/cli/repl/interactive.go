@@ -144,11 +144,15 @@ func Run(opts Options) error {
 			return fmt.Errorf("session %s: %w", opts.ResumeID, session.ErrNotResumableSubAgent)
 		}
 		history = session.Messages(path)
-		curLeaf = session.TipLeaf(path)
+		resumed, rerr := session.ResumeContext(store, h, session.TipLeaf(path), history)
+		if rerr != nil {
+			return rerr
+		}
+		curLeaf = resumed.Leaf
 		header = h
 		agentCtx = &agentcore.AgentContext{
 			SystemPrompt: h.SystemPrompt,
-			Messages:     session.MessagesSinceLastCompaction(history),
+			Messages:     resumed.Messages,
 			Tools:        opts.Tools,
 		}
 		if agentCtx.SystemPrompt == "" {

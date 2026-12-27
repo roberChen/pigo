@@ -170,7 +170,7 @@ func TestManualCompactStreamsThinkingAndText(t *testing.T) {
 	deps.agentCtx.Messages = fatHistory(40, 4000)
 
 	var out bytes.Buffer
-	runManualCompact(&out, deps)
+	runManualCompact(&out, &deps)
 
 	if p.calls != 1 {
 		t.Fatalf("provider calls = %d, want 1", p.calls)
@@ -202,7 +202,7 @@ func TestManualRebuildFallbackStreamsThinkingAndText(t *testing.T) {
 	deps.agentCtx.Messages = fatHistory(40, 4000)
 
 	var out bytes.Buffer
-	runManualRebuild(&out, deps)
+	runManualRebuild(&out, &deps)
 
 	if p.calls != 1 {
 		t.Fatalf("provider calls = %d, want 1 (the no-checkpoint fallback summarizes)", p.calls)

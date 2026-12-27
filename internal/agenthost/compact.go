@@ -151,11 +151,6 @@ func (h *agentHost) Compact(ctx context.Context) (res CompactResult, err error) 
 	if err != nil {
 		return CompactResult{}, err
 	}
-	if res.Applied {
-		if perr := h.persist(); perr != nil {
-			res.SaveWarning = perr
-		}
-	}
 	// Settle the slot (clear maint, release the gate, publish) before resuming:
 	// the queue's head can only start once the gate is clear, and `fin` is
 	// idempotent so the deferred call above becomes a no-op on this path.
@@ -208,7 +203,13 @@ func (h *agentHost) compact(ctx context.Context) (CompactResult, error) {
 			Content:  cloneContentList(ev.Content),
 		})
 	}
-	res, err := runtime.CompactContextWithProgress(ctx, b.agentCtx.Messages, &cfg, "manual", progress)
+	// The host controls ordering: persist before summarizing (the BeforeCompaction
+	// hook from buildConfig), install and persist the rebuilt context, and only
+	// then write checkpoint.md. A failed install-persist rolls the context back
+	// and emits no ViewChanged/Compaction frame.
+	cfg.DeferCheckpointWrite = true
+	oldMsgs := b.agentCtx.Messages
+	res, err := runtime.CompactContextWithProgress(ctx, oldMsgs, &cfg, "manual", progress)
 	if err != nil {
 		return CompactResult{}, err
 	}
@@ -227,12 +228,29 @@ func (h *agentHost) compact(ctx context.Context) (CompactResult, error) {
 			Event:   &ev,
 		}, nil
 	}
-	// Applied: install the rewritten context first, publish the new history as
-	// ViewChanged, and only then emit the public Compaction frame — a front-end
-	// that reads history on seeing Compaction must already have the folded list.
+	// Applied: install the rewritten context, then persist it. If persistence
+	// fails, roll the context back so the live list still matches the session
+	// file and nothing is announced.
 	h.stateMu.Lock()
+	if h.binding != b {
+		h.stateMu.Unlock()
+		return CompactResult{}, ErrBusy
+	}
+	wasCompacted := b.compacted
 	b.agentCtx.Messages = res.Messages
 	b.compacted = true
+	h.stateMu.Unlock()
+	if perr := h.persist(); perr != nil {
+		h.stateMu.Lock()
+		if h.binding == b {
+			b.agentCtx.Messages = oldMsgs
+			b.compacted = wasCompacted
+		}
+		h.stateMu.Unlock()
+		return CompactResult{}, perr
+	}
+	runtime.WriteCompactionCheckpoint(ctx, oldMsgs, res.Result, &cfg)
+	h.stateMu.Lock()
 	viewFrame, viewChanged := h.commitViewLocked()
 	h.stateMu.Unlock()
 	if viewChanged {
@@ -272,6 +290,11 @@ func (h *agentHost) rebuild(ctx context.Context) (RebuildResult, error) {
 	if b == nil || b.agentCtx == nil {
 		return RebuildResult{}, ErrBusy
 	}
+	// Persist the live context before rewriting it, so the rebuilt context is
+	// always attached to a persisted tree and the current request cannot be lost.
+	if err := h.persist(); err != nil {
+		return RebuildResult{}, err
+	}
 	msgs := b.agentCtx.Messages
 	_, cfg := h.buildConfig(b)
 	before := compaction.EstimateContextTokensForWire(msgs, cfg.Compaction.ReplaysThinking()).Tokens
@@ -303,8 +326,29 @@ func (h *agentHost) rebuild(ctx context.Context) (RebuildResult, error) {
 		return RebuildResult{Summary: fmt.Sprintf("nothing to rebuild (%d tokens, %d messages)", before, len(msgs))}, nil
 	}
 	h.stateMu.Lock()
+	if h.binding != b {
+		h.stateMu.Unlock()
+		return RebuildResult{}, ErrBusy
+	}
+	wasCompacted := b.compacted
 	b.agentCtx.Messages = res.Messages
 	b.compacted = true
+	h.stateMu.Unlock()
+	if perr := h.persist(); perr != nil {
+		h.stateMu.Lock()
+		if h.binding == b {
+			b.agentCtx.Messages = msgs
+			b.compacted = wasCompacted
+		}
+		h.stateMu.Unlock()
+		return RebuildResult{}, perr
+	}
+	// The fallback produced a new summary; write checkpoint.md only after install
+	// and session persistence succeeded. A loaded checkpoint already exists.
+	if !res.FromCheckpoint && res.Result != nil {
+		runtime.WriteCompactionCheckpoint(ctx, msgs, res.Result, &cfg)
+	}
+	h.stateMu.Lock()
 	viewFrame, viewChanged := h.commitViewLocked()
 	h.stateMu.Unlock()
 	if viewChanged {

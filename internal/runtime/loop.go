@@ -33,6 +33,7 @@ import (
 	"github.com/roberChen/pigo/internal/diag"
 	"github.com/roberChen/pigo/internal/perf"
 	"github.com/roberChen/pigo/internal/provider"
+	"github.com/roberChen/pigo/internal/session"
 )
 
 // nowMillis returns the current Unix time in milliseconds, the timestamp unit
@@ -126,6 +127,19 @@ type RunConfig struct {
 	// when persistent memory is disabled (memory.enabled=false), which fully
 	// disables checkpoint writing. A checkpoint write failure is non-fatal.
 	MemoryRoot string
+
+	// DeferCheckpointWrite lets a driver that controls install and persistence
+	// ordering write the checkpoint file itself (runtime.WriteCompactionCheckpoint)
+	// after both succeeded. It only affects the manual /compact path.
+	DeferCheckpointWrite bool
+
+	// BeforeCompaction persists the live context before summarization and returns
+	// how many leading messages are now durable (-1 skips the check, nil skips).
+	// It is called once per compaction, after the trigger decision and before any
+	// summarization request. A non-nil error aborts compaction permanently; a
+	// compaction result whose cut point lies beyond the persisted prefix is
+	// refused so a checkpoint never folds a user turn that never reached disk.
+	BeforeCompaction func(ctx context.Context, msgs agentcore.MessageList) (persisted int, err error)
 }
 
 // LoopEventStream is the stream returned by the loop entry points: it carries
@@ -486,6 +500,21 @@ func maybeAutoCompact(ctx context.Context, agentCtx *agentcore.AgentContext, cfg
 	// Name the reason in the events so the TUI/status panel can explain a
 	// compaction the user did not expect ("custom policy", "input budget guard").
 	reason := autoCompactReason(outcome)
+	// Persist the live context before the first summarization request so a real
+	// user request folded into the checkpoint is independently recoverable. A
+	// persistence failure is permanent: report it as a closed compaction and do
+	// not call the summarizer or touch the context.
+	persisted := -1
+	if cfg.BeforeCompaction != nil {
+		p, err := cfg.BeforeCompaction(ctx, agentCtx.Messages)
+		if err != nil {
+			_ = emit(agentcore.CompactionStartEvent{Reason: reason, TokensBefore: before, Attempt: 1})
+			emitFinal(attemptFailure(before, reason, len(agentCtx.Messages), 1,
+				fmt.Errorf("compaction: persist before compaction: %w", err), false))
+			return
+		}
+		persisted = p
+	}
 	for attempt := 1; ; attempt++ {
 		// Signal the start of each attempt so a front-end can keep (or adopt) its
 		// in-progress indicator while the summarization request — an LLM call that
@@ -506,10 +535,11 @@ func maybeAutoCompact(ctx context.Context, agentCtx *agentcore.AgentContext, cfg
 			return
 		}
 		if att.err != nil {
-			// A window too small for the fixed summarization prompt cannot be
-			// fixed by retrying: close the compaction state once instead of
-			// spinning against a permanent failure.
-			if errors.Is(att.err, compaction.ErrNoRoomForConversation) {
+			// A window too small for the fixed summarization prompt, or a summary
+			// truncated/oversized even after the one strict retry, cannot be fixed
+			// by retrying: close the compaction state once instead of spinning
+			// against a permanent failure.
+			if errors.Is(att.err, compaction.ErrNoRoomForConversation) || errors.Is(att.err, compaction.ErrSummaryTruncated) {
 				emitFinal(attemptFailure(before, reason, len(agentCtx.Messages), attempt, att.err, false))
 				return
 			}
@@ -527,14 +557,26 @@ func maybeAutoCompact(ctx context.Context, agentCtx *agentcore.AgentContext, cfg
 			}
 			continue
 		}
+		// Refuse to install a checkpoint whose cut point reaches messages that were
+		// not persisted: that would fold the current user request into a summary
+		// with no durable copy of it on disk.
+		if persisted >= 0 && att.res.FirstKeptIndex > persisted {
+			emitFinal(attemptFailure(before, reason, len(agentCtx.Messages), attempt,
+				fmt.Errorf("%w: compaction cut %d exceeds persisted %d", session.ErrCompactionCutUnsaved, att.res.FirstKeptIndex, persisted), false))
+			return
+		}
 		// Persist a checkpoint of the collapsed prefix before rewriting the context
 		// so a later run can reload it (infinite context, #480/#481). It reuses the
 		// summary compaction just produced — no extra LLM call — and is
 		// best-effort: a write failure is logged and the run continues on the
 		// compacted context.
 		writeCompactionCheckpoint(ctx, agentCtx.Messages, att.res, cfg)
+		preLen := len(agentCtx.Messages)
 		rebuilt := att.res.RebuildContext(agentCtx.Messages, nowMillis())
-		summarized := len(agentCtx.Messages) - (len(rebuilt) - 1)
+		// A carry-forward anchor is not a retained original message: count only
+		// the raw retained tail so the accounting matches the cut point.
+		summarized := att.res.FirstKeptIndex
+		kept := preLen - att.res.FirstKeptIndex
 		agentCtx.Messages = rebuilt
 		// Measure the rebuilt list rather than preferring its retained usage block:
 		// that block reports the request before the cut, so it would report the
@@ -545,7 +587,7 @@ func maybeAutoCompact(ctx context.Context, agentCtx *agentcore.AgentContext, cfg
 			TokensBefore:    before,
 			TokensAfter:     after,
 			SummarizedCount: summarized,
-			KeptCount:       len(rebuilt) - 1,
+			KeptCount:       kept,
 			Summary:         att.res.Text(),
 			Attempt:         attempt,
 		})
@@ -678,7 +720,14 @@ func stampCompactionProgress(attempt int, onProgress func(agentcore.CompactionPr
 // already been paraphrased away, which is exactly the drift the section exists to
 // prevent.
 func writeCompactionCheckpoint(ctx context.Context, msgs agentcore.MessageList, res *compaction.CompactionResult, cfg *RunConfig) {
-	if cfg.MemoryRoot == "" || cfg.SessionID == "" || res == nil {
+	WriteCompactionCheckpoint(ctx, msgs, res, cfg)
+}
+
+// WriteCompactionCheckpoint is the exported form of the checkpoint write used by
+// drivers that control install and persistence ordering themselves (manual
+// /compact and /rebuild). It is best-effort and logs failures through diag.
+func WriteCompactionCheckpoint(ctx context.Context, msgs agentcore.MessageList, res *compaction.CompactionResult, cfg *RunConfig) {
+	if cfg == nil || cfg.MemoryRoot == "" || cfg.SessionID == "" || res == nil {
 		return
 	}
 	watermark := res.FirstKeptIndex

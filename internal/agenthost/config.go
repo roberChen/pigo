@@ -110,7 +110,10 @@ type binding struct {
 	curLeaf string
 	// persisted is how many messages of the context have been written to disk.
 	persisted int
-	// compacted reports whether a compaction checkpoint has been persisted by
-	// this binding.
+	// compacted reports whether this binding's live context was rewritten by a
+	// compaction and must be persisted through the checkpoint path even when the
+	// carry-forward anchor keeps the message count unchanged. It is set on the
+	// loop goroutine by OnHistoryCommit (under stateMu) and cleared by a
+	// successful persist.
 	compacted bool
 }

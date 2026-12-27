@@ -412,7 +412,7 @@ func TestG09_PersistPaths(t *testing.T) {
 		}
 	})
 
-	t.Run("no checkpoint falls back to Save plus LoadEntries", func(t *testing.T) {
+	t.Run("unattachable checkpoint is refused without a linear Save", func(t *testing.T) {
 		store := newFakeStore()
 		h := newPersistHost(t, store)
 		id := h.binding.header.ID
@@ -423,80 +423,23 @@ func TestG09_PersistPaths(t *testing.T) {
 		}
 		leafBefore := h.binding.curLeaf
 
-		// A history without a checkpoint (an older session, or a checkpoint built
-		// without a cut point) cannot be attached: the host must fall back to a
-		// linear Save and recompute the cursor from the rewritten file.
+		// A compaction context whose cut point cannot be attached must fail
+		// instead of falling back to a linear Save that could discard or re-parent
+		// history.
 		h.binding.agentCtx.Messages = agentcore.MessageList{userMsg("linear1"), userMsg("linear2"), userMsg("linear3")}
 		h.binding.compacted = true
 		store.compactedNoAppend = true
-		if err := h.persist(); err != nil {
-			t.Fatalf("persist: %v", err)
-		}
-		if store.compactedCalls != 1 || store.saveCalls != 1 || store.loadEntriesCalls != 1 {
-			t.Fatalf("calls = (compacted %d, save %d, loadEntries %d), want 1 of each",
-				store.compactedCalls, store.saveCalls, store.loadEntriesCalls)
-		}
-		if h.binding.persisted != 3 {
-			t.Fatalf("persisted = %d, want 3", h.binding.persisted)
-		}
-		// The rewritten file is linear, so its tip is the last entry.
-		_, entries, _ := store.LoadEntries(id)
-		if want := entries[len(entries)-1].ID; h.binding.curLeaf != want {
-			t.Fatalf("curLeaf = %q, want the rewritten file's tip %q", h.binding.curLeaf, want)
-		}
-		if h.binding.curLeaf == leafBefore {
-			t.Fatal("the Save fallback must recompute the cursor from the rewritten file")
-		}
-
-		// Save fails: the cursor must not move.
-		h.binding.agentCtx.Messages = agentcore.MessageList{userMsg("again1")}
-		h.binding.compacted = true
-		leafBefore = h.binding.curLeaf
-		store.failSave = fmt.Errorf("boom: save failed")
 		if err := h.persist(); err == nil {
-			t.Fatal("persist returned nil although Save failed")
+			t.Fatal("persist accepted an unattachable checkpoint")
 		}
-		if h.binding.curLeaf != leafBefore || h.binding.persisted != 3 {
-			t.Fatalf("cursor moved on a failed Save: (%q, %d)", h.binding.curLeaf, h.binding.persisted)
+		if store.saveCalls != 0 {
+			t.Fatalf("Save calls = %d, want 0: there must be no linear-rewrite fallback", store.saveCalls)
 		}
-
-		// Save succeeds but the cursor recompute fails: the save stands, so the
-		// persist succeeded and the leaf is allowed to be empty rather than
-		// failing a write that already happened.
-		store.failSave = nil
-		store.failLoadEntries = fmt.Errorf("boom: load failed")
-		if err := h.persist(); err != nil {
-			t.Fatalf("persist with a failing LoadEntries: %v", err)
-		}
-		if h.binding.curLeaf != "" {
-			t.Fatalf("curLeaf = %q, want empty when the cursor could not be recomputed", h.binding.curLeaf)
-		}
-		if h.binding.persisted != 1 {
-			t.Fatalf("persisted = %d, want 1 (the saved context length)", h.binding.persisted)
-		}
-		if got := store.entryCount(id); got != 1 {
-			t.Fatalf("entries = %d after the Save, want 1", got)
-		}
-
-		// A retry with the reader working again recomputes the cursor and appends
-		// only what is new — the Save is not repeated for already-saved messages.
-		store.failLoadEntries = nil
-		saves := store.saveCalls
-		if err := h.persist(); err != nil {
-			t.Fatalf("no-op persist after the fallback: %v", err)
-		}
-		if store.saveCalls != saves {
-			t.Fatalf("a no-op persist re-saved: Save calls %d → %d", saves, store.saveCalls)
-		}
-		h.binding.agentCtx.Messages = append(h.binding.agentCtx.Messages, userMsg("again2"))
-		if err := h.persist(); err != nil {
-			t.Fatalf("tail persist after the fallback: %v", err)
+		if h.binding.curLeaf != leafBefore || h.binding.persisted != 2 {
+			t.Fatalf("cursor moved on a refused checkpoint: (%q, %d)", h.binding.curLeaf, h.binding.persisted)
 		}
 		if got := store.entryCount(id); got != 2 {
-			t.Fatalf("entries = %d after the tail append, want 2 (no duplicate append)", got)
-		}
-		if h.binding.curLeaf == "" {
-			t.Fatal("curLeaf is empty after a successful tail append")
+			t.Fatalf("entries = %d after a refused checkpoint, want 2", got)
 		}
 	})
 }
@@ -1007,33 +950,37 @@ func TestG08_ManualCompactPersist(t *testing.T) {
 		}
 	})
 
-	t.Run("a failed save is a warning, not a failed compaction", func(t *testing.T) {
+	t.Run("a failed install-persist rolls back and returns an error", func(t *testing.T) {
 		store := newFakeStore()
 		h := newCompactHost(t, store)
 		h.binding.agentCtx.Messages = fatMessages(40, 4000)
+		before := append(agentcore.MessageList(nil), h.binding.agentCtx.Messages...)
 		store.failCompacted = fmt.Errorf("boom: checkpoint attach failed")
 
 		res, err := h.Compact(context.Background())
-		if err != nil {
-			t.Fatalf("Compact: %v", err)
+		if err == nil {
+			t.Fatalf("Compact returned nil error although the persist failed (result %+v)", res)
 		}
-		if !res.Applied {
-			t.Fatalf("Compact result = %+v, want the compaction to stand", res)
+		if !strings.Contains(err.Error(), "boom") {
+			t.Fatalf("Compact error = %v, want the injected failure", err)
 		}
-		if res.SaveWarning == nil {
-			t.Fatal("SaveWarning = nil although the persist failed")
+		// The context is rolled back, the gate is released, and no Compaction
+		// frame or ViewChanged was published.
+		if got := len(h.binding.agentCtx.Messages); got != len(before) {
+			t.Fatalf("context has %d messages after rollback, want %d", got, len(before))
 		}
-		if !strings.Contains(res.SaveWarning.Error(), "boom") {
-			t.Fatalf("SaveWarning = %v, want the injected failure", res.SaveWarning)
+		if h.binding.compacted {
+			t.Fatal("compacted flag stayed set after a rolled-back compaction")
 		}
-		// The cursor did not move, so the next persist still has the whole
-		// compacted context to write.
-		if h.binding.curLeaf != "" || h.binding.persisted != 0 {
-			t.Fatalf("cursor = (%q, %d) after a failed save, want (\"\", 0)", h.binding.curLeaf, h.binding.persisted)
+		// A failed attempt keeps the sticky gate so the operator can retry; the
+		// error is what the gate reports.
+		if snap := h.Snapshot(); !snap.Gate.Active || !strings.Contains(snap.Gate.LastErr, "boom") {
+			t.Fatalf("snapshot after a rolled-back compaction = (%s, gate %+v), want an active gate carrying the error",
+				snap.Operation, snap.Gate)
 		}
 	})
 
-	t.Run("a no-op compaction saves nothing", func(t *testing.T) {
+	t.Run("a no-op compaction writes no compaction checkpoint", func(t *testing.T) {
 		store := newFakeStore()
 		h := newCompactHost(t, store)
 		h.binding.agentCtx.Messages = agentcore.MessageList{userMsg("too short to fold")}
@@ -1045,9 +992,17 @@ func TestG08_ManualCompactPersist(t *testing.T) {
 		if !res.NoOp || res.Applied {
 			t.Fatalf("Compact result = %+v, want NoOp", res)
 		}
-		if store.compactedCalls != 0 || store.saveCalls != 0 || store.branchCalls != 0 {
-			t.Fatalf("a no-op compaction wrote to the store: (compacted %d, save %d, branch %d)",
-				store.compactedCalls, store.saveCalls, store.branchCalls)
+		if store.compactedCalls != 0 || store.saveCalls != 0 {
+			t.Fatalf("a no-op compaction wrote a compaction checkpoint: (compacted %d, save %d)",
+				store.compactedCalls, store.saveCalls)
+		}
+		// The pre-compaction persist may have saved the live user message, which is
+		// the point of persisting before compaction; it must not have saved a
+		// checkpoint.
+		for _, e := range store.entries[h.binding.header.ID] {
+			if e.Message.Role() == agentcore.RoleCompaction {
+				t.Fatalf("a no-op compaction persisted a checkpoint entry: %+v", e)
+			}
 		}
 	})
 }

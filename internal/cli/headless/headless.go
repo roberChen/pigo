@@ -99,6 +99,15 @@ func Run(ctx context.Context, p RunParams, out, errOut io.Writer) int {
 	// Route auto-compaction checkpoints to the shared memory root so a rebuild can
 	// recover the pre-watermark prefix (no-op when memory is disabled → empty root).
 	runCfg.MemoryRoot = run.MemoryRootFromTools(env.Tools)
+	// Persist the live context before an automatic compaction summarizes it so the
+	// current prompt is durable before it can be folded into a checkpoint; a
+	// persistence failure aborts compaction without touching the context.
+	runCfg.BeforeCompaction = headlessBeforeCompaction(&hs, agentCtx)
+	// Mark the compacted flag on the LOOP goroutine right before the
+	// CompactionEvent is emitted, so the next BeforeCompaction call (same
+	// goroutine) and the end-of-run persist see it without a data race and even
+	// when a carry-forward anchor keeps the message count unchanged.
+	runCfg.OnHistoryCommit = headlessCompactionCommit(&hs)
 
 	// Wire hooks uniformly with every other driver (#425): resolve the trust-gated
 	// hook set, install the tool-execution + Stop seams, dispatch SessionStart, and
@@ -136,7 +145,12 @@ func Run(ctx context.Context, p RunParams, out, errOut io.Writer) int {
 		Out:  out,
 		Run:  runCfg,
 	}
-	cfg.OnEvent = onEvent
+	// Chain the existing observer for the external lifecycle callback.
+	cfg.OnEvent = func(ev agentcore.AgentEvent) {
+		if onEvent != nil {
+			onEvent(ev)
+		}
+	}
 	runErr := runtime.RunHeadless(ctx, agentCtx, cfg)
 	// One perf report per run. In a machine mode the report never touches stdout:
 	// it goes to diag (stderr only with PIGO_DEBUG=1) or to PIGO_PERF_LOG.
@@ -215,5 +229,30 @@ func ParseOutputMode(outputFmt string) (runtime.HeadlessMode, error) {
 		return runtime.StreamJSONMode, nil
 	default:
 		return 0, fmt.Errorf("unknown --output-format %q (want text|stream-json)", outputFmt)
+	}
+}
+
+// headlessBeforeCompaction returns the loop's BeforeCompaction callback for a
+// headless run: it persists the live context through the session and returns how
+// many leading messages are now on disk. A persistence failure aborts compaction
+// without touching the context.
+func headlessBeforeCompaction(hs *headlessSession, agentCtx *agentcore.AgentContext) func(context.Context, agentcore.MessageList) (int, error) {
+	return func(_ context.Context, _ agentcore.MessageList) (int, error) {
+		if err := hs.persist(agentCtx); err != nil {
+			return 0, err
+		}
+		return hs.persisted, nil
+	}
+}
+
+// headlessCompactionCommit returns the loop's OnHistoryCommit callback for a
+// headless run: a successful compaction sets hs.compacted on the loop goroutine,
+// so the next BeforeCompaction call and the end-of-run persist take the
+// checkpoint path even when a carry-forward anchor keeps the length unchanged.
+func headlessCompactionCommit(hs *headlessSession) func(agentcore.AgentEvent, agentcore.MessageList) {
+	return func(ev agentcore.AgentEvent, _ agentcore.MessageList) {
+		if ce, ok := ev.(agentcore.CompactionEvent); ok && ce.ErrorMessage == "" && !ce.Retrying && ce.SummarizedCount > 0 {
+			hs.compacted = true
+		}
 	}
 }

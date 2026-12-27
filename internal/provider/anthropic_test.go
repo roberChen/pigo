@@ -297,3 +297,74 @@ func eventKinds(events []StreamEvent) []string {
 	}
 	return out
 }
+
+// TestAnthropicUsageIncludesCacheTokens verifies Anthropic's input_tokens
+// excludes cache_creation/cache_read tokens: pigo's Usage.InputTokens must be
+// the full prompt sum so context metering and compaction triggers are accurate.
+func TestAnthropicUsageIncludesCacheTokens(t *testing.T) {
+	body := `event: message_start
+data: {"type":"message_start","message":{"id":"msg_cache","model":"claude","usage":{"input_tokens":100,"cache_creation_input_tokens":300,"cache_read_input_tokens":5000,"output_tokens":1}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":9}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+`
+	_, final := feedSSE(t, NewAnthropicDecoder(), body)
+	if final.Usage == nil {
+		t.Fatal("expected usage")
+	}
+	if final.Usage.InputTokens != 5400 {
+		t.Errorf("input tokens = %d, want 5400 (100 uncached + 300 cache create + 5000 cache read)", final.Usage.InputTokens)
+	}
+	if final.Usage.OutputTokens != 9 {
+		t.Errorf("output tokens = %d, want 9", final.Usage.OutputTokens)
+	}
+}
+
+// TestAnthropicUsageDeltaOmittingCacheKeepsValues verifies message_delta events
+// that report only output tokens do not zero the cache/input totals reported by
+// message_start, and a delta carrying uncached input does not shrink the total.
+func TestAnthropicUsageDeltaOmittingCacheKeepsValues(t *testing.T) {
+	body := `event: message_start
+data: {"type":"message_start","message":{"id":"msg_cache2","model":"claude","usage":{"input_tokens":10,"cache_creation_input_tokens":20,"cache_read_input_tokens":30,"output_tokens":1}}}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+`
+	_, final := feedSSE(t, NewAnthropicDecoder(), body)
+	if final.Usage == nil || final.Usage.InputTokens != 60 || final.Usage.OutputTokens != 7 {
+		t.Fatalf("usage = %+v, want input=60 output=7 (cache fields preserved across delta)", final.Usage)
+	}
+
+	// A later delta reporting only the uncached input must not shrink the total.
+	body2 := `event: message_start
+data: {"type":"message_start","message":{"id":"msg_cache3","model":"claude","usage":{"input_tokens":10,"cache_read_input_tokens":90,"output_tokens":1}}}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":8,"output_tokens":4}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+`
+	_, final2 := feedSSE(t, NewAnthropicDecoder(), body2)
+	if final2.Usage == nil || final2.Usage.InputTokens != 100 {
+		t.Fatalf("usage = %+v, want input=100 (10 uncached + 90 cache read; partial delta input must not shrink)", final2.Usage)
+	}
+}

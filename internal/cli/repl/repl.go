@@ -123,6 +123,10 @@ type replDeps struct {
 	// from curLeaf, so switching leaves and continuing grows a real tree instead
 	// of rewriting the file as a single linear chain.
 	persisted int
+	// compacted marks that the live context was rewritten by a compaction and
+	// must be persisted through the checkpoint path even when a carry-forward
+	// anchor keeps its length unchanged. Cleared by a successful persist.
+	compacted bool
 
 	// goal holds the session's autonomous-goal state (mirrors pi-goal), driven by
 	// the /goal command. It is always non-nil (Run seeds an idle
@@ -202,7 +206,11 @@ const replScanBufInit = 64 * 1024
 // runs, or nil when no plugin subscribed. Returning nil (rather than a func that
 // dispatches to a nil notifier) keeps DrainStream's OnEvent unset in the common
 // no-plugin case, so the drain loop skips the per-event call entirely.
-func (deps replDeps) notifierHandle() func(agentcore.AgentEvent) {
+// The receiver is a pointer on purpose: a value receiver copies the whole
+// replDeps aggregate (including the mutable session cursors), which the loop
+// goroutine updates concurrently. Copying it on the drain goroutine is a data
+// race even though the method only reads deps.notifier.
+func (deps *replDeps) notifierHandle() func(agentcore.AgentEvent) {
 	if deps.notifier == nil {
 		return nil
 	}
@@ -366,7 +374,7 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 			// replaces the context with a checkpoint + retained tail; PersistTurn
 			// appends that to the session tree (keeping the summarized history on
 			// disk) and advances the branch cursor.
-			runManualCompact(out, deps)
+			runManualCompact(out, &deps)
 			// The context now starts with a checkpoint; persisting it keeps the
 			// summarized history on disk instead of collapsing the session file.
 			cli.PersistTurn(out, &deps)
@@ -379,7 +387,7 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 			// cannot do. It reloads a persisted checkpoint when present, else falls
 			// back to lossy compaction. Like /compact, the result is persisted through
 			// PersistTurn so the summarized history stays on disk.
-			runManualRebuild(out, deps)
+			runManualRebuild(out, &deps)
 			cli.PersistTurn(out, &deps)
 			continue
 		}
@@ -567,7 +575,7 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 		// Capture the leaf the turn descends from before it advances, so a rewind
 		// to this turn can move the conversation back to exactly here.
 		preTurnLeaf := deps.curLeaf
-		streamRun(runCtx, out, deps, prompt)
+		streamRun(runCtx, out, &deps, prompt)
 		cancel()
 		setCancel(nil)
 
@@ -586,7 +594,7 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 // prints the streamed assistant text and tool activity to out. It blocks until
 // the run ends. The context grows in place so the next prompt continues the
 // conversation.
-func streamRun(ctx context.Context, out io.Writer, deps replDeps, prompt string) {
+func streamRun(ctx context.Context, out io.Writer, deps *replDeps, prompt string) {
 	content, err := ui.BuildUserContent(prompt)
 	if err != nil {
 		fmt.Fprintf(out, "pigo: %v\n", err)
@@ -642,6 +650,17 @@ func streamRun(ctx context.Context, out io.Writer, deps replDeps, prompt string)
 	// user's policy command. Resolving it live (rather than copying a window at
 	// assembly) is what makes a /model switch land on the next turn.
 	run.AttachCompaction(&cfg, deps.live.Compaction)
+	// Persist the live context before an automatic compaction summarizes it, so
+	// the current user request is durable before it can be folded into a
+	// checkpoint. The persistence error is returned (no stdout) and aborts the
+	// compaction without touching the context.
+	cfg.BeforeCompaction = replBeforeCompaction(out, deps)
+	// Mark the compacted flag on the LOOP goroutine (OnHistoryCommit fires there
+	// right before the CompactionEvent is emitted), so the next BeforeCompaction
+	// call — also on the loop goroutine — sees it without a race against the
+	// event drain. The end-of-turn persist then takes the checkpoint path even
+	// when a carry-forward anchor kept the message count unchanged.
+	cfg.OnHistoryCommit = markREPLCompacted(deps)
 	// Per-turn wiring of the tool-execution + Stop seams (PreToolUse/PostToolUse/
 	// Stop) onto this turn's freshly-built cfg; a nil dispatcher is a no-op so the
 	// hot path pays nothing when no hooks are configured (FR-18).
@@ -765,6 +784,31 @@ func streamRun(ctx context.Context, out io.Writer, deps replDeps, prompt string)
 	}
 }
 
+// replBeforeCompaction returns the loop's BeforeCompaction callback for a REPL
+// turn: it persists the live context through deps and returns how many leading
+// messages are now on disk. A persistence failure aborts compaction without
+// touching the context. Nothing is written to out.
+func replBeforeCompaction(out io.Writer, deps *replDeps) func(context.Context, agentcore.MessageList) (int, error) {
+	return func(_ context.Context, _ agentcore.MessageList) (int, error) {
+		if err := cli.PersistTurnErr(out, deps); err != nil {
+			return 0, err
+		}
+		return deps.Persisted(), nil
+	}
+}
+
+// markREPLCompacted returns the loop's OnHistoryCommit callback for a REPL
+// turn: a successful compaction sets deps.compacted on the loop goroutine so
+// the next BeforeCompaction call and the end-of-turn persist take the checkpoint
+// path even when a carry-forward anchor keeps the message count unchanged.
+func markREPLCompacted(deps *replDeps) func(agentcore.AgentEvent, agentcore.MessageList) {
+	return func(ev agentcore.AgentEvent, _ agentcore.MessageList) {
+		if ce, ok := ev.(agentcore.CompactionEvent); ok && ce.ErrorMessage == "" && !ce.Retrying && ce.SummarizedCount > 0 {
+			deps.compacted = true
+		}
+	}
+}
+
 // runForkClone handles the /fork and /clone commands (US-006, #122), which
 // branch the conversation tree into a new, independent session.
 //
@@ -859,6 +903,7 @@ func runForkClone(out io.Writer, deps *replDeps, line string) {
 	// persisted and set the active leaf to the copied tip.
 	deps.persisted = len(path)
 	deps.curLeaf = ""
+	deps.compacted = false
 	if len(path) > 0 {
 		deps.curLeaf = path[len(path)-1].ID
 	}
@@ -932,6 +977,7 @@ func runTree(out io.Writer, deps *replDeps, line string) {
 	deps.agentCtx.Messages = msgs
 	deps.curLeaf = target.ID
 	deps.persisted = len(msgs)
+	deps.compacted = false
 	fmt.Fprintf(out, "switched to branch at node %d (%d messages) — next prompt continues from here\n", n, len(msgs))
 }
 
@@ -992,10 +1038,16 @@ func runImport(out io.Writer, deps *replDeps, editor *replLineEditor, line strin
 	// persisted verbatim, so the cursor is marked at the tip.
 	branch := session.PathToLeaf(entries, session.TipLeaf(entries))
 	imported := session.Messages(branch)
+	resumed, rerr := session.ResumeContext(deps.store, newHeader, session.TipLeaf(branch), imported)
+	if rerr != nil {
+		fmt.Fprintf(out, "pigo: import failed: %v\n", rerr)
+		return
+	}
 	deps.header = newHeader
-	deps.agentCtx.Messages = session.MessagesSinceLastCompaction(imported)
+	deps.agentCtx.Messages = resumed.Messages
 	deps.persisted = len(deps.agentCtx.Messages)
-	deps.curLeaf = session.TipLeaf(branch)
+	deps.curLeaf = resumed.Leaf
+	deps.compacted = false
 	// A side thread branched from the previous conversation no longer applies to
 	// the imported one, so drop it (#281).
 	deps.lastBtw = nil
@@ -1065,10 +1117,16 @@ func runResume(out io.Writer, deps *replDeps, editor *replLineEditor, line strin
 	// replay below still shows the full branch, including history a compaction
 	// summary replaced.
 	history := session.Messages(path)
+	resumed, rerr := session.ResumeContext(deps.store, header, session.TipLeaf(path), history)
+	if rerr != nil {
+		fmt.Fprintf(out, "pigo: cannot resume session %s: %v\n", id, rerr)
+		return
+	}
 	deps.header = header
-	deps.agentCtx.Messages = session.MessagesSinceLastCompaction(history)
+	deps.agentCtx.Messages = resumed.Messages
 	deps.persisted = len(deps.agentCtx.Messages)
-	deps.curLeaf = session.TipLeaf(path)
+	deps.curLeaf = resumed.Leaf
+	deps.compacted = false
 	// A side thread branched from the previous conversation no longer applies,
 	// and cumulative telemetry must not bleed across conversations.
 	deps.lastBtw = nil
@@ -1167,7 +1225,7 @@ func runSession(out io.Writer, deps *replDeps) {
 // persists the summary as the session checkpoint (so a later /rebuild or resume
 // reloads it instead of re-summarizing) and reports a CompactionEvent, which the
 // PreCompact hook observes exactly as it does for an automatic compaction.
-func runManualCompact(out io.Writer, deps replDeps) {
+func runManualCompact(out io.Writer, deps *replDeps) {
 	// Build a RunConfig matching a normal turn, as runManualRebuild does, so the
 	// shared path resolves the stream, the model and the API key the same way.
 	cfg := runtime.RunConfig{
@@ -1186,11 +1244,21 @@ func runManualCompact(out io.Writer, deps replDeps) {
 	// Manual compaction summarizes to the model's window too: the summary prompt
 	// and the reserve math are the same ones the automatic path uses.
 	run.AttachCompaction(&cfg, deps.live.Compaction)
+	// Persist the live context before summarizing; defer the checkpoint.md write
+	// until the rebuilt context is installed and persisted.
+	cfg.BeforeCompaction = func(_ context.Context, _ agentcore.MessageList) (int, error) {
+		if err := cli.PersistTurnErr(out, deps); err != nil {
+			return 0, err
+		}
+		return deps.Persisted(), nil
+	}
+	cfg.DeferCheckpointWrite = true
 	fmt.Fprintln(out, ui.Colorize(ui.Enabled(), ui.Dim, "Compacting conversation…"))
 	// The summarization call streams its cumulative snapshots, so the summary's
 	// reasoning and content blocks appear live above the final report.
 	stream := compactionStream{out: out}
-	res, err := runtime.CompactContextWithProgress(context.Background(), deps.agentCtx.Messages, &cfg, "manual",
+	oldMsgs := deps.agentCtx.Messages
+	res, err := runtime.CompactContextWithProgress(context.Background(), oldMsgs, &cfg, "manual",
 		func(ev agentcore.CompactionProgressEvent) { stream.progress(ev.Thinking, ev.Text) })
 	stream.finish()
 	if err != nil {
@@ -1202,6 +1270,16 @@ func runManualCompact(out io.Writer, deps replDeps) {
 		return
 	}
 	deps.agentCtx.Messages = res.Messages
+	deps.compacted = true
+	if perr := cli.PersistTurnErr(out, deps); perr != nil {
+		// Roll back so the live context still matches the session file; nothing
+		// is announced and no checkpoint is written.
+		deps.agentCtx.Messages = oldMsgs
+		deps.compacted = false
+		fmt.Fprintf(out, "compaction failed: session save failed: %v (context left unchanged)\n", perr)
+		return
+	}
+	runtime.WriteCompactionCheckpoint(context.Background(), oldMsgs, res.Result, &cfg)
 	// A manual compaction is reported like an automatic one: subscribed plugins
 	// see the compaction event, and the PreCompact hook fires with the "manual"
 	// trigger — both of which the loop does through its run's observer chain, and
@@ -1224,7 +1302,7 @@ func runManualCompact(out io.Writer, deps replDeps) {
 // no checkpoint exists it falls back to the same lossy compaction /compact runs.
 // It prints the before/after token counts; a failure is reported but non-fatal
 // (the original context is kept unchanged).
-func runManualRebuild(out io.Writer, deps replDeps) {
+func runManualRebuild(out io.Writer, deps *replDeps) {
 	msgs := deps.agentCtx.Messages
 	replaysThinking := deps.live.CompactionSettings().ReplaysThinking()
 	before := compaction.EstimateContextTokensForWire(msgs, replaysThinking).Tokens
@@ -1244,11 +1322,28 @@ func runManualRebuild(out io.Writer, deps replDeps) {
 		cfg.GetAPIKey = deps.creds.GetAPIKey
 	}
 	run.AttachCompaction(&cfg, deps.live.Compaction)
+	// Persist the live context before a fallback compaction summarizes it; the
+	// checkpoint.md path never calls the model and skips this hook.
+	cfg.BeforeCompaction = func(_ context.Context, _ agentcore.MessageList) (int, error) {
+		if err := cli.PersistTurnErr(out, deps); err != nil {
+			return 0, err
+		}
+		return deps.Persisted(), nil
+	}
 
 	// Checkpoints live at <memoryRoot>/sessions/<id>/checkpoint.md; recover from
 	// the same root streamRun writes to. Empty when memory is disabled — then
 	// RebuildFromCheckpoint falls back to lossy compaction.
 	memoryRoot := deps.memoryRoot
+	cfg.SessionID = deps.header.ID
+	cfg.MemoryRoot = memoryRoot
+	// Persist the live context before rebuilding so the rebuilt context can be
+	// attached at a durable cut point whether it loads a checkpoint or falls back
+	// to compaction.
+	if perr := cli.PersistTurnErr(out, deps); perr != nil {
+		fmt.Fprintf(out, "rebuild failed: session save failed: %v (context left unchanged)\n", perr)
+		return
+	}
 
 	fmt.Fprintln(out, ui.Colorize(ui.Enabled(), ui.Dim, "Preparing conversation context…"))
 	// Only the no-checkpoint fallback calls the model, so only that path streams;
@@ -1265,7 +1360,18 @@ func runManualRebuild(out io.Writer, deps replDeps) {
 		fmt.Fprintf(out, "nothing to rebuild (%d tokens, %d messages)\n", before, len(msgs))
 		return
 	}
+	oldMsgs := deps.agentCtx.Messages
 	deps.agentCtx.Messages = res.Messages
+	deps.compacted = true
+	if perr := cli.PersistTurnErr(out, deps); perr != nil {
+		deps.agentCtx.Messages = oldMsgs
+		deps.compacted = false
+		fmt.Fprintf(out, "rebuild failed: session save failed: %v (context left unchanged)\n", perr)
+		return
+	}
+	if !res.FromCheckpoint && res.Result != nil {
+		runtime.WriteCompactionCheckpoint(context.Background(), oldMsgs, res.Result, &cfg)
+	}
 	source := "checkpoint"
 	if !res.FromCheckpoint {
 		source = "compaction (no checkpoint)"
@@ -1289,6 +1395,13 @@ func replayTranscript(out io.Writer, messages []agentcore.AgentMessage) {
 	for _, m := range messages {
 		switch msg := m.(type) {
 		case agentcore.UserMessage:
+			if msg.IsCompactionCarryForward() {
+				// The anchor copies an earlier request: on a resumed session the
+				// original is in the replayed prefix, and after an in-session
+				// compaction the prefix is not replayed. Showing the copy would
+				// present it as a second human prompt, so view replay skips it.
+				continue
+			}
 			if t := agentcore.ContentToText(msg.Content); t != "" {
 				// A harness-injected turn (a finished background sub-agent's report)
 				// was never typed by the human: replay it as a dim note rather than a

@@ -34,6 +34,7 @@ import (
 	"time"
 
 	"github.com/roberChen/pigo/internal/agentcore"
+	"github.com/roberChen/pigo/internal/compaction"
 	"github.com/roberChen/pigo/internal/jsonrpc"
 	"github.com/roberChen/pigo/internal/provider"
 )
@@ -84,6 +85,11 @@ type SubAgentProcessConfig struct {
 	// compaction: a gateway whose real budget differs from the model id's table
 	// entry would otherwise compact against the wrong number.
 	ContextWindow int
+	// Compaction, when non-nil, is the resolved auto-compaction policy the
+	// parent would apply to this child. It is forwarded over the RPC so a
+	// process child compacts on the same settings as an in-process child; nil
+	// lets the subprocess resolve its own policy from its model and window.
+	Compaction *compaction.CompactionSettings
 	// Env is the child's environment (os/exec form). When nil the child inherits
 	// the parent environment, which is how it picks up provider API keys.
 	Env []string
@@ -106,12 +112,73 @@ type SubAgentRunParams struct {
 	Tools        []string `json:"tools,omitempty"`
 	// ContextWindow, when > 0, overrides the window the child compacts against.
 	ContextWindow int `json:"contextWindow,omitempty"`
+	// Compaction is the parent's resolved compaction policy. When absent the
+	// child resolves its own plan from its model and window.
+	Compaction *SubAgentCompactionSettings `json:"compaction,omitempty"`
+	// ParentSession is the dispatching conversation's session id. When set, the
+	// child persists its own session (parented to it) exactly like a goroutine
+	// child does; empty means no backing session.
+	ParentSession string `json:"parentSession,omitempty"`
+	// SessionID, when set, continues an earlier child session instead of
+	// starting a fresh one. It must be a sub-agent session parented to
+	// ParentSession and started by Agent.
+	SessionID string `json:"sessionId,omitempty"`
+	// Agent is the sub-agent name recorded in the child header and checked on
+	// continuation.
+	Agent string `json:"agent,omitempty"`
+	// SessionDir is the parent's session store directory. The child's env is
+	// scrubbed of PIGO_HOME, so the parent resolves and forwards it explicitly;
+	// empty falls back to the child's default store.
+	SessionDir string `json:"sessionDir,omitempty"`
+}
+
+// SubAgentCompactionSettings is the JSON-RPC form of a compaction policy. It
+// mirrors compaction.CompactionSettings field-for-field so the process child can
+// apply the exact policy the parent resolved, without depending on config layers
+// that may be absent from the child's scrubbed environment.
+type SubAgentCompactionSettings struct {
+	Enabled          bool    `json:"enabled"`
+	ReserveTokens    int     `json:"reserveTokens,omitempty"`
+	KeepRecentTokens int     `json:"keepRecentTokens,omitempty"`
+	MaxInputTokens   int     `json:"maxInputTokens,omitempty"`
+	TriggerFraction  float64 `json:"triggerFraction,omitempty"`
+	TriggerTokens    int     `json:"triggerTokens,omitempty"`
+	DropsThinking    bool    `json:"dropsThinking,omitempty"`
+}
+
+// Settings converts the wire form back to the compaction package's settings.
+func (s SubAgentCompactionSettings) Settings() compaction.CompactionSettings {
+	return compaction.CompactionSettings{
+		Enabled:          s.Enabled,
+		ReserveTokens:    s.ReserveTokens,
+		KeepRecentTokens: s.KeepRecentTokens,
+		MaxInputTokens:   s.MaxInputTokens,
+		TriggerFraction:  s.TriggerFraction,
+		TriggerTokens:    s.TriggerTokens,
+		DropsThinking:    s.DropsThinking,
+	}
+}
+
+// compactionSettingsFrom converts the compaction package's settings to the
+// wire form for forwarding to a process child.
+func compactionSettingsFrom(s compaction.CompactionSettings) *SubAgentCompactionSettings {
+	return &SubAgentCompactionSettings{
+		Enabled:          s.Enabled,
+		ReserveTokens:    s.ReserveTokens,
+		KeepRecentTokens: s.KeepRecentTokens,
+		MaxInputTokens:   s.MaxInputTokens,
+		TriggerFraction:  s.TriggerFraction,
+		TriggerTokens:    s.TriggerTokens,
+		DropsThinking:    s.DropsThinking,
+	}
 }
 
 // SubAgentRunResult is the JSON-RPC response payload carrying the child's final
-// assistant text.
+// assistant text and, when the child was persisted, its session id so the parent
+// can continue that conversation.
 type SubAgentRunResult struct {
-	Text string `json:"text"`
+	Text      string `json:"text"`
+	SessionID string `json:"sessionId,omitempty"`
 }
 
 // SubAgentRPCMethod is the JSON-RPC method name the parent calls on the
@@ -404,7 +471,7 @@ type SubAgentTool struct {
 	// process-isolated mode. Tests inject a fake to exercise the process-mode
 	// logic (params shaping, crash-as-error, result forwarding) without building
 	// a real binary; production leaves it nil so Execute uses defaultProcessCall.
-	processCall func(ctx context.Context, cfg SubAgentProcessConfig, params SubAgentRunParams) (string, error)
+	processCall func(ctx context.Context, cfg SubAgentProcessConfig, params SubAgentRunParams) (SubAgentRunResult, error)
 	// authorize is the late-bound parent permission gate; see authorizeCell.
 	authorize *authorizeCell
 }
@@ -537,14 +604,6 @@ func (t *SubAgentTool) Execute(ctx context.Context, id string, args json.RawMess
 		return agentcore.AgentToolResult{}, fmt.Errorf("sub-agent %q: no run configuration", spec.Name)
 	}
 
-	if a.SessionID != "" {
-		// Continuation is a goroutine-mode feature: the in-process loop owns the
-		// child transcript, so it can be loaded and appended to. A process child
-		// runs in its own process and reports only its final text.
-		if spec.Isolation == SubAgentIsolationProcess {
-			return agentcore.AgentToolResult{}, fmt.Errorf("sub-agent %q: session continuation is not supported in process isolation", spec.Name)
-		}
-	}
 	if spec.Isolation == SubAgentIsolationProcess {
 		if mode == SubAgentModeAsync {
 			return agentcore.AgentToolResult{}, fmt.Errorf("sub-agent %q: async mode is not supported in process isolation; use mode %q", spec.Name, SubAgentModeSync)
@@ -552,7 +611,9 @@ func (t *SubAgentTool) Execute(ctx context.Context, id string, args json.RawMess
 		// Process mode returns only the child's final text (the JSON-RPC protocol
 		// does not stream partial updates), so onUpdate is intentionally not
 		// forwarded here; a caller supplying a sink gets no deltas in this mode.
-		return t.executeProcess(ctx, spec, a.Prompt)
+		// Continuation works the same way as goroutine mode: the child opens its
+		// own session from the id and stays on the same parent/agent.
+		return t.executeProcess(ctx, spec, a.Prompt, a.SessionID)
 	}
 	if mode == SubAgentModeAsync {
 		return t.startBackground(ctx, spec, a.Prompt, a.Description, a.SessionID)
@@ -717,6 +778,29 @@ func (t *SubAgentTool) runChild(ctx context.Context, spec SubAgentSpec, emitID, 
 	if err != nil {
 		return "", "", fmt.Errorf("sub-agent %q: %w", spec.Name, err)
 	}
+	// Persist the child's live context before an automatic compaction folds it
+	// into a checkpoint, and mark a successful rewrite so the closing save uses
+	// the checkpoint path even when the carry-forward anchor keeps the length
+	// unchanged. store-less children (no parent session) keep a nil hook.
+	if sess != nil {
+		// Nested sub-agents dispatched by this child parent their sessions to it.
+		runCfg.SessionID = sess.header.ID
+		runCfg.BeforeCompaction = func(_ context.Context, msgs agentcore.MessageList) (int, error) {
+			if err := sess.save(msgs); err != nil {
+				return 0, err
+			}
+			return sess.persisted, nil
+		}
+		prevCommit := runCfg.OnHistoryCommit
+		runCfg.OnHistoryCommit = func(ev agentcore.AgentEvent, msgs agentcore.MessageList) {
+			if prevCommit != nil {
+				prevCommit(ev, msgs)
+			}
+			if ce, ok := ev.(agentcore.CompactionEvent); ok && ce.ErrorMessage == "" && !ce.Retrying && ce.SummarizedCount > 0 {
+				sess.compacted = true
+			}
+		}
+	}
 	msgs := make(agentcore.MessageList, 0, len(prior)+1)
 	msgs = append(msgs, prior...)
 	msgs = append(msgs, agentcore.UserMessage{RoleField: agentcore.RoleUser, Content: agentcore.ContentList{agentcore.NewTextContent(prompt)}})
@@ -860,7 +944,7 @@ func (t *SubAgentTool) runChild(ctx context.Context, spec SubAgentSpec, emitID, 
 // failed child run is surfaced as a tool error; the parent loop is unaffected.
 // Streamed child text is not forwarded (the process protocol returns only the
 // final result); the parent sees the complete result when the child settles.
-func (t *SubAgentTool) executeProcess(ctx context.Context, spec SubAgentSpec, prompt string) (agentcore.AgentToolResult, error) {
+func (t *SubAgentTool) executeProcess(ctx context.Context, spec SubAgentSpec, prompt, continueID string) (agentcore.AgentToolResult, error) {
 	cfg := spec.Process
 	if cfg.Model == "" {
 		return agentcore.AgentToolResult{}, fmt.Errorf("sub-agent %q: process mode requires Process.Model", spec.Name)
@@ -873,6 +957,7 @@ func (t *SubAgentTool) executeProcess(ctx context.Context, spec SubAgentSpec, pr
 			toolNames = append(toolNames, tl.Name())
 		}
 	}
+	parentSession := agentcore.SessionIDFromContext(ctx)
 	params := SubAgentRunParams{
 		Prompt:        prompt,
 		SystemPrompt:  spec.SystemPrompt,
@@ -881,19 +966,38 @@ func (t *SubAgentTool) executeProcess(ctx context.Context, spec SubAgentSpec, pr
 		Protocol:      cfg.Protocol,
 		Tools:         toolNames,
 		ContextWindow: cfg.ContextWindow,
+		ParentSession: parentSession,
+		SessionID:     continueID,
+		Agent:         spec.Name,
+	}
+	if parentSession != "" {
+		// The subprocess environment is scrubbed of PIGO_HOME, so the parent
+		// resolves the store directory explicitly and forwards it.
+		params.SessionDir = subAgentSessionDir()
+	}
+	if cfg.Compaction != nil {
+		params.Compaction = compactionSettingsFrom(*cfg.Compaction)
 	}
 	call := t.processCall
 	if call == nil {
 		call = defaultProcessCall
 	}
-	text, err := call(ctx, cfg, params)
+	res, err := call(ctx, cfg, params)
 	if err != nil {
 		return agentcore.AgentToolResult{}, fmt.Errorf("sub-agent %q (process): %w", spec.Name, err)
 	}
+	text := res.Text
 	if text == "" {
 		text = fmt.Sprintf("(sub-agent %q produced no text output)", spec.Name)
 	}
-	return agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent(text)}}, nil
+	if res.SessionID != "" && !strings.Contains(text, "[sub-agent session: "+res.SessionID+"]") {
+		text += fmt.Sprintf("\n\n[sub-agent session: %s]", res.SessionID)
+	}
+	var details any
+	if res.SessionID != "" {
+		details = map[string]any{"sessionId": res.SessionID, "agent": spec.Name}
+	}
+	return agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent(text)}, Details: details}, nil
 }
 
 // defaultProcessCall is the production subprocess transport: it launches the
@@ -902,12 +1006,12 @@ func (t *SubAgentTool) executeProcess(ctx context.Context, spec SubAgentSpec, pr
 // child's final text from the response. The child is closed (killed if it does
 // not exit on its own) before returning. A crash, transport error, or RPC error
 // is returned as a Go error so executeProcess surfaces it as a tool error.
-func defaultProcessCall(ctx context.Context, cfg SubAgentProcessConfig, params SubAgentRunParams) (string, error) {
+func defaultProcessCall(ctx context.Context, cfg SubAgentProcessConfig, params SubAgentRunParams) (SubAgentRunResult, error) {
 	command := cfg.Command
 	if command == "" {
 		exe, err := os.Executable()
 		if err != nil {
-			return "", fmt.Errorf("resolve pigo executable: %w", err)
+			return SubAgentRunResult{}, fmt.Errorf("resolve pigo executable: %w", err)
 		}
 		command = exe
 	}
@@ -929,18 +1033,18 @@ func defaultProcessCall(ctx context.Context, cfg SubAgentProcessConfig, params S
 		Stderr:  cfg.Stderr,
 	})
 	if err != nil {
-		return "", err
+		return SubAgentRunResult{}, err
 	}
 	defer client.Close()
 	raw, err := client.Call(ctx, SubAgentRPCMethod, params)
 	if err != nil {
-		return "", err
+		return SubAgentRunResult{}, err
 	}
 	var res SubAgentRunResult
 	if err := json.Unmarshal(raw, &res); err != nil {
-		return "", fmt.Errorf("decode sub-agent result: %w", err)
+		return SubAgentRunResult{}, fmt.Errorf("decode sub-agent result: %w", err)
 	}
-	return res.Text, nil
+	return res, nil
 }
 
 // RunSubAgentOnce runs one sub-agent loop to completion and returns the child's
@@ -950,36 +1054,9 @@ func defaultProcessCall(ctx context.Context, cfg SubAgentProcessConfig, params S
 // context and drains the run. A run whose final turn stopped on error/aborted
 // is reported as an error so the subprocess surfaces failure (as an RPC error)
 // rather than returning empty text. It does not stream partial updates: the
-// process protocol returns only the final result.
+// process protocol returns only the final result. It persists nothing; the RPC
+// server uses RunSubAgentOncePersisted when the parent supplied a session.
 func RunSubAgentOnce(ctx context.Context, systemPrompt, prompt string, tools []agentcore.AgentTool, runCfg RunConfig) (string, error) {
-	childCtx := &agentcore.AgentContext{
-		SystemPrompt: systemPrompt,
-		Messages: agentcore.MessageList{
-			agentcore.UserMessage{RoleField: agentcore.RoleUser, Content: agentcore.ContentList{agentcore.NewTextContent(prompt)}},
-		},
-		Tools: tools,
-	}
-	stream := StartRun(ctx, childCtx, runCfg)
-	final, err := DrainStream(ctx, stream, StreamHandler{})
-	if err != nil {
-		return "", err
-	}
-	text := ""
-	if final != nil {
-		text = agentcore.ContentToText(final.Content)
-	}
-	if final != nil && (final.StopReason == agentcore.StopReasonError || final.StopReason == agentcore.StopReasonAborted) {
-		// When the loop synthesizes an error turn (e.g. a provider connection
-		// failure) the diagnostic lands in ErrorMessage, not Content; fall back
-		// to it so the subprocess surfaces the real cause rather than a bare
-		// "error" stop reason.
-		if text == "" && final.ErrorMessage != "" {
-			text = final.ErrorMessage
-		}
-		if text == "" {
-			text = string(final.StopReason)
-		}
-		return text, fmt.Errorf("sub-agent failed (%s): %s", final.StopReason, text)
-	}
-	return text, nil
+	res, err := RunSubAgentOncePersisted(ctx, systemPrompt, prompt, tools, runCfg, SubAgentSessionRun{})
+	return res.Text, err
 }

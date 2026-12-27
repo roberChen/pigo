@@ -609,5 +609,6 @@ type reportInputs struct {
 	onEvent    func(agentcore.AgentEvent)
 	curLeaf    string
 	persisted  int
+	compacted  bool
 	history    agentcore.MessageList
 }

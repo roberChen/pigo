@@ -159,6 +159,7 @@ func rewindConversation(out io.Writer, deps *replDeps, leafID string) bool {
 		deps.agentCtx.Messages = nil
 		deps.curLeaf = ""
 		deps.persisted = 0
+		deps.compacted = false
 		return true
 	}
 	_, entries, err := deps.store.LoadEntries(deps.header.ID)
@@ -178,6 +179,7 @@ func rewindConversation(out io.Writer, deps *replDeps, leafID string) bool {
 	deps.agentCtx.Messages = msgs
 	deps.curLeaf = leafID
 	deps.persisted = len(msgs)
+	deps.compacted = false
 	return true
 }
 

@@ -106,7 +106,7 @@ var taskSchema = json.RawMessage(`{
     "isolation": {
       "type": "string",
       "enum": ["goroutine", "process"],
-      "description": "Optional: \"goroutine\" (default) runs the child in-process; \"process\" runs it in a subprocess, at the cost of session continuation and async mode."
+      "description": "Optional: \"goroutine\" (default) runs the child in-process; \"process\" runs it in a subprocess, at the cost of async mode (sync runs still persist and continue their child session)."
     }
   },
   "required": ["prompt", "mode"],

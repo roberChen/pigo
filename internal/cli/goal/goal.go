@@ -264,6 +264,15 @@ func runGoalLoop(setCancel func(context.CancelFunc), out io.Writer, host cli.Hos
 	// /goal that runs for many turns must not keep writing into a context whose
 	// budget the loop has stopped enforcing.
 	run.AttachCompaction(&cfg, host.Live().Compaction)
+	// Persist the live context before an automatic compaction summarizes it, so
+	// the objective/continuation inputs are durable before being folded into a
+	// checkpoint. A persistence failure aborts compaction without touching the
+	// context.
+	cfg.BeforeCompaction = goalBeforeCompaction(out, host)
+	// Mark the compacted flag on the LOOP goroutine (right before the
+	// CompactionEvent is emitted), so the next BeforeCompaction call and the
+	// end-of-run persist see it without racing the event drain.
+	cfg.OnHistoryCommit = markGoalCompacted(host)
 
 	// Wire the per-turn hook seams (PreToolUse/PostToolUse/Stop) onto this goal
 	// run's cfg from the session dispatcher; a nil dispatcher is a no-op (FR-18).
@@ -341,17 +350,48 @@ func goalTurnActivity(tail []agentcore.AgentMessage) (outputTokens int, hadTool 
 func chainGoalEvent(host cli.Host) func(agentcore.AgentEvent) {
 	notifier := host.NotifierHandle()
 	d := host.Dispatcher()
-	if d == nil {
-		return notifier
+	var hookEvent func(agentcore.AgentEvent)
+	if d != nil {
+		deps := host.HookDeps()
+		hookEvent = hooks.NewHookNotifier(d, deps.SessionID, deps.ProjectDir).Handle
 	}
-	deps := host.HookDeps()
-	hookEvent := hooks.NewHookNotifier(d, deps.SessionID, deps.ProjectDir).Handle
-	if notifier == nil {
-		return hookEvent
+	if notifier == nil && hookEvent == nil {
+		return nil
 	}
 	return func(ev agentcore.AgentEvent) {
-		notifier(ev)
-		hookEvent(ev)
+		if notifier != nil {
+			notifier(ev)
+		}
+		if hookEvent != nil {
+			hookEvent(ev)
+		}
+	}
+}
+
+// goalBeforeCompaction returns the loop's BeforeCompaction callback: it
+// persists the live context through the host so the objective/continuation
+// inputs are durable before a checkpoint can fold them, and returns how many
+// leading messages are now on disk. A persistence failure aborts compaction
+// without touching the context.
+func goalBeforeCompaction(out io.Writer, host cli.Host) func(context.Context, agentcore.MessageList) (int, error) {
+	return func(_ context.Context, _ agentcore.MessageList) (int, error) {
+		if err := cli.PersistTurnErr(out, host); err != nil {
+			return 0, err
+		}
+		return host.Persisted(), nil
+	}
+}
+
+// markGoalCompacted returns the OnHistoryCommit callback for a goal run: a
+// successful compaction sets the host's compacted flag on the loop goroutine —
+// the same goroutine that runs BeforeCompaction — so the end-of-run persistence
+// uses the checkpoint path even when a carry-forward anchor keeps the message
+// list length unchanged, and a second compaction never races the event drain.
+func markGoalCompacted(host cli.Host) func(agentcore.AgentEvent, agentcore.MessageList) {
+	return func(ev agentcore.AgentEvent, _ agentcore.MessageList) {
+		if ce, ok := ev.(agentcore.CompactionEvent); ok && ce.ErrorMessage == "" && !ce.Retrying && ce.SummarizedCount > 0 {
+			host.SetCompacted(true)
+		}
 	}
 }
 

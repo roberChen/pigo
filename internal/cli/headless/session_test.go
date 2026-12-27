@@ -144,14 +144,25 @@ func TestHeadlessPersistCompactionShrink(t *testing.T) {
 	if hs.persisted != 4 {
 		t.Fatalf("cursor = %d, want 4", hs.persisted)
 	}
-	// Simulate compaction: the context is rebuilt to fewer messages than the
-	// cursor. persist must not panic on the out-of-range slice.
-	ctx.Messages = agentcore.MessageList{textAssistant("summary"), textUser("e")}
+	// Simulate compaction: the context is rebuilt to a checkpoint plus a short
+	// tail (fewer messages than the cursor). persist must attach it at the cut
+	// point instead of panicking on the out-of-range slice.
+	ctx.Messages = agentcore.MessageList{
+		agentcore.CompactionMessage{RoleField: agentcore.RoleCompaction, Summary: "summary", CoveredMessages: 2},
+		textUser("e"),
+	}
 	if err := hs.persist(ctx); err != nil {
 		t.Fatalf("persist after compaction shrink: %v", err)
 	}
 	if hs.persisted != 2 {
-		t.Errorf("cursor after clamp = %d, want 2", hs.persisted)
+		t.Errorf("cursor after compaction = %d, want 2", hs.persisted)
+	}
+	_, path, err := hs.store.LoadPath(hs.header.ID)
+	if err != nil {
+		t.Fatalf("LoadPath: %v", err)
+	}
+	if len(path) == 0 {
+		t.Fatal("compaction persist wrote no entries")
 	}
 }
 

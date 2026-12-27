@@ -66,6 +66,7 @@ func resetSession(deps *replDeps) {
 	}
 	deps.persisted = 0
 	deps.curLeaf = ""
+	deps.compacted = false
 	deps.lastBtw = nil
 	deps.lastBtwBase = 0
 	if deps.telemetry != nil {

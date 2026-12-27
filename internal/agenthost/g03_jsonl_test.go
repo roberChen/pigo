@@ -2,9 +2,9 @@ package agenthost
 
 // Tests for the session JSONL the host writes (spec-tui-host-split §9, G03).
 //
-// The comparison is against the legacy persistence sequence, which is still in
-// the tree as cli.PersistCompactedContext plus a store.AppendBranch tail — the
-// code the old front-end ran. Both drivers are fed the same message lists, so
+// The comparison is against the legacy persistence sequence: an attachable
+// AppendCompactedContext plus an AppendBranch tail, with Save kept only as the
+// legacy fallback when a checkpoint cannot be attached. Both drivers are fed the same message lists, so
 // the two files must describe the same tree: same entry order, same edges once
 // the generated ids are normalised, same message payloads, the same checkpoint
 // cut points, and the same mount point for a second compaction. Entry ids are
@@ -21,7 +21,6 @@ import (
 	"time"
 
 	"github.com/roberChen/pigo/internal/agentcore"
-	"github.com/roberChen/pigo/internal/cli"
 	"github.com/roberChen/pigo/internal/session"
 )
 
@@ -38,9 +37,19 @@ type legacyCursor struct {
 func (l *legacyCursor) persist(store *session.Store, msgs agentcore.MessageList) error {
 	if l.compacted || l.persisted > len(msgs) {
 		l.header.UpdatedAt = time.Now().UTC()
-		leaf, err := cli.PersistCompactedContext(store, l.header, l.curLeaf, msgs)
+		leaf, appended, err := store.AppendCompactedContext(l.header, l.curLeaf, msgs)
 		if err != nil {
 			return err
+		}
+		if !appended {
+			if err := store.Save(l.header, msgs); err != nil {
+				return err
+			}
+			_, entries, err := store.LoadEntries(l.header.ID)
+			if err != nil {
+				return err
+			}
+			leaf = session.TipLeaf(entries)
 		}
 		l.persisted = len(msgs)
 		l.curLeaf = leaf
@@ -104,8 +113,8 @@ func TestG03_JSONLTreeShape(t *testing.T) {
 	hostID := h.binding.header.ID
 
 	// step persists the same context through both drivers. The host is told a
-	// compaction happened the way the loop would: the translator's onCompacted
-	// flag (or the manual path) sets binding.compacted.
+	// compaction happened the way the loop would (OnHistoryCommit setting
+	// binding.compacted, or the manual path).
 	step := func(t *testing.T, label string, msgs agentcore.MessageList, compacted bool) {
 		t.Helper()
 		legacy.compacted = compacted

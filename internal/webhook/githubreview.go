@@ -305,11 +305,42 @@ func (s *Server) DefaultRunner() Runner {
 	return func(ctx context.Context, req ReviewRequest) error {
 		// Resume the review session's active branch, from the last compaction
 		// checkpoint on, like any other resume.
-		_, path, err := s.Store.LoadPath(req.SessionID)
+		header, path, err := s.Store.LoadPath(req.SessionID)
 		if err != nil {
 			return err
 		}
-		msgs := session.MessagesSinceLastCompaction(session.Messages(path))
+		resumed, rerr := session.ResumeContext(s.Store, header, session.TipLeaf(path), session.Messages(path))
+		if rerr != nil {
+			return rerr
+		}
+		msgs := resumed.Messages
+		leaf, persisted, compacted := resumed.Leaf, len(msgs), false
+		// persist appends the tail under the active leaf, or attaches a rewritten
+		// compacted context when a compaction happened. It runs on the loop
+		// goroutine (BeforeCompaction / OnHistoryCommit) and once after the drain.
+		persist := func(cur agentcore.MessageList, isCompacted bool) error {
+			header.UpdatedAt = s.clock().UTC()
+			if isCompacted || persisted > len(cur) {
+				nl, appended, err := s.Store.AppendCompactedContext(header, leaf, cur)
+				if err != nil {
+					return err
+				}
+				if !appended {
+					return fmt.Errorf("review session %s: compaction checkpoint could not be attached", header.ID)
+				}
+				leaf, persisted, compacted = nl, len(cur), false
+				return nil
+			}
+			if persisted >= len(cur) {
+				return nil
+			}
+			nl, err := s.Store.AppendBranch(header, leaf, cur[persisted:])
+			if err != nil {
+				return err
+			}
+			leaf, persisted = nl, len(cur)
+			return nil
+		}
 		agentCtx := &agentcore.AgentContext{Messages: msgs, Tools: ReadOnlyTools(s.Workspace)}
 		creds := provider.NewCredentialStore(nil)
 		reg := agenttool.NewToolRegistry()
@@ -317,13 +348,24 @@ func (s *Server) DefaultRunner() Runner {
 			_ = reg.Register(t)
 		}
 		cfg := run.NewConfig(s.Model, s.ProviderName, "", s.Provider, creds, reg, nil, nil, nil, nil)
+		// Persist the live context before an automatic compaction can fold it into
+		// a checkpoint, and mark a successful rewrite so the end-of-run persist
+		// uses the checkpoint path even when an anchor keeps the length unchanged.
+		cfg.BeforeCompaction = func(_ context.Context, cur agentcore.MessageList) (int, error) {
+			if err := persist(cur, compacted); err != nil {
+				return 0, err
+			}
+			return persisted, nil
+		}
+		cfg.OnHistoryCommit = func(ev agentcore.AgentEvent, _ agentcore.MessageList) {
+			if ce, ok := ev.(agentcore.CompactionEvent); ok && ce.ErrorMessage == "" && !ce.Retrying && ce.SummarizedCount > 0 {
+				compacted = true
+			}
+		}
 		stream := runtime.StartRun(ctx, agentCtx, cfg)
 		if _, err := runtime.DrainStream(ctx, stream, runtime.StreamHandler{}); err != nil {
 			return err
 		}
-		if len(agentCtx.Messages) > len(msgs) {
-			return s.Store.Append(req.SessionID, s.clock().UTC(), agentCtx.Messages[len(msgs):])
-		}
-		return nil
+		return persist(agentCtx.Messages, compacted)
 	}
 }

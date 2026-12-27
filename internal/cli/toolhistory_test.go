@@ -134,6 +134,7 @@ type testHost struct {
 	ctx       *agentcore.AgentContext
 	curLeaf   string
 	persisted int
+	compacted bool
 }
 
 func (h *testHost) Store() *session.Store             { return h.store }
@@ -143,6 +144,8 @@ func (h *testHost) CurLeaf() string                   { return h.curLeaf }
 func (h *testHost) SetCurLeaf(id string)              { h.curLeaf = id }
 func (h *testHost) Persisted() int                    { return h.persisted }
 func (h *testHost) SetPersisted(n int)                { h.persisted = n }
+func (h *testHost) Compacted() bool                   { return h.compacted }
+func (h *testHost) SetCompacted(v bool)               { h.compacted = v }
 
 // newToolHistoryHost persists the given conversation and returns a host whose
 // in-memory context and cursors match the on-disk tree.

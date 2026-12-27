@@ -146,6 +146,15 @@ func (s *session) replayHistory(ctx context.Context, hist agentcore.MessageList)
 		msgID := replayMessageID(i + 1)
 		switch m := msg.(type) {
 		case agentcore.UserMessage:
+			if m.IsCompactionCarryForward() {
+				// The durable anchor copies an earlier request: on a resumed session
+				// the original is already in the replayed prefix, and after an
+				// in-session compaction the prefix is intentionally not replayed.
+				// Either way, re-emitting the copy would duplicate the human's turn
+				// as if it were typed again, so replay skips it. The model still
+				// receives it — replay is a view-layer projection only.
+				break
+			}
 			s.replayUserMessage(m, msgID)
 		case agentcore.AssistantMessage:
 			s.replayAssistantMessage(m, msgID, cards)

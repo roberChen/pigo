@@ -249,6 +249,7 @@ func (h *agentHost) takeReportInputsLocked(strict bool) reportInputs {
 		in.onEvent = b.onEvent
 		in.curLeaf = b.curLeaf
 		in.persisted = b.persisted
+		in.compacted = b.compacted
 		if strict && b.agentCtx != nil {
 			// The one O(n) copy allowed inside the lock: SessionView returns the
 			// history to a front-end that keeps it. A resumed session replays the

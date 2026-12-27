@@ -72,10 +72,10 @@ const rawArgsLimit = 400
 type translator struct {
 	runID string
 	emit  func(Event)
-	// onCompacted, when set, is told about a successful compaction so the
-	// session's persisted cursor knows the next save must rewrite the flattened
-	// context (spec §8 P3 3c: the flag is set in the translation layer, not by a
-	// front-end).
+	// onCompacted, when set, is told about a successful compaction. Production
+	// marks the session's compacted flag on the loop goroutine via
+	// RunConfig.OnHistoryCommit, not in this translation path; the callback is
+	// retained for translation-level observers and tests.
 	onCompacted func()
 	// onTelemetry, when set, folds one run's telemetry into the session's
 	// accumulator. It is called here, in the translation path, because that is

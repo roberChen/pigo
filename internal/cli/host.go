@@ -79,6 +79,11 @@ type Host interface {
 	SetCurLeaf(id string)
 	Persisted() int
 	SetPersisted(n int)
+	// Compacted reports whether the live context was rewritten by a compaction
+	// and must be persisted through the checkpoint path even if its length did
+	// not shrink (a carry-forward anchor can keep the list as long as before).
+	Compacted() bool
+	SetCompacted(v bool)
 
 	// Last /btw side thread from this process and its background base index.
 	LastBtw() *agentcore.AgentContext

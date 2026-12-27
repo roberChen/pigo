@@ -103,12 +103,28 @@ func TestRebuildFromCheckpoint_ClampsStaleWatermark(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RebuildFromCheckpoint: %v", err)
 	}
-	// Clamped to len(msgs)=2: everything collapses, no verbatim tail, only the head.
-	if res.Watermark != 2 || res.KeptCount != 0 {
-		t.Fatalf("clamp: watermark=%d kept=%d, want 2/0", res.Watermark, res.KeptCount)
+	// Clamped to len(msgs)=2: everything collapses into the summary, no raw tail
+	// is kept, and the newest real user request is carried forward as the anchor.
+	if res.Watermark != 2 || res.SummarizedCount != 2 || res.KeptCount != 0 {
+		t.Fatalf("clamp: watermark=%d summarized=%d kept=%d, want 2/2/0", res.Watermark, res.SummarizedCount, res.KeptCount)
 	}
-	if len(res.Messages) != 1 {
-		t.Fatalf("rebuilt length: got %d, want 1 (summary only)", len(res.Messages))
+	if len(res.Messages) != 2 {
+		t.Fatalf("rebuilt length: got %d, want 2 (summary + carry-forward anchor)", len(res.Messages))
+	}
+	anchor, ok := res.Messages[1].(agentcore.UserMessage)
+	if !ok || !anchor.IsCompactionCarryForward() || agentcore.ContentToText(anchor.Content) != "b" {
+		t.Fatalf("anchor = %#v, want the newest request %q as a carry-forward", res.Messages[1], "b")
+	}
+
+	// An empty live context must still clamp the stale watermark to zero; leaving
+	// it at 99 would report a negative kept count and make a later
+	// AppendCompactedContext refuse the checkpoint.
+	empty, err := RebuildFromCheckpoint(context.Background(), nil, sessionID, root, &cfg, nil)
+	if err != nil {
+		t.Fatalf("RebuildFromCheckpoint(empty): %v", err)
+	}
+	if empty.Watermark != 0 || empty.SummarizedCount != 0 || empty.KeptCount != 0 {
+		t.Errorf("empty clamp: watermark=%d summarized=%d kept=%d, want 0/0/0", empty.Watermark, empty.SummarizedCount, empty.KeptCount)
 	}
 }
 

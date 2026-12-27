@@ -304,7 +304,11 @@ func (h *agentHost) buildBinding(resumeID, freshID string, tools []agentcore.Age
 			return nil, nil, fmt.Errorf("session %s: %w", resumeID, session.ErrNotResumableSubAgent)
 		}
 		history = session.Messages(path)
-		curLeaf = session.TipLeaf(path)
+		resumed, rerr := session.ResumeContext(h.store, hh, session.TipLeaf(path), history)
+		if rerr != nil {
+			return nil, nil, rerr
+		}
+		curLeaf = resumed.Leaf
 		// An old session that never recorded its working directory (schema v1/v2,
 		// or a session created without one) adopts the directory the caller is
 		// resuming it in (spec-acp-osc §4.1, §3.4): ResolveConfig/hooks already
@@ -320,13 +324,12 @@ func (h *agentHost) buildBinding(resumeID, freshID string, tools []agentcore.Age
 		if resumedPrompt == "" {
 			resumedPrompt = sysPrompt
 		}
-		ctxMsgs := session.MessagesSinceLastCompaction(history)
-		// The context starts at the last checkpoint; the messages before it stay
-		// as a replay prefix so the front-end can still show the whole
+		// ResumeContext slices from the last checkpoint and guarantees the
+		// resumed context carries a durable task anchor; the messages before it
+		// stay as a replay prefix so the front-end can still show the whole
 		// conversation after new turns are appended to the live context.
-		if n := len(history) - len(ctxMsgs); n > 0 {
-			replayPrefix = history[:n]
-		}
+		ctxMsgs := resumed.Messages
+		replayPrefix = resumed.Prefix
 		agentCtx = &agentcore.AgentContext{
 			SystemPrompt: resumedPrompt,
 			Messages:     ctxMsgs,
@@ -538,12 +541,40 @@ func (h *agentHost) buildConfig(b *binding) (*turnConfig, runtime.RunConfig) {
 		MemoryRoot: b.memoryRoot,
 	}
 	run.AttachCompaction(&cfg, plan)
+	// Persist the live context before an automatic compaction summarizes it so
+	// queued/steering/follow-up user input is durable before it can be folded into
+	// a checkpoint. A persistence failure aborts compaction without touching the
+	// context; h.persist() takes stateMu itself, so it is called unlocked.
+	if h.store != nil {
+		cfg.BeforeCompaction = func(_ context.Context, _ agentcore.MessageList) (int, error) {
+			if err := h.persist(); err != nil {
+				return 0, err
+			}
+			h.stateMu.Lock()
+			defer h.stateMu.Unlock()
+			if h.binding != b {
+				return -1, nil
+			}
+			return h.binding.persisted, nil
+		}
+	}
 	// Live history projection: at every safe point where the loop changed the
 	// committed messages (a turn end or a successful compaction), stage a copy of
 	// the full replayed history; the pump flushes it as ViewChanged immediately
 	// before the matching public frame.
 	prefix := h.historyCommitPrefix()
 	cfg.OnHistoryCommit = func(ev agentcore.AgentEvent, msgs agentcore.MessageList) {
+		// Mark the persisted-cursor flag on the loop goroutine (the same goroutine
+		// that runs BeforeCompaction), so a second compaction in one run sees the
+		// first one's rewrite before it persists — no cross-goroutine race with
+		// the event drain.
+		if ce, ok := ev.(agentcore.CompactionEvent); ok && ce.ErrorMessage == "" && !ce.Retrying && ce.SummarizedCount > 0 {
+			h.stateMu.Lock()
+			if h.binding == b {
+				b.compacted = true
+			}
+			h.stateMu.Unlock()
+		}
 		h.queueHistoryCommit(ev, prefix, msgs)
 	}
 	// Per-turn wiring of the tool-execution + Stop seams. Installed here, once

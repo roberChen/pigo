@@ -124,7 +124,7 @@ func TestREPLAutoCompactionStreamsNewSuffixesEndToEnd(t *testing.T) {
 	deps.agentCtx.Messages = fatHistory(40, 4000)
 
 	var out bytes.Buffer
-	streamRun(context.Background(), &out, deps, "please compact this")
+	streamRun(context.Background(), &out, &deps, "please compact this")
 
 	if p.calls != 2 {
 		t.Fatalf("provider calls = %d, want 2 (main turn + summarization)", p.calls)
@@ -172,7 +172,7 @@ func TestREPLAutoCompactionDoneOnlySummaryUnchanged(t *testing.T) {
 	deps.agentCtx.Messages = fatHistory(40, 4000)
 
 	var out bytes.Buffer
-	streamRun(context.Background(), &out, deps, "go")
+	streamRun(context.Background(), &out, &deps, "go")
 
 	got := out.String()
 	if n := strings.Count(got, "Compacting conversation…"); n != 1 {
@@ -278,7 +278,7 @@ func TestREPLManualCompactDoneOnlyUnchanged(t *testing.T) {
 	deps.agentCtx.Messages = fatHistory(40, 4000)
 
 	var out bytes.Buffer
-	runManualCompact(&out, deps)
+	runManualCompact(&out, &deps)
 
 	got := out.String()
 	if p.calls != 1 {
@@ -373,9 +373,9 @@ func TestREPLManualCompactStreamsTwiceWithoutStateLeak(t *testing.T) {
 
 	var first, second bytes.Buffer
 	deps.agentCtx.Messages = fatHistory(40, 4000)
-	runManualCompact(&first, deps)
+	runManualCompact(&first, &deps)
 	deps.agentCtx.Messages = fatHistory(40, 4000)
-	runManualCompact(&second, deps)
+	runManualCompact(&second, &deps)
 
 	for i, out := range []string{first.String(), second.String()} {
 		if !strings.Contains(out, "ponder") {
@@ -404,7 +404,7 @@ func TestREPLManualRebuildFallbackStreamsChunks(t *testing.T) {
 		deps.agentCtx.Messages = fatHistory(40, 4000)
 
 		var out bytes.Buffer
-		runManualRebuild(&out, deps)
+		runManualRebuild(&out, &deps)
 
 		if p.calls != 1 {
 			t.Fatalf("provider calls = %d, want 1 (the fallback summarizes)", p.calls)
@@ -444,7 +444,7 @@ func TestREPLManualRebuildFallbackStreamsChunks(t *testing.T) {
 		}
 
 		var out bytes.Buffer
-		runManualRebuild(&out, deps)
+		runManualRebuild(&out, &deps)
 
 		if p.calls != 0 {
 			t.Fatalf("provider calls = %d, want 0 (the checkpoint is local)", p.calls)

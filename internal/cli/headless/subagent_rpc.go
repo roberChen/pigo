@@ -7,7 +7,8 @@
 //
 // It reuses internal/jsonrpc's message types (Request/Response/ID/Version) for
 // (de)serialization so the wire format matches the client exactly; the agent
-// execution itself is runtime.RunSubAgentOnce.
+// execution itself is runtime.RunSubAgentOncePersisted (with runtime.RunSubAgentOnce
+// as the no-session core).
 package headless
 
 import (
@@ -109,17 +110,31 @@ func handleSubAgentRequest(ctx context.Context, enc *json.Encoder, req *jsonrpc.
 	}
 	defer sh.Close()
 	tools, runCfg := subAgentChildConfig(cwd, sh, model, providerName, prov, params.Tools)
+	// Children compact like top-level runs (and like goroutine children): resolve
+	// the same plan, honoring the forwarded window and, when the parent sent one,
+	// its exact policy. Without this a long process child would never compact and
+	// would overflow the model window instead of checkpointing.
+	plan := run.PlanCompaction(providerName, model, run.WithShell(sh), run.WithContextWindow(params.ContextWindow))
+	if params.Compaction != nil {
+		plan.Settings = params.Compaction.Settings()
+	}
+	run.AttachCompaction(&runCfg, plan)
 	// Wire hooks uniformly with every other driver (#425): the child sub-agent runs
 	// its own PreToolUse/PostToolUse (and Stop) hooks from the trust-gated hook set
-	// rooted at its working directory. It has no backing session, so SessionID is
-	// empty (omitted from HookInput). A malformed hook layer disables hooks with a
-	// warning rather than failing the child run.
+	// rooted at its working directory. Hooks are installed before the child session
+	// is opened, so SessionID is empty (omitted from HookInput). A malformed hook
+	// layer disables hooks with a warning rather than failing the child run.
 	if set, herr := run.ResolveHookSet(cwd, run.Trusted(cwd)); herr != nil {
 		diag.Diagf("hooks disabled: %v", herr)
 	} else {
 		run.InstallHooks(&runCfg, set, run.HookDeps{ProjectDir: cwd, WarnLog: diag.Writer(), Shell: sh})
 	}
-	text, err := runtime.RunSubAgentOnce(ctx, params.SystemPrompt, params.Prompt, tools, runCfg)
+	res, err := runtime.RunSubAgentOncePersisted(ctx, params.SystemPrompt, params.Prompt, tools, runCfg, runtime.SubAgentSessionRun{
+		ParentSession: params.ParentSession,
+		ContinueID:    params.SessionID,
+		AgentName:     params.Agent,
+		StoreDir:      params.SessionDir,
+	})
 	if err != nil {
 		// A failed child run is an RPC error so the parent's defaultProcessCall
 		// returns a Go error and executeProcess marks the tool result IsError,
@@ -127,7 +142,7 @@ func handleSubAgentRequest(ctx context.Context, enc *json.Encoder, req *jsonrpc.
 		writeSubAgentError(enc, req.ID, -32000, err.Error())
 		return
 	}
-	result, _ := json.Marshal(runtime.SubAgentRunResult{Text: text})
+	result, _ := json.Marshal(res)
 	_ = enc.Encode(jsonrpc.Response{JSONRPC: jsonrpc.Version, ID: req.ID, Result: result})
 }
 

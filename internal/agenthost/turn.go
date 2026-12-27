@@ -153,11 +153,6 @@ func (h *agentHost) pump(run *activeRun) {
 	}
 
 	tr := &translator{runID: run.runID, emit: h.emit}
-	tr.onCompacted = func() {
-		h.stateMu.Lock()
-		b.compacted = true
-		h.stateMu.Unlock()
-	}
 	tr.onTelemetry = h.foldTelemetry
 	tr.onCompactionStart = func(attempt int) { h.enterAutoCompact(run, attempt) }
 	tr.onCompaction = func(ev agentcore.CompactionEvent) { h.settleCompaction(run, ev) }

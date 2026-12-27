@@ -47,6 +47,8 @@ func (d *replDeps) CurLeaf() string      { return d.curLeaf }
 func (d *replDeps) SetCurLeaf(id string) { d.curLeaf = id }
 func (d *replDeps) Persisted() int       { return d.persisted }
 func (d *replDeps) SetPersisted(n int)   { d.persisted = n }
+func (d *replDeps) Compacted() bool      { return d.compacted }
+func (d *replDeps) SetCompacted(v bool)  { d.compacted = v }
 
 func (d *replDeps) LastBtw() *agentcore.AgentContext       { return d.lastBtw }
 func (d *replDeps) SetLastBtw(ctx *agentcore.AgentContext) { d.lastBtw = ctx }

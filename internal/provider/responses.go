@@ -483,6 +483,9 @@ func encodeResponsesRequest(req CompletionRequest) ([]byte, error) {
 	if tools := encodeResponsesTools(req.Context.Tools); len(tools) > 0 {
 		body["tools"] = tools
 	}
+	if maxTok := maxOutputTokensFor(req); maxTok > 0 {
+		body["max_output_tokens"] = maxTok
+	}
 
 	items := make([]map[string]any, 0, len(req.Context.Messages))
 	items = appendResponsesHistory(items, repairToolCallHistory(req.Context.Messages))
@@ -574,6 +577,12 @@ func encodeResponsesMessage(m agentcore.Message) []map[string]any {
 			}
 		}
 		return out
+	case agentcore.CompactionMessage:
+		// A compaction checkpoint stands in for compacted history as a user
+		// message, exactly as the Chat and Anthropic encoders replay it. Dropping
+		// it here loses the entire summary (and its user-instruction ledger) on
+		// the Responses wire.
+		return encodeResponsesMessage(msg.AsUserMessage())
 	case agentcore.AssistantMessage:
 		var items []map[string]any
 		if text := contentText(msg.Content); text != "" {
@@ -683,6 +692,8 @@ func messageContent(m agentcore.Message) agentcore.ContentList {
 		return msg.Content
 	case agentcore.ToolResultMessage:
 		return msg.Content
+	case agentcore.CompactionMessage:
+		return msg.AsUserMessage().Content
 	}
 	return nil
 }

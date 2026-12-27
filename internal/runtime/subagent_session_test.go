@@ -9,11 +9,13 @@ package runtime
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/roberChen/pigo/internal/agentcore"
 	"github.com/roberChen/pigo/internal/agenttool"
+	"github.com/roberChen/pigo/internal/compaction"
 	"github.com/roberChen/pigo/internal/provider"
 	"github.com/roberChen/pigo/internal/session"
 )
@@ -235,5 +237,170 @@ func TestOpenSubAgentSessionContinuesActiveBranch(t *testing.T) {
 	}
 	if child.curLeaf != leaf {
 		t.Errorf("curLeaf = %q, want the active tip %q", child.curLeaf, leaf)
+	}
+}
+
+// TestSubAgentCompactionPersistsAndContinues verifies a persisted child session
+// compacts like any other agent: the checkpoint and durable anchor are written to
+// the child's own JSONL, and continuing that session resumes from its checkpoint
+// with exactly one anchorable user turn (never the parent's context).
+func TestSubAgentCompactionPersistsAndContinues(t *testing.T) {
+	t.Setenv("PIGO_HOME", t.TempDir())
+	bigEcho := execTool{
+		name:   "bigecho",
+		schema: `{"type":"object"}`,
+		run: func(context.Context, string, json.RawMessage, agentcore.ToolUpdateFunc) (agentcore.AgentToolResult, error) {
+			return agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent("tool output")}}, nil
+		},
+	}
+	// Script: 8 tool-call turns then a final answer. Each assistant message is
+	// fat so the child crosses its tiny window well before the end.
+	makeTurns := func(finalText string) []fauxTurn {
+		turns := make([]fauxTurn, 0, 9)
+		for i := 0; i < 8; i++ {
+			msg := agentcore.AssistantMessage{
+				RoleField:  agentcore.RoleAssistant,
+				StopReason: agentcore.StopReasonToolUse,
+				Content: agentcore.ContentList{
+					agentcore.NewTextContent(strings.Repeat("a", 1600)),
+					agentcore.NewToolCallContent(fmt.Sprintf("c%d", i), "bigecho", json.RawMessage(`{"description":"work"}`)),
+				},
+			}
+			turns = append(turns, fauxTurn{provider.StreamDoneEvent{Message: msg}})
+		}
+		done := agentcore.AssistantMessage{
+			RoleField:  agentcore.RoleAssistant,
+			StopReason: agentcore.StopReasonEndTurn,
+			Content:    agentcore.ContentList{agentcore.NewTextContent(finalText)},
+		}
+		return append(turns, fauxTurn{provider.StreamDoneEvent{Message: done}})
+	}
+	child := &fauxProvider{
+		name:   "faux-child",
+		models: []provider.Model{{Provider: "faux-child", ID: "child"}},
+		turns:  makeTurns("child report one"),
+	}
+	summaryCalls := 0
+	baseSummary := summaryStream("## Goal\nchild checkpoint")
+	factory := func() RunConfig {
+		cfg := RunConfig{
+			LoopConfig: LoopConfig{Model: "child", Stream: provider.StreamFnFromProvider(child)},
+			Batch:      agenttool.BatchConfig{ToolExecutorConfig: agenttool.ToolExecutorConfig{Registry: agenttool.NewToolRegistry()}},
+		}
+		cfg.SummaryStream = func(ctx context.Context, model string, llm provider.LlmContext, sc provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {
+			summaryCalls++
+			return baseSummary(ctx, model, llm, sc)
+		}
+		cfg.Compaction = compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100}
+		cfg.ContextWindow = 2700
+		return cfg
+	}
+	tool := NewTaskTool(factory, nil, nil)
+	// The registry the child runs with must expose bigecho so its tool calls
+	// resolve; NewRunConfig supplies its own registry, so build the tool through
+	// a spec that carries the tool in its factory.
+	tool = NewSubAgentTool(SubAgentSpec{
+		Name:         "task",
+		SystemPrompt: "child system prompt",
+		NewRunConfig: func() RunConfig {
+			reg := agenttool.NewToolRegistry()
+			_ = reg.Register(bigEcho)
+			cfg := factory()
+			cfg.Batch = agenttool.BatchConfig{ToolExecutorConfig: agenttool.ToolExecutorConfig{Registry: reg}}
+			return cfg
+		},
+	})
+	ctx := agentcore.WithSessionID(context.Background(), "parent-session-1")
+	res := runSubAgent(t, tool, ctx, `{"prompt":"DELEGATED_TASK_PROMPT","mode":"sync"}`)
+	if got := agentcore.ContentToText(res.Content); !strings.Contains(got, "child report one") {
+		t.Fatalf("child report = %q", got)
+	}
+	if summaryCalls == 0 {
+		t.Fatal("the child run never compacted; the persistence scenario is not exercised")
+	}
+	details, _ := res.Details.(map[string]any)
+	sessionID, _ := details["sessionId"].(string)
+	if sessionID == "" {
+		t.Fatal("child session id missing from result details")
+	}
+
+	store, err := session.OpenDefaultStore()
+	if err != nil {
+		t.Fatalf("OpenDefaultStore: %v", err)
+	}
+	_, path, err := store.LoadPath(sessionID)
+	if err != nil {
+		t.Fatalf("LoadPath: %v", err)
+	}
+	cpIdx := -1
+	anchorIdx := -1
+	tip := ""
+	for i, e := range path {
+		if _, ok := e.Message.(agentcore.CompactionMessage); ok {
+			cpIdx = i
+		}
+		if u, ok := e.Message.(agentcore.UserMessage); ok && u.IsCompactionCarryForward() {
+			anchorIdx = i
+		}
+		if a, ok := e.Message.(agentcore.AssistantMessage); ok {
+			tip = agentcore.ContentToText(a.Content)
+		}
+	}
+	if cpIdx < 0 {
+		t.Fatalf("child session active path has no compaction checkpoint: %d entries", len(path))
+	}
+	if anchorIdx < 0 || anchorIdx != cpIdx+1 {
+		t.Fatalf("child checkpoint anchor at %d, want %d (immediately after the checkpoint): %+v", anchorIdx, cpIdx+1, path)
+	}
+	if tip != "child report one" {
+		t.Fatalf("child session tip = %q, want the final report", tip)
+	}
+
+	// Continue the session: the child resumes from its checkpoint, carrying the
+	// checkpoint and exactly one anchorable user turn (the delegated prompt, not
+	// a parent anchor).
+	continued := &fauxProvider{
+		name:   "faux-child",
+		models: []provider.Model{{Provider: "faux-child", ID: "child"}},
+		turns:  []fauxTurn{{provider.StreamDoneEvent{Message: agentcore.AssistantMessage{RoleField: agentcore.RoleAssistant, StopReason: agentcore.StopReasonEndTurn, Content: agentcore.ContentList{agentcore.NewTextContent("child report two")}}}}},
+	}
+	tool2 := NewSubAgentTool(SubAgentSpec{
+		Name:         "task",
+		SystemPrompt: "child system prompt",
+		NewRunConfig: func() RunConfig {
+			reg := agenttool.NewToolRegistry()
+			_ = reg.Register(bigEcho)
+			return RunConfig{
+				LoopConfig: LoopConfig{Model: "child", Stream: provider.StreamFnFromProvider(continued)},
+				Batch:      agenttool.BatchConfig{ToolExecutorConfig: agenttool.ToolExecutorConfig{Registry: reg}},
+			}
+		},
+	})
+	res2 := runSubAgent(t, tool2, ctx, `{"prompt":"continue with PART_TWO","mode":"sync","session_id":"`+sessionID+`"}`)
+	if got := agentcore.ContentToText(res2.Content); !strings.Contains(got, "child report two") {
+		t.Fatalf("continued report = %q", got)
+	}
+	req := continued.requestAt(0)
+	msgs := req.Context.Messages
+	if _, ok := msgs[0].(agentcore.CompactionMessage); !ok {
+		t.Fatalf("continued child request[0] = %T, want the compaction checkpoint", msgs[0])
+	}
+	anchors := 0
+	for _, m := range msgs {
+		if u, ok := m.(agentcore.UserMessage); ok && u.IsCompactionCarryForward() {
+			anchors++
+			if got := agentcore.ContentToText(u.Content); got != "DELEGATED_TASK_PROMPT" {
+				t.Errorf("continued child anchor = %q, want the delegated prompt", got)
+			}
+		}
+	}
+	if anchors != 1 {
+		t.Fatalf("continued child request carries %d carry-forward anchors, want exactly 1", anchors)
+	}
+	if !strings.Contains(flattenPrompt(req.Context), "child checkpoint") {
+		t.Error("continued child request lost the checkpoint summary")
+	}
+	if !strings.Contains(flattenPrompt(req.Context), "PART_TWO") {
+		t.Error("continued child request lost the new prompt")
 	}
 }

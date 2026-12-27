@@ -19,7 +19,9 @@ import (
 	goruntime "runtime"
 
 	"github.com/roberChen/pigo/internal/agentcore"
+	"github.com/roberChen/pigo/internal/compaction"
 	"github.com/roberChen/pigo/internal/provider"
+	"github.com/roberChen/pigo/internal/session"
 )
 
 // errorTurn scripts a turn whose final message stops on StopReasonError, so a
@@ -105,9 +107,9 @@ func TestSubAgentProcessModeFake(t *testing.T) {
 			},
 		})
 		var got SubAgentRunParams
-		sub.processCall = func(ctx context.Context, cfg SubAgentProcessConfig, params SubAgentRunParams) (string, error) {
+		sub.processCall = func(ctx context.Context, cfg SubAgentProcessConfig, params SubAgentRunParams) (SubAgentRunResult, error) {
 			got = params
-			return "process result: 99", nil
+			return SubAgentRunResult{Text: "process result: 99"}, nil
 		}
 		res, err := sub.Execute(context.Background(), "id", json.RawMessage(`{"prompt":"find it","mode":"sync"}`), nil)
 		if err != nil {
@@ -129,8 +131,8 @@ func TestSubAgentProcessModeFake(t *testing.T) {
 			Isolation: SubAgentIsolationProcess,
 			Process:   SubAgentProcessConfig{Model: "faux"},
 		})
-		sub.processCall = func(context.Context, SubAgentProcessConfig, SubAgentRunParams) (string, error) {
-			return "", errors.New("subprocess exited: signal: killed")
+		sub.processCall = func(context.Context, SubAgentProcessConfig, SubAgentRunParams) (SubAgentRunResult, error) {
+			return SubAgentRunResult{}, errors.New("subprocess exited: signal: killed")
 		}
 		_, err := sub.Execute(context.Background(), "id", json.RawMessage(`{"prompt":"x","mode":"sync"}`), nil)
 		if err == nil {
@@ -177,15 +179,71 @@ func TestSubAgentProcessModeFake(t *testing.T) {
 			Tools:     []agentcore.AgentTool{nameOnlyTool("read"), nameOnlyTool("grep")},
 		})
 		var got SubAgentRunParams
-		sub.processCall = func(_ context.Context, _ SubAgentProcessConfig, params SubAgentRunParams) (string, error) {
+		sub.processCall = func(_ context.Context, _ SubAgentProcessConfig, params SubAgentRunParams) (SubAgentRunResult, error) {
 			got = params
-			return "ok", nil
+			return SubAgentRunResult{Text: "ok"}, nil
 		}
 		if _, err := sub.Execute(context.Background(), "id", json.RawMessage(`{"prompt":"x","mode":"sync"}`), nil); err != nil {
 			t.Fatalf("Execute err = %v", err)
 		}
 		if len(got.Tools) != 2 || got.Tools[0] != "read" || got.Tools[1] != "grep" {
 			t.Errorf("forwarded tool names = %v, want [read grep]", got.Tools)
+		}
+	})
+
+	t.Run("forwards session identity and compaction", func(t *testing.T) {
+		t.Setenv("PIGO_HOME", t.TempDir())
+		policy := compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100, TriggerFraction: 0.8}
+		sub := NewSubAgentTool(SubAgentSpec{
+			Name:      "proc",
+			Isolation: SubAgentIsolationProcess,
+			Process: SubAgentProcessConfig{
+				Model:         "faux",
+				ContextWindow: 2700,
+				Compaction:    &policy,
+			},
+		})
+		var got SubAgentRunParams
+		sub.processCall = func(_ context.Context, _ SubAgentProcessConfig, params SubAgentRunParams) (SubAgentRunResult, error) {
+			got = params
+			return SubAgentRunResult{Text: "child report", SessionID: "child-sess-1"}, nil
+		}
+		ctx := agentcore.WithSessionID(context.Background(), "parent-sess-1")
+		res, err := sub.Execute(ctx, "id", json.RawMessage(`{"prompt":"first","mode":"sync"}`), nil)
+		if err != nil {
+			t.Fatalf("Execute err = %v", err)
+		}
+		if got.ParentSession != "parent-sess-1" || got.Agent != "proc" {
+			t.Errorf("session identity = parent %q agent %q, want parent-sess-1/proc", got.ParentSession, got.Agent)
+		}
+		if got.SessionDir != session.DefaultDir() {
+			t.Errorf("SessionDir = %q, want %q", got.SessionDir, session.DefaultDir())
+		}
+		if got.SessionID != "" {
+			t.Errorf("first run SessionID = %q, want empty", got.SessionID)
+		}
+		if got.Compaction == nil || got.Compaction.ReserveTokens != 500 || got.Compaction.KeepRecentTokens != 100 || got.Compaction.TriggerFraction != 0.8 {
+			t.Errorf("forwarded compaction = %+v, want the resolved policy", got.Compaction)
+		}
+		if got.ContextWindow != 2700 {
+			t.Errorf("ContextWindow = %d, want 2700", got.ContextWindow)
+		}
+		text := agentcore.ContentToText(res.Content)
+		if !strings.Contains(text, "[sub-agent session: child-sess-1]") {
+			t.Errorf("result text should report the child session:\n%s", text)
+		}
+		details, _ := res.Details.(map[string]any)
+		if details["sessionId"] != "child-sess-1" || details["agent"] != "proc" {
+			t.Errorf("details = %#v, want sessionId/agent", res.Details)
+		}
+
+		// Continuation passes the child session id through in process mode too.
+		got = SubAgentRunParams{}
+		if _, err := sub.Execute(ctx, "id", json.RawMessage(`{"prompt":"second","mode":"sync","session_id":"child-sess-1"}`), nil); err != nil {
+			t.Fatalf("continuation Execute err = %v", err)
+		}
+		if got.SessionID != "child-sess-1" || got.ParentSession != "parent-sess-1" || got.Agent != "proc" {
+			t.Errorf("continuation params = %+v, want session child-sess-1 for the same parent/agent", got)
 		}
 	})
 }
@@ -257,14 +315,14 @@ func TestSubAgentProcessDefaultCall(t *testing.T) {
 	cfg := SubAgentProcessConfig{Command: bin}
 
 	t.Run("happy round-trip", func(t *testing.T) {
-		text, err := defaultProcessCall(context.Background(), cfg, SubAgentRunParams{
+		res, err := defaultProcessCall(context.Background(), cfg, SubAgentRunParams{
 			Prompt: "hello", Model: "faux", SystemPrompt: "sys",
 		})
 		if err != nil {
 			t.Fatalf("defaultProcessCall err = %v", err)
 		}
-		if text != "echo: hello" {
-			t.Errorf("text = %q, want 'echo: hello'", text)
+		if res.Text != "echo: hello" {
+			t.Errorf("text = %q, want 'echo: hello'", res.Text)
 		}
 	})
 
