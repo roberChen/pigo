@@ -56,18 +56,16 @@ func findTurnStartIndex(msgs []agentcore.Message, idx int) int {
 // reached it snaps to the nearest valid cut point at or after that message,
 // never splitting a toolCall from its toolResult. This mirrors pi's findCutPoint.
 //
-// Thinking blocks are counted; FindCutPointForWire is the wire-aware variant.
+// Thinking blocks are always counted.
 //
 // When no valid cut point exists, it keeps everything (FirstKeptIndex 0).
 func FindCutPoint(msgs []agentcore.Message, keepRecentTokens int) CutPointResult {
 	return FindCutPointForWire(msgs, keepRecentTokens, true)
 }
 
-// FindCutPointForWire is FindCutPoint with a wire capability: when
-// replaysThinking is false the retained tail is measured as the wire will send
-// it (historical thinking omitted), so a thinking-heavy tail does not shrink
-// the retained window for tokens that never reach the model.
-func FindCutPointForWire(msgs []agentcore.Message, keepRecentTokens int, replaysThinking bool) CutPointResult {
+// FindCutPointForWire is FindCutPoint retained for callers that still pass a
+// wire-capability flag. Thinking blocks are always counted; the flag is ignored.
+func FindCutPointForWire(msgs []agentcore.Message, keepRecentTokens int, _ bool) CutPointResult {
 	cutPoints := findValidCutPoints(msgs)
 	if len(cutPoints) == 0 {
 		return CutPointResult{FirstKeptIndex: 0, TurnStartIndex: -1, IsSplitTurn: false}
@@ -79,18 +77,27 @@ func FindCutPointForWire(msgs []agentcore.Message, keepRecentTokens int, replays
 
 	accumulated := 0
 	for i := len(msgs) - 1; i >= 0; i-- {
-		accumulated += EstimateTokensForWire(msgs[i], replaysThinking)
+		accumulated += EstimateTokens(msgs[i])
 		if accumulated >= keepRecentTokens {
 			// Snap to the nearest valid cut point at or after i, so the kept
-			// window starts on a cuttable boundary.
+			// window starts on a cuttable boundary. If the budget was reached on
+			// a trailing non-cuttable message (for example a huge final
+			// toolResult), there is no such point: summarize through the end so
+			// compaction still shrinks the context instead of becoming a
+			// permanent no-op.
+			chosen := len(msgs)
 			for _, c := range cutPoints {
 				if c >= i {
-					cutIndex = c
+					chosen = c
 					break
 				}
 			}
+			cutIndex = chosen
 			break
 		}
+	}
+	if cutIndex >= len(msgs) {
+		return CutPointResult{FirstKeptIndex: len(msgs), TurnStartIndex: -1, IsSplitTurn: false}
 	}
 
 	cutOnUser := msgs[cutIndex].Role() == agentcore.RoleUser

@@ -136,17 +136,22 @@ func TestExtractUserInstructionsBudget(t *testing.T) {
 
 // TestExtractUserInstructionsTruncatesOneHugeRequest verifies a single pasted
 // blob is capped and marked, so the section cannot become a permanent thumb on
-// the context meter.
+// the context meter, while keeping both opening and closing words so trailing
+// constraints in a long request are not silently lost.
 func TestExtractUserInstructionsTruncatesOneHugeRequest(t *testing.T) {
-	got := ExtractUserInstructions([]agentcore.Message{userMsg(strings.Repeat("z", maxVerbatimItemChars*3))})
+	const tail = "NEVER touch deploy/"
+	got := ExtractUserInstructions([]agentcore.Message{userMsg(strings.Repeat("z", maxVerbatimItemChars*3) + " " + tail)})
 	if len(got) != 1 {
 		t.Fatalf("want one entry, got %d", len(got))
 	}
 	if len([]rune(got[0])) > maxVerbatimItemChars+32 {
 		t.Fatalf("entry not truncated: %d chars", len([]rune(got[0])))
 	}
-	if !strings.HasSuffix(got[0], "[truncated]") {
+	if !strings.Contains(got[0], "[truncated]") {
 		t.Fatalf("truncated entry should say so: %q", got[0][:40])
+	}
+	if !strings.HasSuffix(got[0], tail) {
+		t.Fatalf("truncation lost the closing constraint: %q", got[0][len(got[0])-80:])
 	}
 }
 
@@ -196,11 +201,11 @@ func TestBuildUserInstructionsCarriesPreviousDigest(t *testing.T) {
 		t.Fatalf("verbatim = %q, want only this window's requests", got.Verbatim)
 	}
 
-	// A found-but-empty block clears the digest on purpose (the model decided the
-	// old requirements are obsolete), while verbatim still tracks the window.
+	// A closed-but-empty block is a formatting miss, not a retraction: keep the
+	// previous digest rather than wiping all standing instructions.
 	got = buildUserInstructions(&SummaryOutput{InstructionsFound: true}, prev, window)
-	if got.Summary != "" {
-		t.Fatalf("an explicit empty digest must not be replaced by the old one, got %q", got.Summary)
+	if got.Summary != "never touch deploy/" {
+		t.Fatalf("an empty digest must not erase the previous requirements, got %q", got.Summary)
 	}
 
 	// Nothing anywhere: no section at all, so an old-style checkpoint shape holds.

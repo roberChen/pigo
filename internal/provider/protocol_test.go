@@ -54,42 +54,24 @@ func TestNormalizeProtocolErrorNamesAcceptedValues(t *testing.T) {
 	}
 }
 
-// TestWireReplaysThinking pins which wires echo historical assistant thinking
-// back to the model. Anthropic Messages requires signed thinking blocks to be
-// replayed on a tool-use turn; the OpenAI Chat Completions and Responses wires
-// carry only text and tool calls, so historical thinking never reaches the
-// model there. An empty or unknown protocol keeps the conservative default
-// (replay) so a caller that cannot classify the wire does not discard context.
+// TestWireReplaysThinking pins that every wire echoes historical assistant
+// thinking back to the model: Anthropic replays signed thinking blocks on a
+// tool-use turn, and the OpenAI Chat/Responses encoders re-emit thinking as
+// reasoning_content / reasoning input items. Thinking is never dropped.
 func TestWireReplaysThinking(t *testing.T) {
-	cases := map[string]bool{
-		"anthropic":             true,
-		"openai":                false,
-		"openai/chat":           false,
-		"openai/resp_api":       false,
-		"":                      true,
-		"openai/not-a-protocol": true,
-	}
-	for proto, want := range cases {
-		if got := WireReplaysThinking(proto); got != want {
-			t.Errorf("WireReplaysThinking(%q) = %v, want %v", proto, got, want)
+	for _, proto := range []string{"anthropic", "openai", "openai/chat", "openai/resp_api", "", "openai/not-a-protocol"} {
+		if got := WireReplaysThinking(proto); !got {
+			t.Errorf("WireReplaysThinking(%q) = %v, want true", proto, got)
 		}
 	}
 }
 
-// TestReplaysThinkingProviderLookup verifies the provider-name resolution path
-// that PlanCompaction uses: built-in specs resolve by their protocol, and an
-// unknown provider falls back to the conservative replay default.
+// TestReplaysThinkingProviderLookup verifies every provider is treated as
+// replaying thinking, so accounting and compaction never omit reasoning.
 func TestReplaysThinkingProviderLookup(t *testing.T) {
-	if !ReplaysThinking("anthropic") {
-		t.Error("anthropic should replay thinking")
-	}
-	if ReplaysThinking("openai") {
-		t.Error("openai should drop historical thinking")
-	}
-	if ReplaysThinking("openrouter") {
-		t.Error("openrouter (openai/chat wire) should drop historical thinking")
-	}
-	if !ReplaysThinking("no-such-provider") {
-		t.Error("unknown provider should default to replaying thinking")
+	for _, name := range []string{"anthropic", "openai", "openrouter", "no-such-provider"} {
+		if !ReplaysThinking(name) {
+			t.Errorf("ReplaysThinking(%q) = false, want true", name)
+		}
 	}
 }

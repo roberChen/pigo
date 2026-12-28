@@ -41,20 +41,19 @@ import (
 	"github.com/roberChen/pigo/internal/compaction"
 )
 
-// metaTokens estimates one content block for this digest's provider wire: on a
-// wire that drops historical thinking, a reasoning block costs nothing on the
-// next request and is not counted here either.
+// metaTokens estimates one content block for this digest. Thinking blocks are
+// always counted, matching the parent's context estimate on every wire.
 func (d *subAgentDigest) metaTokens(c agentcore.Content) int {
 	return compaction.EstimateContentTokensForWire(c, d.replaysThinking)
 }
 
-// metaBlockForWire describes one assistant content block as a metadata block, priced
-// for this digest's wire: replaysThinking false prices a reasoning block at zero
-// (see CompactionSettings.DropsThinking). A text block is tagged "text", a
-// reasoning block "thinking", a tool call "tool_call" (carrying the call id and
-// tool name so the later result can land on the same block), an image "image".
-// Detail carries a bounded preview so a renderer can say what the block is about
-// instead of only its type. Seq and Done are filled in by the digest.
+// metaBlockForWire describes one assistant content block as a metadata block.
+// Thinking blocks are always priced even when the legacy wire-capability flag is
+// false. A text block is tagged "text", a reasoning block "thinking", a tool
+// call "tool_call" (carrying the call id and tool name so the later result can
+// land on the same block), an image "image". Detail carries a bounded preview so
+// a renderer can say what the block is about instead of only its type. Seq and
+// Done are filled in by the digest.
 func metaBlockForWire(c agentcore.Content, replaysThinking bool) agentcore.SubAgentBlock {
 	b := agentcore.SubAgentBlock{Tokens: compaction.EstimateContentTokensForWire(c, replaysThinking)}
 	switch c := c.(type) {
@@ -284,9 +283,8 @@ type subAgentDigest struct {
 	activity  string
 	done      bool
 
-	// replaysThinking mirrors CompactionSettings.DropsThinking for the child's
-	// wire: false means historical planning blocks never reach the next request,
-	// so they are not charged to the digest's context estimate.
+	// replaysThinking is retained for compatibility. Thinking blocks are billed
+	// on every wire, so the flag no longer zeroes them out.
 	replaysThinking bool
 
 	// owner is assigned by the registry in watchChild before any fit and is read

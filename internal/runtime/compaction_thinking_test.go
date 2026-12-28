@@ -1,11 +1,11 @@
 package runtime
 
 // Tests that compaction summarization never inherits the run's thinking level
-// and that the loop's token accounting honors the provider wire capability
-// (CompactionSettings.DropsThinking). A high Anthropic thinking budget lifts
-// max_tokens above what the compaction reserve planned for and can spend the
-// whole reply allowance on reasoning, leaving the checkpoint empty; the summary
-// call therefore runs with ThinkingOff and budgets only what the wire sends.
+// and that thinking blocks are always retained and counted in transcripts and
+// token accounting, regardless of any legacy wire-capability flag. A high
+// Anthropic thinking budget lifts max_tokens above what the compaction reserve
+// planned for and can spend the whole reply allowance on reasoning, leaving the
+// checkpoint empty; the summary call therefore runs with ThinkingOff.
 
 import (
 	"context"
@@ -56,7 +56,7 @@ func TestSummarizationDoesNotInheritThinkingLevel(t *testing.T) {
 	}
 }
 
-func TestCompactionTranscriptHonorsDropsThinking(t *testing.T) {
+func TestCompactionTranscriptAlwaysRetainsThinking(t *testing.T) {
 	thinking := agentcore.AssistantMessage{
 		RoleField: agentcore.RoleAssistant,
 		Content: agentcore.ContentList{
@@ -74,10 +74,9 @@ func TestCompactionTranscriptHonorsDropsThinking(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		dropsThinking bool
-		wantThinking  bool
 	}{
-		{"anthropic wire keeps thinking", false, true},
-		{"openai wire drops thinking", true, false},
+		{"default", false},
+		{"legacy drop flag", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := newRunCfg(nil)
@@ -96,19 +95,17 @@ func TestCompactionTranscriptHonorsDropsThinking(t *testing.T) {
 				t.Fatal("expected a real compaction")
 			}
 			prompt := agentcore.ContentToText(llm.Messages[0].(agentcore.UserMessage).Content)
-			hasThinking := strings.Contains(prompt, "[Assistant thinking]")
-			if hasThinking != tc.wantThinking {
-				t.Errorf("transcript contains thinking = %v, want %v", hasThinking, tc.wantThinking)
+			if !strings.Contains(prompt, "[Assistant thinking]") {
+				t.Errorf("transcript lost historical thinking:\n%s", prompt)
 			}
 			if !strings.Contains(prompt, "visible answer") {
 				t.Errorf("assistant text lost from transcript:\n%s", prompt)
 			}
 
-			// TokensBefore must agree with the wire-aware estimate, not the
-			// thinking-inclusive one.
-			wantBefore := compaction.EstimateContextTokensForWire(msgs, !tc.dropsThinking).Tokens
+			// TokensBefore must count thinking on every wire/flag combination.
+			wantBefore := compaction.EstimateContextTokens(msgs).Tokens
 			if res.Event.TokensBefore != wantBefore {
-				t.Errorf("TokensBefore = %d, want wire-aware %d", res.Event.TokensBefore, wantBefore)
+				t.Errorf("TokensBefore = %d, want thinking-inclusive %d", res.Event.TokensBefore, wantBefore)
 			}
 		})
 	}

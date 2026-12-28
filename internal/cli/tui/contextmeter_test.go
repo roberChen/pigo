@@ -340,10 +340,9 @@ func TestContextMeterPartsSumToTotal(t *testing.T) {
 	}
 }
 
-// TestContextMeterHonorsWireCapability verifies the live meter prices historical
-// thinking the same way the loop does: an OpenAI-wire turn's reasoning is not
-// charged to the context estimate, while an Anthropic-wire turn keeps it.
-func TestContextMeterHonorsWireCapability(t *testing.T) {
+// TestContextMeterAlwaysCountsThinking verifies the live meter charges
+// historical thinking on every provider wire, matching the loop's estimate.
+func TestContextMeterAlwaysCountsThinking(t *testing.T) {
 	thinkingTurn := func() agentcore.AssistantMessage {
 		return agentcore.AssistantMessage{
 			RoleField: agentcore.RoleAssistant,
@@ -354,40 +353,27 @@ func TestContextMeterHonorsWireCapability(t *testing.T) {
 		}
 	}
 
-	var openai contextMeter
-	openai.reset(128_000)
-	openai.setWire("openai")
-	openai.observeTurn(thinkingTurn(), nil)
-	if got, want := openai.tokens(), 2; got != want {
-		t.Errorf("openai-wire meter tokens = %d, want %d (thinking not sent)", got, want)
-	}
-
-	var anthropic contextMeter
-	anthropic.reset(128_000)
-	anthropic.setWire("anthropic")
-	anthropic.observeTurn(thinkingTurn(), nil)
-	if got, want := anthropic.tokens(), 102; got != want {
-		t.Errorf("anthropic-wire meter tokens = %d, want %d (thinking replayed)", got, want)
+	for _, provider := range []string{"openai", "anthropic", "deepseek"} {
+		var m contextMeter
+		m.reset(128_000)
+		m.setWire(provider)
+		m.observeTurn(thinkingTurn(), nil)
+		if got, want := m.tokens(), 102; got != want {
+			t.Errorf("%s-wire meter tokens = %d, want %d (thinking counted)", provider, got, want)
+		}
 	}
 }
 
-// TestCompactionTriggerCarriesWireCapability verifies the drawer's rebuilt
-// trigger detail keeps the provider wire capability, so every TriggerDetail
-// producer stays consistent with the loop's accounting.
-func TestCompactionTriggerCarriesWireCapability(t *testing.T) {
-	for _, tc := range []struct {
-		provider string
-		want     bool
-	}{
-		{"openai", true},
-		{"anthropic", false},
-	} {
+// TestCompactionTriggerDoesNotDropThinking verifies every TriggerDetail
+// producer reports thinking as retained, consistent with the loop's accounting.
+func TestCompactionTriggerDoesNotDropThinking(t *testing.T) {
+	for _, provider := range []string{"openai", "anthropic", "deepseek"} {
 		h := &fakeHost{snapshot: agenthost.Snapshot{
-			Model: agenthost.ModelInfo{Provider: tc.provider, Budget: agenthost.BudgetInfo{LoopWindow: 128_000}},
+			Model: agenthost.ModelInfo{Provider: provider, Budget: agenthost.BudgetInfo{LoopWindow: 128_000}},
 		}}
 		m := NewModel(Options{}, h, agentcore.MessageList{}, nil)
-		if got := m.compactionTrigger().DropsThinking; got != tc.want {
-			t.Errorf("%s: DropsThinking = %v, want %v", tc.provider, got, tc.want)
+		if got := m.compactionTrigger().DropsThinking; got {
+			t.Errorf("%s: DropsThinking = %v, want false", provider, got)
 		}
 	}
 }

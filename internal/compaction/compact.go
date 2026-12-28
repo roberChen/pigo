@@ -104,7 +104,7 @@ func CompactWithProgress(
 	cfg provider.StreamConfig,
 	onProgress ProgressFunc,
 ) (*CompactionResult, error) {
-	replaysThinking := !settings.DropsThinking
+	replaysThinking := settings.ReplaysThinking()
 	cut := FindCutPointForWire(msgs, settings.KeepRecentTokens, replaysThinking)
 
 	start := prevCompactionIndex + 1
@@ -233,7 +233,11 @@ func PriorCheckpoint(msgs []agentcore.Message) Prior {
 // checkpoint keeps its exact previous shape.
 func buildUserInstructions(out *SummaryOutput, prev *agentcore.UserInstructionBlock, window []agentcore.Message) *agentcore.UserInstructionBlock {
 	digest := strings.TrimSpace(out.Instructions)
-	if !out.InstructionsFound && prev != nil {
+	// A missing block, or a closed-but-empty block, must not erase standing
+	// requirements accumulated earlier. Only a non-empty rewrite can replace the
+	// previous digest; an empty emission is far more likely a formatting miss by
+	// the summarizer than a deliberate retraction of every user rule.
+	if (!out.InstructionsFound || digest == "") && prev != nil {
 		digest = strings.TrimSpace(prev.Summary)
 	}
 	if utf8.RuneCountInString(digest) > maxInstructionDigestChars {

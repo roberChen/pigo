@@ -150,6 +150,65 @@ func TestAnthropicRedactedThinkingEcho(t *testing.T) {
 	}
 }
 
+// TestAnthropicInterleavedThinkingOrder verifies thinking/tool_use adjacency is
+// preserved on replay. Extended thinking with interleaved reasoning requires each
+// thinking block and its signature to stay immediately before the tool_use it
+// explains; grouping all thinking first breaks MiniMax M4 / Anthropic echo rules.
+func TestAnthropicInterleavedThinkingOrder(t *testing.T) {
+	t1 := agentcore.NewThinkingContent("step one")
+	t1.ThinkingSignature = "sig-1"
+	t2 := agentcore.NewThinkingContent("step two")
+	t2.ThinkingSignature = "sig-2"
+	msg := agentcore.AssistantMessage{
+		RoleField: agentcore.RoleAssistant,
+		Content: agentcore.ContentList{
+			t1,
+			agentcore.NewToolCallContent("call_1", "read", json.RawMessage(`{"path":"a.go"}`)),
+			t2,
+			agentcore.NewToolCallContent("call_2", "grep", json.RawMessage(`{"pattern":"x"}`)),
+		},
+	}
+	blocks := encodeAnthropicMessage(msg)["content"].([]map[string]any)
+	want := []string{"thinking", "tool_use", "thinking", "tool_use"}
+	if len(blocks) != len(want) {
+		t.Fatalf("blocks = %d, want %d: %#v", len(blocks), len(want), blocks)
+	}
+	for i, w := range want {
+		if blocks[i]["type"] != w {
+			t.Errorf("block[%d].type = %v, want %s", i, blocks[i]["type"], w)
+		}
+	}
+	if blocks[0]["signature"] != "sig-1" || blocks[2]["signature"] != "sig-2" {
+		t.Errorf("signatures lost or reordered: %#v", blocks)
+	}
+}
+
+// TestResponsesInterleavedThinkingOrder verifies Responses history replay keeps
+// reasoning and function_call items in production order.
+func TestResponsesInterleavedThinkingOrder(t *testing.T) {
+	t1 := agentcore.NewThinkingContent("step one")
+	t2 := agentcore.NewThinkingContent("step two")
+	msg := agentcore.AssistantMessage{
+		RoleField: agentcore.RoleAssistant,
+		Content: agentcore.ContentList{
+			t1,
+			agentcore.NewToolCallContent("call_1", "read", json.RawMessage(`{"path":"a.go"}`)),
+			t2,
+			agentcore.NewToolCallContent("call_2", "grep", json.RawMessage(`{"pattern":"x"}`)),
+		},
+	}
+	items := encodeResponsesMessage(msg)
+	want := []string{"reasoning", "function_call", "reasoning", "function_call"}
+	if len(items) != len(want) {
+		t.Fatalf("items = %d, want %d: %#v", len(items), len(want), items)
+	}
+	for i, w := range want {
+		if items[i]["type"] != w {
+			t.Errorf("item[%d].type = %v, want %s", i, items[i]["type"], w)
+		}
+	}
+}
+
 // TestOpenAIAssistantContentNullWithToolCalls verifies a tool-call-only
 // assistant turn sends content:null (not ""), while a text-only turn keeps its
 // text (#244).
@@ -260,5 +319,80 @@ func TestOpenAIReasoningContentDecoding(t *testing.T) {
 	}
 	if !sawThinking {
 		t.Error("expected at least one StreamThinkingEvent")
+	}
+}
+
+// TestOpenAIChatThinkingBlockEcho verifies historical assistant thinking reaches
+// the Chat Completions wire as reasoning_content so the model sees its prior
+// reasoning on every completion instead of re-thinking from scratch.
+func TestOpenAIChatThinkingBlockEcho(t *testing.T) {
+	think := agentcore.NewThinkingContent("prior chain of thought")
+	msg := agentcore.AssistantMessage{
+		RoleField: agentcore.RoleAssistant,
+		Content: agentcore.ContentList{
+			think,
+			agentcore.NewTextContent("answer"),
+			agentcore.NewToolCallContent("call_1", "read", json.RawMessage(`{"path":"x"}`)),
+		},
+	}
+	entry := encodeOpenAIMessage(msg)[0]
+	if got := entry["reasoning_content"]; got != "prior chain of thought" {
+		t.Errorf("reasoning_content = %v, want prior chain of thought", got)
+	}
+	if got := entry["content"]; got != "answer" {
+		t.Errorf("content = %v, want answer", got)
+	}
+	if _, ok := entry["tool_calls"]; !ok {
+		t.Error("tool_calls missing")
+	}
+
+	thinkingOnly := encodeOpenAIMessage(agentcore.AssistantMessage{
+		RoleField: agentcore.RoleAssistant,
+		Content:   agentcore.ContentList{agentcore.NewThinkingContent("only thought")},
+	})
+	if len(thinkingOnly) != 1 {
+		t.Fatalf("thinking-only message encoded to %d entries, want 1", len(thinkingOnly))
+	}
+	if got := thinkingOnly[0]["reasoning_content"]; got != "only thought" {
+		t.Errorf("thinking-only reasoning_content = %v, want only thought", got)
+	}
+	if thinkingOnly[0]["content"] != nil {
+		t.Errorf("thinking-only content = %#v, want nil", thinkingOnly[0]["content"])
+	}
+}
+
+// TestResponsesThinkingBlockEcho verifies historical reasoning is replayed as a
+// reasoning input item on the Responses wire ahead of the answer and tool calls.
+func TestResponsesThinkingBlockEcho(t *testing.T) {
+	think := agentcore.NewThinkingContent("deep prior reasoning")
+	msg := agentcore.AssistantMessage{
+		RoleField: agentcore.RoleAssistant,
+		Content: agentcore.ContentList{
+			think,
+			agentcore.NewTextContent("answer"),
+			agentcore.NewToolCallContent("call_1", "read", json.RawMessage(`{"path":"x"}`)),
+		},
+	}
+	items := encodeResponsesMessage(msg)
+	if len(items) < 3 {
+		t.Fatalf("encoded %d items, want reasoning + message + function_call", len(items))
+	}
+	if items[0]["type"] != "reasoning" {
+		t.Fatalf("first item type = %v, want reasoning", items[0]["type"])
+	}
+	raw, _ := json.Marshal(items[0])
+	if !strings.Contains(string(raw), "deep prior reasoning") {
+		t.Errorf("reasoning item lost the thinking text: %s", raw)
+	}
+	if items[1]["type"] != "message" || items[2]["type"] != "function_call" {
+		t.Errorf("order wrong: %v then %v", items[1]["type"], items[2]["type"])
+	}
+
+	thinkingOnly := encodeResponsesMessage(agentcore.AssistantMessage{
+		RoleField: agentcore.RoleAssistant,
+		Content:   agentcore.ContentList{agentcore.NewThinkingContent("only thought")},
+	})
+	if len(thinkingOnly) != 1 || thinkingOnly[0]["type"] != "reasoning" {
+		t.Fatalf("thinking-only encoded to %#v, want one reasoning item", thinkingOnly)
 	}
 }

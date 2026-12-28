@@ -141,6 +141,13 @@ func RebuildFromCheckpointWithProgress(
 	if err != nil {
 		return nil, err
 	}
+	if ok && !checkpointMatchesContext(msgs, cp) {
+		// A checkpoint whose watermark lies past this context belongs to a
+		// longer or diverged branch. Clamping it to len(msgs) would fold every
+		// live message into an unrelated summary, so ignore it and let the
+		// normal compaction path handle the current context instead.
+		ok = false
+	}
 	if ok {
 		return rebuildFromLoadedCheckpoint(msgs, cp, tokensBefore, now, replaysThinking), nil
 	}
@@ -185,6 +192,24 @@ func RebuildFromCheckpointWithProgress(
 		TokensAfter:     compaction.EstimatePostCompactionTokensForWire(rebuilt, replaysThinking),
 		Result:          res,
 	}, nil
+}
+
+// checkpointMatchesContext reports whether a persisted checkpoint can safely be
+// applied to the live context. An empty context or one already led by a
+// compaction message is safe (the leading checkpoint takes precedence); for a
+// plain history, a watermark past the end means the checkpoint describes a
+// different, longer branch and must not be clamped into a destructive rebuild.
+func checkpointMatchesContext(msgs agentcore.MessageList, cp *Checkpoint) bool {
+	if cp == nil {
+		return false
+	}
+	if len(msgs) == 0 || cp.Watermark < 0 {
+		return true
+	}
+	if _, leading := msgs[0].(agentcore.CompactionMessage); leading {
+		return true
+	}
+	return cp.Watermark <= len(msgs)
 }
 
 // rebuildFromLoadedCheckpoint builds the rebuilt context from a loaded

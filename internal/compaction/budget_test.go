@@ -225,12 +225,12 @@ func TestCompactRecoversAnOverrunContext(t *testing.T) {
 	}
 }
 
-// TestCompactDropsThinkingOnOpenAIWire pins the wire-aware compaction path: on a
-// wire that does not replay historical thinking (DropsThinking), a thinking-heavy
-// history must not be counted as context, must not shrink the retained tail, and
-// must not be serialized into the summarization transcript (the summary request
-// would otherwise carry reasoning the main conversation never sends).
-func TestCompactDropsThinkingOnOpenAIWire(t *testing.T) {
+// TestCompactRetainsThinkingEvenWithLegacyDropFlag pins the regression: even
+// when a caller still sets the deprecated DropsThinking flag, thinking-heavy
+// history is counted in the threshold/cut point and serialized into the
+// summarization transcript. Dropping reasoning loses the task's analysis and
+// makes the model re-think everything after every compaction.
+func TestCompactRetainsThinkingEvenWithLegacyDropFlag(t *testing.T) {
 	thinkingHeavy := assistantMsg("answer", nil, "")
 	thinkingHeavy.Content = agentcore.ContentList{
 		agentcore.NewThinkingContent(strings.Repeat("t", 4000)), // 1000 tokens
@@ -244,20 +244,18 @@ func TestCompactDropsThinkingOnOpenAIWire(t *testing.T) {
 		thinkingHeavy,
 	}
 
-	// The wire-aware estimate omits thinking; the default keeps counting it.
+	// Thinking is counted regardless of the legacy flag.
 	replaying := EstimateContextTokensForWire(msgs, true).Tokens
 	dropping := EstimateContextTokensForWire(msgs, false).Tokens
-	if dropping >= replaying {
-		t.Fatalf("dropping-wire estimate %d should be below replaying estimate %d", dropping, replaying)
+	if dropping != replaying {
+		t.Fatalf("estimate with legacy flag = %d, want %d (thinking always counted)", dropping, replaying)
 	}
 
-	// Cut point: on the dropping wire the trailing reasoning block costs only its
-	// visible text, so the walk lands on the second user message rather than on
-	// an assistant message; the retained window is not shrunk by thinking that is
-	// never sent.
+	// Cut point: the trailing thinking block counts in full, so the cut lands on
+	// the latest assistant turn.
 	cut := FindCutPointForWire(msgs, 50, false)
-	if cut.FirstKeptIndex != 2 {
-		t.Fatalf("dropping-wire cut = %d, want 2 (the second user turn)", cut.FirstKeptIndex)
+	if cut.FirstKeptIndex != 3 {
+		t.Fatalf("cut = %d, want 3 (thinking counted in retained tail)", cut.FirstKeptIndex)
 	}
 
 	var captured provider.LlmContext
@@ -273,12 +271,12 @@ func TestCompactDropsThinkingOnOpenAIWire(t *testing.T) {
 	if res == nil {
 		t.Fatal("expected a compaction result")
 	}
-	if got := res.TokensBefore; got >= replaying {
-		t.Errorf("TokensBefore = %d, want the dropping-wire estimate below %d", got, replaying)
+	if got := res.TokensBefore; got != replaying {
+		t.Errorf("TokensBefore = %d, want %d (thinking counted)", got, replaying)
 	}
 	prompt := textOf(captured.Messages[0].(agentcore.UserMessage).Content)
-	if strings.Contains(prompt, "[Assistant thinking]") {
-		t.Error("a dropping wire must not serialize historical thinking into the summary transcript")
+	if !strings.Contains(prompt, "[Assistant thinking]: ") {
+		t.Errorf("historical thinking was lost from the summary transcript:\n%s", prompt)
 	}
 	if !strings.Contains(prompt, "[Assistant]: answer") {
 		t.Errorf("assistant text was lost from the transcript:\n%s", prompt)
@@ -296,7 +294,7 @@ func TestConversationPartsCapsThinking(t *testing.T) {
 			agentcore.NewTextContent("final"),
 		},
 	}
-	got := serializeConversationForWire([]agentcore.Message{msg}, true)
+	got := serializeConversationForWire([]agentcore.Message{msg}, false)
 	if !strings.Contains(got, "[Assistant thinking]: ") {
 		t.Fatalf("thinking line missing:\n%.200s", got)
 	}

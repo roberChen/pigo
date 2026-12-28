@@ -141,10 +141,14 @@ func TestPromptsPointAtTechnicalDetail(t *testing.T) {
 			"exact invocations",
 			"Where to resume inside a file",
 			"Environment facts",
+			"Keep every Goal, Constraint, Key Decision",
+			"word for word",
 		},
 		"update": {
 			"newest messages",
 			"Critical Context",
+			"KEEP every previous Goal, Constraint, Key Decision",
+			"word for word",
 		},
 	}
 	for name, wants := range checks {

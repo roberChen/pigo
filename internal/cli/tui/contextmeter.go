@@ -57,10 +57,8 @@ type contextMeter struct {
 	// measured reports whether any count is known; before the first measurement
 	// the bar shows its placeholder instead of a hard 0%.
 	measured bool
-	// dropsThinking mirrors CompactionSettings.DropsThinking for the selected
-	// provider wire: historical assistant thinking costs nothing on an OpenAI
-	// wire, so the live estimate must not charge it. The zero value (false) is
-	// the conservative "thinking is replayed" default for hand-built meters.
+	// dropsThinking is retained for compatibility; thinking is always counted on
+	// every wire, so this stays false.
 	dropsThinking bool
 
 	// compactions counts the checkpoints this conversation carries: seeded from

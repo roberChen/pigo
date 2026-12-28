@@ -370,9 +370,6 @@ func (d *ResponsesDecoder) reconcileResponse(resp *responsesResponse) {
 	if resp.Usage != nil {
 		d.turn.usage(resp.Usage.InputTokens, resp.Usage.OutputTokens)
 	}
-	if hasBlockKind(d.turn, turnBlockText) && hasBlockKind(d.turn, turnBlockThinking) {
-		return
-	}
 	for i := range resp.Output {
 		item := &resp.Output[i]
 		switch item.Type {
@@ -387,6 +384,12 @@ func (d *ResponsesDecoder) reconcileResponse(resp *responsesResponse) {
 					d.turn.endBlock()
 				}
 			}
+		case "function_call":
+			// Some gateways emit a function_call only in the terminal snapshot
+			// (no output_item events or argument deltas). Reconcile it instead of
+			// returning early because text/thinking already streamed — otherwise
+			// the tool call silently disappears and the turn ends as end_turn.
+			d.reconcileItem(int64(i), item)
 		}
 	}
 }
@@ -585,20 +588,43 @@ func encodeResponsesMessage(m agentcore.Message) []map[string]any {
 		return encodeResponsesMessage(msg.AsUserMessage())
 	case agentcore.AssistantMessage:
 		var items []map[string]any
-		if text := contentText(msg.Content); text != "" {
-			items = append(items, map[string]any{
-				"type":    "message",
-				"role":    agentcore.RoleAssistant,
-				"content": text,
-			})
-		}
-		for _, call := range msg.ToolCalls() {
-			items = append(items, map[string]any{
-				"type":      "function_call",
-				"call_id":   call.ID,
-				"name":      call.Name,
-				"arguments": replayToolArguments(call.Arguments),
-			})
+		// Preserve the original block order: interleaved reasoning and tool calls
+		// must replay as reasoning -> function_call -> reasoning -> function_call,
+		// not as all reasoning followed by all calls.
+		for _, c := range msg.Content {
+			switch b := c.(type) {
+			case agentcore.ThinkingContent:
+				if b.Thinking == "" {
+					continue
+				}
+				items = append(items, map[string]any{
+					"type": "reasoning",
+					"summary": []map[string]any{{
+						"type": "summary_text",
+						"text": b.Thinking,
+					}},
+					"content": []map[string]any{{
+						"type": "reasoning_text",
+						"text": b.Thinking,
+					}},
+				})
+			case agentcore.TextContent:
+				if b.Text == "" {
+					continue
+				}
+				items = append(items, map[string]any{
+					"type":    "message",
+					"role":    agentcore.RoleAssistant,
+					"content": b.Text,
+				})
+			case agentcore.ToolCallContent:
+				items = append(items, map[string]any{
+					"type":      "function_call",
+					"call_id":   b.ID,
+					"name":      b.Name,
+					"arguments": replayToolArguments(b.Arguments),
+				})
+			}
 		}
 		return items
 	default:

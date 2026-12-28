@@ -113,6 +113,58 @@ func TestEncodeAnthropicToolResultTextOnlyIsString(t *testing.T) {
 	}
 }
 
+// TestAnthropicParallelToolResultsCoalesced pins Anthropic's batch contract:
+// tool_results answering one assistant tool_use batch belong in one following
+// user message, in order, with failed results marked is_error.
+func TestAnthropicParallelToolResultsCoalesced(t *testing.T) {
+	msgs := agentcore.MessageList{
+		userMsg("read both"),
+		agentcore.AssistantMessage{
+			RoleField: agentcore.RoleAssistant,
+			Content: agentcore.ContentList{
+				agentcore.NewToolCallContent("call_1", "read", json.RawMessage(`{"path":"a.go"}`)),
+				agentcore.NewToolCallContent("call_2", "read", json.RawMessage(`{"path":"b.go"}`)),
+			},
+		},
+		agentcore.ToolResultMessage{RoleField: agentcore.RoleToolResult, ToolCallID: "call_1", ToolName: "read",
+			Content: agentcore.ContentList{agentcore.NewTextContent("package a")}},
+		agentcore.ToolResultMessage{RoleField: agentcore.RoleToolResult, ToolCallID: "call_2", ToolName: "read", IsError: true,
+			Content: agentcore.ContentList{agentcore.NewTextContent("no such file")}},
+	}
+	body, err := encodeAnthropicRequest(CompletionRequest{Model: "claude-test", Context: LlmContext{Messages: msgs}}, nil, ThinkingDialectBudget)
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	var req struct {
+		Messages []struct {
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+	}
+	decodeBodyInto(t, body, &req)
+	if len(req.Messages) != 3 {
+		t.Fatalf("messages = %d, want 3 (user, assistant, coalesced tool results): %s", len(req.Messages), body)
+	}
+	last := req.Messages[2]
+	var blocks []struct {
+		Type      string `json:"type"`
+		ToolUseID string `json:"tool_use_id"`
+		IsError   bool   `json:"is_error"`
+	}
+	if err := json.Unmarshal(last.Content, &blocks); err != nil {
+		t.Fatalf("last content blocks: %v (%s)", err, last.Content)
+	}
+	if last.Role != "user" || len(blocks) != 2 {
+		t.Fatalf("last message = %+v, want one user message with 2 tool_result blocks", last)
+	}
+	if blocks[0].Type != "tool_result" || blocks[0].ToolUseID != "call_1" || blocks[0].IsError {
+		t.Errorf("block[0] = %+v, want tool_result call_1 not error", blocks[0])
+	}
+	if blocks[1].Type != "tool_result" || blocks[1].ToolUseID != "call_2" || !blocks[1].IsError {
+		t.Errorf("block[1] = %+v, want tool_result call_2 is_error", blocks[1])
+	}
+}
+
 // TestAnthropicToolResultNeverEmpty: a result holding only whitespace text and
 // an image still must not produce an empty block array (the API rejects it).
 func TestAnthropicToolResultNeverEmpty(t *testing.T) {

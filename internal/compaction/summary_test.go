@@ -51,6 +51,25 @@ func TestFormatFileOperations(t *testing.T) {
 	}
 }
 
+func TestSerializeConversationKeepsImageMarkers(t *testing.T) {
+	msgs := []agentcore.Message{
+		agentcore.UserMessage{RoleField: agentcore.RoleUser, Content: agentcore.ContentList{
+			agentcore.NewImageContent("data", "image/png"),
+		}},
+		assistantMsg("seen", nil, ""),
+		agentcore.ToolResultMessage{RoleField: agentcore.RoleToolResult, Content: agentcore.ContentList{
+			agentcore.NewImageContent("data", "image/jpeg"),
+		}},
+	}
+	got := serializeConversation(msgs)
+	if !strings.Contains(got, "[User]: [image: image/png]") {
+		t.Errorf("image-only user prompt was dropped:\n%s", got)
+	}
+	if !strings.Contains(got, "[Tool result]: [image: image/jpeg]") {
+		t.Errorf("image-only tool result was dropped:\n%s", got)
+	}
+}
+
 func TestSerializeConversation(t *testing.T) {
 	args, _ := json.Marshal(map[string]any{"path": "x.go", "n": 1})
 	msgs := []agentcore.Message{

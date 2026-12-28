@@ -133,6 +133,48 @@ func TestAutoCompactionFiresOnThreshold(t *testing.T) {
 	}
 }
 
+// TestRunResultSurvivesAutoCompaction pins the regression where run results were
+// sliced from agentCtx.Messages[startIdx:] and therefore vanished once compaction
+// replaced the context with a shorter checkpoint + tail.
+func TestRunResultSurvivesAutoCompaction(t *testing.T) {
+	main := scriptedStream([]agentcore.AssistantMessage{
+		{RoleField: agentcore.RoleAssistant, StopReason: agentcore.StopReasonEndTurn, Content: agentcore.ContentList{agentcore.NewTextContent("ok after compact")}},
+	})
+	cfg := newRunCfg(main)
+	cfg.SummaryStream = summaryStream("## Goal\ncompacted")
+	cfg.ContextWindow = 2700
+	cfg.Compaction = compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100}
+	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 800)}
+
+	s := agentLoop(context.Background(), agentCtx, cfg)
+	var end *agentcore.AgentEndEvent
+	for ev := range s.Events() {
+		if e, ok := ev.(agentcore.AgentEndEvent); ok {
+			copy := e
+			end = &copy
+		}
+	}
+	res, err := s.Result(context.Background())
+	if err != nil {
+		t.Fatalf("result: %v", err)
+	}
+	if end == nil {
+		t.Fatal("no AgentEndEvent emitted")
+	}
+	if len(end.Messages) == 0 || len(res) == 0 {
+		t.Fatalf("run result lost its produced messages after compaction: end=%d result=%d", len(end.Messages), len(res))
+	}
+	found := false
+	for _, m := range res {
+		if a, ok := m.(agentcore.AssistantMessage); ok && strings.Contains(agentcore.ContentToText(a.Content), "ok after compact") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("run result lost the assistant message: %+v", res)
+	}
+}
+
 func TestAutoCompactionDisabledWhenWindowUnknown(t *testing.T) {
 	main := scriptedStream([]agentcore.AssistantMessage{
 		{RoleField: agentcore.RoleAssistant, StopReason: agentcore.StopReasonEndTurn, Content: agentcore.ContentList{agentcore.NewTextContent("ok")}},

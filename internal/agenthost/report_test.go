@@ -3,7 +3,6 @@ package agenthost
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -206,11 +205,9 @@ func TestP3_Projections(t *testing.T) {
 	}
 }
 
-// TestRenderSessionDerivesWireCapabilityFromHeader verifies the /session
-// estimate stays wire-aware even when no turn config is resolved: the header
-// still names the provider, so an OpenAI session must not count historical
-// thinking while an Anthropic one does.
-func TestRenderSessionDerivesWireCapabilityFromHeader(t *testing.T) {
+// TestRenderSessionAlwaysCountsThinking verifies the /session estimate charges
+// historical thinking on every provider, even when no turn config is resolved.
+func TestRenderSessionAlwaysCountsThinking(t *testing.T) {
 	msgs := agentcore.MessageList{
 		userMsg("hello"),
 		agentcore.AssistantMessage{
@@ -221,20 +218,14 @@ func TestRenderSessionDerivesWireCapabilityFromHeader(t *testing.T) {
 			},
 		},
 	}
-	for _, tc := range []struct {
-		provider string
-		want     int
-	}{
-		{"openai", 4},
-		{"anthropic", 104},
-	} {
+	for _, providerName := range []string{"openai", "anthropic", "deepseek"} {
 		header := storeHeader("s1")
-		header.Provider = tc.provider
+		header.Provider = providerName
 		var out bytes.Buffer
 		renderSession(&out, header, nil, msgs)
-		want := "tokens (est): " + fmt.Sprint(tc.want)
+		want := "tokens (est): 104"
 		if !strings.Contains(out.String(), want) {
-			t.Errorf("provider %s: session report = %q, want %q", tc.provider, out.String(), want)
+			t.Errorf("provider %s: session report = %q, want %q", providerName, out.String(), want)
 		}
 	}
 }

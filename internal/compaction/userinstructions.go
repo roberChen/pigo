@@ -85,14 +85,25 @@ func normalizeInstruction(text string) string {
 	return strings.Join(strings.Fields(text), " ")
 }
 
-// truncateInstruction caps one request at maxVerbatimItemChars, marking the cut
-// so a reader (and the model) knows the wording continues.
+// truncateInstruction caps one request at maxVerbatimItemChars, keeping both the
+// opening and the closing words. Long user specifications often put acceptance
+// criteria or prohibitions at the end, so a head-only cut silently drops the
+// most binding part of the request.
 func truncateInstruction(text string) string {
 	r := []rune(text)
 	if len(r) <= maxVerbatimItemChars {
 		return text
 	}
-	return strings.TrimSpace(string(r[:maxVerbatimItemChars])) + " …[truncated]"
+	const marker = " …[truncated]… "
+	budget := maxVerbatimItemChars - len([]rune(marker))
+	if budget < 2 {
+		return strings.TrimSpace(string(r[:maxVerbatimItemChars])) + " …[truncated]"
+	}
+	headLen := budget * 2 / 3
+	tailLen := budget - headLen
+	head := strings.TrimSpace(string(r[:headLen]))
+	tail := strings.TrimSpace(string(r[len(r)-tailLen:]))
+	return head + marker + tail
 }
 
 // ExtractUserInstructions returns the human's own requests in msgs, in
@@ -193,7 +204,7 @@ Finally, after every section above, emit exactly one block in this shape:
 [A consolidated statement of what the user has asked for: goals, constraints, preferences, prohibitions, output-format demands, and anything the user said NOT to do. Merge everything in <previous-user-instructions> (when present) with the user messages above into a single list. Preserve file paths, directory restrictions, and explicit "do not" rules. Keep every requirement that is still in force; drop only one the user explicitly retracted or that is clearly obsolete. Leave the block empty when there are no user instructions at all.]
 ` + instructionsClose + `
 
-This block is read by the harness, so it must be the only such block and must come last. State standing requirements as requirements — do NOT quote individual messages verbatim, because the harness attaches the user's own words itself.`
+This block is read by the harness, so it must be the only such block and must come last. State standing requirements as requirements — do NOT quote individual messages verbatim, because the harness attaches the user's own words itself. If <previous-user-instructions> is non-empty and nothing above changes it, copy it forward; never emit an empty block.`
 
 // renderPreviousInstructions renders the previous checkpoint's section for the
 // summarization prompt, or "" when there is none. It reuses the same Markdown

@@ -48,42 +48,23 @@ func NormalizeProtocol(raw string) (string, error) {
 }
 
 // WireReplaysThinking reports whether a wire protocol echoes historical
-// assistant thinking blocks in later requests. Anthropic Messages requires
-// signed thinking blocks to be replayed verbatim on a tool-use turn; the
-// OpenAI Chat Completions and Responses wires carry only text and tool calls,
-// so historical thinking never reaches the model there. An empty/unknown
-// protocol returns true so a caller that cannot classify the wire keeps the
-// context rather than silently discarding it.
+// assistant thinking blocks in later requests. Every supported wire replays
+// thinking: Anthropic requires signed thinking blocks back on a tool-use turn,
+// and the OpenAI Chat Completions and Responses encoders re-emit thinking as
+// reasoning_content / reasoning input items. Thinking is never dropped from a
+// completion, so callers that estimate context or serialize transcripts must
+// always count it.
 func WireReplaysThinking(protocol string) bool {
-	canonical, err := NormalizeProtocol(protocol)
-	if err != nil {
-		return true
-	}
-	switch canonical {
-	case ProtocolAnthropic:
-		return true
-	case ProtocolOpenAI, ProtocolOpenAIResponses:
-		return false
-	default:
-		return true
-	}
+	_ = protocol
+	return true
 }
 
 // ReplaysThinking reports whether the named provider's wire echoes historical
-// assistant thinking blocks. It resolves the protocol from the provider
-// registry (built-in or custom) and defaults to true for an unknown provider,
-// matching WireReplaysThinking's conservative fallback.
-//
-// Callers that account for or serialize history use this to keep the estimate
-// and the transcript aligned with what the provider actually receives: on an
-// OpenAI-wire provider a thinking block costs nothing on the request, while
-// Anthropic replays it (and its signature/redacted payload).
+// assistant thinking blocks. All wires now replay thinking, so this is true for
+// every provider and is kept for callers that gate accounting on the wire.
 func ReplaysThinking(providerName string) bool {
-	spec, ok := LookupProviderSpec(providerName)
-	if !ok {
-		return true
-	}
-	return WireReplaysThinking(spec.Protocol)
+	_ = providerName
+	return true
 }
 
 // ProtocolLabel maps a raw --protocol value to the human-facing label shown in

@@ -121,11 +121,11 @@ const summarizationPrompt = `The messages above are a conversation to summarize.
 First, work through the conversation in a private analysis pass:
 
 <analysis>
-Walk the messages in order. Track what the user asked for, what was actually executed and what its output said, what was tried and did not work (with the reason), what was decided and why, and what is still unresolved. Be precise about what was verified versus what was merely intended.
+Walk the messages in order. Track what the user asked, what was executed and its output, what failed and why, what was decided, and what is unresolved. Distinguish verified facts from intentions.
 
-Then, separately, list every fact the work DISCOVERED — each thing that cost a read, a grep, a search or a command to learn: which file actually holds a symbol, what a struct's fields are called, how a function decides its branch, which of two similarly named files is the live one, what a config key really does, which command with which flags was the one that worked, what an error message means in this codebase. For each, note where it was found (path + symbol or line) and how it was verified. Prioritize the discoveries that the current task still depends on; deduplicate restatements and keep only what the next reader cannot cheaply re-read.
+Then list every costly DISCOVERY — file and symbol locations, struct fields, branch logic, which of similar files is live, config-key effects, the command that worked, what an error means. Note where each was verified (path + symbol/line), keep what the next reader cannot cheaply re-read, and deduplicate restatements.
 
-The transcript may contain a line starting with "--- most recent turn below": everything after it is the turn the work is currently on, so give it full resolution and let everything before it be compressed to what it explains about that turn — while the active request, its constraints, blockers and next steps come first. This block is discarded by the harness — use it to get the summary right; do not write it for a reader.
+"--- most recent turn below" marks the turn the work is on: give it full resolution; compress earlier turns to what explains it, with the active request, constraints, blockers and next steps first. This block is discarded — do not write it for a reader.
 </analysis>
 
 Then, after the closing </analysis> tag, write the summary itself in this EXACT format:
@@ -177,6 +177,7 @@ RULES:
 - Report evidence, not intention. "Tests pass" only when a run's output said so; otherwise "tests not run" or "tests failing with …". Never list work as Done because it was discussed, planned, or attempted — only because it was performed and checked.
 - Preserve exact literals: file paths, directory restrictions, function and variable names, commands incl. flags, error messages, URLs, API shapes, versions, numbers.
 - Carry the user's prohibitions and explicit "do not" rules word for word into Constraints & Preferences.
+- Keep every Goal, Constraint, Key Decision, failed attempt and discovery unless the user retracted or superseded it; compress wording, not commitments.
 - Keep discoveries that still affect the work so the next reader need not rediscover them: the file holding a symbol, a type's shape, why a branch exists, which candidate file is live, what an error means. Drop restatements and cheaply re-readable facts; never sacrifice the current task for history.
 - This checkpoint is re-sent every turn, so it has a bounded token and byte budget. Prioritize: (1) current request, constraints and acceptance; (2) in-progress state, blockers, next steps; (3) files being modified and verification; (4) active decisions; (5) done work as a one-line ledger; (6) only still-relevant discoveries.
 - Prefer the map to the narrative. "internal/cli/run/run.go builds the tool set in SetupEnv" is worth more than a paragraph saying tools get built. Give the location, the symbol and the fact, not the story of finding them.
@@ -191,7 +192,7 @@ RULES:
 // low-value history explicitly rather than repeat the first failure.
 const strictSummaryAddendum = `
 
-STRICT LENGTH RETRY: your previous summary exceeded the output budget. Produce a shorter checkpoint now. Compress or drop low-value history: background narrative, repeated discoveries, completed detail, and long code maps. Keep, in this order: the current request and its constraints, in-progress work and next steps, blockers and failing errors, files currently being modified, active decisions. A shorter checkpoint that preserves the current task is required.`
+STRICT LENGTH RETRY: your previous summary exceeded the output budget. Produce a shorter checkpoint now. Compress or drop low-value history: background narrative, repeated discoveries, completed detail, and long code maps. Never drop a user prohibition or explicit "do not" rule, an unresolved decision, a ruled-out failure, or a discovery the current task still needs. Keep, in this order: the current request and its constraints, in-progress work and next steps, blockers and failing errors, files currently being modified, active decisions. A shorter checkpoint that preserves the current task is required.`
 
 // strictSummaryAddendumShort is the compact form used when the window is too
 // small for the full addendum plus a usable transcript. Without this a strict
@@ -220,9 +221,10 @@ Then, after the closing </analysis> tag, output the updated summary in the same 
 
 Update the existing structured summary with new information. RULES:
 - KEEP what still matters for the current task; deduplicate and compress the rest. The checkpoint is re-sent every turn, so it has a bounded token and byte budget.
-- PRIORITIZE: (1) current request, constraints and acceptance; (2) in-progress state, blockers, next steps; (3) files being modified and verification; (4) active decisions; (5) done work as a one-line ledger; (6) only still-relevant discoveries.
+- PRIORITIZE: (1) current request, constraints and acceptance; (2) in-progress state, blockers, next steps; (3) files being modified and verification; (4) active decisions; (5) done work as a one-line ledger; (6) still-relevant discoveries.
 - ADD new progress, decisions and context; UPDATE "Next Steps" and move finished items to "Done".
 - PRESERVE exact file paths, function names and error messages.
+- KEEP every previous Goal, Constraint, Key Decision, failed attempt and still-relevant discovery unless the new messages explicitly retract or supersede it; carry user prohibitions and explicit "do not" rules word for word. Compress wording, never commitments; do not drop earlier tasks because the newest messages are about something else.
 - KEEP still-relevant discoveries so the next reader need not rediscover them: the file holding a symbol, a type's shape, the active region, the file ruled out. Drop restatements and cheaply re-readable facts; never sacrifice the current task for history.
 - ADD each new discovery to Files & Code Map; keep proven dead ends and ruled-out files so they are not retried.
 - The newest messages get full resolution even if older sections compress to a line each: their result or failure and what it revealed move to the top of Critical Context.
@@ -549,13 +551,11 @@ func serializeConversation(msgs []agentcore.Message) string {
 	return serializeConversationForWire(msgs, true)
 }
 
-// serializeConversationForWire is serializeConversation for a wire that may or
-// may not replay historical assistant thinking. When replaysThinking is false
-// (the OpenAI Chat Completions and Responses wires carry only text and tool
-// calls), thinking blocks are omitted from the transcript so the summarization
-// request measures the same history the main conversation sends.
-func serializeConversationForWire(msgs []agentcore.Message, replaysThinking bool) string {
-	return strings.Join(conversationPartsForWire(msgs, replaysThinking), "\n\n")
+// serializeConversationForWire is serializeConversation retained for callers
+// that still pass a wire-capability flag. Thinking blocks are always included;
+// the flag is ignored.
+func serializeConversationForWire(msgs []agentcore.Message, _ bool) string {
+	return strings.Join(conversationParts(msgs), "\n\n")
 }
 
 // thinkingMaxChars caps a single assistant message's reasoning in the
@@ -572,14 +572,13 @@ func conversationParts(msgs []agentcore.Message) []string {
 	return conversationPartsForWire(msgs, true)
 }
 
-// conversationPartsForWire is conversationParts with the wire capability: when
-// replaysThinking is false, assistant thinking blocks are omitted from the
-// transcript (see serializeConversationForWire). Thinking that is included is
-// capped at thinkingMaxChars via truncateForSummary.
-func conversationPartsForWire(msgs []agentcore.Message, replaysThinking bool) []string {
+// conversationPartsForWire is conversationParts retained for callers that still
+// pass a wire-capability flag. Thinking blocks are always included; the flag is
+// ignored. Thinking is capped at thinkingMaxChars via truncateForSummary.
+func conversationPartsForWire(msgs []agentcore.Message, _ bool) []string {
 	lastUser := -1
 	for i, m := range msgs {
-		if u, ok := m.(agentcore.UserMessage); ok && textOf(u.Content) != "" {
+		if u, ok := m.(agentcore.UserMessage); ok && summaryContentText(u.Content) != "" {
 			lastUser = i
 		}
 	}
@@ -591,7 +590,7 @@ func conversationPartsForWire(msgs []agentcore.Message, replaysThinking bool) []
 		}
 		switch m := msg.(type) {
 		case agentcore.UserMessage:
-			if s := textOf(m.Content); s != "" {
+			if s := summaryContentText(m.Content); s != "" {
 				parts = append(parts, "[User]: "+s)
 			}
 		case agentcore.AssistantMessage:
@@ -601,9 +600,7 @@ func conversationPartsForWire(msgs []agentcore.Message, replaysThinking bool) []
 				case agentcore.TextContent:
 					textParts = append(textParts, c.Text)
 				case agentcore.ThinkingContent:
-					if replaysThinking {
-						thinkingParts = append(thinkingParts, c.Thinking)
-					}
+					thinkingParts = append(thinkingParts, c.Thinking)
 				case agentcore.ToolCallContent:
 					toolCalls = append(toolCalls, formatToolCall(c))
 				}
@@ -621,12 +618,36 @@ func conversationPartsForWire(msgs []agentcore.Message, replaysThinking bool) []
 				parts = append(parts, "[Assistant tool calls]: "+strings.Join(toolCalls, "; "))
 			}
 		case agentcore.ToolResultMessage:
-			if s := textOf(m.Content); s != "" {
+			if s := summaryContentText(m.Content); s != "" {
 				parts = append(parts, "[Tool result]: "+truncateForSummary(s, toolResultMaxChars))
 			}
 		}
 	}
 	return parts
+}
+
+// summaryContentText renders a content list for the summarization transcript.
+// Unlike textOf it keeps image blocks visible as an explicit [image: mime]
+// marker, so an image-only user prompt or a view_image/tool screenshot is not
+// silently omitted from the history the summarizer sees.
+func summaryContentText(content agentcore.ContentList) string {
+	var b strings.Builder
+	for _, c := range content {
+		switch v := c.(type) {
+		case agentcore.TextContent:
+			b.WriteString(v.Text)
+		case agentcore.ImageContent:
+			if b.Len() > 0 && !strings.HasSuffix(b.String(), "\n") {
+				b.WriteString("\n")
+			}
+			mime := v.MimeType
+			if mime == "" {
+				mime = "image"
+			}
+			b.WriteString("[image: " + mime + "]")
+		}
+	}
+	return b.String()
 }
 
 // truncatedWindowMarker is inserted where the oldest part of a transcript was
@@ -647,22 +668,20 @@ const truncatedWindowMarker = "[… older messages in this compaction window wer
 // OLDEST messages keeps the newest turn (which the prompt weights most) and lets
 // the rest be summarized; a partial checkpoint is strictly better than none.
 //
-// Thinking blocks are counted; boundConversationForWire is the wire-aware
-// variant. A negative budgetChars means "no bound" (the model's limits are
-// unknown), which is the previous behavior. Zero means "no room": the result is
-// empty rather than an unbounded transcript. When the newest message itself is
-// larger than the budget it is truncated (or, when even the truncation marker
-// does not fit, the head is kept) instead of dropping the whole transcript.
+// Thinking blocks are always counted. A negative budgetChars means "no bound"
+// (the model's limits are unknown), which is the previous behavior. Zero means
+// "no room": the result is empty rather than an unbounded transcript. When the
+// newest message itself is larger than the budget it is truncated (or, when even
+// the truncation marker does not fit, the head is kept) instead of dropping the
+// whole transcript.
 func boundConversation(msgs []agentcore.Message, budgetChars int) string {
 	return boundConversationForWire(msgs, budgetChars, true)
 }
 
-// boundConversationForWire is boundConversation with a wire capability: when
-// replaysThinking is false, historical assistant thinking is omitted from the
-// transcript (see conversationPartsForWire), so the serialized size matches what
-// the provider wire carries.
-func boundConversationForWire(msgs []agentcore.Message, budgetChars int, replaysThinking bool) string {
-	parts := conversationPartsForWire(msgs, replaysThinking)
+// boundConversationForWire is boundConversation retained for callers that still
+// pass a wire-capability flag. Thinking is always included; the flag is ignored.
+func boundConversationForWire(msgs []agentcore.Message, budgetChars int, _ bool) string {
+	parts := conversationParts(msgs)
 	joined := strings.Join(parts, "\n\n")
 	if budgetChars < 0 || len(joined) <= budgetChars {
 		return joined
@@ -968,8 +987,8 @@ func GenerateSummaryOutput(
 // delivered so a live view never stops at an earlier prefix. Neither the
 // returned summary nor the skip semantics depend on the throttle.
 //
-// The transcript is serialized with thinking included; CompactWithProgress uses
-// the wire-aware internal variant when the provider drops historical thinking.
+// The transcript is always serialized with thinking included; every provider
+// wire replays historical thinking.
 func GenerateSummaryOutputWithProgress(
 	ctx context.Context,
 	stream provider.StreamFn,
@@ -1030,8 +1049,7 @@ func checkSummaryBudget(text string) error {
 
 // generateSummaryOutputWithProgress is the shared implementation behind
 // GenerateSummaryOutputWithProgress and CompactWithProgress. replaysThinking is
-// the wire capability: false omits historical assistant thinking from the
-// serialized transcript (see conversationPartsForWire).
+// kept for source compatibility only: thinking is always in the transcript.
 func generateSummaryOutputWithProgress(
 	ctx context.Context,
 	stream provider.StreamFn,
@@ -1137,9 +1155,9 @@ func generateSummaryOutputWithProgress(
 		if convBudget < minConversationChars {
 			convBudget = 0
 		}
-		conversation = boundConversationForWire(msgs, convBudget, replaysThinking)
+		conversation = boundConversation(msgs, convBudget)
 	} else {
-		conversation = boundConversationForWire(msgs, -1, replaysThinking)
+		conversation = boundConversation(msgs, -1)
 	}
 	// Never send a summarization request with an empty transcript for a
 	// non-empty window: the model would summarize nothing and its reply would
@@ -1147,7 +1165,7 @@ func generateSummaryOutputWithProgress(
 	// fixed prompt plus a short excerpt cannot fit the input budget (a window
 	// barely larger than the system prompt); a loud failure is strictly better
 	// than silently losing the conversation.
-	if conversation == "" && len(conversationPartsForWire(msgs, replaysThinking)) > 0 {
+	if conversation == "" && len(conversationParts(msgs)) > 0 {
 		return nil, fmt.Errorf("%w within the %d-token input budget", ErrNoRoomForConversation, inputBudgetTokens)
 	}
 

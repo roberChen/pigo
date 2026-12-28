@@ -210,6 +210,14 @@ func encodeOpenAIMessage(m agentcore.Message) []map[string]any {
 	case agentcore.AssistantMessage:
 		entry := map[string]any{"role": "assistant"}
 		text := agentcore.ContentToText(msg.Content)
+		thinking := agentcore.ThinkingText(msg.Content)
+		if thinking != "" {
+			// Historical assistant thinking is replayed on the Chat wire so the
+			// model sees its own prior reasoning across turns and does not restart
+			// the analysis from scratch on every completion. reasoning_content is
+			// the field reasoning gateways (DeepSeek, Kimi, …) stream and accept.
+			entry["reasoning_content"] = thinking
+		}
 		var toolCalls []map[string]any
 		for _, c := range msg.Content {
 			if tc, ok := c.(agentcore.ToolCallContent); ok {
@@ -234,12 +242,16 @@ func encodeOpenAIMessage(m agentcore.Message) []map[string]any {
 				entry["content"] = text
 			}
 		} else if text == "" {
-			// Neither text nor calls: an aborted turn that streamed nothing, or
-			// one that only thought (this wire has no thinking channel). The
-			// entry carries nothing the model can use, and content:"" makes the
-			// provider reject the whole request — including every later request,
-			// since history is replayed. Drop it instead of sending it.
-			return nil
+			if thinking == "" {
+				// Neither text, thinking nor calls: an aborted turn that streamed
+				// nothing. The entry carries nothing the model can use, and
+				// content:"" makes the provider reject the whole request, so
+				// drop it instead of sending it.
+				return nil
+			}
+			// A thinking-only turn keeps its reasoning and uses null content so
+			// strict gateways do not reject an empty string.
+			entry["content"] = nil
 		} else {
 			entry["content"] = text
 		}
@@ -406,11 +418,32 @@ func (d *anthropicCompatDriver) StreamCompletion(ctx context.Context, req Comple
 // other with a 400, so the dialect travels with the provider spec.
 func encodeAnthropicRequest(req CompletionRequest, models []Model, thinkingDialect string) ([]byte, error) {
 	msgs := make([]map[string]any, 0, len(req.Context.Messages))
+	// Anthropic requires all tool_results answering one assistant tool_use batch
+	// to sit together in the following user message. Consecutive ToolResultMessage
+	// values are therefore coalesced into one user message with ordered blocks.
+	var pending []agentcore.ToolResultMessage
+	flush := func() {
+		if len(pending) == 0 {
+			return
+		}
+		blocks := make([]map[string]any, 0, len(pending))
+		for _, tr := range pending {
+			blocks = append(blocks, anthropicToolResultBlock(tr))
+		}
+		msgs = append(msgs, map[string]any{"role": "user", "content": blocks})
+		pending = nil
+	}
 	for _, m := range repairToolCallHistory(req.Context.Messages) {
+		if tr, ok := m.(agentcore.ToolResultMessage); ok {
+			pending = append(pending, tr)
+			continue
+		}
+		flush()
 		if enc := encodeAnthropicMessage(m); enc != nil {
 			msgs = append(msgs, enc)
 		}
 	}
+	flush()
 	body := map[string]any{
 		"model":    req.Model,
 		"messages": msgs,
@@ -554,30 +587,30 @@ func encodeAnthropicMessage(m agentcore.Message) map[string]any {
 		return map[string]any{"role": "user", "content": anthropicUserContent(u.Content)}
 	case agentcore.AssistantMessage:
 		var blocks []map[string]any
-		// Thinking blocks must precede tool_use in the same assistant turn:
-		// Anthropic extended-thinking requires the prior thinking block (and its
-		// signature) to be echoed back verbatim on tool-use turns, or the API
-		// rejects/degrades the request. Emit them first.
+		// Preserve the model's original block order. Anthropic extended thinking
+		// requires each thinking block (and its signature) to be echoed verbatim
+		// immediately before the text or tool_use it explains; interleaved thinking
+		// repeats thinking/tool_use in one assistant turn. Grouping all thinking
+		// blocks at the front would break that adjacency and lose the link between
+		// reasoning steps and their calls (MiniMax M4 and Anthropic both depend on
+		// this shape).
 		for _, c := range msg.Content {
-			if t, ok := c.(agentcore.ThinkingContent); ok {
-				if t.Redacted {
+			switch b := c.(type) {
+			case agentcore.ThinkingContent:
+				if b.Redacted {
 					blocks = append(blocks, map[string]any{
-						"type": "redacted_thinking", "data": t.ThinkingSignature,
+						"type": "redacted_thinking", "data": b.ThinkingSignature,
 					})
 					continue
 				}
-				if t.Thinking == "" {
+				if b.Thinking == "" {
 					continue
 				}
-				block := map[string]any{"type": "thinking", "thinking": t.Thinking}
-				if t.ThinkingSignature != "" {
-					block["signature"] = t.ThinkingSignature
+				block := map[string]any{"type": "thinking", "thinking": b.Thinking}
+				if b.ThinkingSignature != "" {
+					block["signature"] = b.ThinkingSignature
 				}
 				blocks = append(blocks, block)
-			}
-		}
-		for _, c := range msg.Content {
-			switch b := c.(type) {
 			case agentcore.TextContent:
 				if b.Text == "" {
 					continue
@@ -596,14 +629,25 @@ func encodeAnthropicMessage(m agentcore.Message) map[string]any {
 		}
 		return map[string]any{"role": "assistant", "content": blocks}
 	case agentcore.ToolResultMessage:
-		return map[string]any{"role": "user", "content": []map[string]any{{
-			"type":        "tool_result",
-			"tool_use_id": msg.ToolCallID,
-			"content":     anthropicToolResultContent(msg.Content),
-		}}}
+		return map[string]any{"role": "user", "content": []map[string]any{anthropicToolResultBlock(msg)}}
 	default:
 		return nil
 	}
+}
+
+// anthropicToolResultBlock renders one ToolResultMessage as an Anthropic
+// tool_result block, preserving the error flag so failed commands are not
+// replayed as ordinary output.
+func anthropicToolResultBlock(msg agentcore.ToolResultMessage) map[string]any {
+	block := map[string]any{
+		"type":        "tool_result",
+		"tool_use_id": msg.ToolCallID,
+		"content":     anthropicToolResultContent(msg.Content),
+	}
+	if msg.IsError {
+		block["is_error"] = true
+	}
+	return block
 }
 
 // anthropicToolInput decodes a tool call's arguments for the Messages wire. The

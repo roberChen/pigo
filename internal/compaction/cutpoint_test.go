@@ -1,10 +1,12 @@
 package compaction
 
 import (
+	"context"
 	"strings"
 	"testing"
 
 	"github.com/roberChen/pigo/internal/agentcore"
+	"github.com/roberChen/pigo/internal/provider"
 )
 
 // bigUser builds a user message whose estimate is ~tokens tokens (4 chars each).
@@ -103,6 +105,41 @@ func TestFindCutPointNeverCutsOnToolResult(t *testing.T) {
 	}
 	if msgs[got.FirstKeptIndex].Role() == agentcore.RoleToolResult {
 		t.Fatalf("FirstKeptIndex points at a toolResult: %d", got.FirstKeptIndex)
+	}
+}
+
+func TestFindCutPointTrailingHugeToolResultSummarizesToEnd(t *testing.T) {
+	huge := agentcore.ToolResultMessage{
+		RoleField:  agentcore.RoleToolResult,
+		ToolCallID: "t1",
+		Content:    agentcore.ContentList{agentcore.NewTextContent(strings.Repeat("x", 4000))},
+	}
+	msgs := []agentcore.Message{
+		userMsg("start"),
+		assistantToolCall("t1", "read"),
+		huge,
+	}
+	got := FindCutPoint(msgs, 10)
+	if got.FirstKeptIndex != len(msgs) {
+		t.Fatalf("FirstKeptIndex = %d, want %d (summarize through the trailing oversized result)", got.FirstKeptIndex, len(msgs))
+	}
+	if got.IsSplitTurn || got.TurnStartIndex != -1 {
+		t.Errorf("flags = %+v, want clean end cut", got)
+	}
+
+	// Compact must not turn this into a permanent no-op.
+	stream := fakeStreamFn(assistantText("## Goal\nsummarized huge result"), nil)
+	settings := CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 10}
+	res, err := Compact(context.Background(), stream, provider.Model{ID: "m", ContextWindow: 100000},
+		msgs, settings, -1, nil, "", nil, provider.StreamConfig{})
+	if err != nil {
+		t.Fatalf("Compact: %v", err)
+	}
+	if res == nil {
+		t.Fatal("trailing huge tool result made Compact a no-op")
+	}
+	if res.FirstKeptIndex != len(msgs) {
+		t.Fatalf("FirstKeptIndex = %d, want %d", res.FirstKeptIndex, len(msgs))
 	}
 }
 

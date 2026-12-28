@@ -415,6 +415,40 @@ func functionCallDoneFrame(callID, name, argsJSON string) string {
 	return string(b)
 }
 
+// completedTextAndToolFrame is a response.completed frame carrying both a
+// message and a function_call, with no prior output_item events.
+func completedTextAndToolFrame(text, callID, name, argsJSON string) string {
+	frame := map[string]any{
+		"type":            "response.completed",
+		"sequence_number": 99,
+		"response": map[string]any{
+			"id":    "resp_tool_after_text",
+			"model": "gpt-4o",
+			"output": []any{
+				map[string]any{
+					"type":   "message",
+					"role":   "assistant",
+					"status": "completed",
+					"content": []any{map[string]any{
+						"type": "output_text",
+						"text": text,
+					}},
+				},
+				map[string]any{
+					"type":      "function_call",
+					"id":        "fc_1",
+					"call_id":   callID,
+					"name":      name,
+					"arguments": argsJSON,
+					"status":    "completed",
+				},
+			},
+		},
+	}
+	b, _ := json.Marshal(frame)
+	return string(b)
+}
+
 // completedToolFrame is a response.completed frame whose output is a single
 // function_call item (no assistant text) plus token usage.
 func completedToolFrame(id, model, callID, name, argsJSON string) string {
@@ -500,6 +534,35 @@ func TestResponsesDriverSendsToolSchema(t *testing.T) {
 	props, ok := params["properties"].(map[string]any)
 	if !ok || props["path"] == nil {
 		t.Errorf("tool parameters.properties.path missing: %v", params)
+	}
+}
+
+// A terminal function_call must be reconciled even when text/thinking already
+// streamed; the early return used to leave StopReason=end_turn and drop the call.
+func TestResponsesDriverReconcilesCompletedFunctionCallAfterText(t *testing.T) {
+	args := `{"path":"a.go"}`
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return sseResponse(
+			deltaFrame("checking file"),
+			completedTextAndToolFrame("checking file", "call_late", "read_file", args),
+		), nil
+	})
+	d := newResponsesTestDriver("https://api.openai.test/v1", rt)
+	stream, err := d.StreamCompletion(context.Background(), CompletionRequest{
+		Model:   "gpt-4o",
+		Context: LlmContext{Messages: agentcore.MessageList{userMsg("read a.go")}},
+		Config:  StreamConfig{APIKey: "sk-test"},
+	})
+	if err != nil {
+		t.Fatalf("StreamCompletion returned early error: %v", err)
+	}
+	msg := drain(t, stream)
+	if msg.StopReason != agentcore.StopReasonToolUse {
+		t.Fatalf("stop reason = %q, want tool_use", msg.StopReason)
+	}
+	calls := msg.ToolCalls()
+	if len(calls) != 1 || calls[0].ID != "call_late" || calls[0].Name != "read_file" {
+		t.Fatalf("tool calls = %+v, want call_late/read_file", calls)
 	}
 }
 

@@ -192,13 +192,20 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 	// truncation count, compaction count, latest context-utilization ratio) from
 	// the events emitted below, surfaced as a TelemetryEvent at run end.
 	tel := newTelemetry()
-	// newMessages returns the messages appended since the run began.
+	// produced is the run's independent journal of messages it created. It is
+	// deliberately not derived from agentCtx.Messages[startIdx:]: auto-compaction
+	// rewrites the live context to a shorter checkpoint + tail, so an index-based
+	// delta would vanish or expose unrelated retained messages at run end.
+	produced := make([]agentcore.AgentMessage, 0, 8)
+	record := func(msgs ...agentcore.AgentMessage) {
+		produced = append(produced, msgs...)
+	}
 	newMessages := func() []agentcore.AgentMessage {
-		if len(agentCtx.Messages) <= startIdx {
+		if len(produced) == 0 {
 			return nil
 		}
-		out := make([]agentcore.AgentMessage, len(agentCtx.Messages)-startIdx)
-		copy(out, agentCtx.Messages[startIdx:])
+		out := make([]agentcore.AgentMessage, len(produced))
+		copy(out, produced)
 		return out
 	}
 	notifyHistoryCommit := func(ev agentcore.AgentEvent) {
@@ -257,6 +264,21 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 		if ctx.Err() != nil {
 			recordCancelledTurn(agentCtx, cfg.LoopConfig)
 		}
+		// Keep the journal in sync with a terminal assistant turn that was
+		// appended or rewritten by the cancel path or by an emit failure.
+		if len(agentCtx.Messages) > 0 {
+			if last, ok := agentCtx.Messages[len(agentCtx.Messages)-1].(agentcore.AssistantMessage); ok {
+				if n := len(produced); n > 0 {
+					if _, ok := produced[n-1].(agentcore.AssistantMessage); ok {
+						produced[n-1] = last
+					} else {
+						record(last)
+					}
+				} else {
+					record(last)
+				}
+			}
+		}
 		_ = emit(tel.summary())
 		msgs := newMessages()
 		_ = emit(agentcore.AgentEndEvent{Messages: msgs})
@@ -293,11 +315,15 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 				// Truncated by the token cap: fail every tool call so the model
 				// resends, then continue feeding back.
 				toolResults := failToolCallsFromTruncatedMessage(agentCtx, assistant)
+				record(assistant)
+				for _, tr := range toolResults {
+					record(tr)
+				}
 				if err := emit(agentcore.TurnEndEvent{Message: assistant, ToolResults: toolResults}); err != nil {
 					finish()
 					return
 				}
-				if afterTurn(ctx, agentCtx, &cfg, true, emit, emitFinal, tel) {
+				if afterTurn(ctx, agentCtx, &cfg, true, emit, emitFinal, tel, record) {
 					finish()
 					return
 				}
@@ -315,11 +341,13 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 					continue
 				}
 				// Terminal failure: emit the turn end and stop.
+				record(assistant)
 				_ = emit(agentcore.TurnEndEvent{Message: assistant})
 				finish()
 				return
 			case agentcore.StopReasonAborted:
 				// Terminal: emit the turn end and stop.
+				record(assistant)
 				_ = emit(agentcore.TurnEndEvent{Message: assistant})
 				finish()
 				return
@@ -328,11 +356,12 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 			calls := toAgentToolCalls(assistant.ToolCalls())
 			if len(calls) == 0 {
 				// Natural turn end: no tools to run.
+				record(assistant)
 				if err := emit(agentcore.TurnEndEvent{Message: assistant}); err != nil {
 					finish()
 					return
 				}
-				if afterTurn(ctx, agentCtx, &cfg, false, emit, emitFinal, tel) {
+				if afterTurn(ctx, agentCtx, &cfg, false, emit, emitFinal, tel, record) {
 					finish()
 					return
 				}
@@ -349,8 +378,10 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 			// to this conversation so a later continuation call can find it.
 			toolCtx = agentcore.WithSessionID(toolCtx, cfg.SessionID)
 			toolResults, allTerminate := agenttool.ExecuteToolCalls(toolCtx, cfg.Batch, calls, emitFrom)
+			record(assistant)
 			for _, tr := range toolResults {
 				agentCtx.Messages = append(agentCtx.Messages, tr)
+				record(tr)
 			}
 			if err := emit(agentcore.TurnEndEvent{Message: assistant, ToolResults: toolResults}); err != nil {
 				finish()
@@ -361,7 +392,7 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 				finish()
 				return
 			}
-			if afterTurn(ctx, agentCtx, &cfg, true, emit, emitFinal, tel) {
+			if afterTurn(ctx, agentCtx, &cfg, true, emit, emitFinal, tel, record) {
 				finish()
 				return
 			}
@@ -372,6 +403,7 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 		if cfg.GetFollowUpMessages != nil {
 			if follow := cfg.GetFollowUpMessages(ctx, agentCtx); len(follow) > 0 {
 				agentCtx.Messages = append(agentCtx.Messages, follow...)
+				record(follow...)
 				continue // outer loop with the follow-ups as new input
 			}
 		}
@@ -385,11 +417,13 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 					// The guidance is harness text, not something the human typed:
 					// mark it so the compaction ledger does not record it as a user
 					// requirement (agentcore.UserMessage.IsSynthetic).
-					agentCtx.Messages = append(agentCtx.Messages, agentcore.UserMessage{
+					guidance := agentcore.UserMessage{
 						RoleField: agentcore.RoleUser,
 						Content:   agentcore.ContentList{agentcore.NewTextContent(dec.Guidance)},
 						Origin:    agentcore.UserMessageOriginHookGuidance,
-					})
+					}
+					agentCtx.Messages = append(agentCtx.Messages, guidance)
+					record(guidance)
 				}
 				continue // outer loop: keep the run alive
 			}
@@ -405,10 +439,13 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 // (pi per-turn semantics). It then applies prepareNextTurn, runs auto-compaction
 // when the context has outgrown its window, and finally consults
 // shouldStopAfterTurn, returning true when the run should end.
-func afterTurn(ctx context.Context, agentCtx *agentcore.AgentContext, cfg *RunConfig, hadToolExecution bool, emit func(agentcore.AgentEvent) error, emitFinal func(agentcore.AgentEvent), tel *telemetry) (stop bool) {
+func afterTurn(ctx context.Context, agentCtx *agentcore.AgentContext, cfg *RunConfig, hadToolExecution bool, emit func(agentcore.AgentEvent) error, emitFinal func(agentcore.AgentEvent), tel *telemetry, record func(...agentcore.AgentMessage)) (stop bool) {
 	if hadToolExecution && cfg.GetSteeringMessages != nil {
 		if steer := cfg.GetSteeringMessages(ctx); len(steer) > 0 {
 			agentCtx.Messages = append(agentCtx.Messages, steer...)
+			if record != nil {
+				record(steer...)
+			}
 		}
 	}
 	if cfg.PrepareNextTurn != nil {
@@ -437,10 +474,8 @@ func afterTurn(ctx context.Context, agentCtx *agentcore.AgentContext, cfg *RunCo
 // measured per turn: with a long history it is the part of a turn that grows even
 // though the reply is short, and /perf's context.estimate row is where that shows.
 //
-// replaysThinking is the provider wire's capability (see
-// compaction.CompactionSettings.DropsThinking): on an OpenAI wire historical
-// thinking never reaches the next request, so counting it here would trigger
-// compaction early and announce a size the provider never sees.
+// Thinking blocks are always counted: every wire replays historical thinking,
+// and omitting it would undercount the context and delay compaction.
 func estimateContextTokens(msgs agentcore.MessageList, replaysThinking bool) int {
 	start := time.Now()
 	tokens := compaction.EstimateContextTokensForWire(msgs, replaysThinking).Tokens

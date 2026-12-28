@@ -83,9 +83,10 @@ func TestMetaTokens(t *testing.T) {
 			t.Errorf("%s: tokens = %d, want %d", c.name, got, c.want)
 		}
 	}
-	// A reasoning block is free on a wire that does not replay thinking.
-	if got := metaBlockForWire(agentcore.NewThinkingContent("abcdefghijkl"), false).Tokens; got != 0 {
-		t.Errorf("thinking on dropping wire = %d, want 0", got)
+	// A reasoning block is always priced, even if a legacy caller passes the
+	// old wire-capability flag as false.
+	if got := metaBlockForWire(agentcore.NewThinkingContent("abcdefghijkl"), false).Tokens; got != 3 {
+		t.Errorf("thinking with legacy drop flag = %d, want 3", got)
 	}
 }
 
