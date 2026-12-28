@@ -256,7 +256,7 @@ var optionSpecs = []optionSpec{
 		Kind:    optString,
 		TOML:    "compaction.max_context",
 		Type:    "string (tokens, K/M suffix, or percentage)",
-		Summary: "Lower the auto-compaction trigger point (always clamped by the provider window).",
+		Summary: "Lower the auto-compaction trigger point (a percentage is of the model's input budget; always clamped by it).",
 		Example: "300K",
 		set:     stringSetter(func(c *FileConfig) *string { return &c.Compaction.MaxContext }),
 	},

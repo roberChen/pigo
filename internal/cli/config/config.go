@@ -165,9 +165,10 @@ type ModelConfig struct {
 	// one that is smaller than ContextWindow — the "max input + max output = 1M"
 	// shape. Empty means "the window is the input budget".
 	MaxInput string `toml:"max_input"`
-	// CompactAt lowers the auto-compaction trigger for this model. Accepts a token
-	// count ("300K") or a percentage of the input budget ("70%"). Empty means "use
-	// the threshold ladder from [checkpoint] thresholds".
+	// CompactAt sets the auto-compaction trigger for this model, replacing the
+	// [checkpoint] thresholds ladder. Accepts a token count ("300K") or a
+	// percentage of the input budget ("70%"). Empty means "use the threshold
+	// ladder from [checkpoint] thresholds".
 	CompactAt string `toml:"compact_at"`
 }
 

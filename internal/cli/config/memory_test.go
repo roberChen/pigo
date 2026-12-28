@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -230,5 +231,34 @@ func TestResolveMemorySettings_InvalidMaxContextIgnored(t *testing.T) {
 	ms := FileConfig{Compaction: CompactionConfig{MaxContext: "garbage"}}.ResolveMemorySettings()
 	if ms.MaxContext.IsSet() {
 		t.Errorf("invalid max_context should resolve to unset, got set")
+	}
+}
+
+// TestMemorySummaryRendersMaxContext: a percentage max_context has no token
+// count without a model input budget, so the report must show the percentage
+// rather than a meaningless "0 tokens".
+func TestMemorySummaryRendersMaxContext(t *testing.T) {
+	cases := []struct {
+		maxContext string
+		want       string
+	}{
+		{"40%", "max-context=40% of the input budget"},
+		{"55.5%", "max-context=55.5% of the input budget"},
+		{"300K", "max-context=300000 tokens"},
+	}
+	for _, tc := range cases {
+		ms := FileConfig{Compaction: CompactionConfig{MaxContext: tc.maxContext}}.ResolveMemorySettings()
+		var got string
+		for _, line := range ms.MemorySummary() {
+			if strings.HasPrefix(line, "compaction") {
+				got = line
+			}
+		}
+		if !strings.Contains(got, tc.want) {
+			t.Errorf("max_context %q: summary line = %q, want %q", tc.maxContext, got, tc.want)
+		}
+	}
+	if ms := (FileConfig{}).ResolveMemorySettings(); !strings.Contains(strings.Join(ms.MemorySummary(), "\n"), "max-context=unset (model input budget)") {
+		t.Errorf("unset max_context not rendered as unset: %v", ms.MemorySummary())
 	}
 }

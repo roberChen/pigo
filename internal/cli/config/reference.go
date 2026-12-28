@@ -93,7 +93,7 @@ var modelFieldDocs = []fieldDoc{
 	{"supports_images", "bool", "Declare this id a vision model (true) or text-only (false). This is the only image-capability setting: a provider has none, because one gateway serves both kinds. Omitted means pigo's default for the provider kind (text-only for a custom endpoint, vision-capable for a built-in one)."},
 	{"context_window", "string", "The model's advertised combined budget (input + output), e.g. \"1M\". Omitted means pigo's built-in table for the provider/family, else the conservative 128K fallback."},
 	{"max_input", "string", "The input-only ceiling when the provider publishes one smaller than context_window (the \"1M combined but 512K input\" shape). Omitted means the window is the input budget. Auto-compaction triggers on this budget, never on the combined window alone."},
-	{"compact_at", "string", "Where auto-compaction fires for this model: a token count (\"300K\") or a percentage of the input budget (\"70%\"). Omitted means the [checkpoint] thresholds ladder. Always capped by the real input ceiling."},
+	{"compact_at", "string", "Where auto-compaction fires for this model: a token count (\"300K\") or a percentage of the input budget (\"70%\"). It replaces the [checkpoint] thresholds ladder; the global compaction.max_context and the real input ceiling still cap it."},
 }
 
 // agentFieldDocs documents every field of AgentConfig.

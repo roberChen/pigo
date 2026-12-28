@@ -174,8 +174,8 @@ no_skills = false
 # [compaction] tunes auto-compaction.
 # [compaction]
 # max_context accepts a token count (300000), a K/M suffix ("300K", "1M"), or a
-# percentage of the provider window ("50%"). It only lowers the trigger point and
-# is always clamped by the provider limit.
+# percentage of the model's input budget ("50%"). It only lowers the trigger
+# point and is always clamped by the provider limit.
 # max_context = "300K"
 #
 # trigger is a user-defined policy for gateways that report their own accounting

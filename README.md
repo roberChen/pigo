@@ -335,7 +335,7 @@ model add mycorp-long --provider mycorp --context-window 1M --max-input 512K --c
 model remove mycorp-vl                     # 取消
 ```
 
-`context_window` / `max_input` 解决的是同一件事的两半：不少网关公布的是**输入 + 输出**的总量（DeepSeek 是典型），按它取 80% 去压缩时，实际输入早已越过真正的输入上限，请求被硬拒；`max_input` 把那个更小的输入上限单独钉住，自动压缩从此只看输入预算。都省略时先查 pigo 内置的模型表（按 Provider/模型族），查不到再用保守的 128K。`compact_at` 是**这个模型**的触发点，接受 token 数（`300K`）或输入预算的百分比（`70%`）；它总是被真实输入上限钳住，也就是说再写大也不会超过模型能收的量。三者都可在 `/status`、`/memory` 与 TUI 的上下文抽屉里看到来历（声明值 / 内置表 / 模型族推断 / 保守回退）。
+`context_window` / `max_input` 解决的是同一件事的两半：不少网关公布的是**输入 + 输出**的总量（DeepSeek 是典型），按它取 80% 去压缩时，实际输入早已越过真正的输入上限，请求被硬拒；`max_input` 把那个更小的输入上限单独钉住，自动压缩从此只看输入预算。都省略时先查 pigo 内置的模型表（按 Provider/模型族），查不到再用保守的 128K。`compact_at` 是**这个模型**的触发点，接受 token 数（`300K`）或输入预算的百分比（`70%`）；它**取代** `[checkpoint] thresholds` 阶梯（全局 `compaction.max_context` 则只是上限，只能让触发更早），且同样被真实输入上限与预留线钳住，再写大也不会超过模型能收的量。百分比无论写在 `compact_at` 还是 `compaction.max_context`，基数都是模型的**输入预算**。三者都可在 `/status`、`/memory` 与 TUI 的上下文抽屉里看到来历（声明值 / 内置表 / 模型族推断 / 保守回退）。
 
 `supports_images` 是**唯一的**图像能力开关，它只存在于模型级：Provider 级没有这个设置，因为一个网关通常同时提供 vision 和纯文本 id，任何"整个端点支持/不支持"的声明都会对其中一半说错。它为 `true` 时把图片交给模型；为 `false` 时不发送图片，而是把"图片存在但未展示"的说明文字返回给模型（避免整轮请求被网关拒绝）。
 
@@ -1153,7 +1153,7 @@ option model mycorp               # 裸 Provider 名 = 它第一个注册的 id
 | 压缩触发水位 | `[checkpoint] thresholds` | `option checkpoint.thresholds 40%`（可重复） |
 | 预留 token | `[checkpoint] reserved` | `option checkpoint.reserved 8192` 或 `option checkpoint.reserved 10%` |
 | 注入片段预算 | `[checkpoint.push_caps]` | `option checkpoint.push-caps.memory 800`、`option checkpoint.push-caps.recall 1200` |
-| 压缩阈值 | `[compaction] max_context` | `option compaction.max-context 300K`（或 `50%`） |
+| 压缩阈值 | `[compaction] max_context` | `option compaction.max-context 300K`（或 `50%`，百分比按输入预算计） |
 | dream 开关 | `[dream] enabled` | `option dream.enabled false` |
 | dream 间隔 | `[dream] interval_days` | `option dream.interval-days 7` |
 | dream 会话数 | `[dream] recent_sessions` | `option dream.recent-sessions 20` |

@@ -184,9 +184,10 @@ func (c CompactionConfig) ResolveMaxContext() (MaxContext, error) {
 }
 
 // MaxContext is a parsed compaction.max_context value: either an absolute token
-// count or a fraction of the provider window. The zero value is "unset" and
-// Resolve returns 0. Resolve is a pure function; the provider-limit clamp is
-// applied by the consumer.
+// count or a fraction of the model's input budget (the same denominator a
+// per-model compact_at uses). The zero value is "unset" and Resolve returns 0.
+// Resolve is a pure function; the provider-limit clamp is applied by the
+// consumer.
 type MaxContext struct {
 	set      bool
 	fraction float64 // >0 for a "N%" form
@@ -211,10 +212,10 @@ func (m MaxContext) Tokens() int {
 	return m.tokens
 }
 
-// Resolve returns the token budget for the given provider window: window*
-// fraction (rounded) for a percentage form, or the absolute token count
-// otherwise. An unset value returns 0. This is intentionally unclamped — the
-// consumer applies the provider-limit clamp.
+// Resolve returns the token budget for the given input budget: budget*fraction
+// (rounded) for a percentage form, or the absolute token count otherwise. An
+// unset value returns 0. This is intentionally unclamped — the consumer applies
+// the provider-limit clamp.
 func (m MaxContext) Resolve(window int) int {
 	if !m.set {
 		return 0
@@ -227,7 +228,7 @@ func (m MaxContext) Resolve(window int) int {
 
 // ParseMaxContext parses the accepted max_context forms: a plain token count
 // ("300000"), a K/M-suffixed count ("300K", "1M", case-insensitive, fractions
-// allowed like "1.5M"), or a percentage of the provider window ("50%"). An
+// allowed like "1.5M"), or a percentage of the model's input budget ("50%"). An
 // empty string is unset (no error); other malformed or non-positive values are
 // errors.
 func ParseMaxContext(s string) (MaxContext, error) {

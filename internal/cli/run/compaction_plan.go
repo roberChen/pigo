@@ -91,7 +91,9 @@ func (p CompactionPlan) Enabled() bool { return p.TriggerPoint > 0 }
 //     the window is full;
 //  3. the reserve: [checkpoint] reserved (tokens or a percentage), else pi's
 //     default;
-//  4. the absolute caps: [compaction] max_context and the per-model compact_at.
+//  4. the caps: a per-model compact_at replaces the ladder (the model's own
+//     answer, still clamped by the reserve line), and the global
+//     [compaction] max_context caps whatever is in force.
 func PlanCompaction(providerName, model string, opts ...Option) CompactionPlan {
 	cwd, err := os.Getwd()
 	if err != nil {
@@ -165,15 +167,21 @@ func PlanCompactionIn(cwd, providerName, model string, opts ...Option) Compactio
 	}
 
 	// The absolute caps: the global [compaction] max_context and the per-model
-	// compact_at. Both resolve against the input budget; the smaller one wins.
+	// compact_at. Both resolve against the input budget. The model-level trigger
+	// is the model's own answer, so it replaces the threshold ladder rather than
+	// merely capping it: a model declared to compact at 90% must not be dragged
+	// down to the default 80% ladder. The global max_context stays a pure cap
+	// (smaller wins), and the reserve line still clamps both because
+	// ExplainTrigger always takes the smallest of the three.
 	caps := make([]int, 0, 2)
-	if mem.MaxContext.IsSet() {
-		if cap := mem.MaxContext.Resolve(budget); cap > 0 {
+	if mt := provider.ModelTriggerFor(providerName, model); !mt.IsZero() {
+		if cap := mt.Resolve(budget); cap > 0 {
+			settings.TriggerFraction = 0
 			caps = append(caps, cap)
 		}
 	}
-	if mt := provider.ModelTriggerFor(providerName, model); !mt.IsZero() {
-		if cap := mt.Resolve(budget); cap > 0 {
+	if mem.MaxContext.IsSet() {
+		if cap := mem.MaxContext.Resolve(budget); cap > 0 {
 			caps = append(caps, cap)
 		}
 	}

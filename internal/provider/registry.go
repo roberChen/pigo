@@ -608,6 +608,7 @@ func RegisterDeclaredModels(providerName string, models []DeclaredModel) {
 	if len(models) == 0 {
 		delete(modelImageSupport, providerName)
 		delete(modelLimits, providerName)
+		delete(modelTriggers, providerName)
 		return
 	}
 

@@ -77,9 +77,17 @@ func (s MemorySettings) MemorySummary() []string {
 
 	cp := "compaction  "
 	if s.MaxContext.IsSet() {
-		cp += "max-context=" + strconv.Itoa(s.MaxContext.Resolve(0)) + " tokens"
+		// A percentage form has no token count without a model's input budget, so
+		// Resolve(0) would print "0 tokens" and hide the configured value. Render
+		// the percentage as written; the model-specific token point is shown by
+		// /status and /memory once a model is resolved.
+		if f := s.MaxContext.Fraction(); f > 0 {
+			cp += "max-context=" + percentText(f) + "% of the input budget"
+		} else {
+			cp += "max-context=" + strconv.Itoa(s.MaxContext.Tokens()) + " tokens"
+		}
 	} else {
-		cp += "max-context=unset (model window)"
+		cp += "max-context=unset (model input budget)"
 	}
 	lines = append(lines, cp)
 	return lines
@@ -97,4 +105,12 @@ func boolWord(b bool) string {
 // becomes 1.
 func trimFloat(f float64) string {
 	return strconv.FormatFloat(f, 'f', -1, 64)
+}
+
+// percentText renders a fraction as an integer-or-decimal percentage with no
+// float noise ("0.4" -> "40", "0.555" -> "55.5").
+func percentText(f float64) string {
+	s := strconv.FormatFloat(f*100, 'f', 2, 64)
+	s = strings.TrimRight(s, "0")
+	return strings.TrimRight(s, ".")
 }
