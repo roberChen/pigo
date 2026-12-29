@@ -687,6 +687,11 @@ func (t *SubAgentTool) Execute(ctx context.Context, id string, args json.RawMess
 			return agentcore.AgentToolResult{}, fmt.Errorf("sub-agent %q: async mode is not supported in process isolation; use mode %q", spec.Name, SubAgentModeSync)
 		}
 		runHandle := t.beginRun(spec, id, a.Description, mode, SubAgentIsolationProcess)
+		if runHandle != nil {
+			if rerr := runHandle.Err(); rerr != nil {
+				return agentcore.AgentToolResult{}, rerr
+			}
+		}
 		defer runHandle.Finish("")
 		// Process mode returns only the child's final text (the JSON-RPC protocol
 		// does not stream partial updates), so onUpdate is intentionally not
@@ -699,6 +704,11 @@ func (t *SubAgentTool) Execute(ctx context.Context, id string, args json.RawMess
 		return t.startBackground(ctx, spec, a.Prompt, a.Description, a.SessionID)
 	}
 	runHandle := t.beginRun(spec, id, a.Description, mode, SubAgentIsolationGoroutine)
+	if runHandle != nil {
+		if rerr := runHandle.Err(); rerr != nil {
+			return agentcore.AgentToolResult{}, rerr
+		}
+	}
 	defer runHandle.Finish("")
 	return t.executeGoroutine(ctx, spec, id, a.Prompt, a.Description, a.SessionID, onUpdate)
 }
@@ -880,6 +890,9 @@ func (t *SubAgentTool) startBackground(ctx context.Context, spec SubAgentSpec, p
 			Isolation: SubAgentIsolationGoroutine.String(), State: "running", StartedAt: time.Now(),
 		})
 		defer runHandle.Finish("")
+		if rerr := runHandle.Err(); rerr != nil {
+			return "", "", rerr
+		}
 		job, _ := spec.Jobs.Get(jobID)
 		// Progress events carry the JOB id (not the finished tool call) so the
 		// status panel can show a background child after its launch returned.

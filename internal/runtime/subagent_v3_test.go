@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -394,12 +395,95 @@ func TestTentativePromotionFailureRetriesAndDoesNotBlockValid(t *testing.T) {
 	if recovered {
 		t.Fatal("recovery marked complete after tentative promotion failure")
 	}
+	// The bad tentative stays on disk, but the valid promoted pending outcome
+	// must still become visible and deliverable to the parent.
+	if batch := jobs.ReserveFollowUpMessagesNow(ctx, nil); batch == nil {
+		t.Fatal("corrupt tentative blocked delivery of valid promoted pending outcome")
+	} else {
+		batch.Release()
+	}
+	jobs.storeMu.Lock()
+	stillIncomplete := !jobs.recovered[sid]
+	jobs.storeMu.Unlock()
+	if !stillIncomplete {
+		t.Fatal("recovery marked complete while corrupt tentative remains")
+	}
 	if err := os.Remove(badPath); err != nil {
 		t.Fatal(err)
 	}
 	jobs.recoverForContext(ctx)
 	if _, err := os.Stat(filepath.Join(store.pendingDir, goodID+".json")); err != nil {
 		t.Fatalf("valid tentative was not promoted after removing bad record: %v", err)
+	}
+	jobs.storeMu.Lock()
+	finalDone := jobs.recovered[sid]
+	jobs.storeMu.Unlock()
+	if !finalDone {
+		t.Fatal("recovery did not complete after removing corrupt tentative")
+	}
+}
+
+func TestDuplicateToolCallDoesNotDispatchSecondProcess(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls int32
+	call := func(ctx context.Context, _ SubAgentProcessConfig, _ SubAgentRunParams) (SubAgentRunResult, error) {
+		if atomic.AddInt32(&calls, 1) == 1 {
+			close(started)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return SubAgentRunResult{}, ctx.Err()
+			}
+		}
+		return SubAgentRunResult{Text: "first process", Status: OutcomeStatusDone}, nil
+	}
+	tool, jobs, ctx := newProcessV2Tool(t, call, 5*time.Second)
+	defer jobs.Close()
+	args := json.RawMessage(`{"prompt":"go","mode":"sync"}`)
+	done := make(chan error, 1)
+	go func() {
+		_, err := tool.Execute(ctx, "same-call", args, nil)
+		done <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first process dispatch did not start")
+	}
+	if _, err := tool.Execute(ctx, "same-call", args, nil); !errors.Is(err, ErrSubAgentRunConflict) {
+		t.Fatalf("duplicate Execute error = %v, want ErrSubAgentRunConflict", err)
+	}
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("process dispatch count during conflict = %d, want 1", got)
+	}
+	close(release)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("first Execute: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("first process dispatch did not finish")
+	}
+}
+
+func TestSetSessionStoreDirRebindsDurableStore(t *testing.T) {
+	root1, root2 := t.TempDir(), t.TempDir()
+	jobs := NewSubAgentJobs()
+	defer jobs.Close()
+	jobs.SetSessionStoreDir(root1)
+	s1 := jobs.storeForSession("sess-rebind")
+	if s1 == nil || s1.StateBase() != sessionStatePath(root1, "sess-rebind") {
+		t.Fatalf("first store base = %v, want root1", s1)
+	}
+	jobs.SetSessionStoreDir(root2)
+	s2 := jobs.storeForSession("sess-rebind")
+	if s2 == nil || s2.StateBase() != sessionStatePath(root2, "sess-rebind") {
+		t.Fatalf("store after root change = %v, want root2 base", s2)
+	}
+	if _, err := s1.PutPending(&SubAgentOutcome{OutcomeID: newOutcomeID(), ParentSessionID: "sess-rebind", Status: OutcomeStatusDone}); err == nil {
+		t.Fatal("old store still accepted writes after root change")
 	}
 }
 

@@ -91,12 +91,12 @@ func (r *SubAgentJobs) recoverSession(sessionID string) {
 		}
 	}
 	// Promote crash-left tentative results to durable pending before reading.
-	// A failure must leave recovery unmarked so a later read retries; otherwise
-	// a corrupted or temporarily unwritable tentative could permanently strand
-	// later valid crash records.
-	if _, perr := r.promoteTentatives(store); perr != nil {
-		logging.Resolve(context.Background()).With("component", "subagent.recovery", "session_id", sessionID).Warn("tentative outcome promotion failed", "error", perr)
-		return
+	// Valid tentative records are still promoted when a sibling is corrupt; the
+	// error keeps recovery unmarked for retry, but must not block valid pending
+	// outcomes from becoming visible to the parent in this pass.
+	_, promotionErr := r.promoteTentatives(store)
+	if promotionErr != nil {
+		logging.Resolve(context.Background()).With("component", "subagent.recovery", "session_id", sessionID).Warn("tentative outcome promotion failed", "error", promotionErr)
 	}
 	pending, perr := store.LoadPendingWithError()
 	loadErr := perr
@@ -111,10 +111,10 @@ func (r *SubAgentJobs) recoverSession(sessionID string) {
 			r.recoverOutcome(store, o, true, time.Now())
 		}
 	}
-	if loadErr != nil || derr != nil {
-		// Preserve diagnostics and retry; do not mark recovery complete while
-		// valid pending/delivered records could not be read.
-		logging.Resolve(context.Background()).With("component", "subagent.recovery", "session_id", sessionID).Warn("outcome store scan incomplete", "pending_error", loadErr, "delivered_error", derr)
+	if promotionErr != nil || loadErr != nil || derr != nil {
+		// Preserve diagnostics and retry; valid records above are already visible,
+		// and recovery stays retryable until all tentative/pending reads succeed.
+		logging.Resolve(context.Background()).With("component", "subagent.recovery", "session_id", sessionID).Warn("outcome recovery incomplete", "promotion_error", promotionErr, "pending_error", loadErr, "delivered_error", derr)
 		return
 	}
 	done = true

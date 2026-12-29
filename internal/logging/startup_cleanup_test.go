@@ -22,3 +22,30 @@ func TestStartCleanupPreservesFreshProcessDir(t *testing.T) {
 		t.Fatalf("startup cleanup removed a fresh peer process directory: %v", err)
 	}
 }
+
+func TestHandleLastOpenedRootClearedOnClose(t *testing.T) {
+	root1, root2 := t.TempDir(), t.TempDir()
+	h1, _, err := Open(Options{Dir: root1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := LastOpenedRootDir(); got != root1 {
+		t.Fatalf("last opened root = %q, want %q", got, root1)
+	}
+	h2, _, err := Open(Options{Dir: root2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h1.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := LastOpenedRootDir(); got != root2 {
+		t.Fatalf("closing older handle cleared newer root: %q, want %q", got, root2)
+	}
+	if err := h2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := LastOpenedRootDir(); got != "" {
+		t.Fatalf("last opened root after close = %q, want empty", got)
+	}
+}

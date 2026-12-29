@@ -225,7 +225,8 @@ func ConfigureForTest(t TestCleanup, opts Options) error {
 // process-global configuration. It is used by the sub-agent RPC server so
 // concurrent per-request log roots stay isolated.
 type Handle struct {
-	p *process
+	p   *process
+	dir string
 }
 
 // Open creates an independent logging destination from opts. The returned
@@ -239,7 +240,7 @@ func Open(opts Options) (*Handle, *slog.Logger, error) {
 	mu.Lock()
 	lastOpenedRoot = p.rootDir
 	mu.Unlock()
-	return &Handle{p: p}, slog.New(newJSONLHandler(p.writer, p.level, p.component)), nil
+	return &Handle{p: p, dir: p.rootDir}, slog.New(newJSONLHandler(p.writer, p.level, p.component)), nil
 }
 
 // LastOpenedRootDir returns the root of the most recently opened independent
@@ -257,7 +258,14 @@ func (h *Handle) Close() error {
 		return nil
 	}
 	p := h.p
+	dir := h.dir
 	h.p = nil
+	h.dir = ""
+	mu.Lock()
+	if lastOpenedRoot == dir {
+		lastOpenedRoot = ""
+	}
+	mu.Unlock()
 	return p.stop()
 }
 

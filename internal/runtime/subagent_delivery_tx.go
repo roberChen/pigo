@@ -167,17 +167,35 @@ func (r *SubAgentJobs) SetSessionStoreDir(dir string) {
 	var old []*SubAgentOutcomeStore
 	if changed {
 		for sid, st := range r.stores {
-			if st != nil && !st.Durable() {
+			if st != nil {
 				old = append(old, st)
 				delete(r.stores, sid)
 			}
 		}
+		r.stores = nil
 		r.recovered = nil
 		r.recovering = nil
 	}
 	r.storeMu.Unlock()
-	for _, st := range old {
-		_ = st.Close()
+	if changed {
+		r.mu.Lock()
+		closed := make(map[*SubAgentOutcomeStore]bool, len(old))
+		for _, st := range old {
+			closed[st] = true
+		}
+		for _, st := range r.outcomes {
+			if st != nil && st.Store != nil && closed[st.Store] {
+				st.Store = nil
+				if st.State == "reserved" || st.State == "appended" || st.State == "persisting" {
+					st.State = "pending"
+					st.LeaseToken = ""
+				}
+			}
+		}
+		r.mu.Unlock()
+		for _, st := range old {
+			_ = st.Close()
+		}
 	}
 }
 
