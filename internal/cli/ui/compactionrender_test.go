@@ -82,3 +82,13 @@ func TestCompactionNoteOmitsUnknownCounts(t *testing.T) {
 		t.Errorf("CompactionNote = %q, want %q", got, want)
 	}
 }
+
+func TestRenderCompactionNoop(t *testing.T) {
+	var out bytes.Buffer
+	RenderCompaction(&out, agentcore.CompactionEvent{
+		Reason: "threshold", TokensBefore: 120, TokensAfter: 120, KeptCount: 3,
+	})
+	if got, want := out.String(), "nothing to compact (120 tokens, 3 messages)\n"; got != want {
+		t.Fatalf("no-op render = %q, want %q", got, want)
+	}
+}

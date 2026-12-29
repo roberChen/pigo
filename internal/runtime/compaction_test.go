@@ -495,3 +495,39 @@ func TestAutoCompactionStopsOnPermanentNoRoom(t *testing.T) {
 		t.Errorf("run must end with agent_end, got %q", events[len(events)-1].EventType())
 	}
 }
+
+func TestAutoCompactionNoopEmitsTerminalEvent(t *testing.T) {
+	cfg := newRunCfg(scriptedStream(nil))
+	cfg.SummaryStream = summaryStream("unused")
+	cfg.ContextWindow = 2700
+	cfg.Compaction = compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100}
+	cfg.Trigger = func(context.Context, compaction.TriggerInput) compaction.TriggerDecision {
+		return compaction.TriggerDecision{Decided: true, Compact: true, Reason: "force no-op"}
+	}
+	agentCtx := &agentcore.AgentContext{Messages: agentcore.MessageList{textUser("hi")}}
+	var events []agentcore.AgentEvent
+	emit := func(ev agentcore.AgentEvent) error {
+		events = append(events, ev)
+		return nil
+	}
+	emitFinal := func(ev agentcore.AgentEvent) { events = append(events, ev) }
+	maybeAutoCompact(context.Background(), agentCtx, &cfg, emit, emitFinal, nil)
+	if len(events) != 2 {
+		t.Fatalf("no-op events = %#v, want Start then terminal", events)
+	}
+	if _, ok := events[0].(agentcore.CompactionStartEvent); !ok {
+		t.Fatalf("first no-op event = %T, want CompactionStartEvent", events[0])
+	}
+	ce, ok := events[1].(agentcore.CompactionEvent)
+	if !ok {
+		t.Fatalf("second no-op event = %T, want CompactionEvent", events[1])
+	}
+	if ce.Reason != "policy: force no-op" || ce.TokensBefore != ce.TokensAfter ||
+		ce.SummarizedCount != 0 || ce.KeptCount != len(agentCtx.Messages) ||
+		ce.Summary != "" || ce.ErrorMessage != "" || ce.Retrying || ce.Attempt != 1 {
+		t.Fatalf("no-op terminal event = %+v", ce)
+	}
+	if len(agentCtx.Messages) != 1 {
+		t.Fatalf("no-op mutated messages: %d", len(agentCtx.Messages))
+	}
+}

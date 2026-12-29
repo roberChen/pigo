@@ -270,6 +270,26 @@ func TestAutoCompactionSuccessAndNoOpResolveState(t *testing.T) {
 			t.Fatal("clean run end should resolve automatic compaction no-op")
 		}
 	})
+	t.Run("no-op terminal event", func(t *testing.T) {
+		m := newModel(t, testOptions{})
+		m.running = true
+		m = apply(t, m, compactionStartMsg{attempt: 1})
+		m = apply(t, m, compactionMsg{ev: agentcore.CompactionEvent{
+			Reason: "threshold", TokensBefore: 120, TokensAfter: 120, KeptCount: 3, Attempt: 1,
+		}})
+		if m.compacting.active {
+			t.Fatal("terminal no-op CompactionEvent should resolve automatic compaction")
+		}
+		found := false
+		for _, card := range m.toolCards {
+			if card.toolFamily() == compactionCardName && card.input["note"] == "nothing to compact (120 tokens, 3 messages)" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatal("no-op terminal event did not produce the nothing-to-compact card note")
+		}
+	})
 }
 
 // TestCompactingStateRetryDiscardsFailedAttempt pins "start over, do not

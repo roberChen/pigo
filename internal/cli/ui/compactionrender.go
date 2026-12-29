@@ -28,6 +28,10 @@ func RenderCompaction(out io.Writer, ev agentcore.CompactionEvent) {
 		fmt.Fprintf(out, "compaction failed: %s (context left unchanged)\n", ev.ErrorMessage)
 		return
 	}
+	if ev.Summary == "" && ev.SummarizedCount == 0 {
+		fmt.Fprintf(out, "nothing to compact (%d tokens, %d messages)\n", ev.TokensBefore, ev.KeptCount)
+		return
+	}
 	RenderCompactionSummary(out, CompactionNote(ev.TokensBefore, ev.TokensAfter, ev.SummarizedCount, ev.KeptCount), ev.Summary)
 }
 

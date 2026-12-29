@@ -218,3 +218,17 @@ func TestManualRebuildFallbackStreamsThinkingAndText(t *testing.T) {
 		t.Fatalf("output order wrong (thinking %d, text %d, report %d):\n%s", thinkAt, textAt, reportAt, got)
 	}
 }
+
+func TestCompactionStreamNoopTerminalEvent(t *testing.T) {
+	var out bytes.Buffer
+	s := compactionStream{out: &out}
+	if !s.event(agentcore.CompactionStartEvent{Reason: "threshold", Attempt: 1}) {
+		t.Fatal("start event was not consumed")
+	}
+	if !s.event(agentcore.CompactionEvent{Reason: "threshold", TokensBefore: 120, TokensAfter: 120, KeptCount: 3, Attempt: 1}) {
+		t.Fatal("no-op terminal event was not consumed")
+	}
+	if !strings.Contains(out.String(), "nothing to compact (120 tokens, 3 messages)") {
+		t.Fatalf("no-op event output = %q", out.String())
+	}
+}

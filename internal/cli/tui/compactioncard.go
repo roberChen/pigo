@@ -59,6 +59,9 @@ func liveCompactionNote(ev agentcore.CompactionEvent) string {
 	if ev.ErrorMessage != "" {
 		return "failed · context left unchanged"
 	}
+	if ev.Summary == "" && ev.SummarizedCount == 0 {
+		return fmt.Sprintf("nothing to compact (%d tokens, %d messages)", ev.TokensBefore, ev.KeptCount)
+	}
 	return compactionNote(ev.TokensBefore, ev.TokensAfter, ev.SummarizedCount, ev.KeptCount)
 }
 

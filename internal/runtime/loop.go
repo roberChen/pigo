@@ -566,7 +566,16 @@ func maybeAutoCompact(ctx context.Context, agentCtx *agentcore.AgentContext, cfg
 		att := attemptCompaction(ctx, agentCtx.Messages, cfg, prog)
 		if att.err == nil && att.noop {
 			// Nothing to summarize (the cut point left no prefix). Retrying cannot
-			// change that, so this is not a failure to retry.
+			// change that, so emit one terminal event (Retrying=false, empty summary,
+			// SummarizedCount=0) and let front-ends end their compacting state.
+			emitFinal(agentcore.CompactionEvent{
+				Reason:       reason,
+				TokensBefore: before,
+				TokensAfter:  before,
+				KeptCount:    len(agentCtx.Messages),
+				Attempt:      attempt,
+				Retrying:     false,
+			})
 			return
 		}
 		if att.err != nil {
