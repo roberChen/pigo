@@ -47,13 +47,89 @@ import (
 // still load and resume.
 const SchemaVersion = 3
 
-// sessionScanBufInit / sessionScanBufMax bound the line scanner used to read a
-// session file. A single line holds one message, which can be large (a long
-// tool result), so the max is raised well past bufio.Scanner's 64KiB default.
-const (
-	sessionScanBufInit = 64 * 1024
-	sessionScanBufMax  = 16 * 1024 * 1024
+// maxSessionLineBytes is the single C9 limit for a complete physical session
+// JSONL line (including its trailing newline), shared by readers and writers.
+const maxSessionLineBytes = 64 << 20
+
+// ErrSessionLineTooLarge reports a session line exceeding maxSessionLineBytes
+// on read; ErrSessionEntryTooLarge reports a line that would exceed it on write.
+var (
+	ErrSessionLineTooLarge  = errors.New("session: line exceeds maxSessionLineBytes")
+	ErrSessionEntryTooLarge = errors.New("session: entry exceeds maxSessionLineBytes")
 )
+
+// readJSONLine reads one physical JSONL line, counting the trailing newline.
+// Oversized lines fail without returning any partial content.
+func readJSONLine(br *bufio.Reader) ([]byte, bool, error) {
+	var line []byte
+	for {
+		frag, err := br.ReadSlice('\n')
+		if len(line)+len(frag) > maxSessionLineBytes {
+			return nil, false, ErrSessionLineTooLarge
+		}
+		line = append(line, frag...)
+		switch err {
+		case nil:
+			return trimLineEnd(line), true, nil
+		case bufio.ErrBufferFull:
+			continue
+		case io.EOF:
+			if len(line) == 0 {
+				return nil, false, nil
+			}
+			return trimLineEnd(line), true, nil
+		default:
+			return nil, false, err
+		}
+	}
+}
+
+func trimLineEnd(line []byte) []byte {
+	if n := len(line); n > 0 && line[n-1] == '\n' {
+		line = line[:n-1]
+	}
+	if n := len(line); n > 0 && line[n-1] == '\r' {
+		line = line[:n-1]
+	}
+	return line
+}
+
+// encodeSessionLines pre-encodes the header and every entry as complete
+// physical lines (including the trailing newline) so every write path enforces
+// the same Durable invariant before touching the target file.
+func encodeSessionLines(header SessionHeader, entries []Entry) ([][]byte, error) {
+	lines := make([][]byte, 0, len(entries)+1)
+	encode := func(v any, what string) error {
+		b, err := json.Marshal(v)
+		if err != nil {
+			return fmt.Errorf("session: encode %s: %w", what, err)
+		}
+		b = append(b, '\n')
+		if len(b) > maxSessionLineBytes {
+			return fmt.Errorf("%s (%d bytes): %w", what, len(b), ErrSessionEntryTooLarge)
+		}
+		lines = append(lines, b)
+		return nil
+	}
+	if err := encode(header, "header"); err != nil {
+		return nil, err
+	}
+	for i, e := range entries {
+		if err := encode(e, fmt.Sprintf("entry[%d]", i)); err != nil {
+			return nil, err
+		}
+	}
+	return lines, nil
+}
+
+func writeEncodedLines(w io.Writer, lines [][]byte) error {
+	for _, line := range lines {
+		if _, err := w.Write(line); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 // SessionHeader is the first line of a session file: schema version plus the
 // metadata needed to list and resume a session without reading its messages.
@@ -674,36 +750,26 @@ func (c *countingWriter) Write(p []byte) (int, error) {
 // chained to the previous entry so a linear session is persisted as a linear
 // tree (schema v3). The chain is what PathToLeaf later walks.
 func writeSession(w io.Writer, header SessionHeader, messages agentcore.MessageList) error {
-	enc := json.NewEncoder(w)
-	if err := enc.Encode(header); err != nil {
-		return fmt.Errorf("session: encode header: %w", err)
-	}
 	now := time.Now().UTC()
+	entries := make([]Entry, 0, len(messages))
 	parentID := ""
-	for i, m := range messages {
+	for _, m := range messages {
 		e := Entry{ID: newEntryID(), ParentID: parentID, Timestamp: now, Message: m}
-		if err := enc.Encode(e); err != nil {
-			return fmt.Errorf("session: encode message[%d]: %w", i, err)
-		}
+		entries = append(entries, e)
 		parentID = e.ID
 	}
-	return nil
+	return writeSessionEntries(w, header, entries)
 }
 
 // writeSessionEntries emits the header line followed by the given entries
 // verbatim, preserving their ids and parentIds. It is the whole-tree counterpart
 // to writeSession (which synthesizes a fresh linear chain from a MessageList).
 func writeSessionEntries(w io.Writer, header SessionHeader, entries []Entry) error {
-	enc := json.NewEncoder(w)
-	if err := enc.Encode(header); err != nil {
-		return fmt.Errorf("session: encode header: %w", err)
+	lines, err := encodeSessionLines(header, entries)
+	if err != nil {
+		return err
 	}
-	for i, e := range entries {
-		if err := enc.Encode(e); err != nil {
-			return fmt.Errorf("session: encode entry[%d]: %w", i, err)
-		}
-	}
-	return nil
+	return writeEncodedLines(w, lines)
 }
 
 // Load reads a session file and returns its header and messages. It validates
@@ -787,19 +853,16 @@ func checkHeaderID(stem string, header SessionHeader) error {
 // v1/v2 files each line is a bare message; readSession migrates them by
 // synthesizing ids and chaining parentId to the previous entry.
 func readSession(r io.Reader) (SessionHeader, []Entry, error) {
-	sc := bufio.NewScanner(r)
-	// Session lines can be large (long tool results); grow the buffer well past
-	// the default 64KB token cap.
-	sc.Buffer(make([]byte, 0, sessionScanBufInit), sessionScanBufMax)
-
-	if !sc.Scan() {
-		if err := sc.Err(); err != nil {
-			return SessionHeader{}, nil, fmt.Errorf("session: read header: %w", err)
-		}
+	br := bufio.NewReader(r)
+	rawHeader, ok, err := readJSONLine(br)
+	if err != nil {
+		return SessionHeader{}, nil, fmt.Errorf("session: read header: %w", err)
+	}
+	if !ok {
 		return SessionHeader{}, nil, fmt.Errorf("session: empty file (no header)")
 	}
 	var header SessionHeader
-	if err := json.Unmarshal(sc.Bytes(), &header); err != nil {
+	if err := json.Unmarshal(rawHeader, &header); err != nil {
 		return SessionHeader{}, nil, fmt.Errorf("session: parse header: %w", err)
 	}
 	if header.Version == 0 {
@@ -813,8 +876,14 @@ func readSession(r io.Reader) (SessionHeader, []Entry, error) {
 
 	var entries []Entry
 	parentID := ""
-	for line := 2; sc.Scan(); line++ {
-		raw := sc.Bytes()
+	for line := 2; ; line++ {
+		raw, ok, rerr := readJSONLine(br)
+		if rerr != nil {
+			return SessionHeader{}, nil, fmt.Errorf("session: read entry line %d: %w", line, rerr)
+		}
+		if !ok {
+			break
+		}
 		if len(strings.TrimSpace(string(raw))) == 0 {
 			continue // tolerate blank lines
 		}
@@ -837,9 +906,6 @@ func readSession(r io.Reader) (SessionHeader, []Entry, error) {
 		}
 		entries = append(entries, e)
 		parentID = e.ID
-	}
-	if err := sc.Err(); err != nil {
-		return SessionHeader{}, nil, fmt.Errorf("session: scan: %w", err)
 	}
 	return header, entries, nil
 }
@@ -946,13 +1012,13 @@ func (s *Store) Preview(id string) string {
 		return ""
 	}
 	defer f.Close()
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, sessionScanBufInit), sessionScanBufMax)
-	if !sc.Scan() {
+	br := bufio.NewReader(f)
+	rawHeader, ok, err := readJSONLine(br)
+	if err != nil || !ok {
 		return ""
 	}
 	var header SessionHeader
-	if err := json.Unmarshal(sc.Bytes(), &header); err != nil {
+	if err := json.Unmarshal(rawHeader, &header); err != nil {
 		return ""
 	}
 	// The same header/stem check every other read path makes (loadHeader,
@@ -965,8 +1031,11 @@ func (s *Store) Preview(id string) string {
 	// v3+ lines are wrapped entries; v1/v2 lines are bare messages (see
 	// readSession). Decode whichever this file uses so old sessions preview too.
 	wrapped := header.Version >= 3
-	for sc.Scan() {
-		raw := sc.Bytes()
+	for {
+		raw, ok, rerr := readJSONLine(br)
+		if rerr != nil || !ok {
+			break
+		}
 		if len(strings.TrimSpace(string(raw))) == 0 {
 			continue
 		}
@@ -1009,13 +1078,15 @@ func (s *Store) loadHeader(id string) (SessionHeader, error) {
 		return SessionHeader{}, err
 	}
 	defer f.Close()
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, sessionScanBufInit), sessionScanBufMax)
-	if !sc.Scan() {
+	raw, ok, err := readJSONLine(bufio.NewReader(f))
+	if err != nil {
+		return SessionHeader{}, err
+	}
+	if !ok {
 		return SessionHeader{}, fmt.Errorf("session: empty file")
 	}
 	var header SessionHeader
-	if err := json.Unmarshal(sc.Bytes(), &header); err != nil {
+	if err := json.Unmarshal(raw, &header); err != nil {
 		return SessionHeader{}, err
 	}
 	if header.Version == 0 {
