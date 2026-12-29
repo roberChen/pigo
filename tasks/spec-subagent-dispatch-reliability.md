@@ -1,6 +1,6 @@
-# Sub-agent 派发可靠性、终态交付与日志可观测性方案（v5）
+# Sub-agent 派发可靠性、终态交付与日志可观测性方案（v6）
 
-> 状态：设计稿 v5（已按首轮 F1–F13、v2 B1–B9、v3 R1–R9、v4 V1–V3 修订；待复审）
+> 状态：设计稿 v6（已按首轮 F1–F13、v2 B1–B9、v3 R1–R9、v4 V1–V3、v5 W1–W2 修订；待复审）
 > 范围：`runtime` sub-agent 派发/执行/交付、`agenttool` 重试与结果语义、`agenthost`/`repl`/`tui`/ACP/remote host 空闲投递、`log/slog` 日志与查询工具。
 > 约束：不改变既有 ACP/host 公共 wire schema；保持现有 sub-agent session、任务输出、工具边界与信任语义；所有测试 hermetic，不写真实 `$PIGO_HOME`。
 
@@ -51,6 +51,8 @@ type subAgentRun struct {
     StartedAt, FinishedAt time.Time
     OriginSessionID string   // 派发时父会话；不可变
     OriginStateBase string
+    ScopeKind       string   // "session" | "ephemeral"
+    ScopeToken      string   // session: 稳定 per-session token；ephemeral: 私有随机 token
     OwnerScope      any
     RunMarker       *subAgentRunMarker
     ChildSessionID  string
@@ -74,6 +76,7 @@ type SubAgentOutcome struct {
     Report string; ReportBytes int64; ReportTruncated bool
     Durable bool; PersistError string
     ChildSessionID, ParentSessionID string
+    ScopeKind, ScopeToken string // session scope shared across runs/resume; ephemeral private
     StartedAt, FinishedAt time.Time; DurationMS int64
     LogDir, LogPath, SessionPath, Command string
     ChildPID int; ExitCode *int; Signal string; RPCErrorCode int
@@ -122,19 +125,19 @@ type RunConfig struct {
 ```
 
 - **多 outcome 字段（冻结）**：`AgentToolResult.OutcomeIDs []string`、`ToolResultMessage.OutcomeIDs []string`、`UserMessage.OutcomeIDs []string`（JSON `outcomeIds,omitempty`）；coalesced user message 与 `task_output {job_ids/wait_all}` 可携带多个 OutcomeIDs；`OnMessagesPersisted` 扫描全部 IDs。
-- **lease 状态机（冻结）**：`reserved`（lease 已取得、尚未 append）→ `appended`（消息已在 agentCtx/record，等待父 session 持久化）→ `persisting`（driver save 进行中，仅内存标记）→ `delivered`（durable commit）或 `released`（回到 pending）。loop 只负责 `reserved→appended` 及 loop 退出时释放仍是 `reserved` 的未 append 项；driver 负责 `appended→persisting→delivered/released`；未安装持久化回调的 driver 不可用于 durable store。
-- **同步/task_output 预留**：`SubAgentTool`/`TaskOutputTool` 返回带 OutcomeIDs 结果前调用 `jobs.ReserveOutcomes(ids, ownerRunID, callID)`，逐 outcome 获取 lease（`reserved`），并把 `(callID, outcomeID, token)` 记入非模型可见 out-of-band ledger（不写 Details）。`OnToolResultsAppended` 校验 ledger：有效则把对应 lease 标 `appended`；若 OutcomeID 不在 ledger/校验失败，则保持 pending 并记日志/diag，绝不标 delivered 或静默忽略。结果未 append（abort/emit 失败/panic）由 `OnToolResultsDiscarded` 释放仍未 append 的 lease；多 job task_output 与 sync 失败路径均一 outcome 一 lease。
-- **DeliveryBatch 流程**：`Reserve*` 逐 outcome 获取 lease（`reserved`），不移动文件；loop append+record 后 `Appended()`（`appended`），append 前 abort/panic → `defer Release()`（`released`）。loop 结束时只释放仍未 `appended` 的 reservation，**绝不释放已 appended 的 lease**。driver 的每个持久化尝试：
-  - 成功 → `OnMessagesPersisted(ctx, persistedMsgs)` 扫描全部 OutcomeIDs，逐 outcome 校验 lease/token/owner，将 `appended→delivered` 并原子移动 `pending→delivered`；
-  - 失败/取消/未保存关闭 → `OnMessagesPersistenceFailed(ctx, msgs, err)`（新增）把本次已 append 的 lease 释放回 `released/pending`，使仍存活的主 agent/下一 run 可重新投递；driver 必须对每个 run 恰好调用成功或失败回调之一（无 appended outcome 时两者可均为 no-op）。
-  - `BeforeCompaction` 的持久化同样按成功/失败调用对应回调；失败时 outcome 回 pending，driver 不得继续把未持久化报告当作已 delivered。
+- **lease 状态机（冻结）**：`reserved`（lease 已取得、尚未 append）→ `appended`（消息已在 agentCtx/record，等待父 session 持久化）→ `persisting`（driver save 进行中，仅内存标记）→ `delivered`（durable commit）或 `persist_failed`/`released`。`persist_failed` 表示“已 append 且仍在当前内存上下文，但本次持久化失败”：**不得回到可被 Reserve 的 pending**；同时在该会话的 in-memory suppression ledger 记 OutcomeID（当前进程内不再注入），durable pending 文件保持。loop 只负责 `reserved→appended` 及 loop 退出时释放仍是 `reserved` 的未 append 项；driver 负责 `appended→persisting→delivered/persist_failed`；未安装持久化回调的 driver 不可用于 durable store。
+- **同步/task_output 预留**：`SubAgentTool`/`TaskOutputTool` 返回带 OutcomeIDs 结果前调用 `jobs.ReserveOutcomes(ids, ownerRunID, callID)`，逐 outcome 获取 lease（`reserved`）。若多 outcome 中任一 lease 获取失败（被另一消费者持有），立即 Release 本次已获取的全部 lease 并返回明确错误/失败结果，不留下孤立 lease。把 `(callID, outcomeID, token)` 记入非模型可见 out-of-band ledger（不写 Details）。`OnToolResultsAppended` 校验 ledger：有效则标 `appended`；OutcomeID 不在 ledger/校验失败则保持 pending 并记日志/diag，绝不标 delivered 或静默忽略。结果未 append（abort/emit 失败/panic）由 `OnToolResultsDiscarded` 释放仍未 append 的 lease；多 job task_output 与 sync 失败路径均一 outcome 一 lease。
+- **DeliveryBatch 流程（W1 冻结）**：`Reserve*` 逐 outcome 获取 lease（`reserved`），不移动文件；loop append+record 后 `Appended()`（`appended`，并记入内存 suppression ledger），append 前 abort/panic → `defer Release()`（`released`）。loop 结束时只释放仍未 `appended` 的 reservation，**绝不释放已 appended 的 lease**。driver 的**每次**持久化尝试调用恰一个回调：
+  - 成功 → `OnMessagesPersisted(ctx, persistedMsgs)`：`persistedMsgs` 必须是**本次成功写入磁盘的确切消息切片/尾部**（不是全上下文；BeforeCompaction 全量保存则传实际写入的上下文）。扫描其中全部 OutcomeIDs：任何在对应 origin 会话、状态为 `pending/appended/persist_failed/committing` 的 OutcomeID 都视为**已由磁盘证明持久化**，原子移动 `pending→delivered` 并清 lease/内存抑制；**不因 lease token 已在中间失败时失效而拒绝提交**（token 仅用于活跃写所有权校验）。已 delivered 的 ID 幂等跳过。
+  - 失败/取消/未保存关闭 → `OnMessagesPersistenceFailed(ctx, attemptedMsgs, err)`：若 OutcomeID 已在成功持久化中 delivered 则 no-op；否则若该 OutcomeID 已 `appended` 且仍在当前内存上下文，则转 `persist_failed`（保留 in-memory suppression，**不释放成可被当前进程再 Reserve 的 pending**；durable pending 文件保持）；若从未 append，则释放 lease 回 `pending`。`BeforeCompaction` 保存失败走同一规则：消息仍在内存上下文，故 `persist_failed`，run 可继续；随后 end-of-run `h.persist()` 成功时，`OnMessagesPersisted(ctx, persistedMsgs)` 按实际 persistedMsgs 直接交付已持久化的 OutcomeID，即使先前 lease 已释放/token 失效。
+  - `persist_failed` 并在本 run 结束时仍无成功保存：当前进程继续通过 in-memory suppression 不重复注入（主 agent 已看到内存消息）；durable pending 保留，进程退出/重启后新进程加载 pending 并重新投递（除非 session 磁盘上已有该 OutcomeID）。in-memory suppression 在会话切换/resume/上下文被替换时清空；不阻止恢复投递。
   - 无 durable session（`Durable=false`）append 后立即 `DurableAck`（无需持久化回调）。save 失败/崩溃在 append 后、delivered 前：pending 仍在；启动加载 pending 扫描**完整 session JSONL（含压缩前全部 entries）**的 OutcomeIDs，已存在则标 delivered，否则重新投递（at-least-once + full-history dedupe）。Commit/Release 幂等且校验 token。
 - **loop/driver 回调职责（冻结）**：`RunConfig` 不再使用语义含混的 `OnRunExit(persisted bool)`；改为：
   - `OnLoopExit(ctx)`（runtime loop 退出时调用）：只释放仍未 `appended` 的 reservations/tool leases；不判断持久化结果；
-  - `OnMessagesPersisted(ctx, msgs)` 与 `OnMessagesPersistenceFailed(ctx, msgs, err)`（driver 每个 run/持久化尝试调用恰一）；
+  - `OnMessagesPersisted(ctx, persistedMsgs)` 与 `OnMessagesPersistenceFailed(ctx, attemptedMsgs, err)`（driver 每次持久化尝试调用恰一；未持久化 driver 不调用）；
   - `OnToolResultsDiscarded(ctx, results)`（loop 在 tool result 未 append 时调用）。
   reserve → append/Appended → loop exit（仅释放未 appended）→ driver save success/failure → commit/release 的完整顺序由测试强制。
-- **driver 持久化点**：agenthost `BeforeCompaction` 的 `h.persist()` 与 pump 结束持久化：成功调用 `OnMessagesPersisted`，失败调用 `OnMessagesPersistenceFailed`；REPL `PersistTurnErr`/compaction 后同理；headless `headlessBeforeCompaction` 与结束 `hs.persist` 后同理；goal 同理。`/btw`、无 session store 的 SDK/embedded 不要求这两回调，显式 ephemeral store/`Durable=false`，append 后 `DurableAck`，绝不写主 store。持久化 driver 未安装成功/失败回调是测试失败项。
+- **driver 持久化点**：agenthost `BeforeCompaction` 的 `h.persist()` 与 pump 结束持久化：每次尝试成功调用 `OnMessagesPersisted`（传本次实际保存的消息），失败调用 `OnMessagesPersistenceFailed`；REPL `PersistTurnErr`/compaction 后同理；headless `headlessBeforeCompaction` 与结束 `hs.persist` 后同理；goal 同理。`/btw`、无 session store 的 SDK/embedded 不要求这两回调，显式 ephemeral store/`Durable=false`，append 后 `DurableAck`，绝不写主 store。持久化 driver 未安装成功/失败回调是测试失败项。
 - **锁与 I/O 顺序**：禁止在 `stateMu`/`SubAgentJobs.mu` 内做 outcome store 文件 I/O；锁顺序仅 `stateMu → SubAgentJobs.mu` 短内存快照；outcome store 独立 mutex 且绝不调用 host/jobs 回调。`Finish`/`Commit` 在 jobs.mu 下只更新内存，persist/fsync 锁外，完成后短锁发布/broadcast。
 - **幂等去重**：OutcomeIDs/Origin 以 `omitempty` 写入 session JSONL（旧 reader 忽略；compact 保留磁盘历史）；显式 `task_output` 重读 delivered 仍返回结果但不重复注入。
 
@@ -169,7 +172,7 @@ type RunConfig struct {
 
 ### 3.7 Process isolation RPC v2、超时、stderr、日志与双写合并
 
-- `SubAgentRunParams` 增加：`RPCVersion=2`、`OutcomeID`、`ToolCallID`、`JobID`、`ParentSessionID`、`TimeoutMS`、`LogDir`、`LogLevel`、`InboxDir`、`TentativeDir`、`Correlation`；**不传 `LogShard`**（每进程自己生成目录/shard）。
+- `SubAgentRunParams` 增加：`RPCVersion=2`、`OutcomeID`、`ToolCallID`、`JobID`、`ParentSessionID`、`ScopeKind`、`ScopeToken`、`TimeoutMS`、`LogDir`、`LogLevel`、`InboxDir`、`TentativeDir`、`Correlation`；**不传 `LogShard`**（每进程自己生成目录/shard）。
 - `SubAgentRunResult` 扩展：`Text, PartialText, SessionID, Status, ErrorClass, StopReason, ErrorMessage, ErrorCauses, ReportBytes, ReportTruncated, Durable, LogDir, LogPath, SessionPath, StderrTail, ChildPID；成功与失败都返回 JSON-RPC result（失败不丢结构信息）；保留旧 Text/SessionID。
 - `RunSubAgentOncePersisted`：失败/取消也返回 partial/session/log；`context.WithCancelCause` + Status/ErrorClass 区分 timeout/cancelled/shutdown/provider/aborted/persist；`SubAgentSessionRun` 增加 correlation/logger 字段，child 日志带 `parent_session_id/tool_call_id/job_id/outcome_id/child_session_id`；保存错误 `persist` 且保留 report。
 - 父侧 `defaultProcessCall`：带 cause 的 `context.WithTimeout` 全程应用 `spec.Timeout`；并发安全有界 stderr ring（32KiB、脱敏）；记录 command/child pid/exit code/signal/RPC code/logDir/logPath；reap/close 后再构造 outcome。
@@ -190,7 +193,7 @@ type RunConfig struct {
 - 生产 Configure 清单（每进程一次，无 home 则 discard+diag）：`cmd/pigo` REPL/TUI/headless/ACP 解析 home 后；`pigo serve`/hostserver daemon 启动时；`--subagent-rpc` 例外如上。`log_read` 使用 run 传入 LogDir，不依赖 env。
 - 安全：LogDir 真实目录（Lstat 拒绝 symlink/非目录，0700）；文件 0600；`O_NOFOLLOW`/Windows reparse point 拒绝；删除任意 `PIGO_LOG_FILE` 覆盖；不接受日志目录外路径；child LogDir 必须是父传入受控 root。
 - 记录大小：单条 JSON ≤64KiB；超大字符串字段按 UTF-8 安全 head/tail 截断 + `truncated/field_truncated` 包装为合法 JSON（66KiB error 测试）；脱敏后写入；不写完整 prompt/assistant 正文。
-- 测试注入：`logging.WithLogger(ctx)`/`FromContext(ctx)`，runtime/agenttool/tools 优先 context logger（并发/t.Parallel 局部注入）；`logging.L()` 未 Configure 为 discard；`ConfigureForTest(t,dir)` + cleanup 恢复，禁止修改全局后并行；断言未 Configure 不创建 `~/.pigo/logs`。
+- 测试注入：`logging.WithLogger(ctx)`/`FromContext(ctx)`，runtime/agenttool/tools 优先 context logger（并发/t.Parallel 局部注入）；`logging.L()` 未 Configure 为 discard；`ConfigureForTest(t,dir)` + cleanup 恢复，禁止修改全局后并行；断言未 Configure 不创建 `~/.pigo/logs`。process child 对父传入 LogDir 做 canonical path/Lstat 校验（受限 root、拒绝 symlink/越界），多请求每 run 使用自己的 context logger，不做全局 Configure 竞争；`internal/processlock` 的 `owner.lock/.meta` 同样拒绝 symlink/替换，meta 无 lock 视为死/清理对象并测 crash-during-lock-create。
 - 字段与插桩：`component,event,session_id,parent_session_id,subagent,tool_call_id,job_id,outcome_id,child_session_id,mode,isolation,status,error_class,error,duration_ms,attempt,retryable,log_path,pid,seq`；error/stderr 经 redact。首期插桩 subagent `Execute/startBackground/beginRun/semaphore/runChild/executeProcess/defaultProcessCall/RunSubAgentOncePersisted/Finish/持久化与投递/wake/auto-run`；agent loop `runLoop` 开始/结束/取消/panic/turn、`streamAssistantResponse` 请求/终态/取消（无正文）、`runToolWithRetry` attempt/分类/可重试、`ExecuteToolCalls` 批次/abort、compaction 触发/尝试/失败/安装、session persist 失败。保留 `diag` 简报；日志不写 stdout/stderr。
 
 ### 3.9 `log_read` 与 `session_log` 工具契约
@@ -230,15 +233,18 @@ Schema：
  "max_bytes":{"type":"integer","minimum":1024,"maximum":1048576,"default":65536}
 },"additionalProperties":false}
 ```
-- 授权/无上下文：绑定当前 `agentcore.SessionIDFromContext(ctx)` + 装配时 session store；显式 `session_id` 必须是当前 session 或 header `ParentSession/SubAgent` 递归验证的 descendant；无关/未知拒绝。`job_id` 只解析当前 session durable/live outcome 索引中的 child session；无当前 session 上下文返回明确错误（process child 若已设 SessionID 可用）；`session_id/job_id` 二选一，均为空默认当前 session（无上下文报错）。
+- 授权/无上下文：绑定当前 `agentcore.SessionIDFromContext(ctx)` + 装配时 session store（`/btw` 无主 session 上下文，只能读自己的 ephemeral scope 或报错，显式主 session id 拒绝）；显式 `session_id` 必须是当前 session 或 header `ParentSession/SubAgent` 递归验证的 descendant；无关/未知拒绝。`job_id` 只解析当前 session durable/live outcome 索引中的 child session；无当前 session 上下文返回明确错误（process child 若已设 SessionID 可用）；`session_id/job_id` 二选一，均为空默认当前 session（无上下文报错）。
 - 真正有界流式扫描（新增 `session.ScanEntriesBounded`，不复用整行 `readJSONLine` 作为大行跳过）：固定 32KiB chunk 读取，有界头/尾缓冲；正常 entry 分块解码；完整超大行（>max_entry_bytes 且 ≤C9 64MiB）继续丢弃 chunk 到换行，流式计算整行 bytes/sha256，输出 `{omitted:true,bytes:N,sha256:"..."}`，不分配整行。**聚合 `max_scan_bytes`/时间预算是整次调用总预算，只在完整行边界输出**：预算在行中间耗尽时丢弃该不完整行，置 `scan_truncated=true` 并返回 `next_byte_offset`（该行起点；不输出部分 hash/JSON）。`offset/limit` 从快照起始前向扫描；`tail` 从快照 EOF 向后分块扫描最多 `max_scan_bytes`，预算切进行则丢弃不完整前段行，只返回完整行，`scan_truncated=true`、`partial_line_omitted=true`（若有）；**`next_byte_offset` 语义冻结**：始终指向“下一条未扫描/被省略完整行的起始字节偏移”（前向为下一未见行；后向 tail 为最早被省略行起点；若预算切在某行中间，则为该不完整行起点），不输出部分 hash/JSON；`total_hint` 仅完整扫描已知时给出并带 `total_known`。
-- 输出：`format=json` 单一合法 JSON `{"meta":{session_id,agent,parent_session_id,leaf,offset,next_offset,returned,total_known,total_hint,truncated,scan_truncated,partial_line_omitted},"entries":[...]}`，按 `max_bytes` 裁剪 entries 并重算 meta，min 1024 合法；`format=text` 用 `<session-content untrusted="true" ...>`；保留失败/取消消息、stopReason/error、tool call/result；`include_tools=false` 过滤工具类；known credential-shape 经 redact；非法参数（负 offset/越界/offset 与 tail 同用等）返回清晰错误。
+- 输出：`format=json` 单一合法 JSON `{"meta":{session_id,agent,parent_session_id,leaf,offset,next_offset,returned,total_known,total_hint,truncated,scan_truncated,partial_line_omitted},"entries":[...]}`，按 `max_bytes` 裁剪 entries 并重算 meta，min 1024 合法；`format=text` 的 untrusted wrapper/header/omission 元数据同样计入 `max_bytes` 并做 UTF-8 安全截断；`format=text` 用 `<session-content untrusted="true" ...>`；保留失败/取消消息、stopReason/error、tool call/result；`include_tools=false` 过滤工具类；known credential-shape 经 redact；非法参数（负 offset/越界/offset 与 tail 同用等）返回清晰错误。
 
 ### 3.10 保留、task_output、会话身份、/btw 与 pending 边界
 
-- Outcome 生命周期：`pending` → `reserved`（lease/token/owner liveness，仅死 owner 或显式 Release 回收，非 TTL 抢占）→ `delivered`（父 session durable 后原子移动并保留）。pending 不因容量自动清理（显式会话删除除外）；**容量按 per-session outcome store 独立计算**（shared `SubAgentJobs` 的 store map 每个 session 独立 quota；并发 Finish 在 store 锁内原子占额）：默认 256MiB/10000 文件，达上限新写入 `Durable=false/PersistError=ErrOutcomeInboxFull`，并同时产生用户可见 Notice/日志/diag 告警（不静默、不删除已有 pending）；delivered 保留上限（每 session 最多 1000 条或 7 天，清理最旧但保留 child session/log 引用）。`Durable=false` 在 `task_output`/`log_read`/outcome 元数据中显式标明。
-- `/btw`/ephemeral 与 scope：每个 run 都有不可变 `OriginSessionID` 与 `ScopeToken`（opaque 唯一）；`/btw` 与无持久父 session 的 SDK/embedded 使用**独立 ephemeral `SubAgentJobs`/工具视图**（或按私有 ScopeToken 隔离的 registry view），`OriginSessionID=""`、`Durable=false`；`TaskOutputTool` 绑定当前 run 的 scope/Jobs 视图，空 `OriginSessionID` 绝不代表全局无作用域：只能看到该 ephemeral run 自己的 jobs/outcomes；主会话 job 对 `/btw` 不可见、不可 `task_output`/`session_log`。direct/no-session 测试必须显式传入该 run 的 Jobs/Scope；`OnMessagesPersisted` 非必需，append 后立即 commit；绝不写主会话 state base/durable inbox，也不在之后注入主会话；测试断言 `/btw` 主会话 state base 无 pending 文件且无法读取主会话 job。
-- `task_output`：继续支持 job_id 列表/等待/读取；数据来自统一 run/job/outcome；读 delivered 仍返回结果（不重复注入）；失败 job 返回 `IsError:true` 结果 + 完整 outcome；按当前 session/owner scope 过滤/解析；`/jobs` 显示当前 session + 当前 owner scope 的 active/background（旧 session 由 `/resume` 查看）；多 job 结果带复数 OutcomeIDs。
+- Outcome 生命周期：`pending` → `reserved`（lease/token/owner liveness，仅死 owner 或显式 Release 回收，非 TTL 抢占）→ `delivered`（父 session durable 后原子移动并保留）。pending 不因容量自动清理（显式会话删除除外）；**容量按 per-session outcome store 独立计算**（shared `SubAgentJobs` 的 store map 每个 session 独立 quota；并发 Finish 在 store 锁内原子占额）：默认 256MiB/10000 文件，达上限新写入 `Durable=false/PersistError=ErrOutcomeInboxFull`，并同时产生用户可见 Notice（并向主 agent 返回明确 warning 文本）/日志/diag 告警（不静默、不删除已有 pending；内存 outcome 进程退出不可恢复须明示）；delivered 保留上限（每 session 最多 1000 条或 7 天，清理最旧但保留 child session/log 引用）。`Durable=false` 在 `task_output`/`log_read`/outcome 元数据中显式标明。
+- **ScopeToken 分层（W2 冻结）**：区分两类 scope，不再把“每个 run 一个新 token”作为 `task_output` 过滤键：
+  - **Session scope**：`{Kind:"session", SessionID: <parent session id>, Token: <stable per-session token>}`；同一 session 的所有普通 run 与 `/resume` 共享同一 `SessionID`/稳定 token（token 在会话 state/registry 上确定，跨 run/重启可重建；不随 run 改变）。这是 `TaskOutputTool`/`/jobs`/durable job index 的正常 scope：run 1 启动的 async job 在 run 2、`/resume` 后仍可按 `OriginSessionID` + Session scope 查询；owner scope 继续限制 host 所有者。`subAgentRun`、`SubAgentOutcome`、`SubAgentRunParams`、outcome/job index 均保存 `ScopeKind/ScopeToken/OriginSessionID`。
+  - **Ephemeral scope**：`/btw` 与无持久父 session 的 SDK/embedded 每次创建私有随机 `{Kind:"ephemeral", Token}`，并显式构造**独立 ephemeral `SubAgentJobs`/工具视图**（`TaskOutputTool` 构造绑定或经 `agentcore.SubAgentScopeFromContext(ctx)` 解析该私有视图）；`OriginSessionID=""` 永不回退全局主 registry。`/btw` 的 `run.NewConfig`/工具装配不得注入 host 的共享 `SubAgentJobs`/`TaskOutputTool`；主会话 job 对 `/btw` 不可见、不可 `task_output`/`session_log`（`/btw` 的 `session_log` 无主会话上下文，显式主 session id 被拒绝或只读自己的 ephemeral scope）。direct/no-session 测试必须显式传入该 run 的 Jobs/Scope，不提供隐式 global scope。
+  - `/btw` ephemeral store `Durable=false`、`OnMessagesPersisted` 非必需，append 后立即 commit；绝不写主会话 state base/durable inbox，也不在之后注入主会话；测试断言 `/btw` 主会话 state base 无 pending 文件、`task_output` 列出为空并拒绝主 job、`session_log` 拒绝主 session。
+- `task_output`：继续支持 job_id 列表/等待/读取与跨 run/resume 的 session scope 查询（run 1 启动 async job 在 run 2、`/resume` 后仍可列出/等待/读取）；数据来自统一 run/job/outcome；读 delivered 仍返回结果（不重复注入）；失败 job 返回 `IsError:true` 结果 + 完整 outcome；解析时使用 `{Kind:"session", OriginSessionID+稳定SessionScopeToken}` + owner scope；`/jobs` 显示当前 session + 当前 owner scope 的 active/background（旧 session 由 `/resume` 查看）；多 job 结果带复数 OutcomeIDs；工具通过构造绑定或 `SubAgentScopeFromContext` 获取 scope/Jobs 视图，ephemeral `/btw` 使用私有视图。
 - OutcomeID/Origin：`UserMessage.OutcomeIDs`/`ToolResultMessage.OutcomeIDs`/`Origin` 以 `omitempty` 写入 session JSONL；旧 reader 忽略；compact 保留磁盘历史；重启去重扫描**完整 session JSONL（含压缩前 entries）**；`session_log` 显示 Origin/OutcomeIDs；`task_output`/`session_log job_id` 通过 durable outcome 索引解析 delivered/pending。
 - 关闭/重启：Close/REPL exit/headless defer 停止新 run 后确保 pending durable 已写；Shutdown 取消子 run 的终态写入源 store；进程退出后不自动驱动，但 resume 后主 agent 可收到 pending；ACP Deferred 例外在 README 明确。
 - 行为变化记录 README/CHANGELOG：subagent 不重试；失败结构化 IsError；取消/失败投递；`/jobs`/状态栏显示 sync/process；本地 TUI/REPL AutoIdle、remote owner-attached opt-in、ACP Deferred；`log_read/session_log` 工具与 `--allowed-tools`；`PIGO_LOG_LEVEL`/日志目录；旧测试若依赖重复尝试、Details ack、跨 session 自动投递按新契约更新并注明原因。
@@ -260,10 +266,10 @@ Schema：
 
 ## 5. 测试矩阵
 
-- **重试/多 outcome/ack**：非重试工具 transient error 只 1 次；SubAgentTool/TaskOutputTool sync/async/process 失败不重复派发/子 session；afterToolCall 清空/替换 Details 仍按 ToolResultMessage.OutcomeIDs 一次 durable ack、不重复、不能伪造；`job_ids/wait_all` 2+ failed job 全部 ack；AutoIdle coalesce 3 outcomes 一个 UserMessage.OutcomeIDs 全 ack；sync/task_output append 失败/panic 释放 lease 且仍 pending；并发消费者只有一个取得 lease；其他工具重试保持。
+- **重试/多 outcome/ack**：非重试工具 transient error 只 1 次；ReserveOutcomes 多 outcome 部分 lease 失败时释放已获取 lease 并报错/无孤立 lease；SubAgentTool/TaskOutputTool sync/async/process 失败不重复派发/子 session；afterToolCall 清空/替换 Details 仍按 ToolResultMessage.OutcomeIDs 一次 durable ack、不重复、不能伪造；`job_ids/wait_all` 2+ failed job 全部 ack；AutoIdle coalesce 3 outcomes 一个 UserMessage.OutcomeIDs 全 ack；sync/task_output append 失败/panic 释放 lease 且仍 pending；并发消费者只有一个取得 lease；其他工具重试保持。
 - **可见性/生命周期**：预检失败、信号量排队、session open、process spawn、运行、finalizing、panic、取消各阶段唯一 active 行；`/jobs`/`LiveSnapshot` sync/process 等待可见；async 不重复；RunID 冲突拒绝；digest nil 安全。
-- **投递/durable commit/lease**：crash/failpoint 矩阵覆盖 reserve→append/Appended→loop exit（仅释放未 append）→driver save success/failure→pending→delivered rename；sync/steering/follow-up/AutoIdle/task_output 各路径；append 前 abort/panic release；loop exit 后 save 成功仍可 commit；save 失败调用 `OnMessagesPersistenceFailed` 释放 lease 且下一 run 恰好投递一次；append 后 save 前崩溃 → resume full-session OutcomeIDs dedupe；save 后崩溃 → delivered；无 session `Durable=false` 立即 commit；lease 长模型 turn + 短 TTL + 活 owner 心跳不得被抢占；死 owner 才回收；token 失效原 owner 不重复 append；无日志配置的 durable store、同进程多 store、半写 lease 可见性、child tentative/owner lock 回收。
-- **会话切换/store 所有权/scope**：A 启动 child → `/new` B → child 完成（写 A store，不注入 B）→ `/resume A` 恢复 pending/投递；A child 完成于 `/resume B` 后回到 A；`task_output/session_log` 权限；`/btw` 私有 ScopeToken/Jobs 视图不可见主会话 job、`task_output` 列出为空、拒绝读取主 job、不写主 store；无 session 测试显式提供 Jobs/Scope。
+- **投递/durable commit/lease（W1）**：BeforeCompaction save 失败（persist_failed + in-memory suppression）后 end-of-run `h.persist()` 成功 → 按实际 persistedMsgs 将 OutcomeID 直接 delivered、无重复注入、无 pending 残留；最终 save 失败但进程存活 → 不重复注入（in-memory suppression），durable pending 保留供重启后一次投递；成功回调后随后失败回调对已 delivered ID no-op；`persistedMsgs` 只提交实际持久化消息；crash/failpoint 矩阵覆盖 reserve→append/Appended→loop exit（仅释放未 append）→driver save success/failure→pending→delivered rename；sync/steering/follow-up/AutoIdle/task_output 各路径；append 前 abort/panic release；loop exit 后 save 成功仍可 commit；save 失败调用 `OnMessagesPersistenceFailed` 释放 lease 且下一 run 恰好投递一次；append 后 save 前崩溃 → resume full-session OutcomeIDs dedupe；save 后崩溃 → delivered；无 session `Durable=false` 立即 commit；lease 长模型 turn + 短 TTL + 活 owner 心跳不得被抢占；死 owner 才回收；token 失效原 owner 不重复 append；无日志配置的 durable store、同进程多 store、半写 lease 可见性、child tentative/owner lock 回收。
+- **会话切换/store 所有权/scope（W2）**：main run 1 async job 在 run 2 与 `/resume` 后仍可 `task_output` 列出/等待/读取；A 启动 child → `/new` B → child 完成（写 A store，不注入 B）→ `/resume A` 恢复 pending/投递；A child 完成于 `/resume B` 后回到 A；`task_output/session_log` 权限；`/btw` 私有 ephemeral ScopeToken/Jobs 视图不可见主会话 job、`task_output` 列出为空/拒绝读取主 job、`session_log` 拒绝主 session、不写主 store；无 session 测试显式提供 Jobs/Scope；`SubAgentRunParams` 带 ScopeKind/ScopeToken。
 - **并发/锁**：watcher/Finish/Commit/Close/Cancel/Submit/report/maint/shell/gate/session switch barrier 测试；stateMu/SubAgentJobs.mu 内无 fsync/磁盘 I/O；锁顺序无死锁；重复 Commit 幂等；lease 释放；phase-2 full idle predicate/generation 覆盖 `/status`、`/compact`、`/reload`、`/sh`、owner detach、human Submit；**OwnerWake 先捕获 channel 再检查 OwnerAttached 的防丢唤醒**；并发 Finish 在 pending 容量边界的原子配额；A→B→A 的 watcher/lease 清理。
 - **process/双写**：超时全程生效；stderr 捕获/脱敏/大小；退出码/signal/RPC code；child crash-before-RPC 与正常失败双写：父字段覆盖/child 字段保留逐项断言；child-cancel vs parent-timeout、child-fail+nonzero exit、crash tentative + parent merge；tentative 恢复；显式 LogDir/correlation，不依赖 PIGO_HOME；`--subagent-rpc` scrubbed env + temp LogDir 不写真实 home；`log_read` 关联 child 日志。
 - **前端**：本地 TUI/REPL AutoIdle 自动运行、Origin/OutcomeIDs 持久化、rewind、取消抑制、上限/递归 async 停止、审批/question 不挂起、人类输入优先级；remote TUI 仅 owner attached + 服务端 opt-in，owner attach/detach/change、detach 仅取消 auto-run、非 opt-in 无 unsolicited run；ACP 始终 Deferred（无未请求 run/无额外 provider 调用，下一 prompt 收到 pending）；ownerless 无自动 run；busy tool loop 安全边界收到；多 outcome coalesce。
@@ -297,3 +303,5 @@ Schema：
 | V1 OnRunExit/lease 顺序 | §3.4.2 移除含混 OnRunExit(persisted)，冻结 reserved/appended/persisting/delivered/released；`OnLoopExit` 仅释放未 append、driver `OnMessagesPersisted`/`OnMessagesPersistenceFailed` 成功/失败恰好调用一次；顺序与 save fail 测试 |
 | V2 owner liveness 独立锁 | §3.4.1 outcome store 自有 `owners/<OwnerInstance>.lock/.meta` + processlock，先锁后 lease；lease 原子发布/半写可见性/同进程多 store/无日志测试 |
 | V3 /btw scope | §3.5/§3.10 每 run 不可变 ScopeToken + ephemeral Jobs/工具视图，空 session 不全局；主 job 不可见/不可 task_output；测试 |
+| W1 中间持久化失败/提交 | §3.4.2 `persist_failed` + in-memory suppression、`OnMessagesPersisted(persistedMsgs)` 按磁盘证明直接交付、失败不释放内存已 append 项；失败→成功/最终失败测试 |
+| W2 ScopeToken 分层 | §3.2/§3.3/§3.7 ScopeKind/ScopeToken；§3.10 session scope 稳定共享实现跨 run/resume task_output，ephemeral /btw 私有 Jobs/视图并拒绝主 job/session；测试 |
