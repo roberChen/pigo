@@ -6,6 +6,7 @@ package runtime
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/roberChen/pigo/internal/agentcore"
@@ -192,6 +193,7 @@ func streamAssistantResponse(ctx context.Context, agentCtx *agentcore.AgentConte
 		// would leave it as a completed stage instead of marking it aborted.
 		partial.StopReason = ""
 		partial.ErrorMessage = ""
+		partial.TerminalVerified = false
 		if !addedPartial {
 			agentCtx.Messages = append(agentCtx.Messages, partial)
 			addedPartial = true
@@ -223,6 +225,7 @@ func streamAssistantResponse(ctx context.Context, agentCtx *agentcore.AgentConte
 				return agentcore.AssistantMessage{}, err
 			}
 		case provider.StreamDoneEvent:
+			e.Message = mergePrevPartial(agentCtx, e.Message, addedPartial)
 			e.Message = stampAssistantMessage(cfg, e.Message)
 			finalizeMessage(agentCtx, e.Message, &addedPartial)
 			if err := emit(ctx, agentcore.MessageEndEvent{Message: e.Message}); err != nil {
@@ -237,7 +240,7 @@ func streamAssistantResponse(ctx context.Context, agentCtx *agentcore.AgentConte
 			// leave an unanswered tool_call in the transcript.
 			if addedPartial {
 				if prev, ok := agentCtx.Messages[len(agentCtx.Messages)-1].(agentcore.AssistantMessage); ok {
-					msg.Content = mergePartialText(msg.Content, prev.Content)
+					msg = mergePartialAssistant(msg, prev)
 				}
 			}
 			msg = stampAssistantMessage(cfg, msg)
@@ -263,7 +266,7 @@ func streamAssistantResponse(ctx context.Context, agentCtx *agentcore.AgentConte
 		// the text the consumer already received instead of reporting an empty turn.
 		if addedPartial {
 			if prev, ok := agentCtx.Messages[len(agentCtx.Messages)-1].(agentcore.AssistantMessage); ok {
-				msg.Content = mergePartialText(msg.Content, prev.Content)
+				msg = mergePartialAssistant(msg, prev)
 			}
 		}
 		msg = stampAssistantMessage(cfg, msg)
@@ -271,6 +274,7 @@ func streamAssistantResponse(ctx context.Context, agentCtx *agentcore.AgentConte
 		_ = emit(ctx, agentcore.MessageEndEvent{Message: msg})
 		return msg, nil
 	}
+	final = mergePrevPartial(agentCtx, final, addedPartial)
 	final = stampAssistantMessage(cfg, final)
 	finalizeMessage(agentCtx, final, &addedPartial)
 	if err := emit(ctx, agentcore.MessageEndEvent{Message: final}); err != nil {
@@ -323,6 +327,7 @@ func recordCancelledTurn(agentCtx *agentcore.AgentContext, cfg LoopConfig) {
 				return
 			}
 			a.StopReason = agentcore.StopReasonAborted
+			a.TerminalVerified = false
 			a.Content = mergePartialText(nil, a.Content)
 			a.Timestamp = cfg.Clock.Next()
 			agentCtx.Messages[n-1] = a
@@ -338,20 +343,92 @@ func recordCancelledTurn(agentCtx *agentcore.AgentContext, cfg LoopConfig) {
 	})
 }
 
-// mergePartialText appends the text blocks of a streamed partial to a terminal
-// message that carries none, so an aborted or failed turn keeps what the user
-// already saw. Non-text blocks are dropped on purpose (see the call site).
+// mergePartialText preserves partial text and thinking blocks when a terminal
+// message arrives. A partial block is skipped only when the final message has a
+// same-kind block whose text is equal or mutually contained; in that case the
+// final block (and its metadata) is kept. Partial tool calls are never carried
+// over because they were not completed by the terminal message.
 func mergePartialText(final, partial agentcore.ContentList) agentcore.ContentList {
-	if len(final) > 0 {
-		return final
-	}
-	var out agentcore.ContentList
-	for _, block := range partial {
-		if _, ok := block.(agentcore.TextContent); ok {
-			out = append(out, block)
+	var prefix agentcore.ContentList
+	for _, p := range partial {
+		if !isPartialMergeBlock(p) {
+			continue
+		}
+		if !coveredByFinal(p, final) {
+			prefix = append(prefix, p)
 		}
 	}
+	if len(final) == 0 {
+		return prefix
+	}
+	if len(prefix) == 0 {
+		return final
+	}
+	out := make(agentcore.ContentList, 0, len(prefix)+len(final))
+	out = append(out, prefix...)
+	out = append(out, final...)
 	return out
+}
+
+func isPartialMergeBlock(c agentcore.Content) bool {
+	switch c.(type) {
+	case agentcore.TextContent, agentcore.ThinkingContent:
+		return true
+	}
+	return false
+}
+
+func partialBlockText(c agentcore.Content) (kind, text string) {
+	switch b := c.(type) {
+	case agentcore.TextContent:
+		return agentcore.ContentTypeText, b.Text
+	case agentcore.ThinkingContent:
+		return agentcore.ContentTypeThinking, b.Thinking
+	}
+	return "", ""
+}
+
+func coveredByFinal(partial agentcore.Content, final agentcore.ContentList) bool {
+	pk, pt := partialBlockText(partial)
+	for _, f := range final {
+		fk, ft := partialBlockText(f)
+		if fk != pk {
+			continue
+		}
+		if pt == ft || (pt != "" && ft != "" && (strings.Contains(ft, pt) || strings.Contains(pt, ft))) {
+			return true
+		}
+	}
+	return false
+}
+
+// mergePartialAssistant merges a partial assistant message into a terminal one,
+// preserving the partial's text/thinking content and adopting a more explicit
+// terminal/error state when the final message lacks one.
+func mergePartialAssistant(final, partial agentcore.AssistantMessage) agentcore.AssistantMessage {
+	final.Content = mergePartialText(final.Content, partial.Content)
+	if final.StopReason == "" || final.StopReason == agentcore.StopReasonEndTurn {
+		if partial.StopReason != "" && partial.StopReason != agentcore.StopReasonEndTurn {
+			final.StopReason = partial.StopReason
+		}
+	}
+	if final.ErrorMessage == "" && partial.ErrorMessage != "" {
+		final.ErrorMessage = partial.ErrorMessage
+	}
+	return final
+}
+
+// mergePrevPartial merges the streamed partial still stored in the context
+// into a terminal message before it replaces the placeholder.
+func mergePrevPartial(agentCtx *agentcore.AgentContext, final agentcore.AssistantMessage, addedPartial bool) agentcore.AssistantMessage {
+	if !addedPartial || len(agentCtx.Messages) == 0 {
+		return final
+	}
+	prev, ok := agentCtx.Messages[len(agentCtx.Messages)-1].(agentcore.AssistantMessage)
+	if !ok {
+		return final
+	}
+	return mergePartialAssistant(final, prev)
 }
 
 // newErrorAssistantMessage builds a terminal assistant message for an early

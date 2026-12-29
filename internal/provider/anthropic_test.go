@@ -234,27 +234,46 @@ func TestAnthropicDecoderMalformedPayload(t *testing.T) {
 	}
 }
 
-// TestAnthropicDecoderFinishFlushesPartial verifies a stream cut short (no
-// message_stop) still yields a done event on Finish so the partial isn't lost.
+// TestAnthropicDecoderFinishFlushesPartial verifies the C4 EOF contract: an
+// unclosed content block before message_stop is an error (partial events were
+// already delivered), while a closed block without message_stop is a clean EOF
+// with TerminalVerified=false.
 func TestAnthropicDecoderFinishFlushesPartial(t *testing.T) {
-	body := `data: {"type":"message_start","message":{"id":"m","model":"c","usage":{"input_tokens":5,"output_tokens":0}}}
+	openBody := `{"type":"message_start","message":{"id":"m","model":"c","usage":{"input_tokens":5,"output_tokens":0}}}
+{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}`
+	dec := NewAnthropicDecoder()
+	dec.Decode([]byte(strings.Split(openBody, "\n")[0]))
+	dec.Decode([]byte(strings.Split(openBody, "\n")[1]))
+	events, err := dec.Decode([]byte(strings.Split(openBody, "\n")[2]))
+	if err != nil {
+		t.Fatalf("decode partial: %v", err)
+	}
+	if len(events) == 0 || agentcore.ContentToText(events[len(events)-1].(StreamTextEvent).Partial.Content) != "partial" {
+		t.Fatalf("partial text lost before EOF: %+v", events)
+	}
+	if _, err := dec.Finish(); err == nil || !strings.Contains(err.Error(), "incomplete") {
+		t.Fatalf("unclosed block Finish error = %v, want incomplete block error", err)
+	}
+
+	closedBody := `data: {"type":"message_start","message":{"id":"m","model":"c","usage":{"input_tokens":5,"output_tokens":0}}}
 
 data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
 
 data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}
 
+data: {"type":"content_block_stop","index":0}
+
 `
-	dec := NewAnthropicDecoder()
-	events, final := feedSSE(t, dec, body)
+	events, final := feedSSE(t, NewAnthropicDecoder(), closedBody)
 	if events[len(events)-1].EventKind() != StreamEventDone {
-		t.Fatalf("Finish must emit a terminal done event, got %v", eventKinds(events))
+		t.Fatalf("closed clean EOF must emit done, got %v", eventKinds(events))
 	}
-	// No message_delta arrived → default end_turn.
-	if final.StopReason != agentcore.StopReasonEndTurn {
-		t.Errorf("cut-short stream should default to end_turn, got %q", final.StopReason)
+	if final.StopReason != agentcore.StopReasonEndTurn || final.TerminalVerified {
+		t.Errorf("clean EOF stop/verified = %q/%v, want end_turn/false", final.StopReason, final.TerminalVerified)
 	}
-	if len(final.Content) != 1 {
-		t.Fatalf("expected the partial text block, got %+v", final.Content)
+	if len(final.Content) != 1 || agentcore.ContentToText(final.Content) != "partial" {
+		t.Fatalf("expected partial text, got %+v", final.Content)
 	}
 }
 

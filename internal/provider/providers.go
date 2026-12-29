@@ -31,7 +31,6 @@ import (
 	"strings"
 
 	"github.com/roberChen/pigo/internal/agentcore"
-	"github.com/roberChen/pigo/internal/diag"
 )
 
 // providerBaseURLs holds the default endpoint per built-in provider. A base URL
@@ -197,6 +196,36 @@ func openAIReasoningEffort(level agentcore.ThinkingLevel) string {
 	}
 }
 
+// thinkingOnlyText returns the protocol fallback text for an assistant turn
+// that has reasoning but no visible text and no tool calls. All three wires use
+// the same prefix so a thinking-only turn never produces an empty assistant
+// message, an unsupported reasoning item, or a dangling tool pairing.
+func thinkingOnlyText(content agentcore.ContentList) string {
+	var b strings.Builder
+	for _, c := range content {
+		switch v := c.(type) {
+		case agentcore.TextContent:
+			if v.Text != "" {
+				return ""
+			}
+		case agentcore.ToolCallContent:
+			return ""
+		case agentcore.ThinkingContent:
+			if v.Thinking == "" {
+				continue
+			}
+			if b.Len() > 0 {
+				b.WriteByte('\n')
+			}
+			b.WriteString(v.Thinking)
+		}
+	}
+	if b.Len() == 0 {
+		return ""
+	}
+	return "[reasoning]\n" + b.String()
+}
+
 // encodeOpenAIMessage maps one pigo message onto the OpenAI wire shape. An
 // assistant message may expand to content + tool_calls in a single entry; a
 // tool result becomes a role:"tool" entry keyed by tool_call_id.
@@ -209,6 +238,9 @@ func encodeOpenAIMessage(m agentcore.Message) []map[string]any {
 		u := msg.AsUserMessage()
 		return []map[string]any{{"role": "user", "content": openAIUserContent(u.Content)}}
 	case agentcore.AssistantMessage:
+		if fallback := thinkingOnlyText(msg.Content); fallback != "" {
+			return []map[string]any{{"role": "assistant", "content": fallback}}
+		}
 		entry := map[string]any{"role": "assistant"}
 		text := agentcore.ContentToText(msg.Content)
 		thinking := agentcore.ThinkingText(msg.Content)
@@ -385,7 +417,7 @@ func (d *anthropicCompatDriver) StreamCompletion(ctx context.Context, req Comple
 	if err := checkImageSupport(d.name, req.Model, d.models, req.Context.Messages); err != nil {
 		return nil, err
 	}
-	body, err := encodeAnthropicRequest(req, d.models, d.thinkingDialect)
+	body, err := encodeAnthropicRequestFor(req, d.models, d.thinkingDialect, d.name)
 	if err != nil {
 		return nil, fmt.Errorf("%s: build request body: %w", d.name, err)
 	}
@@ -418,6 +450,12 @@ func (d *anthropicCompatDriver) StreamCompletion(ctx context.Context, req Comple
 // plus output_config.effort. Gateways that only speak one of the two reject the
 // other with a 400, so the dialect travels with the provider spec.
 func encodeAnthropicRequest(req CompletionRequest, models []Model, thinkingDialect string) ([]byte, error) {
+	return encodeAnthropicRequestFor(req, models, thinkingDialect, "")
+}
+
+// encodeAnthropicRequestFor is the provider-aware form. currentProvider gates
+// native signed/redacted thinking replay across provider boundaries.
+func encodeAnthropicRequestFor(req CompletionRequest, models []Model, thinkingDialect, currentProvider string) ([]byte, error) {
 	msgs := make([]map[string]any, 0, len(req.Context.Messages))
 	// Anthropic requires all tool_results answering one assistant tool_use batch
 	// to sit together in the following user message. Consecutive ToolResultMessage
@@ -440,7 +478,7 @@ func encodeAnthropicRequest(req CompletionRequest, models []Model, thinkingDiale
 			continue
 		}
 		flush()
-		if enc := encodeAnthropicMessage(m); enc != nil {
+		if enc := encodeAnthropicMessageFor(m, currentProvider); enc != nil {
 			msgs = append(msgs, enc)
 		}
 	}
@@ -580,6 +618,23 @@ func anthropicEffortLevel(level agentcore.ThinkingLevel) string {
 // wire shape. Assistant tool calls become tool_use blocks; tool results become
 // a user message carrying a tool_result block (Anthropic's convention).
 func encodeAnthropicMessage(m agentcore.Message) map[string]any {
+	return encodeAnthropicMessageFor(m, "")
+}
+
+// anthropicThinkingReplayAllowed enforces the signed/redacted replay gate:
+// only a complete, terminal-verified block from the current provider can be
+// echoed with its signature. Everything else falls back to assistant text.
+func anthropicThinkingReplayAllowed(b agentcore.ThinkingContent, currentProvider, stopReason string) bool {
+	if stopReason == agentcore.StopReasonAborted || stopReason == agentcore.StopReasonError {
+		return false
+	}
+	if !b.Complete || !b.TerminalVerified || b.SourceProvider != currentProvider {
+		return false
+	}
+	return strings.TrimSpace(b.ThinkingSignature) != ""
+}
+
+func encodeAnthropicMessageFor(m agentcore.Message, currentProvider string) map[string]any {
 	switch msg := m.(type) {
 	case agentcore.UserMessage:
 		return map[string]any{"role": "user", "content": anthropicUserContent(msg.Content)}
@@ -587,6 +642,9 @@ func encodeAnthropicMessage(m agentcore.Message) map[string]any {
 		u := msg.AsUserMessage()
 		return map[string]any{"role": "user", "content": anthropicUserContent(u.Content)}
 	case agentcore.AssistantMessage:
+		if fallback := thinkingOnlyText(msg.Content); fallback != "" {
+			return map[string]any{"role": "assistant", "content": []map[string]any{{"type": "text", "text": fallback}}}
+		}
 		var blocks []map[string]any
 		// Preserve the model's original block order. Anthropic extended thinking
 		// requires each thinking block (and its signature) to be echoed verbatim
@@ -594,15 +652,18 @@ func encodeAnthropicMessage(m agentcore.Message) map[string]any {
 		// repeats thinking/tool_use in one assistant turn. Grouping all thinking
 		// blocks at the front would break that adjacency and lose the link between
 		// reasoning steps and their calls (MiniMax M4 and Anthropic both depend on
-		// this shape).
+		// this shape). Unsigned/unverified thinking is replayed as ordinary text so
+		// pigo never forges a signature or crosses provider provenance.
 		for _, c := range msg.Content {
 			switch b := c.(type) {
 			case agentcore.ThinkingContent:
-				if b.Redacted {
-					if strings.TrimSpace(b.ThinkingSignature) == "" {
-						diag.Diagf("anthropic: skipping redacted_thinking block with empty data")
-						continue
+				if !anthropicThinkingReplayAllowed(b, currentProvider, msg.StopReason) {
+					if b.Thinking != "" {
+						blocks = append(blocks, map[string]any{"type": "text", "text": "[reasoning]\n" + b.Thinking})
 					}
+					continue
+				}
+				if b.Redacted {
 					blocks = append(blocks, map[string]any{
 						"type": "redacted_thinking", "data": b.ThinkingSignature,
 					})
@@ -611,11 +672,9 @@ func encodeAnthropicMessage(m agentcore.Message) map[string]any {
 				if b.Thinking == "" {
 					continue
 				}
-				block := map[string]any{"type": "thinking", "thinking": b.Thinking}
-				if b.ThinkingSignature != "" {
-					block["signature"] = b.ThinkingSignature
-				}
-				blocks = append(blocks, block)
+				blocks = append(blocks, map[string]any{
+					"type": "thinking", "thinking": b.Thinking, "signature": b.ThinkingSignature,
+				})
 			case agentcore.TextContent:
 				if b.Text == "" {
 					continue

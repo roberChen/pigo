@@ -522,6 +522,22 @@ interactive REPL/TUI.
   new work".
 
 ### Fixed
+- **Thinking replay is now provenance- and completion-safe, and failed partial
+  turns survive request repair.** Assistant streaming merge preserves both text
+  and thinking blocks (deduplicating contained blocks while keeping final
+  metadata and dropping only incomplete tool calls), and an error/abort keeps
+  the partial thinking it streamed. Decoders now track explicit block completion
+  and terminal verification: Anthropic thinking is Complete only after
+  `content_block_stop`, OpenAI/Responses complete at their terminal event, and a
+  clean EOF without a protocol terminal keeps the text but clears signatures and
+  sets `TerminalVerified=false`; unclosed blocks, unpaired tool calls, or empty
+  EOF turns are errors. Anthropic replays signed/redacted thinking only when it
+  is complete, terminal-verified, non-aborted/error, has a signature and came
+  from the current provider; otherwise it falls back to `[reasoning]` assistant
+  text, and thinking-only turns use the same safe text fallback on all three
+  wires. Request repair no longer deletes a non-empty failed assistant turn: it
+  is recorded before recovery and retained in history, with only a completely
+  empty error turn omitted and diagnosed.
 - **Sub-agent overview now stays a bounded metadata history and renders complete
   text/thinking consistently.** The preview drawer no longer paints the leading
   rows of the full transcript (which could stall at the beginning); it renders
@@ -601,8 +617,8 @@ interactive REPL/TUI.
   - Streamed assistant partial snapshots no longer carry a terminal
     `StopReason`: only `StreamDoneEvent` applies `end_turn`/`tool_use`. A cancel
     or failed emit landing between partial snapshots now marks the interrupted
-    partial `aborted` (stripping half-streamed thinking and tool calls while
-    keeping the text the user saw) instead of persisting it as a completed
+    partial `aborted` (dropping half-streamed tool calls while preserving both
+    text and thinking the user saw) instead of persisting it as a completed
     stage, and the runtime backfill defensively clears any stop reason on a
     snapshot.
 - **Tool progress, shutdown, and the host/TUI seam now follow their contracts

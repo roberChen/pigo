@@ -149,6 +149,7 @@ func (d *OpenAIDecoder) Decode(payload []byte) ([]StreamEvent, error) {
 		}
 		if choice.FinishReason != "" {
 			d.turn.stop(choice.FinishReason)
+			d.turn.markTerminal(true)
 		}
 	}
 	return events, nil
@@ -159,6 +160,11 @@ func (d *OpenAIDecoder) Decode(payload []byte) ([]StreamEvent, error) {
 func (d *OpenAIDecoder) Finish() ([]StreamEvent, error) {
 	if d.done {
 		return nil, nil
+	}
+	if !d.turn.terminalSeen {
+		if err := d.turn.eofError(false); err != nil {
+			return nil, err
+		}
 	}
 	return d.finishDone(), nil
 }

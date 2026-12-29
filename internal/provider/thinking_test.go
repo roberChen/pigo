@@ -116,13 +116,16 @@ func TestAnthropicMaxTokensFallback(t *testing.T) {
 func TestAnthropicThinkingBlockEcho(t *testing.T) {
 	think := agentcore.NewThinkingContent("let me reason")
 	think.ThinkingSignature = "sig-abc"
+	think.Complete = true
+	think.TerminalVerified = true
+	think.SourceProvider = "test"
 	msg := agentcore.AssistantMessage{
 		Content: agentcore.ContentList{
 			think,
 			agentcore.NewToolCallContent("call_1", "read", json.RawMessage(`{"path":"x"}`)),
 		},
 	}
-	entry := encodeAnthropicMessage(msg)
+	entry := encodeAnthropicMessageFor(msg, "test")
 	blocks, ok := entry["content"].([]map[string]any)
 	if !ok || len(blocks) != 2 {
 		t.Fatalf("want 2 content blocks, got %#v", entry["content"])
@@ -141,9 +144,9 @@ func TestAnthropicThinkingBlockEcho(t *testing.T) {
 // TestAnthropicRedactedThinkingEcho verifies redacted thinking round-trips as a
 // redacted_thinking block carrying the signature as data (#241).
 func TestAnthropicRedactedThinkingEcho(t *testing.T) {
-	think := agentcore.ThinkingContent{Type: agentcore.ContentTypeThinking, Redacted: true, ThinkingSignature: "redacted-data"}
+	think := agentcore.ThinkingContent{Type: agentcore.ContentTypeThinking, Redacted: true, ThinkingSignature: "redacted-data", Complete: true, TerminalVerified: true, SourceProvider: "test"}
 	msg := agentcore.AssistantMessage{Content: agentcore.ContentList{think}}
-	entry := encodeAnthropicMessage(msg)
+	entry := encodeAnthropicMessageFor(msg, "test")
 	blocks := entry["content"].([]map[string]any)
 	if blocks[0]["type"] != "redacted_thinking" || blocks[0]["data"] != "redacted-data" {
 		t.Errorf("redacted block = %#v", blocks[0])
@@ -157,8 +160,10 @@ func TestAnthropicRedactedThinkingEcho(t *testing.T) {
 func TestAnthropicInterleavedThinkingOrder(t *testing.T) {
 	t1 := agentcore.NewThinkingContent("step one")
 	t1.ThinkingSignature = "sig-1"
+	t1.Complete, t1.TerminalVerified, t1.SourceProvider = true, true, "test"
 	t2 := agentcore.NewThinkingContent("step two")
 	t2.ThinkingSignature = "sig-2"
+	t2.Complete, t2.TerminalVerified, t2.SourceProvider = true, true, "test"
 	msg := agentcore.AssistantMessage{
 		RoleField: agentcore.RoleAssistant,
 		Content: agentcore.ContentList{
@@ -168,7 +173,7 @@ func TestAnthropicInterleavedThinkingOrder(t *testing.T) {
 			agentcore.NewToolCallContent("call_2", "grep", json.RawMessage(`{"pattern":"x"}`)),
 		},
 	}
-	blocks := encodeAnthropicMessage(msg)["content"].([]map[string]any)
+	blocks := encodeAnthropicMessageFor(msg, "test")["content"].([]map[string]any)
 	want := []string{"thinking", "tool_use", "thinking", "tool_use"}
 	if len(blocks) != len(want) {
 		t.Fatalf("blocks = %d, want %d: %#v", len(blocks), len(want), blocks)
@@ -353,11 +358,11 @@ func TestOpenAIChatThinkingBlockEcho(t *testing.T) {
 	if len(thinkingOnly) != 1 {
 		t.Fatalf("thinking-only message encoded to %d entries, want 1", len(thinkingOnly))
 	}
-	if got := thinkingOnly[0]["reasoning_content"]; got != "only thought" {
-		t.Errorf("thinking-only reasoning_content = %v, want only thought", got)
+	if got := thinkingOnly[0]["content"]; got != "[reasoning]\nonly thought" {
+		t.Errorf("thinking-only content = %#v, want text fallback", got)
 	}
-	if thinkingOnly[0]["content"] != nil {
-		t.Errorf("thinking-only content = %#v, want nil", thinkingOnly[0]["content"])
+	if _, ok := thinkingOnly[0]["reasoning_content"]; ok {
+		t.Errorf("thinking-only entry kept reasoning_content: %#v", thinkingOnly[0])
 	}
 }
 
@@ -392,8 +397,8 @@ func TestResponsesThinkingBlockEcho(t *testing.T) {
 		RoleField: agentcore.RoleAssistant,
 		Content:   agentcore.ContentList{agentcore.NewThinkingContent("only thought")},
 	})
-	if len(thinkingOnly) != 1 || thinkingOnly[0]["type"] != "reasoning" {
-		t.Fatalf("thinking-only encoded to %#v, want one reasoning item", thinkingOnly)
+	if len(thinkingOnly) != 1 || thinkingOnly[0]["type"] != "message" || thinkingOnly[0]["content"] != "[reasoning]\nonly thought" {
+		t.Fatalf("thinking-only encoded to %#v, want one fallback message item", thinkingOnly)
 	}
 }
 

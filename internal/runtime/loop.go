@@ -396,6 +396,16 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 				}
 				continue
 			case agentcore.StopReasonError:
+				// Record a non-empty failed assistant before asking the repair policy
+				// whether to retry, so its text/thinking survives in durable history
+				// instead of being deleted by the retry. Only a completely empty error
+				// turn is omitted (after a diagnostic); recover itself never mutates
+				// the failed message.
+				recorded := false
+				if assistantHasContent(assistant) {
+					record(assistant)
+					recorded = true
+				}
 				// tool_fallback.go decides whether the request is repairable: the
 				// provider named an image (explicit), the conversation shape isolates
 				// one (structural: image-free before this request, one added now by a
@@ -405,10 +415,16 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 				// this turn is retried, once per run. Anything else keeps the error
 				// terminal.
 				if toolPolicy.recover(ctx, agentCtx, prevReqLen, assistant, emit) {
+					if !recorded {
+						dropEmptyFailedAssistant(agentCtx, assistant)
+						diag.Diagf("omitting completely empty failed assistant turn before repair retry")
+					}
 					continue
 				}
 				// Terminal failure: emit the turn end and stop.
-				record(assistant)
+				if !recorded {
+					record(assistant)
+				}
 				_ = emit(agentcore.TurnEndEvent{Message: assistant})
 				finish()
 				return

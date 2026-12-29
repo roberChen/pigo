@@ -30,6 +30,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"strconv"
 	"strings"
 	"time"
@@ -53,6 +54,11 @@ type turnBlock struct {
 	thinking  strings.Builder
 	signature string
 	redacted  bool
+	// complete/closed track explicit block completion. Anthropic sets both on
+	// content_block_stop; OpenAI/Responses mark thinking complete at their
+	// terminal event.
+	complete bool
+	closed   bool
 
 	// text
 	text strings.Builder
@@ -91,6 +97,11 @@ type assistantTurn struct {
 
 	// finalized guards the one-time id assignment done by finalize.
 	finalized bool
+
+	// terminalSeen is true only after the protocol's real terminal event
+	// (message_stop, finish_reason, response.completed). A clean EOF without it
+	// must not mark signed reasoning as terminal-verified.
+	terminalSeen bool
 }
 
 // newAssistantTurn starts an empty accumulator tagged with the wire API
@@ -167,11 +178,11 @@ func (t *assistantTurn) thinkingSignature(sig string) {
 
 // redactedThinking records an opaque reasoning block (Anthropic
 // redacted_thinking) whose payload rides in the signature field.
-func (t *assistantTurn) redactedThinking(data string) {
+func (t *assistantTurn) redactedThinking(data string) *turnBlock {
 	b := t.beginThinking()
 	b.redacted = true
 	b.signature = data
-	t.endBlock()
+	return b
 }
 
 // textDelta appends assistant answer text to the open text block.
@@ -185,14 +196,15 @@ func (t *assistantTurn) textDelta(s string) {
 // standaloneText appends a complete text block without merging it into an
 // adjacent open text block. It is used for protocol placeholders that must stay
 // isolated in the emitted content order.
-func (t *assistantTurn) standaloneText(s string) {
+func (t *assistantTurn) standaloneText(s string) *turnBlock {
 	if s == "" {
-		return
+		return nil
 	}
-	b := &turnBlock{kind: turnBlockText}
+	b := &turnBlock{kind: turnBlockText, closed: true}
 	b.text.WriteString(s)
 	t.blocks = append(t.blocks, b)
 	t.open = nil
+	return b
 }
 
 // beginTool opens a new tool-call block and returns it. id/name may be filled in
@@ -226,6 +238,70 @@ func (t *assistantTurn) focus(b *turnBlock) {
 // endBlock closes the open block; the next delta opens a new one. It is a no-op
 // when no block is open.
 func (t *assistantTurn) endBlock() { t.open = nil }
+
+// stopBlock marks a block explicitly finished (Anthropic content_block_stop).
+// Thinking blocks only become complete here; signed replay requires both
+// Complete and TerminalVerified.
+func (t *assistantTurn) stopBlock(b *turnBlock) {
+	if b == nil {
+		return
+	}
+	b.closed = true
+	if b.kind == turnBlockThinking {
+		b.complete = true
+	}
+	if t.open == b {
+		t.open = nil
+	}
+}
+
+// markTerminal records the protocol's real terminal event. Protocols without a
+// content_block_stop (OpenAI Chat, Responses) complete their thinking blocks at
+// the terminal; Anthropic passes completeThinking=false and relies on
+// content_block_stop.
+func (t *assistantTurn) markTerminal(completeThinking bool) {
+	t.terminalSeen = true
+	if completeThinking {
+		for _, b := range t.blocks {
+			if b.kind == turnBlockThinking {
+				b.complete = true
+				b.closed = true
+			}
+		}
+	}
+}
+
+// eofError classifies a stream that closed without a protocol terminal event.
+// Unclosed blocks (when requireClosed is set, i.e. Anthropic), any tool call, or
+// an empty turn are errors; a closed/complete text or thinking turn is a clean
+// EOF that must be delivered with TerminalVerified=false.
+func (t *assistantTurn) eofError(requireClosed bool) error {
+	hasContent := false
+	for _, b := range t.blocks {
+		switch b.kind {
+		case turnBlockThinking:
+			if b.thinking.Len() > 0 || b.redacted {
+				hasContent = true
+			}
+			if requireClosed && !b.closed {
+				return errors.New("stream ended before terminal event: incomplete thinking block")
+			}
+		case turnBlockText:
+			if b.text.Len() > 0 {
+				hasContent = true
+			}
+			if requireClosed && !b.closed {
+				return errors.New("stream ended before terminal event: incomplete text block")
+			}
+		case turnBlockTool:
+			return errors.New("stream ended before terminal event: unpaired tool call")
+		}
+	}
+	if !hasContent {
+		return errors.New("stream ended before terminal event: no content")
+	}
+	return nil
+}
 
 // usage records token usage. Zero values are ignored so a wire that omits them
 // leaves the message without a Usage block rather than reporting 0/0.
@@ -266,6 +342,13 @@ func (t *assistantTurn) setStopReason(reason string) {
 // persist it as a normal stage. doneMessage applies the wire's stop reason and
 // the terminal defaults once the stream really ended.
 func (t *assistantTurn) message() agentcore.AssistantMessage {
+	return t.messageInternal(false)
+}
+
+// messageInternal materializes the accumulated turn. Signature and replay flags
+// are emitted only for a terminal-verified complete thinking block; snapshots
+// and clean EOF turns keep the text but drop the signature.
+func (t *assistantTurn) messageInternal(terminal bool) agentcore.AssistantMessage {
 	msg := agentcore.AssistantMessage{
 		RoleField:     agentcore.RoleAssistant,
 		API:           t.api,
@@ -280,19 +363,23 @@ func (t *assistantTurn) message() agentcore.AssistantMessage {
 	for _, b := range t.blocks {
 		switch b.kind {
 		case turnBlockThinking:
+			verified := terminal && t.terminalSeen && b.complete
+			tc := agentcore.NewThinkingContent(b.thinking.String())
+			tc.Complete = b.complete
+			tc.TerminalVerified = verified
+			tc.SourceProvider = t.provider
+			tc.Redacted = b.redacted
+			if verified {
+				tc.ThinkingSignature = b.signature
+			}
 			if b.redacted {
-				msg.Content = append(msg.Content, agentcore.ThinkingContent{
-					Type:              agentcore.ContentTypeThinking,
-					ThinkingSignature: b.signature,
-					Redacted:          true,
-				})
+				tc.Thinking = ""
+				msg.Content = append(msg.Content, tc)
 				continue
 			}
 			if b.thinking.Len() == 0 {
 				continue
 			}
-			tc := agentcore.NewThinkingContent(b.thinking.String())
-			tc.ThinkingSignature = b.signature
 			msg.Content = append(msg.Content, tc)
 		case turnBlockText:
 			if b.text.Len() == 0 {
@@ -361,7 +448,7 @@ func toolIDRandomSuffix() string {
 // a tool call was seen).
 func (t *assistantTurn) doneMessage() agentcore.AssistantMessage {
 	t.finalize()
-	msg := t.message()
+	msg := t.messageInternal(t.terminalSeen)
 	msg.Timestamp = time.Now().UnixMilli()
 	msg.StopReason = t.stopReason
 	if msg.StopReason == "" {
@@ -372,6 +459,14 @@ func (t *assistantTurn) doneMessage() agentcore.AssistantMessage {
 		// drive the next turn, otherwise the loop stops and the call is dropped.
 		msg.StopReason = agentcore.StopReasonToolUse
 	}
+	allComplete := true
+	for _, b := range t.blocks {
+		if b.kind == turnBlockThinking && !b.complete {
+			allComplete = false
+			break
+		}
+	}
+	msg.TerminalVerified = t.terminalSeen && allComplete
 	return msg
 }
 

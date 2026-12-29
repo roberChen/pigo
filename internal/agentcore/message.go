@@ -111,6 +111,11 @@ type AssistantMessage struct {
 	// Optional diagnostics, kept for cross-provider replay/observability.
 	ResponseModel string `json:"responseModel,omitempty"`
 	ResponseID    string `json:"responseId,omitempty"`
+
+	// TerminalVerified is true only when the decoder observed the protocol's
+	// terminal event and all streamed blocks were complete. Legacy/zero values
+	// are unverified; signed reasoning replay requires this flag.
+	TerminalVerified bool `json:"terminalVerified,omitempty"`
 }
 
 func (AssistantMessage) isMessage()     {}

@@ -103,7 +103,6 @@ func (f *toolFallback) recover(ctx context.Context, agentCtx *agentcore.AgentCon
 		repaired = agentcore.AbnormalizeToolResults(agentCtx.Messages,
 			toolResultIDs(agentCtx.Messages[prevReqLen:]), assistant.ErrorMessage, abnormalReason)
 	}
-	dropTrailingErrorAssistant(agentCtx, assistant)
 	f.announce(repaired, emit)
 	diag.Diagf("request failed (%s); triggered %s repair on %d tool result(s) and retrying",
 		assistant.ErrorMessage, trigger, len(repaired))
@@ -239,11 +238,36 @@ func imageToolResults(msgs agentcore.MessageList) []agentcore.ToolResultMessage 
 	return out
 }
 
-// dropTrailingErrorAssistant removes the error assistant message a failed stream
-// leaves at the end of the context, so the retry does not replay it as an empty
-// model turn. The early "cannot build the stream" failure never appends one, so
-// the tail is matched defensively rather than assumed.
-func dropTrailingErrorAssistant(agentCtx *agentcore.AgentContext, failed agentcore.AssistantMessage) {
+// assistantHasContent reports whether a failed assistant turn carries any
+// durable content worth preserving. Only a completely empty error turn may be
+// omitted (with a diagnostic) before a repair retry.
+func assistantHasContent(a agentcore.AssistantMessage) bool {
+	for _, c := range a.Content {
+		switch b := c.(type) {
+		case agentcore.TextContent:
+			if b.Text != "" {
+				return true
+			}
+		case agentcore.ThinkingContent:
+			if b.Thinking != "" || b.Redacted || b.ThinkingSignature != "" {
+				return true
+			}
+		case agentcore.ToolCallContent:
+			return true
+		case agentcore.ImageContent:
+			if b.Data != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// dropEmptyFailedAssistant removes only a completely empty failed assistant
+// turn from the context after a repair retry is scheduled. Non-empty failed
+// assistants remain in durable history; tool_fallback.recover never deletes
+// them.
+func dropEmptyFailedAssistant(agentCtx *agentcore.AgentContext, failed agentcore.AssistantMessage) {
 	n := len(agentCtx.Messages)
 	if n == 0 {
 		return
@@ -252,5 +276,7 @@ func dropTrailingErrorAssistant(agentCtx *agentcore.AgentContext, failed agentco
 	if !ok || last.StopReason != agentcore.StopReasonError || last.ErrorMessage != failed.ErrorMessage {
 		return
 	}
-	agentCtx.Messages = agentCtx.Messages[:n-1]
+	if !assistantHasContent(last) {
+		agentCtx.Messages = agentCtx.Messages[:n-1]
+	}
 }

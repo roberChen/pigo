@@ -390,13 +390,19 @@ func TestStopReasonInferenceWithoutFinishReason(t *testing.T) {
 data: [DONE]
 
 `
-	_, msg := feedSSE(t, NewOpenAIDecoder(), body)
-	if msg.StopReason != agentcore.StopReasonToolUse {
-		t.Errorf("stop reason = %q, want tool_use inferred from the tool call", msg.StopReason)
+	dec := NewOpenAIDecoder()
+	for _, line := range strings.Split(body, "\n") {
+		if !strings.HasPrefix(line, "data:") || strings.Contains(line, "[DONE]") {
+			continue
+		}
+		if _, err := dec.Decode([]byte(strings.TrimSpace(strings.TrimPrefix(line, "data:")))); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
 	}
-}
-
-// TestEmptyThinkingBlockIsDropped covers a decoder that opens a reasoning block
+	if _, err := dec.Finish(); err == nil || !strings.Contains(err.Error(), "unpaired tool call") {
+		t.Fatalf("tool call without finish_reason Finish error = %v, want unpaired tool call", err)
+	}
+} // TestEmptyThinkingBlockIsDropped covers a decoder that opens a reasoning block
 // which never receives text (a summary-only or aborted reasoning item). An empty
 // thinking block would render as a blank card and be replayed on the next turn.
 func TestEmptyThinkingBlockIsDropped(t *testing.T) {
@@ -806,6 +812,8 @@ func TestStreamedPartialsCarryNoTerminalStopReason(t *testing.T) {
 // the tool.
 func TestPartialToolCallDoesNotInferTerminalStopReason(t *testing.T) {
 	body := `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_x","function":{"name":"noop","arguments":"{}"}}]}}]}
+
+data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}
 
 data: [DONE]
 

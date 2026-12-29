@@ -39,12 +39,44 @@ type TextContent struct {
 	TextSignature string `json:"textSignature,omitempty"`
 }
 
+// ReasoningPart is one protocol-native reasoning part (for example a Responses
+// summary/content part). Fields deliberately have no omitempty: the protocol
+// shape is frozen by the context integrity spec.
+type ReasoningPart struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+// ReplayScope identifies the provider/account/endpoint binding that may safely
+// replay a provider-native reasoning item. An empty field means unknown and
+// must be treated as a replay mismatch unless a capability explicitly allows it.
+type ReplayScope struct {
+	Protocol       string `json:"protocol,omitempty"`
+	Provider       string `json:"provider,omitempty"`
+	BaseURLHash    string `json:"baseURLHash,omitempty"`
+	Model          string `json:"model,omitempty"`
+	AccountBinding string `json:"accountBinding,omitempty"`
+	StoreMode      string `json:"storeMode,omitempty"`
+}
+
 // ThinkingContent is a reasoning/thinking block. Never folded into text.
+//
+// The completion/verification fields are explicit: legacy sessions and zero
+// values mean "not verified", never "verified because false was absent". A
+// provider-native signature or replay item is only echoed when the block is
+// complete and terminal-verified.
 type ThinkingContent struct {
-	Type              string `json:"type"`
-	Thinking          string `json:"thinking"`
-	ThinkingSignature string `json:"thinkingSignature,omitempty"`
-	Redacted          bool   `json:"redacted,omitempty"`
+	Type              string          `json:"type"`
+	Thinking          string          `json:"thinking"`
+	ThinkingSignature string          `json:"thinkingSignature,omitempty"`
+	SourceProvider    string          `json:"sourceProvider,omitempty"`
+	SourceReplayScope *ReplayScope    `json:"sourceReplayScope,omitempty"`
+	Complete          bool            `json:"complete,omitempty"`
+	TerminalVerified  bool            `json:"terminalVerified,omitempty"`
+	ReasoningID       string          `json:"reasoningId,omitempty"`
+	EncryptedContent  string          `json:"encryptedContent,omitempty"`
+	Parts             []ReasoningPart `json:"parts,omitempty"`
+	Redacted          bool            `json:"redacted,omitempty"`
 }
 
 // ToolCallContent is a request from the model to invoke a tool. Arguments are

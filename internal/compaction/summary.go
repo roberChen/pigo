@@ -1439,7 +1439,22 @@ func contentEqual(a, b agentcore.Content) bool {
 		return ok && x == y
 	case agentcore.ThinkingContent:
 		y, ok := b.(agentcore.ThinkingContent)
-		return ok && x == y
+		if !ok || x.Type != y.Type || x.Thinking != y.Thinking ||
+			x.ThinkingSignature != y.ThinkingSignature || x.Redacted != y.Redacted ||
+			x.SourceProvider != y.SourceProvider || x.Complete != y.Complete ||
+			x.TerminalVerified != y.TerminalVerified || x.ReasoningID != y.ReasoningID ||
+			x.EncryptedContent != y.EncryptedContent || len(x.Parts) != len(y.Parts) {
+			return false
+		}
+		for i := range x.Parts {
+			if x.Parts[i] != y.Parts[i] {
+				return false
+			}
+		}
+		if (x.SourceReplayScope == nil) != (y.SourceReplayScope == nil) {
+			return false
+		}
+		return x.SourceReplayScope == nil || *x.SourceReplayScope == *y.SourceReplayScope
 	case agentcore.ToolCallContent:
 		y, ok := b.(agentcore.ToolCallContent)
 		return ok && x.Type == y.Type && x.ID == y.ID && x.Name == y.Name &&

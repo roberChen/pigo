@@ -149,7 +149,7 @@ func decoderEvents(t *testing.T) []provider.AssistantMessageEvent {
 	return append(events, evs...)
 }
 
-// TestCancelledPartialFromRealDecoderIsAbortedAndStripsNonText covers the
+// TestCancelledPartialFromRealDecoderIsAbortedAndKeepsThinkingText covers the
 // regression behind the soak transcript mismatches: a partial produced by a
 // real decoder already carried a terminal StopReason, so when a cancel landed
 // between reading the next partial and emitting it, the loop mistook the
@@ -212,8 +212,8 @@ func TestCancelledPartialFromRealDecoderIsAbortedAndStripsNonText(t *testing.T) 
 	if got := agentcore.ContentToText(final.Content); got != "partial answer" {
 		t.Fatalf("preserved text = %q, want the partial answer", got)
 	}
-	if got := agentcore.ThinkingText(final.Content); got != "" {
-		t.Fatalf("aborted partial kept half-streamed thinking %q", got)
+	if got := agentcore.ThinkingText(final.Content); got != "considering carefully" {
+		t.Fatalf("aborted partial thinking = %q, want preserved thinking", got)
 	}
 	if calls := final.ToolCalls(); len(calls) != 0 {
 		t.Fatalf("aborted partial kept half-streamed tool calls: %+v", calls)

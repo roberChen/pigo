@@ -273,6 +273,7 @@ func (d *ResponsesDecoder) Decode(payload []byte) ([]StreamEvent, error) {
 
 	case "response.completed":
 		d.reconcileResponse(ev.Response)
+		d.turn.markTerminal(true)
 		d.done = true
 		return append(events, StreamDoneEvent{Message: d.turn.doneMessage()}), nil
 
@@ -314,6 +315,11 @@ func (d *ResponsesDecoder) Decode(payload []byte) ([]StreamEvent, error) {
 func (d *ResponsesDecoder) Finish() ([]StreamEvent, error) {
 	if d.done {
 		return nil, nil
+	}
+	if !d.turn.terminalSeen {
+		if err := d.turn.eofError(false); err != nil {
+			return nil, err
+		}
 	}
 	d.done = true
 	return []StreamEvent{StreamDoneEvent{Message: d.turn.doneMessage()}}, nil
@@ -587,6 +593,11 @@ func encodeResponsesMessage(m agentcore.Message) []map[string]any {
 		// the Responses wire.
 		return encodeResponsesMessage(msg.AsUserMessage())
 	case agentcore.AssistantMessage:
+		if fallback := thinkingOnlyText(msg.Content); fallback != "" {
+			return []map[string]any{{
+				"type": "message", "role": agentcore.RoleAssistant, "content": fallback,
+			}}
+		}
 		var items []map[string]any
 		// Preserve the original block order: interleaved reasoning and tool calls
 		// must replay as reasoning -> function_call -> reasoning -> function_call,

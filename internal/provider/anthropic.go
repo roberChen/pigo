@@ -202,6 +202,7 @@ func (d *AnthropicDecoder) Decode(payload []byte) ([]StreamEvent, error) {
 	case "message_delta":
 		return d.onMessageDelta(ev), nil
 	case "message_stop":
+		d.turn.markTerminal(false)
 		return d.finishDone(), nil
 	case "ping":
 		return nil, nil
@@ -229,6 +230,11 @@ func (d *AnthropicDecoder) Decode(payload []byte) ([]StreamEvent, error) {
 func (d *AnthropicDecoder) Finish() ([]StreamEvent, error) {
 	if d.done {
 		return nil, nil
+	}
+	if !d.turn.terminalSeen {
+		if err := d.turn.eofError(true); err != nil {
+			return nil, err
+		}
 	}
 	return d.finishDone(), nil
 }
@@ -262,13 +268,14 @@ func (d *AnthropicDecoder) onBlockStart(ev anthropicEvent) []StreamEvent {
 			block.thinking.WriteString(ev.ContentBlock.Thinking)
 		}
 	case "redacted_thinking":
-		d.refs[ev.Index] = &anthropicBlockRef{kind: ev.ContentBlock.Type}
 		if strings.TrimSpace(ev.ContentBlock.Data) == "" {
 			diag.Diagf("anthropic: dropping empty redacted_thinking block at index %d", ev.Index)
+			d.refs[ev.Index] = &anthropicBlockRef{kind: ev.ContentBlock.Type}
 			d.turn.endBlock()
 			return nil
 		}
-		d.turn.redactedThinking(ev.ContentBlock.Data)
+		block = d.turn.redactedThinking(ev.ContentBlock.Data)
+		d.refs[ev.Index] = &anthropicBlockRef{block: block, kind: ev.ContentBlock.Type}
 		return []StreamEvent{StreamThinkingEvent{Partial: d.turn.message()}}
 	case "tool_use":
 		block = d.turn.beginTool(ev.ContentBlock.ID, ev.ContentBlock.Name)
@@ -386,8 +393,8 @@ func (d *AnthropicDecoder) onMessageDelta(ev anthropicEvent) []StreamEvent {
 // one currently receiving deltas, so a delta that arrives after its own
 // content_block_stop opens a fresh block instead of extending a closed one.
 func (d *AnthropicDecoder) endBlock(index int) {
-	if ref := d.refs[index]; ref != nil && ref.block != nil && d.turn.open == ref.block {
-		d.turn.endBlock()
+	if ref := d.refs[index]; ref != nil && ref.block != nil {
+		d.turn.stopBlock(ref.block)
 	}
 }
 
