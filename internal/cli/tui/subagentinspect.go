@@ -55,7 +55,35 @@ const (
 	// inspectorDesyncMsg is the sticky terminal text after repeated protocol
 	// violations.
 	inspectorDesyncMsg = "transcript desync"
+	// maxMetadataFallbackRows bounds the metadata snapshot retained for a
+	// TooLarge fullscreen fallback so a long chain cannot cause an unbounded
+	// duplicate in the inspector state.
+	maxMetadataFallbackRows = 2048
+	// transcriptTooLargeRetryPageBytes is the bounded page budget used by the
+	// single manual fullscreen re-sync after ErrTranscriptTooLarge. hostmanager
+	// still clamps it to its frame/page caps; a local host uses this as a hard
+	// per-page budget.
+	transcriptTooLargeRetryPageBytes = 4 << 20
 )
+
+// inspectorTerminalCause records the typed reason behind terminalErr so a
+// retry policy never depends on matching localized error strings.
+type inspectorTerminalCause uint8
+
+const (
+	causeNone inspectorTerminalCause = iota
+	causeTooLarge
+	causeOther
+)
+
+// fallbackRowMeta carries the live-row header fields so the metadata fallback
+// keeps a useful header after the status row retires.
+type fallbackRowMeta struct {
+	desc      string
+	activity  string
+	tokens    int
+	startedAt time.Time
+}
 
 type subagentInspectorMode int
 
@@ -98,12 +126,23 @@ type subagentInspector struct {
 
 	current *transcriptRequest
 
-	nextTry      time.Time
-	finalAt      time.Time
-	finalPending bool
-	frozen       bool
-	ended        bool
-	terminalErr  string
+	nextTry       time.Time
+	finalAt       time.Time
+	finalPending  bool
+	frozen        bool
+	ended         bool
+	terminalErr   string
+	terminalCause inspectorTerminalCause
+	// tooLargeRetried records the single manual fullscreen re-sync allowed
+	// after a preview ErrTranscriptTooLarge; it resets on a successful commit
+	// or target/session reset.
+	tooLargeRetried bool
+	// fallbackBlocks/fallbackOmitted/fallbackMeta are the bounded metadata
+	// snapshot used after a target row retires while fullscreen fallback is
+	// active. A live row is read directly instead.
+	fallbackBlocks  []agentcore.SubAgentBlock
+	fallbackOmitted int
+	fallbackMeta    fallbackRowMeta
 	// incomplete carries the reason a frozen final snapshot may be missing
 	// content (timeout, target unavailable, terminal error).
 	incomplete  string
@@ -453,6 +492,24 @@ func (m *Model) enterInspectorFullscreen() tea.Cmd {
 	// render can update the scroll offset through the pointer.
 	clearLineWindow(m.inspectorWindow())
 	m.inspector.follow = true
+	if m.inspector.terminalCause == causeTooLarge && !m.inspector.tooLargeRetried {
+		// One explicit, bounded fullscreen re-sync after a preview-phase frame
+		// limit error. Keep the metadata fallback until a real view commits.
+		ins := &m.inspector
+		ins.tooLargeRetried = true
+		ins.terminalErr = ""
+		ins.terminalCause = causeNone
+		ins.errMsg = ""
+		ins.finalPending = false
+		ins.frozen = false
+		ins.ended = false
+		ins.incomplete = ""
+		if v := m.targetView(); v != nil {
+			discardPending(v)
+		}
+		m.relayout()
+		return m.issueFreshSync(transcriptTooLargeRetryPageBytes)
+	}
 	m.relayout()
 	// Opening fullscreen on a target whose fetch already completed still needs a
 	// nudge when nothing is in flight and nothing is scheduled.
@@ -489,6 +546,11 @@ func (m *Model) switchInspectorTarget(id string) tea.Cmd {
 	ins.frozen = false
 	ins.incomplete = ""
 	ins.terminalErr = ""
+	ins.terminalCause = causeNone
+	ins.tooLargeRetried = false
+	ins.fallbackBlocks = nil
+	ins.fallbackOmitted = 0
+	ins.fallbackMeta = fallbackRowMeta{}
 	ins.pinned = false
 	clearLineWindow(ins.window)
 	ins.follow = true
@@ -580,6 +642,11 @@ func (m *Model) closeInspector(_ retireReason) tea.Cmd {
 	m.inspector.incomplete = ""
 	m.inspector.errMsg = ""
 	m.inspector.terminalErr = ""
+	m.inspector.terminalCause = causeNone
+	m.inspector.tooLargeRetried = false
+	m.inspector.fallbackBlocks = nil
+	m.inspector.fallbackOmitted = 0
+	m.inspector.fallbackMeta = fallbackRowMeta{}
 	m.inspector.pinned = false
 	m.inspector.retry = 0
 	m.subagents.clearSelection()
@@ -703,6 +770,14 @@ func (m Model) pollQuery(v *subagentTranscriptView) agentcore.SubAgentTranscript
 // issuePoll schedules one ordinary poll for the current target.
 func (m *Model) issuePoll(_ time.Time) tea.Cmd {
 	return m.startTranscriptRequest(transcriptPoll, "", m.pollQuery(m.targetView()), transcriptRequestTimeout)
+}
+
+// issueFreshSync starts a full-sync request from Rev=0 with an explicit bounded
+// page budget. It is used only by the one manual fullscreen retry after a
+// TooLarge error; ordinary polls keep PageBytes=0 and the host's defaults.
+func (m *Model) issueFreshSync(pageBytes int) tea.Cmd {
+	q := agentcore.SubAgentTranscriptQuery{PageBytes: pageBytes}
+	return m.startTranscriptRequest(transcriptPoll, "", q, transcriptRequestTimeout)
 }
 
 // issuePage schedules the next page of the pending accumulator. The page
@@ -837,8 +912,20 @@ func (m *Model) freezeIncomplete(reason string) {
 // settleTerminal enters the sticky terminal error state (spec §8.3). A final
 // pull in flight is frozen with the error as its incomplete reason.
 func (m *Model) settleTerminal(msg, reason string) {
+	m.settleTerminalCause(msg, reason, causeOther)
+}
+
+// settleTerminalCause is the typed form. Every terminal error releases pending
+// page accumulators (freeing their temp files), cancels the current request,
+// preserves any already committed view, and records the typed cause for the
+// one-shot TooLarge fullscreen retry policy.
+func (m *Model) settleTerminalCause(msg, reason string, cause inspectorTerminalCause) {
 	ins := &m.inspector
+	if cause == causeTooLarge {
+		m.captureInspectorFallback()
+	}
 	ins.terminalErr = msg
+	ins.terminalCause = cause
 	ins.starting = time.Time{}
 	ins.retry = 0
 	ins.errMsg = ""
@@ -846,10 +933,10 @@ func (m *Model) settleTerminal(msg, reason string) {
 		ins.current.cancel()
 		ins.current = nil
 	}
+	if v := m.targetView(); v != nil {
+		discardPending(v)
+	}
 	if ins.finalPending {
-		if v := m.targetView(); v != nil {
-			discardPending(v)
-		}
 		ins.frozen = true
 		ins.finalPending = false
 		ins.ended = true
@@ -934,6 +1021,7 @@ func (m *Model) applyPendingResponse(v *subagentTranscriptView, req transcriptRe
 	// Commit once, on the last page: the view adopts the pending store without
 	// copying, and the old committed store is closed.
 	v.commit(p)
+	m.clearInspectorFallback()
 	v.resyncs = 0
 	syncViewOrder(v)
 	m.touchInspectorView(v.id)
@@ -1047,6 +1135,7 @@ func (m *Model) applySinglePage(v *subagentTranscriptView, req transcriptRequest
 		syncViewOrder(v)
 		m.invalidateBlocks(v, touched)
 	}
+	m.clearInspectorFallback()
 	m.noteResponseSuccess(snap)
 	if snap.Done {
 		if req.kind == transcriptFinal || m.inspector.finalPending {
@@ -1162,8 +1251,10 @@ func (m *Model) handleTranscriptErr(req transcriptRequest, err error) tea.Cmd {
 		return nil
 
 	case errors.Is(err, agentcore.ErrTranscriptTooLarge):
-		// Keep whatever content already arrived and stop polling.
-		m.settleTerminal("转录片段超过协议帧上限", "")
+		// Keep whatever content already arrived, release pending pages, and stop
+		// polling. The typed cause permits one manual fullscreen re-sync; preview
+		// keeps showing its metadata overview.
+		m.settleTerminalCause("转录片段超过协议帧上限", "", causeTooLarge)
 		return nil
 
 	case errors.Is(err, agenthost.ErrClosed):
@@ -1199,6 +1290,9 @@ func (m *Model) handleTranscriptErr(req transcriptRequest, err error) tea.Cmd {
 // a pending page accumulator, a live final pull or a running startup grace.
 func (m Model) inspectorNeedsClock() bool {
 	ins := m.inspector
+	if ins.terminalErr != "" {
+		return false
+	}
 	if ins.current != nil || ins.finalPending {
 		return true
 	}
@@ -1296,6 +1390,9 @@ func (m *Model) onSubagentRetired(id string, reason retireReason) tea.Cmd {
 		}
 		return nil
 	}
+	if m.inspector.mode != inspectorNone && m.inspector.targetID == id {
+		m.captureInspectorFallback()
+	}
 	m.subagents.detachRow(id, true)
 	delete(m.everLive, id)
 	if m.inspector.mode == inspectorNone || m.inspector.targetID != id {
@@ -1380,6 +1477,11 @@ func (m *Model) migrateInspectorTarget(oldID, newID string) tea.Cmd {
 	ins.frozen = false
 	ins.incomplete = ""
 	ins.terminalErr = ""
+	ins.terminalCause = causeNone
+	ins.tooLargeRetried = false
+	ins.fallbackBlocks = nil
+	ins.fallbackOmitted = 0
+	ins.fallbackMeta = fallbackRowMeta{}
 	ins.starting = time.Time{}
 	ins.nextTry = time.Time{}
 	ins.errMsg = ""
@@ -1562,10 +1664,7 @@ func inspectorBlockSource(theme Theme, blk agentcore.SubAgentTranscriptBlock, wi
 			main = newStyledTextRowSource(theme, blk.Text, width, constantStyler(theme, rowStyleAssistant))
 		}
 	case agentcore.SubAgentBlockThinking:
-		main = newSectionsRowSource([]cardSection{
-			{name: "thinking-header", kind: cardSectionHeader, rows: newRowsCacheSource([]string{theme.System.Render("✻ thinking")})},
-			{name: "thinking-body", kind: cardSectionBody, rows: newStyledTextRowSource(theme, blk.Text, width, constantStyler(theme, rowStyleSystem))},
-		})
+		main = inspectorThinkingSource(theme, blk, width)
 	case agentcore.SubAgentBlockToolCall:
 		main = inspectorToolCallSource(theme, blk, width, childDone)
 	case agentcore.SubAgentBlockToolResult:
@@ -1599,6 +1698,73 @@ func inspectorBlockSource(theme Theme, blk agentcore.SubAgentTranscriptBlock, wi
 	}
 	sections = append(sections, cardSection{name: "body", kind: cardSectionBody, rows: main})
 	return newSectionsRowSource(sections)
+}
+
+// widthClampedRowSource caps every rendered row to an ANSI-aware column width.
+// It is used by the fullscreen thinking source at pathological narrow widths
+// where a single wide glyph cannot fit the wrap width; the content is honestly
+// truncated instead of overflowing the viewer.
+type widthClampedRowSource struct {
+	inner blockRowSource
+	width int
+}
+
+func (r *widthClampedRowSource) TotalRows() int { return r.inner.TotalRows() }
+func (r *widthClampedRowSource) tooBig() bool   { return rowSourceTooBig(r.inner) }
+func (r *widthClampedRowSource) setRowSourceProbe(p *rowSourceProbe) {
+	if s, ok := r.inner.(interface{ setRowSourceProbe(*rowSourceProbe) }); ok {
+		s.setRowSourceProbe(p)
+	}
+}
+func (r *widthClampedRowSource) Rows(theme Theme, width, start, end int) []string {
+	rows := r.inner.Rows(theme, width, start, end)
+	out := make([]string, len(rows))
+	for i, row := range rows {
+		out[i] = TruncateToWidth(row, r.width)
+	}
+	return out
+}
+func (r *widthClampedRowSource) RowText(theme Theme, width, row int) string {
+	rows := r.Rows(theme, width, row, row+1)
+	if len(rows) == 0 {
+		return ""
+	}
+	return rows[0]
+}
+
+// inspectorThinkingSource renders a fullscreen thinking block with the same
+// header, dim system style, gutter and wrap semantics as the main transcript's
+// renderThinking, but without the main transcript's preview/expanded line cap.
+// The control-character sanitizer runs before trimming trailing newlines, and a
+// block is forced onto the bounded segmented source when either its byte size
+// or its wrapped row count exceeds the class-1 bounds.
+func inspectorThinkingSource(theme Theme, blk agentcore.SubAgentTranscriptBlock, width int) blockRowSource {
+	width = effectiveWrapWidth(width)
+	gutterWidth := width - 1
+	if gutterWidth > 2 {
+		gutterWidth = 2
+	}
+	if gutterWidth < 0 {
+		gutterWidth = 0
+	}
+	gutter := strings.Repeat(" ", gutterWidth)
+	inner := width - gutterWidth
+	if inner < 1 {
+		inner = 1
+	}
+	text := strings.TrimRight(sanitizeTerminal(blk.Text), "\n")
+	style := prefixedStyler(theme, rowStyleSystem, gutter)
+	var body blockRowSource
+	if len(text) > renderChunkBytes || wrappedRowCount(text, inner) > maxCachedBlockRows {
+		body = newChunkedTextRows(text, inner, style)
+	} else {
+		body = &rowsCacheSource{rows: wrapStyledRows(text, inner, style)}
+	}
+	body = &widthClampedRowSource{inner: body, width: width}
+	return newSectionsRowSource([]cardSection{
+		{name: "thinking-header", kind: cardSectionHeader, rows: newRowsCacheSource([]string{TruncateToWidth(theme.System.Render("✻ thinking"), width)})},
+		{name: "thinking-body", kind: cardSectionBody, rows: body},
+	})
 }
 
 // inspectorToolCallSource builds the unbounded tool card of one transcript
@@ -2056,21 +2222,23 @@ func (m Model) inspectorHeaderLine(width int) string {
 	activity := ""
 	tokens := 0
 	var start time.Time
-	if v := m.targetView(); v != nil {
-		desc, activity, tokens, start = v.meta.desc, v.meta.activity, v.meta.tokens, v.meta.startedAt
-	}
 	if row := m.subagents.byID[ins.targetID]; row != nil {
+		desc, activity, tokens, start = row.description(), row.activity, row.tokens, row.start
+	} else if ins.fallbackMeta.desc != "" || ins.fallbackMeta.activity != "" || ins.fallbackMeta.tokens > 0 || !ins.fallbackMeta.startedAt.IsZero() {
+		desc, activity, tokens, start = ins.fallbackMeta.desc, ins.fallbackMeta.activity, ins.fallbackMeta.tokens, ins.fallbackMeta.startedAt
+	}
+	if v := m.targetView(); v != nil {
 		if desc == "" {
-			desc = row.description()
+			desc = v.meta.desc
 		}
 		if activity == "" {
-			activity = row.activity
+			activity = v.meta.activity
 		}
 		if tokens == 0 {
-			tokens = row.tokens
+			tokens = v.meta.tokens
 		}
 		if start.IsZero() {
-			start = row.start
+			start = v.meta.startedAt
 		}
 	}
 	elapsed := ""
@@ -2129,10 +2297,99 @@ func (m Model) inspectorHintLine(width int, remaining int) string {
 	return TruncateToWidth(text, width)
 }
 
+// captureInspectorFallback copies the bounded metadata chain of the current
+// target row. It is called at a TooLarge terminal or before retire removes the
+// row; a live row is preferred at render time, so this snapshot is what keeps
+// the fullscreen fallback useful after detach.
+func (m *Model) captureInspectorFallback() {
+	if m == nil {
+		return
+	}
+	row := m.subagents.byID[m.inspector.targetID]
+	if row == nil {
+		return
+	}
+	ins := &m.inspector
+	if len(row.blocks) == 0 && len(ins.fallbackBlocks) > 0 {
+		// Keep an earlier non-empty snapshot when a late event has no blocks.
+		return
+	}
+	blocks, omitted := clipOverviewBlocks(row.blocks)
+	ins.fallbackBlocks = append([]agentcore.SubAgentBlock(nil), blocks...)
+	ins.fallbackOmitted = omitted
+	ins.fallbackMeta = fallbackRowMeta{
+		desc: row.description(), activity: row.activity, tokens: row.tokens, startedAt: row.start,
+	}
+}
+
+// clearInspectorFallback drops the metadata fallback and resets the one-shot
+// TooLarge retry state. It is called only when a usable view actually commits
+// (single page or final pending page) or when the target/session is reset.
+func (m *Model) clearInspectorFallback() {
+	ins := &m.inspector
+	ins.fallbackBlocks = nil
+	ins.fallbackOmitted = 0
+	ins.fallbackMeta = fallbackRowMeta{}
+	ins.terminalCause = causeNone
+	ins.tooLargeRetried = false
+}
+
+// clipOverviewBlocks bounds a metadata chain to the latest
+// maxMetadataFallbackRows blocks and reports how many earlier blocks were
+// omitted.
+func clipOverviewBlocks(blocks []agentcore.SubAgentBlock) ([]agentcore.SubAgentBlock, int) {
+	if len(blocks) <= maxMetadataFallbackRows {
+		return blocks, 0
+	}
+	start := len(blocks) - maxMetadataFallbackRows
+	return blocks[start:], start
+}
+
+// overviewBlocks returns the live row's metadata when present, otherwise the
+// bounded fallback snapshot captured before retire.
+func (m Model) overviewBlocks() ([]agentcore.SubAgentBlock, int) {
+	if row := m.subagents.byID[m.inspector.targetID]; row != nil {
+		return clipOverviewBlocks(row.blocks)
+	}
+	return m.inspector.fallbackBlocks, m.inspector.fallbackOmitted
+}
+
+// inspectorFallbackActive reports whether the fullscreen body must render the
+// metadata fallback because no committed transcript view exists.
+func (m Model) inspectorFallbackActive() bool {
+	ins := m.inspector
+	if ins.mode != inspectorFullscreen {
+		return false
+	}
+	if v := m.targetView(); v != nil && v.store != nil && len(v.order) > 0 {
+		return false
+	}
+	blocks, _ := m.overviewBlocks()
+	return len(blocks) > 0 || ins.terminalCause == causeTooLarge || ins.tooLargeRetried
+}
+
+// inspectorFallbackRows builds the bounded metadata rows used by the
+// fullscreen fallback. The caller puts these rows through the same lineWindow
+// as the normal viewer so footer ranges and scrolling stay consistent.
+func (m Model) inspectorFallbackRows(width int) []string {
+	blocks, omitted := m.overviewBlocks()
+	rows := make([]string, 0, len(blocks)+2)
+	if omitted > 0 {
+		rows = append(rows, m.theme.System.Render(TruncateToWidth(fmt.Sprintf("… 还有 %d 块", omitted), width)))
+	}
+	for _, block := range blocks {
+		rows = append(rows, m.theme.System.Render(TruncateToWidth(formatSubAgentBlock(block), width)))
+	}
+	if len(rows) == 0 {
+		rows = append(rows, m.theme.System.Render(TruncateToWidth("(no message blocks yet)", width)))
+	}
+	return rows
+}
+
 // renderSubagentPreview paints the preview drawer. It emits exactly
 // layout.previewRows() rows: header, previewContentRows body rows and a hint.
-// Only the leading blocks are rendered: the walk stops as soon as the body
-// budget is filled (spec §8.3/§8.7).
+// The body is the metadata tail window; full transcript rows are only painted
+// by the fullscreen viewer.
 func (m Model) renderSubagentPreview(width int, layout bottomChromeLayout) string {
 	if !layout.previewShown {
 		return ""
@@ -2151,60 +2408,34 @@ func (m Model) renderSubagentPreview(width int, layout bottomChromeLayout) strin
 	return joinRows(rows)
 }
 
-// inspectorPreviewBody renders at most maxRows global rows from the top of the
-// transcript and reports how many blocks were left unrendered.
+// inspectorPreviewBody renders at most maxRows metadata overview rows and
+// reports how many earlier blocks were omitted by the tail window.
 func (m Model) inspectorPreviewBody(width, maxRows int) ([]string, int) {
+	blocks, omitted := m.overviewBlocks()
 	if maxRows <= 0 {
-		return nil, m.inspectorRemainingBlocks()
+		return nil, len(blocks) + omitted
 	}
-	v := m.targetView()
-	if v == nil || v.store == nil || len(v.order) == 0 {
-		return nil, 0
+	if len(blocks) == 0 {
+		return []string{m.theme.System.Render(TruncateToWidth("(no message blocks yet)", width))}, omitted
 	}
-	childDone := v.meta.done
-	out := make([]string, 0, maxRows)
-	rendered := 0
-	for i, seq := range v.order {
-		if len(out) >= maxRows {
-			return out[:maxRows], len(v.order) - i
-		}
-		src := m.viewBlockSource(v, seq, width, childDone)
-		total := rowSourceTotalRows(src)
-		if total <= 0 {
-			rendered++
-			continue
-		}
-		if i > 0 && len(out) < maxRows {
-			// The one-row gap the global row index keeps between blocks.
-			out = append(out, "")
-			if len(out) >= maxRows {
-				if i+1 < len(v.order) {
-					return out[:maxRows], len(v.order) - (i + 1)
-				}
-				return out[:maxRows], 0
-			}
-		}
-		take := total
-		if take > maxRows-len(out) {
-			take = maxRows - len(out)
-		}
-		out = append(out, src.Rows(m.theme, width, 0, take)...)
-		rendered++
+	start := 0
+	if len(blocks) > maxRows {
+		start = len(blocks) - maxRows
 	}
-	if len(out) > maxRows {
-		out = out[:maxRows]
+	remaining := omitted + start
+	shown := blocks[start:]
+	out := make([]string, 0, len(shown))
+	for _, block := range shown {
+		out = append(out, m.theme.System.Render(TruncateToWidth(formatSubAgentBlock(block), width)))
 	}
-	return out, len(v.order) - rendered
+	return out, remaining
 }
 
-// inspectorRemainingBlocks is the unrendered-block count used when no body slot
+// inspectorRemainingBlocks is the metadata block count used when no body slot
 // is available.
 func (m Model) inspectorRemainingBlocks() int {
-	v := m.targetView()
-	if v == nil {
-		return 0
-	}
-	return len(v.order)
+	blocks, omitted := m.overviewBlocks()
+	return len(blocks) + omitted
 }
 
 // fullscreenInspectorLayout splits the fullscreen viewer's rows (spec §8.8):
@@ -2266,6 +2497,28 @@ func (m Model) inspectorViewportRows(width, viewport int) []string {
 	if viewport < 1 {
 		viewport = 1
 	}
+	if m.inspectorFallbackActive() {
+		rows := m.inspectorFallbackRows(width)
+		w := m.inspector.window
+		if w == nil {
+			w = &lineWindow{follow: true}
+		}
+		w.setTotal(len(rows), viewport)
+		w.follow = m.inspector.follow
+		if w.follow {
+			w.offset = w.maxLineOffset(viewport)
+		}
+		start, end := w.windowRange(viewport)
+		if end > len(rows) {
+			end = len(rows)
+		}
+		visible := []string(nil)
+		if start < end {
+			visible = rows[start:end]
+		}
+		w.setWindowRows(visible, start)
+		return w.visibleRows(viewport)
+	}
 	v := m.targetView()
 	if v == nil || v.store == nil {
 		return make([]string, viewport)
@@ -2312,7 +2565,10 @@ func (m Model) inspectorFooterLine(width, viewport int) string {
 	total := 0
 	offset := 0
 	pendingIndex := false
-	if v := m.targetView(); v != nil {
+	fallback := m.inspectorFallbackActive()
+	if fallback {
+		total = len(m.inspectorFallbackRows(width))
+	} else if v := m.targetView(); v != nil {
 		total = v.rows.total()
 		pendingIndex = len(v.indexing) > 0
 		if !pendingIndex {
@@ -2346,6 +2602,8 @@ func (m Model) inspectorFooterLine(width, viewport int) string {
 	}
 	note := ""
 	switch {
+	case fallback:
+		note = "元数据概览兜底（转录不可用）"
 	case ins.finalPending:
 		note = "最终拉取中…"
 	case ins.errMsg != "":

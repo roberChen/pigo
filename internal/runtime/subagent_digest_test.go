@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/roberChen/pigo/internal/agentcore"
 	"github.com/roberChen/pigo/internal/compaction"
@@ -146,10 +147,10 @@ func TestSubAgentDigestInitialChain(t *testing.T) {
 	if call.Result != "file body" {
 		t.Errorf("tool call Result = %q, want the merged tool output", call.Result)
 	}
-	// Text and reasoning report their cost and nothing else: the inspector does not
-	// preview what the child said, only what it spent.
-	if blocks[1].Detail != "" || blocks[2].Detail != "" {
-		t.Errorf("text/thinking Detail = %q/%q, want no body preview", blocks[1].Detail, blocks[2].Detail)
+	// Text and reasoning carry a bounded opening preview plus their cost. The
+	// full transcript body is stored independently in the transcript store.
+	if blocks[1].Detail != "pondering" || blocks[2].Detail != "looking" {
+		t.Errorf("text/thinking Detail = %q/%q, want their first-line previews", blocks[1].Detail, blocks[2].Detail)
 	}
 	if blocks[1].Tokens <= 0 || blocks[2].Tokens <= 0 {
 		t.Errorf("text/thinking Tokens = %d/%d, want their cost", blocks[1].Tokens, blocks[2].Tokens)
@@ -492,6 +493,73 @@ func TestClipDetailKeepsOneBoundedLine(t *testing.T) {
 	}
 	if !strings.HasSuffix(got, "…") {
 		t.Errorf("clipDetail long = %q, want a trailing ellipsis", got)
+	}
+}
+
+func TestClipDetailBoundedSemantics(t *testing.T) {
+	maxRunes := agentcore.SubAgentDetailMaxRunes
+	if got := clipDetail("a\rb"); got != "ab" {
+		t.Errorf("bare CR = %q, want deleted control byte", got)
+	}
+	if got := clipDetail("\r\n\n  first  \nsecond"); got != "first" {
+		t.Errorf("leading blank lines = %q, want first non-empty line", got)
+	}
+	// Confirmed exactly 160 runes plus trimmable spaces inside the scan budget
+	// must not get an ellipsis.
+	exact := strings.Repeat("x", maxRunes)
+	if got := clipDetail(exact + "   \nnext"); got != exact {
+		t.Errorf("exact bound = %q, want no ellipsis (len=%d)", got, len([]rune(got)))
+	}
+	// Exhausting the fixed scan budget inside the first line cannot confirm that
+	// the tail is only trimmable whitespace, so truncation gets an ellipsis even
+	// when the collected prefix already reached the rune cap.
+	budgetSpace := exact + strings.Repeat(" ", subAgentDetailMaxScanBytes)
+	got := clipDetail(budgetSpace)
+	if want := strings.Repeat("x", maxRunes-1) + "…"; got != want {
+		t.Errorf("budget-exhausted 160x+spaces = %q, want %q", got, want)
+	}
+	// Non-space content past the rune cap must not trim spaces that are inside
+	// the capped prefix.
+	internal := strings.Repeat("x", maxRunes-2) + "  y"
+	got = clipDetail(internal)
+	if want := strings.Repeat("x", maxRunes-2) + " " + "…"; got != want {
+		t.Errorf("overflow with internal space = %q, want %q", got, want)
+	}
+	// Invalid UTF-8 bytes each become one U+FFFD; valid U+FFFD is preserved.
+	if got := clipDetail("ok\xffbad"); got != "ok\ufffdbad" {
+		t.Errorf("invalid UTF-8 = %q, want per-byte U+FFFD", got)
+	}
+	if got := clipDetail("\ufffd"); got != "\ufffd" {
+		t.Errorf("valid U+FFFD = %q, want preserved", got)
+	}
+	// A valid multi-byte rune straddling the scan budget is never split.
+	cross := strings.Repeat("a", subAgentDetailMaxScanBytes-1) + "é"
+	got = clipDetail(cross)
+	if strings.ContainsRune(got, utf8.RuneError) {
+		t.Errorf("boundary split produced RuneError: %q", got)
+	}
+	if !strings.HasSuffix(got, "…") {
+		t.Errorf("boundary-crossing line = %q, want ellipsis", got)
+	}
+	// A line with no non-empty content inside the budget is empty.
+	if got := clipDetail(strings.Repeat(" ", subAgentDetailMaxScanBytes+10)); got != "" {
+		t.Errorf("whitespace-only = %q, want empty", got)
+	}
+}
+
+func BenchmarkClipDetailLongSingleLine(b *testing.B) {
+	input := strings.Repeat("x", 4<<20)
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		_ = clipDetail(input)
+	}
+}
+
+func BenchmarkClipDetailManyLines(b *testing.B) {
+	input := strings.Repeat("\n\n  short line\n", 200000)
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		_ = clipDetail(input)
 	}
 }
 

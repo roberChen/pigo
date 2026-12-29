@@ -184,14 +184,15 @@ func TestSubAgentToolBlockLeadsWithDescription(t *testing.T) {
 	}
 }
 
-// TestSubAgentTextAndThinkingAreCostOnly pins the other half of the inspector
-// contract: a text or reasoning block reports what it cost and nothing more.
-func TestSubAgentTextAndThinkingAreCostOnly(t *testing.T) {
+// TestSubAgentTextAndThinkingShowDescription pins the overview contract: a
+// text or reasoning block shows its bounded description and its actual token
+// count. Full bodies are never placed in SubAgentBlock.Detail.
+func TestSubAgentTextAndThinkingShowDescription(t *testing.T) {
 	for _, kind := range []string{agentcore.SubAgentBlockText, agentcore.SubAgentBlockThinking} {
 		block := agentcore.SubAgentBlock{Seq: 3, Kind: kind, Detail: "the opening words of a long answer", Tokens: 128, Done: true}
 		got := formatSubAgentBlock(block)
-		if strings.Contains(got, "opening words") {
-			t.Errorf("%s row leaked the body: %q", kind, got)
+		if !strings.Contains(got, "opening words") {
+			t.Errorf("%s row lost its description: %q", kind, got)
 		}
 		if !strings.Contains(got, "128 tok") {
 			t.Errorf("%s row lost its cost: %q", kind, got)

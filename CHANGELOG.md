@@ -522,6 +522,21 @@ interactive REPL/TUI.
   new work".
 
 ### Fixed
+- **Sub-agent overview now stays a bounded metadata history and renders complete
+  text/thinking consistently.** The preview drawer no longer paints the leading
+  rows of the full transcript (which could stall at the beginning); it renders
+  the tail window of each block's type/tool name, bounded first-line description
+  and actual token count, while the full transcript is fetched and shown only
+  after opening the fullscreen viewer. Text and thinking metadata again carry
+  their opening-line description via a fixed 8 KiB scan budget preserving the
+  old single-line/160-rune/invalid-UTF-8 rules, and fullscreen thinking blocks
+  now match the main renderer's sanitizer, trailing-newline handling, two-column
+  gutter, CJK/emoji wrapping and bounded segmented row source. A transcription
+  fragment that exceeds the protocol frame limit (`ErrTranscriptTooLarge`) no
+  longer blanks the view: preview keeps the metadata overview, committed content
+  is preserved, entering fullscreen performs at most one manual 4 MiB-budgeted
+  full resync, and a still-failing target falls back to a bounded metadata view
+  with an explicit footer note while normal paging remains byte-complete.
 - **Sub-agent history no longer opens empty when a child contains invalid UTF-8
   or oversized multi-field output.** Transcript bodies, metadata and the public
   sub-agent target ID are now canonicalized per invalid byte (matching

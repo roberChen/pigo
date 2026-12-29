@@ -306,12 +306,12 @@ func subAgentBlockLabel(block agentcore.SubAgentBlock) string {
 	}
 }
 
-// formatSubAgentBlock renders a bounded metadata summary. D2's full transcript
-// inspector uses full blocks instead; this helper never becomes a bottom row.
+// formatSubAgentBlock renders one bounded metadata row for the preview
+// overview. It never carries full message bodies; the full transcript is only
+// rendered by the fullscreen viewer after the user opens it.
 func formatSubAgentBlock(block agentcore.SubAgentBlock) string {
 	line := fmt.Sprintf("%03d %s", block.Seq, subAgentBlockLabel(block))
-	costOnly := block.Kind == agentcore.SubAgentBlockText || block.Kind == agentcore.SubAgentBlockThinking
-	if detail := sanitizeRowText(block.Detail); detail != "" && !costOnly {
+	if detail := sanitizeRowText(block.Detail); detail != "" {
 		line += "  " + detail
 	}
 	switch block.Kind {
@@ -323,7 +323,7 @@ func formatSubAgentBlock(block agentcore.SubAgentBlock) string {
 			}
 		}
 	}
-	if !block.Done && block.Kind != agentcore.SubAgentBlockUser && !costOnly {
+	if !block.Done && block.Kind != agentcore.SubAgentBlockUser {
 		line += " …"
 	}
 	if block.Tokens > 0 {

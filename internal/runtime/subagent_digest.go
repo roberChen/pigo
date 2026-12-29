@@ -36,6 +36,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/roberChen/pigo/internal/agentcore"
 	"github.com/roberChen/pigo/internal/compaction"
@@ -51,20 +53,19 @@ func (d *subAgentDigest) metaTokens(c agentcore.Content) int {
 // Thinking blocks are always priced even when the legacy wire-capability flag is
 // false. A text block is tagged "text", a reasoning block "thinking", a tool
 // call "tool_call" (carrying the call id and tool name so the later result can
-// land on the same block), an image "image". Detail carries a bounded preview so
-// a renderer can say what the block is about instead of only its type. Seq and
-// Done are filled in by the digest.
+// land on the same block), an image "image". Detail carries a bounded, single-
+// line opening preview so a renderer can say what the block is about instead of
+// only its type; the full body remains in the transcript's full-block store.
+// Seq and Done are filled in by the digest.
 func metaBlockForWire(c agentcore.Content, replaysThinking bool) agentcore.SubAgentBlock {
 	b := agentcore.SubAgentBlock{Tokens: compaction.EstimateContentTokensForWire(c, replaysThinking)}
 	switch c := c.(type) {
 	case agentcore.TextContent:
-		// Text and reasoning carry no preview: the inspector reports what a block
-		// cost, not what it said. The body stays in the child's session, and the
-		// one-line "opening words" preview it used to carry read as a truncated
-		// answer that invited the reader to guess at the rest.
 		b.Kind = agentcore.SubAgentBlockText
+		b.Detail = clipDetail(c.Text)
 	case agentcore.ThinkingContent:
 		b.Kind = agentcore.SubAgentBlockThinking
+		b.Detail = clipDetail(c.Thinking)
 	case agentcore.ToolCallContent:
 		b.Kind = agentcore.SubAgentBlockToolCall
 		b.ToolCallID = c.ID
@@ -77,33 +78,108 @@ func metaBlockForWire(c agentcore.Content, replaysThinking bool) agentcore.SubAg
 	return b
 }
 
+// subAgentDetailMaxScanBytes bounds how many input bytes clipDetail examines.
+// The result is still capped at SubAgentDetailMaxRunes, so streaming metadata
+// updates never scan or allocate in proportion to the full body.
+const subAgentDetailMaxScanBytes = 8 << 10
+
 // clipDetail reduces a body to a single-line preview of at most
 // SubAgentDetailMaxRunes runes. The first non-empty line is used because that is
 // the recognizable part of a streamed answer, a reasoning block or a pasted
 // command; everything after it is detail the inspector does not need.
+//
+// Scanning stops after subAgentDetailMaxScanBytes input bytes. An invalid UTF-8
+// byte is treated as one U+FFFD rune (matching agentcore.NormalizeUTF8) without
+// normalizing the whole string first. A line that cannot be confirmed to end
+// within the scan budget is treated as truncated and gets an ellipsis.
 func clipDetail(s string) string {
-	for _, line := range strings.Split(s, "\n") {
-		line = strings.TrimSpace(sanitizeInline(line))
-		if line == "" {
+	maxRunes := agentcore.SubAgentDetailMaxRunes
+	if maxRunes <= 0 {
+		return ""
+	}
+	limit := len(s)
+	if limit > subAgentDetailMaxScanBytes {
+		limit = subAgentDetailMaxScanBytes
+	}
+	var line []rune
+	started := false
+	overflow := false
+	budgetExhausted := false
+	for i := 0; i < limit; {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			r, size = utf8.RuneError, 1
+		}
+		if i+size > limit {
+			// Do not split a valid multi-byte rune at the scan boundary.
+			if started {
+				budgetExhausted = true
+			}
+			break
+		}
+		i += size
+		if r == '\n' {
+			if started {
+				return finishClipDetail(line, overflow, budgetExhausted, maxRunes)
+			}
+			line = line[:0]
+			overflow = false
 			continue
 		}
-		return trimRunes(line, agentcore.SubAgentDetailMaxRunes)
+		if r == '\t' {
+			r = ' '
+		} else if r < 0x20 || r == 0x7f {
+			continue
+		}
+		if !started {
+			if unicode.IsSpace(r) {
+				continue
+			}
+			started = true
+		}
+		if len(line) < maxRunes {
+			line = append(line, r)
+		} else if !unicode.IsSpace(r) {
+			overflow = true
+		}
 	}
-	return ""
+	if !started {
+		return ""
+	}
+	if limit < len(s) && !budgetExhausted {
+		budgetExhausted = true
+	}
+	return finishClipDetail(line, overflow, budgetExhausted, maxRunes)
 }
 
-// sanitizeInline drops control bytes that would break a one-line layout. Tabs
-// become spaces so a pasted indented command keeps its shape.
-func sanitizeInline(s string) string {
-	return strings.Map(func(r rune) rune {
-		switch {
-		case r == '\t':
-			return ' '
-		case r < 0x20 || r == 0x7f:
-			return -1
+// finishClipDetail applies the old TrimSpace/160-rune preview rules to the
+// bounded first line. Trailing whitespace is ignored when the line ended within
+// budget; an unconfirmed line tail (scan-budget exhaustion) or non-space content
+// after maxRunes is reported with the ellipsis inside the rune cap.
+func finishClipDetail(line []rune, overflow, budgetExhausted bool, maxRunes int) string {
+	// When the scan budget was exhausted without confirming the line end, a
+	// trailing blank is not known to be trimmable; trim only what was actually
+	// collected, but keep the truncation ellipsis. When non-space content exists
+	// past maxRunes, spaces inside the capped prefix are internal, not trailing,
+	// and must not be removed.
+	if !overflow {
+		for len(line) > 0 && unicode.IsSpace(line[len(line)-1]) {
+			line = line[:len(line)-1]
 		}
-		return r
-	}, s)
+	}
+	if len(line) == 0 {
+		return ""
+	}
+	if overflow || budgetExhausted {
+		if len(line) >= maxRunes {
+			return string(line[:maxRunes-1]) + "…"
+		}
+		return string(line) + "…"
+	}
+	if len(line) > maxRunes {
+		return string(line[:maxRunes-1]) + "…"
+	}
+	return string(line)
 }
 
 // trimRunes cuts s to at most max runes, appending an ellipsis when it had to.

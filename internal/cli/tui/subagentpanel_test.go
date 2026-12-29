@@ -152,8 +152,8 @@ func TestFormatSubAgentBlockDetailAndOutcome(t *testing.T) {
 		{"running call", agentcore.SubAgentBlock{Seq: 1, Kind: agentcore.SubAgentBlockToolCall, ToolName: "bash", Detail: "run the test suite"}, "001 tool bash  run the test suite …"},
 		{"finished call", agentcore.SubAgentBlock{Seq: 2, Kind: agentcore.SubAgentBlockToolCall, ToolName: "read", Detail: "check the parser", Result: "package tui", Tokens: 9, Done: true}, "002 tool read  check the parser · 9 tok"},
 		{"failed call", agentcore.SubAgentBlock{Seq: 3, Kind: agentcore.SubAgentBlockToolCall, ToolName: "bash", Detail: "build the project", Result: "error: exit status 1", Failed: true, Done: true}, "003 tool bash  build the project  ✗ error: exit status 1"},
-		{"text is cost only", agentcore.SubAgentBlock{Seq: 4, Kind: agentcore.SubAgentBlockText, Detail: "the opening words", Tokens: 12, Done: true}, "004 text · 12 tok"},
-		{"thinking is cost only", agentcore.SubAgentBlock{Seq: 5, Kind: agentcore.SubAgentBlockThinking, Detail: "pondering", Tokens: 7}, "005 thinking · 7 tok"},
+		{"text overview", agentcore.SubAgentBlock{Seq: 4, Kind: agentcore.SubAgentBlockText, Detail: "the opening words", Tokens: 12, Done: true}, "004 text  the opening words · 12 tok"},
+		{"thinking overview", agentcore.SubAgentBlock{Seq: 5, Kind: agentcore.SubAgentBlockThinking, Detail: "pondering", Tokens: 7}, "005 thinking  pondering … · 7 tok"},
 	}
 	for _, tc := range cases {
 		if got := formatSubAgentBlock(tc.block); got != tc.want {

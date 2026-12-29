@@ -412,8 +412,8 @@ func TestModelSubagentPanelNavigation(t *testing.T) {
 	}
 	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyDown})
 
-	// Enter establishes the preview target. D2 supplies transcript content; D1
-	// never paints bounded metadata as inline transcript rows.
+	// Enter establishes the preview target and paints its metadata overview tail
+	// from the live row blocks; full transcript rows require opening fullscreen.
 	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
 	if got := m.inspector.targetID; got != "b" || m.inspector.mode != inspectorPreview {
 		t.Fatalf("preview after enter: mode=%v target=%q, want preview/b", m.inspector.mode, got)
@@ -422,8 +422,8 @@ func TestModelSubagentPanelNavigation(t *testing.T) {
 	if !strings.Contains(content, "❯ 2/2 · task B") {
 		t.Errorf("selected status row missing:\n%s", content)
 	}
-	if strings.Contains(content, "002 thinking") || strings.Contains(content, "004 tool edit") {
-		t.Errorf("inline expansion returned:\n%s", content)
+	if !strings.Contains(content, "002 thinking  the tokenizer drops EOF") || !strings.Contains(content, "004 tool edit  internal/parse.go") {
+		t.Errorf("metadata overview missing from preview:\n%s", content)
 	}
 
 	// The innermost Esc closes the preview first and leaves the drawer open;

@@ -30,9 +30,14 @@ func TestModelClickOpensSubagentPreviewTarget(t *testing.T) {
 		t.Fatalf("click target=%q mode=%v, want task-1/preview", got, m.inspector.mode)
 	}
 	content := stripANSI(m.renderContent())
-	for _, leaked := range []string{"the tokenizer drops EOF", "I'll update the lexer"} {
-		if strings.Contains(content, leaked) {
-			t.Fatalf("status area leaked child text %q:\n%s", leaked, content)
+	for _, want := range []string{
+		"001 user  fix the parser",
+		"002 thinking  the tokenizer drops EOF",
+		"003 text  I'll update the lexer.",
+		"004 tool edit  internal/parse.go",
+	} {
+		if !strings.Contains(content, want) {
+			t.Fatalf("preview overview missing metadata %q:\n%s", want, content)
 		}
 	}
 	if got := strings.Count(m.View().Content, "\n"); got != 23 {

@@ -138,9 +138,9 @@ func TestTaskEmitsSubAgentProgress(t *testing.T) {
 		case agentcore.SubAgentBlockToolResult:
 			t.Errorf("unmerged tool result block in the chain: %+v", block)
 		case agentcore.SubAgentBlockText:
-			// A text block reports its cost, not its body: the child's answer stays
-			// in the child.
-			sawText = block.Done && block.Tokens > 0 && block.Detail == ""
+			// A text block reports its bounded first-line preview and its cost;
+			// the full answer stays in the child transcript.
+			sawText = block.Done && block.Tokens > 0 && block.Detail == "child final report"
 		}
 	}
 	if !sawUser || !sawTool || !sawText {
