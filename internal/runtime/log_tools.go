@@ -1811,9 +1811,10 @@ func (t *SessionLogTool) resolveJobChildSession(ctx context.Context, jobID strin
 	if t.Jobs == nil {
 		return "", fmt.Errorf("session_log: job_id %q cannot be resolved in this run (no job registry); pass session_id instead", jobID)
 	}
-	job, ok := t.Jobs.Get(jobID)
+	t.Jobs.recoverForContext(ctx)
+	job, ok := t.Jobs.GetForContext(ctx, jobID)
 	if !ok {
-		return "", fmt.Errorf("session_log: unknown job %q", jobID)
+		return "", fmt.Errorf("session_log: unknown or out-of-scope job %q", jobID)
 	}
 	if !sessionLogJobInScope(ctx, job) {
 		return "", fmt.Errorf("session_log: job %q is not visible in the current session scope", jobID)

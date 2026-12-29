@@ -135,6 +135,7 @@ type SubAgentJobs struct {
 	toolLedger map[string]*toolOutcomeReservation
 	recovered  map[string]bool
 	recovering map[string]bool
+	closed     bool
 }
 
 // liveChild is one running child's inspector metadata.
@@ -342,9 +343,14 @@ func (r *SubAgentJobs) Close() {
 	if r == nil {
 		return
 	}
+	r.mu.Lock()
+	r.closed = true
+	r.mu.Unlock()
 	r.storeMu.Lock()
 	stores := r.stores
 	r.stores = nil
+	r.recovered = nil
+	r.recovering = nil
 	r.storeMu.Unlock()
 	for _, s := range stores {
 		_ = s.Close()
@@ -354,12 +360,16 @@ func (r *SubAgentJobs) Close() {
 // CloseIdleStoresExcept releases durable stores for sessions other than keep
 // that have no running background jobs. /new and /resume switch sessions in the
 // same host; without this each switch would retain an owner lock until Close.
+// SessionStoreDir returns the configured session/outcome store root.
+func (r *SubAgentJobs) SessionStoreDir() string { return r.outcomeStoreDir() }
+
 func (r *SubAgentJobs) CloseIdleStoresExcept(keep string) {
 	if r == nil {
 		return
 	}
 	r.mu.Lock()
 	active := make(map[string]bool)
+	nonDelivered := make(map[string]bool)
 	for _, j := range r.jobs {
 		j.mu.Lock()
 		running := j.status == JobRunning
@@ -369,11 +379,41 @@ func (r *SubAgentJobs) CloseIdleStoresExcept(keep string) {
 			active[orig] = true
 		}
 	}
+	for _, st := range r.outcomes {
+		if st == nil || st.SessionID == "" {
+			continue
+		}
+		// Switching contexts discards in-memory persistence suppression so a
+		// later resume can re-offer the durable pending outcome.
+		if st.SessionID != keep && (st.State == "persist_failed" || st.Suppressed) {
+			st.State = "pending"
+			st.Suppressed = false
+			st.LeaseToken = ""
+		}
+		if st.State != "delivered" {
+			nonDelivered[st.SessionID] = true
+		}
+	}
+	for _, st := range r.outcomes {
+		if st != nil && st.SessionID != keep && st.State == "pending" && !st.Suppressed {
+			nonDelivered[st.SessionID] = true
+		}
+	}
 	r.mu.Unlock()
 	r.storeMu.Lock()
+	for sid := range r.recovered {
+		if sid != keep {
+			delete(r.recovered, sid)
+		}
+	}
+	for sid := range r.recovering {
+		if sid != keep {
+			delete(r.recovering, sid)
+		}
+	}
 	var closeList []*SubAgentOutcomeStore
 	for sid, st := range r.stores {
-		if sid == keep || active[sid] {
+		if sid == keep || active[sid] || nonDelivered[sid] {
 			continue
 		}
 		closeList = append(closeList, st)
@@ -936,10 +976,21 @@ func (j *subAgentJob) describeMessageLocked() agentcore.AgentMessage {
 		}
 	} else {
 		b.WriteString("status: done\n")
+		report := j.result
 		if j.outcome != nil {
 			fmt.Fprintf(&b, "outcome_id: %s\n", j.outcome.OutcomeID)
+			fmt.Fprintf(&b, "durable: %t\n", j.outcome.Durable)
+			if j.outcome.PersistError != "" {
+				fmt.Fprintf(&b, "persist_error: %s\n", j.outcome.PersistError)
+			}
+			if j.outcome.Report != "" {
+				report = j.outcome.Report
+				if j.outcome.ReportTruncated {
+					fmt.Fprintf(&b, "[report truncated at %d of %d bytes]\n", len(report), j.outcome.ReportBytes)
+				}
+			}
 		}
-		b.WriteString("report:\n" + redact.Redact(j.result))
+		b.WriteString("report:\n" + redact.Redact(report))
 	}
 	// Origin marks this as a harness-injected turn, not something the human typed:
 	// the model must see it as input, but a resumed session must not replay the

@@ -175,8 +175,11 @@ func (t *TaskOutputTool) Execute(ctx context.Context, callID string, args json.R
 		if outcome == nil {
 			outcome = buildJobOutcome(job, result, sessionID, err)
 		}
-		_, rerr := t.reserveOutcomeIDs(ctx, callID, []string{outcome.OutcomeID})
+		reservedIDs, rerr := t.reserveOutcomeIDs(ctx, callID, []string{outcome.OutcomeID})
 		f := outcomeFailureResult(outcome, fmt.Errorf("job %s (agent %s) %s: %w", id, job.Agent(), outcome.Status, err))
+		if tf, ok := f.(*subAgentToolFailure); ok {
+			tf.result.OutcomeIDs = reservedIDs
+		}
 		if rerr != nil {
 			f = markFailureReservation(f, rerr)
 		}
@@ -195,6 +198,9 @@ func (t *TaskOutputTool) Execute(ctx context.Context, callID string, args json.R
 		details["outcomeId"] = outcome.OutcomeID
 		details["outcome"] = outcome
 		details["durable"] = outcome.Durable
+		if outcome.PersistError != "" {
+			details["persistError"] = outcome.PersistError
+		}
 	}
 	report := result
 	if outcome != nil && outcome.Report != "" {
@@ -380,6 +386,9 @@ func batchJobResult(jobs []*subAgentJob) agentcore.AgentToolResult {
 			entry["outcomeId"] = outcome.OutcomeID
 			entry["outcome"] = outcome
 			entry["durable"] = outcome.Durable
+			if outcome.PersistError != "" {
+				entry["persistError"] = outcome.PersistError
+			}
 			if e.status != JobRunning {
 				outcomeIDs = append(outcomeIDs, outcome.OutcomeID)
 			}

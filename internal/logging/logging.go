@@ -221,6 +221,50 @@ func ConfigureForTest(t TestCleanup, opts Options) error {
 	return nil
 }
 
+// Handle is an independent logging destination that does not touch the
+// process-global configuration. It is used by the sub-agent RPC server so
+// concurrent per-request log roots stay isolated.
+type Handle struct {
+	p *process
+}
+
+// Open creates an independent logging destination from opts. The returned
+// logger writes only to this handle; callers must Close the handle to release
+// its writer and owner lock.
+func Open(opts Options) (*Handle, *slog.Logger, error) {
+	p, err := start(opts)
+	if err != nil {
+		return nil, nil, err
+	}
+	return &Handle{p: p}, slog.New(newJSONLHandler(p.writer, p.level, p.component)), nil
+}
+
+// Close stops the independent destination. It is idempotent.
+func (h *Handle) Close() error {
+	if h == nil || h.p == nil {
+		return nil
+	}
+	p := h.p
+	h.p = nil
+	return p.stop()
+}
+
+// RootDir returns this handle's log root.
+func (h *Handle) RootDir() string {
+	if h == nil || h.p == nil {
+		return ""
+	}
+	return h.p.rootDir
+}
+
+// ProcessDir returns this handle's per-request process directory.
+func (h *Handle) ProcessDir() string {
+	if h == nil || h.p == nil {
+		return ""
+	}
+	return h.p.processDir
+}
+
 // Close shuts down the configured destination and returns the process to
 // discard. The per-process directory and its logs stay on disk; releasing the
 // owner lock is what makes them reclaimable. Close is idempotent and returns nil

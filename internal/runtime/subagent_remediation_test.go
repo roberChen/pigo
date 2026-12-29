@@ -52,8 +52,10 @@ func TestOutcomeStoreRejectsUnsafePathsAndBounds(t *testing.T) {
 	if _, ok := store.Get(bigID); ok {
 		t.Fatal("Get accepted an oversized outcome file")
 	}
-	if got, err := store.LoadPendingWithError(); err != nil {
-		t.Fatalf("LoadPendingWithError: %v", err)
+	// Invalid pending entries are not silently ignored: recovery keeps an
+	// explicit error so it retries/records instead of marking complete.
+	if got, err := store.LoadPendingWithError(); err == nil {
+		t.Fatalf("LoadPendingWithError = %v, want explicit error for invalid pending entry", got)
 	} else {
 		for _, o := range got {
 			if o != nil && o.OutcomeID == bigID {
@@ -128,8 +130,38 @@ func TestOutcomeStoreRetentionAndTentativeCleanup(t *testing.T) {
 	}
 	store2 := openOutcomeStore(root, "sess-ret")
 	defer store2.Close()
-	if _, err := os.Stat(tentativePath); !os.IsNotExist(err) {
-		t.Fatalf("stale tentative outcome was not cleaned: %v", err)
+	if _, err := os.Stat(tentativePath); err != nil {
+		t.Fatalf("tentative crash record was discarded before recovery promotion: %v", err)
+	}
+}
+
+func TestTentativePromotedOnRecovery(t *testing.T) {
+	root := t.TempDir()
+	parent := "sess-tent-promote"
+	jobs1 := NewSubAgentJobs()
+	jobs1.SetSessionStoreDir(root)
+	store := jobs1.storeForSession(parent)
+	id := newOutcomeID()
+	res := SubAgentRunResult{
+		Text: "crash tentative report", SessionID: "child-tent", Status: OutcomeStatusDone,
+		Command: "pigo", ChildPID: 42,
+	}
+	if err := WriteTentativeOutcome(store.tentativeDir, id, res); err != nil {
+		t.Fatalf("WriteTentativeOutcome: %v", err)
+	}
+	jobs1.Close()
+
+	jobs2 := NewSubAgentJobs()
+	defer jobs2.Close()
+	jobs2.SetSessionStoreDir(root)
+	ctx := agentcore.WithSessionID(context.Background(), parent)
+	jobs2.recoverForContext(ctx)
+	pendingPath := filepath.Join(root, "state", parent, "pending", id+".json")
+	if _, err := os.Stat(pendingPath); err != nil {
+		t.Fatalf("tentative outcome was not promoted to pending: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "state", parent, "tentative", id+".json")); !os.IsNotExist(err) {
+		t.Fatalf("tentative file remained after promotion: %v", err)
 	}
 }
 
@@ -339,14 +371,20 @@ func TestRecoveryRetryAndSessionLogJobID(t *testing.T) {
 	store.mu.Lock()
 	store.pendingDir = original
 	store.mu.Unlock()
-	jobs2.recoverForContext(ctx)
-	if _, ok := jobs2.GetForContext(ctx, jobID); !ok {
-		t.Fatalf("recovered job %q not visible after retry", jobID)
-	}
+	// Direct session_log(job_id) must trigger recovery itself (no prior
+	// task_output/GetForContext preload).
 	tool := &SessionLogTool{Jobs: jobs2, SessionDir: root}
+	pend, perr := store.LoadPendingWithError()
+	t.Logf("DEBUG load pending=%d err=%v jobs=%d recovered=%v", len(pend), perr, len(jobs2.jobs), jobs2.recovered)
 	child, err := tool.resolveJobChildSession(ctx, jobID)
+	jobs2.mu.Lock()
+	t.Logf("DEBUG after resolve jobs=%d recovered=%v err=%v", len(jobs2.jobs), jobs2.recovered, err)
+	for id := range jobs2.jobs {
+		t.Logf("DEBUG job %q", id)
+	}
+	jobs2.mu.Unlock()
 	if err != nil || child != "child-rec" {
-		t.Fatalf("resolveJobChildSession = (%q, %v), want child-rec", child, err)
+		t.Fatalf("direct resolveJobChildSession = (%q, %v), want child-rec", child, err)
 	}
 }
 

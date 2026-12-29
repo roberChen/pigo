@@ -69,7 +69,8 @@ func applyProcessResult(o *SubAgentOutcome, res SubAgentRunResult, command strin
 	} else if res.PartialText != "" {
 		o.Report = res.PartialText
 	}
-	parentOwnedStatus := o.Status == OutcomeStatusTimeout || o.Status == OutcomeStatusCancelled || o.ErrorClass == "shutdown"
+	parentOwnedStatus := o.Status == OutcomeStatusTimeout || o.Status == OutcomeStatusCancelled ||
+		o.ErrorClass == "shutdown" || o.ErrorClass == "process" || o.ErrorClass == "rpc" || o.ErrorClass == "panic"
 	if res.Status != "" && !parentOwnedStatus {
 		o.Status = res.Status
 	}
@@ -199,6 +200,10 @@ func RemoveTentativeOutcome(dir, outcomeID string) {
 // child: its session store root and its log root. The child rejects path
 // parameters outside this whitelist.
 func subAgentAllowedRoots() []string {
+	return subAgentAllowedRootsFor(subAgentSessionDir())
+}
+
+func subAgentAllowedRootsFor(storeDir string) []string {
 	var roots []string
 	add := func(p string) {
 		if strings.TrimSpace(p) == "" {
@@ -216,7 +221,7 @@ func subAgentAllowedRoots() []string {
 		}
 		roots = append(roots, abs)
 	}
-	add(subAgentSessionDir())
+	add(storeDir)
 	add(logging.RootDir())
 	return roots
 }
@@ -224,11 +229,13 @@ func subAgentAllowedRoots() []string {
 // subAgentProcessDirs returns the parent-resolved tentative/inbox directories
 // for a process child. Empty parent session yields empty paths.
 func subAgentProcessDirs(parentSession string) (tentative, inbox string) {
-	if parentSession == "" {
-		return "", ""
-	}
-	dir := subAgentSessionDir()
-	if dir == "" {
+	return subAgentProcessDirsIn(subAgentSessionDir(), parentSession)
+}
+
+// subAgentProcessDirsIn resolves tentative/inbox dirs under an explicit session
+// store root (custom host stores included).
+func subAgentProcessDirsIn(dir, parentSession string) (tentative, inbox string) {
+	if parentSession == "" || dir == "" {
 		return "", ""
 	}
 	base := session.SessionStateBase(dir, parentSession)

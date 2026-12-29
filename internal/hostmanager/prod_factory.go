@@ -122,16 +122,17 @@ func (f *prodFactory) NewSession(ctx context.Context, cfg SessionConfig) (agenth
 }
 
 // applyOwnerSubAgentDelivery wires the manager's owner attachment signal into
-// the per-session Spec. AutoIdle is enabled only when the server explicitly
-// opted in AND the owner is attached at assembly time; otherwise the session
-// stays Deferred (the remote/ACP safe default).
+// the per-session Spec. When the server explicitly opts in, the watcher starts
+// in AutoIdle mode but stays gated on OwnerAttached; attaching an owner after
+// assembly closes OwnerWake and lets the watcher begin. Without opt-in the
+// remote/ACP safe default remains Deferred.
 func applyOwnerSubAgentDelivery(spec *agenthost.Spec, autoIdle bool, cfg SessionConfig) {
 	if spec == nil || cfg.ownerWatch == nil {
 		return
 	}
 	spec.OwnerAttached = cfg.ownerWatch.Attached
 	spec.OwnerWake = cfg.ownerWatch.Wake
-	if autoIdle && cfg.ownerWatch.Attached() {
+	if autoIdle {
 		spec.SubAgentDelivery = agenthost.SubAgentDeliveryAutoIdle
 	}
 }

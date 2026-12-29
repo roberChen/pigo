@@ -122,11 +122,11 @@ func newOutcomeID() string {
 func outcomeStatus(ctx context.Context, stopReason string, err error) string {
 	cause := context.Cause(ctx)
 	switch {
-	case errors.Is(cause, ErrSubAgentTimeout) || errors.Is(ctx.Err(), context.DeadlineExceeded):
+	case errors.Is(cause, ErrSubAgentTimeout) || errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, ErrSubAgentTimeout) || errors.Is(err, context.DeadlineExceeded):
 		return OutcomeStatusTimeout
-	case errors.Is(cause, ErrSubAgentShutdown):
+	case errors.Is(cause, ErrSubAgentShutdown) || errors.Is(err, ErrSubAgentShutdown):
 		return OutcomeStatusFailed
-	case errors.Is(cause, ErrSubAgentCancelled) || errors.Is(ctx.Err(), context.Canceled):
+	case errors.Is(cause, ErrSubAgentCancelled) || errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, ErrSubAgentCancelled) || errors.Is(err, context.Canceled):
 		return OutcomeStatusCancelled
 	case stopReason == agentcore.StopReasonAborted:
 		return OutcomeStatusAborted
@@ -141,11 +141,11 @@ func outcomeStatus(ctx context.Context, stopReason string, err error) string {
 func errorClassOf(ctx context.Context, stopReason string, err error) string {
 	cause := context.Cause(ctx)
 	switch {
-	case errors.Is(cause, ErrSubAgentTimeout) || errors.Is(ctx.Err(), context.DeadlineExceeded):
+	case errors.Is(cause, ErrSubAgentTimeout) || errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, ErrSubAgentTimeout) || errors.Is(err, context.DeadlineExceeded):
 		return "timeout"
-	case errors.Is(cause, ErrSubAgentShutdown):
+	case errors.Is(cause, ErrSubAgentShutdown) || errors.Is(err, ErrSubAgentShutdown):
 		return "shutdown"
-	case errors.Is(cause, ErrSubAgentCancelled) || errors.Is(ctx.Err(), context.Canceled):
+	case errors.Is(cause, ErrSubAgentCancelled) || errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, ErrSubAgentCancelled) || errors.Is(err, context.Canceled):
 		return "cancelled"
 	case stopReason == agentcore.StopReasonAborted:
 		return "aborted"
@@ -442,6 +442,9 @@ func outcomeDetails(o *SubAgentOutcome) map[string]any {
 		"agent":     o.Agent,
 		"durable":   o.Durable,
 		"outcome":   o,
+	}
+	if o.PersistError != "" {
+		m["persistError"] = o.PersistError
 	}
 	if o.ChildSessionID != "" {
 		m["sessionId"] = o.ChildSessionID

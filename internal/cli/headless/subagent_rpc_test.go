@@ -77,8 +77,8 @@ func TestRunSubAgentRPCValidation(t *testing.T) {
 		{"missing model", `{"jsonrpc":"2.0","id":3,"method":"` + runtime.SubAgentRPCMethod + `","params":{"prompt":"x"}}`, -32602, "prompt and model are required"},
 		{"unsupported rpc version", `{"jsonrpc":"2.0","id":4,"method":"` + runtime.SubAgentRPCMethod + `","params":{"prompt":"x","model":"m","rpcVersion":99}}`, -32602, "unsupported rpcVersion"},
 		{"negative timeout", `{"jsonrpc":"2.0","id":5,"method":"` + runtime.SubAgentRPCMethod + `","params":{"prompt":"x","model":"m","rpcVersion":2,"timeoutMs":-1}}`, -32602, "negative timeoutMs"},
-		{"logDir outside allowed roots", `{"jsonrpc":"2.0","id":6,"method":"` + runtime.SubAgentRPCMethod + `","params":{"prompt":"x","model":"m","rpcVersion":2,"logDir":"/tmp/pigo-outside-root","allowedRoots":["` + strings.ReplaceAll(t.TempDir(), `\`, `\\`) + `"]}}`, -32602, "outside allowedRoots"},
-		{"path without allowed roots", `{"jsonrpc":"2.0","id":7,"method":"` + runtime.SubAgentRPCMethod + `","params":{"prompt":"x","model":"m","rpcVersion":2,"tentativeDir":"/tmp/tent"}}`, -32602, "without allowedRoots"},
+		{"logDir outside trusted roots", `{"jsonrpc":"2.0","id":6,"method":"` + runtime.SubAgentRPCMethod + `","params":{"prompt":"x","model":"m","rpcVersion":2,"logDir":"/tmp/pigo-outside-root","allowedRoots":["` + strings.ReplaceAll(t.TempDir(), `\`, `\\`) + `"]}}`, -32602, "without trusted allowed roots"},
+		{"path without trusted roots", `{"jsonrpc":"2.0","id":7,"method":"` + runtime.SubAgentRPCMethod + `","params":{"prompt":"x","model":"m","rpcVersion":2,"tentativeDir":"/tmp/tent"}}`, -32602, "without trusted allowed roots"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -191,4 +191,24 @@ func (s stubTool) ExecutionMode() agentcore.ToolExecutionMode {
 }
 func (s stubTool) Execute(context.Context, string, json.RawMessage, agentcore.ToolUpdateFunc) (agentcore.AgentToolResult, error) {
 	return agentcore.AgentToolResult{}, nil
+}
+
+func TestValidateSubAgentRPCPathsTrustedRoots(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv(runtime.SubAgentAllowedRootsEnv, root)
+	if err := validateSubAgentRPCPaths(runtime.SubAgentRunParams{
+		LogDir: root, RPCVersion: 2, AllowedRoots: []string{"/"},
+	}); err != nil {
+		t.Fatalf("trusted env root rejected: %v", err)
+	}
+	outside := t.TempDir()
+	if err := validateSubAgentRPCPaths(runtime.SubAgentRunParams{
+		LogDir: outside, RPCVersion: 2, AllowedRoots: []string{"/"},
+	}); err == nil || !strings.Contains(err.Error(), "outside") && !strings.Contains(err.Error(), "trusted") {
+		t.Fatalf("request-supplied AllowedRoots self-authorized outside path: %v", err)
+	}
+	t.Setenv(runtime.SubAgentAllowedRootsEnv, "/")
+	if err := validateSubAgentRPCPaths(runtime.SubAgentRunParams{LogDir: root, RPCVersion: 2}); err == nil || !strings.Contains(err.Error(), "too broad") {
+		t.Fatalf("filesystem root allowed root = %v, want too broad", err)
+	}
 }

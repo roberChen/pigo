@@ -5,10 +5,14 @@ package runtime
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/roberChen/pigo/internal/agentcore"
+	"github.com/roberChen/pigo/internal/logging"
 	"github.com/roberChen/pigo/internal/session"
 )
 
@@ -45,53 +49,143 @@ func (r *SubAgentJobs) recoverSession(sessionID string) {
 
 	store := r.storeForSession(sessionID)
 	if store == nil || !store.Durable() {
-		// Nothing durable to recover; mark done so repeated reads do not retry.
-		done = true
+		if r.outcomeStoreDir() == "" {
+			// Explicitly sessionless/memory-only: there is no durable source to
+			// recover, so repeated reads need not retry.
+			done = true
+		}
+		// A configured root that failed to open (permissions, regular file, race)
+		// is transient: leave recovery unmarked so a later retry can reopen it.
 		return
 	}
 	// Full-session dedupe: if the parent session file already contains an
 	// OutcomeID, it was persisted before a crash/restart and must be committed
-	// rather than injected again.
+	// rather than injected again. A read failure must not silently skip dedupe.
 	if dir := r.outcomeStoreDir(); dir != "" {
-		if st, err := session.NewStore(dir); err == nil {
-			_, entries, lerr := st.LoadEntries(sessionID)
-			if lerr == nil {
-				var ids []string
-				for _, e := range entries {
-					switch m := e.Message.(type) {
-					case agentcore.UserMessage:
-						ids = append(ids, m.OutcomeIDs...)
-					case agentcore.ToolResultMessage:
-						ids = append(ids, m.OutcomeIDs...)
-					}
+		st, err := session.NewStore(dir)
+		if err != nil {
+			logging.Resolve(context.Background()).With("component", "subagent.recovery", "session_id", sessionID).Warn("session store open failed during outcome recovery", "error", err)
+			return
+		}
+		_, entries, lerr := st.LoadEntries(sessionID)
+		if lerr != nil && !errors.Is(lerr, os.ErrNotExist) {
+			logging.Resolve(context.Background()).With("component", "subagent.recovery", "session_id", sessionID).Warn("session history read failed during outcome recovery", "error", lerr)
+			return
+		}
+		if lerr == nil {
+			var ids []string
+			for _, e := range entries {
+				switch m := e.Message.(type) {
+				case agentcore.UserMessage:
+					ids = append(ids, m.OutcomeIDs...)
+				case agentcore.ToolResultMessage:
+					ids = append(ids, m.OutcomeIDs...)
 				}
-				if len(ids) > 0 {
-					if err := store.Commit(ids); err != nil {
-						// Keep the recovery unmarked so a later read retries; no
-						// outcomes have been published yet.
-						return
-					}
+			}
+			if len(ids) > 0 {
+				if err := store.Commit(ids); err != nil {
+					logging.Resolve(context.Background()).With("component", "subagent.recovery", "session_id", sessionID).Warn("outcome history dedupe commit failed", "error", err)
+					return
 				}
 			}
 		}
 	}
+	// Promote crash-left tentative results to durable pending before reading.
+	if _, perr := r.promoteTentatives(store); perr != nil {
+		logging.Resolve(context.Background()).With("component", "subagent.recovery", "session_id", sessionID).Warn("tentative outcome promotion failed", "error", perr)
+	}
 	pending, perr := store.LoadPendingWithError()
-	if perr != nil {
-		// Transient store read failure: leave recovery unmarked for retry.
-		return
+	loadErr := perr
+	if len(pending) > 0 {
+		for _, o := range pending {
+			r.recoverOutcome(store, o, false, time.Now())
+		}
 	}
 	delivered, derr := store.LoadDeliveredWithError()
-	if derr != nil {
+	if len(delivered) > 0 {
+		for _, o := range delivered {
+			r.recoverOutcome(store, o, true, time.Now())
+		}
+	}
+	if loadErr != nil || derr != nil {
+		// Preserve diagnostics and retry; do not mark recovery complete while
+		// valid pending/delivered records could not be read.
+		logging.Resolve(context.Background()).With("component", "subagent.recovery", "session_id", sessionID).Warn("outcome store scan incomplete", "pending_error", loadErr, "delivered_error", derr)
 		return
 	}
-	now := time.Now()
-	for _, o := range pending {
-		r.recoverOutcome(store, o, false, now)
-	}
-	for _, o := range delivered {
-		r.recoverOutcome(store, o, true, now)
-	}
 	done = true
+}
+
+// promoteTentatives converts crash-left process tentative results into durable
+// pending outcomes, then removes each tentative file only after the durable
+// pending write succeeded. A failed write keeps the tentative record for retry.
+func (r *SubAgentJobs) promoteTentatives(store *SubAgentOutcomeStore) (int, error) {
+	if store == nil || !store.Durable() || store.tentativeDir == "" {
+		return 0, nil
+	}
+	entries, err := os.ReadDir(store.tentativeDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	promoted := 0
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		id := strings.TrimSuffix(e.Name(), ".json")
+		if !validOutcomeID(id) {
+			return promoted, fmt.Errorf("tentative outcome has invalid id %q", e.Name())
+		}
+		res, ok := ReadTentativeOutcome(store.tentativeDir, id)
+		if !ok {
+			return promoted, fmt.Errorf("tentative outcome %s is unreadable or invalid", id)
+		}
+		o := outcomeFromTentative(id, store.sessionID, res)
+		durable, perr := store.PutPending(o)
+		if perr != nil || !durable {
+			if perr == nil {
+				perr = errors.New("pending outcome was not durable")
+			}
+			return promoted, fmt.Errorf("promote tentative %s: %w", id, perr)
+		}
+		RemoveTentativeOutcome(store.tentativeDir, id)
+		promoted++
+	}
+	return promoted, nil
+}
+
+func outcomeFromTentative(id, sessionID string, res SubAgentRunResult) *SubAgentOutcome {
+	status := res.Status
+	if status == "" {
+		if res.ErrorMessage != "" || res.ErrorClass != "" {
+			status = OutcomeStatusFailed
+		} else {
+			status = OutcomeStatusDone
+		}
+	}
+	report := res.Text
+	if report == "" {
+		report = res.PartialText
+	}
+	o := &SubAgentOutcome{
+		OutcomeID: id, RunID: id, ParentSessionID: sessionID,
+		Status: status, ErrorClass: res.ErrorClass, StopReason: res.StopReason,
+		ErrorMessage: res.ErrorMessage, ErrorCauses: res.ErrorCauses,
+		Error: res.ErrorMessage, Report: report, ReportBytes: res.ReportBytes,
+		ReportTruncated: res.ReportTruncated, ChildSessionID: res.SessionID,
+		SessionPath: res.SessionPath, LogDir: res.LogDir, LogPath: res.LogPath,
+		StderrTail: res.StderrTail, Command: res.Command, ChildPID: res.ChildPID,
+		ExitCode: res.ExitCode, Signal: res.Signal, RPCErrorCode: res.RPCErrorCode,
+		FinishedAt: time.Now(), ScopeKind: SubAgentScopeSession,
+		ScopeToken: stableSessionScopeToken(sessionID),
+	}
+	if o.ReportBytes == 0 {
+		o.ReportBytes = int64(len(report))
+	}
+	return normalizeOutcome(o)
 }
 
 func (r *SubAgentJobs) recoverOutcome(store *SubAgentOutcomeStore, o *SubAgentOutcome, delivered bool, now time.Time) {
@@ -110,21 +204,33 @@ func (r *SubAgentJobs) recoverOutcome(store *SubAgentOutcomeStore, o *SubAgentOu
 	if _, exists := r.outcomes[o.OutcomeID]; exists {
 		return
 	}
-	st := &subAgentOutcomeState{OutcomeID: o.OutcomeID, SessionID: o.ParentSessionID, Store: store, State: "pending", JobID: o.JobID}
-	if delivered {
-		st.State = "delivered"
-	}
-	r.outcomes[o.OutcomeID] = st
 	jobID := o.JobID
 	if jobID == "" {
 		jobID = "out-" + o.OutcomeID
 	}
 	if existing := r.jobs[jobID]; existing != nil {
-		if existing.outcome == nil {
-			existing.outcome = o
+		existing.mu.Lock()
+		same := existing.outcome != nil && existing.outcome.OutcomeID == o.OutcomeID
+		existing.mu.Unlock()
+		if same {
+			return
 		}
-		return
+		// job-N ids are process-local and restart at job-1. Never attach an old
+		// outcome to a replacement live job; give the recovered outcome its own
+		// synthetic, stable id instead.
+		jobID = o.JobID + "-recovered-" + o.OutcomeID
+		if o.JobID == "" {
+			jobID = "out-" + o.OutcomeID
+		}
+		if existing2 := r.jobs[jobID]; existing2 != nil {
+			return
+		}
 	}
+	st := &subAgentOutcomeState{OutcomeID: o.OutcomeID, SessionID: o.ParentSessionID, Store: store, State: "pending", JobID: jobID}
+	if delivered {
+		st.State = "delivered"
+	}
+	r.outcomes[o.OutcomeID] = st
 	status := JobDone
 	var jerr error
 	if o.Status != "" && o.Status != OutcomeStatusDone {

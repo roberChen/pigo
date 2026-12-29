@@ -24,6 +24,7 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -237,6 +238,11 @@ const SubAgentRPCMethod = "subagent/run"
 // SubAgentRPCFlag is the command-line flag the parent launches the pigo
 // subprocess with so it enters the sub-agent RPC server mode: "--subagent-rpc".
 const SubAgentRPCFlag = "--subagent-rpc"
+
+// SubAgentAllowedRootsEnv carries the parent's trusted path whitelist to a
+// process child. It is supplied by the parent's environment, not by the RPC
+// request, so a request cannot authorize its own arbitrary paths.
+const SubAgentAllowedRootsEnv = "PIGO_SUBAGENT_ALLOWED_ROOTS"
 
 // SubAgentSpec declares a spawnable sub-agent: its identity (surfaced to the
 // model as a tool), the system prompt and tools its child context runs with,
@@ -782,8 +788,17 @@ func (t *SubAgentTool) executeGoroutine(ctx context.Context, spec SubAgentSpec, 
 		m["sessionId"] = sessionID
 	}
 	m["agent"] = spec.Name
+	report := text
+	if outcome.Report != "" {
+		report = outcome.Report
+	}
+	if spec.Jobs != nil && outcome.PersistError != "" &&
+		!strings.Contains(outcome.PersistError, "no sub-agent job registry") &&
+		!strings.Contains(outcome.PersistError, "no parent session") {
+		report += "\n\n[warning: sub-agent outcome was kept in memory only (not crash-durable): " + redact.Redact(outcome.PersistError) + "]"
+	}
 	res := agentcore.AgentToolResult{
-		Content: agentcore.ContentList{agentcore.NewTextContent(redact.Redact(text))},
+		Content: agentcore.ContentList{agentcore.NewTextContent(redact.Redact(report))},
 		Details: m, OutcomeIDs: []string{outcome.OutcomeID},
 	}
 	if rerr != nil {
@@ -1191,8 +1206,15 @@ func (t *SubAgentTool) executeProcess(ctx context.Context, spec SubAgentSpec, id
 	parentSession := agentcore.SessionIDFromContext(ctx)
 	scopeKind, scopeToken := subAgentScopeFromContext(ctx)
 	outcomeID := newOutcomeID()
-	tentativeDir, inboxDir := subAgentProcessDirs(parentSession)
-	defer RemoveTentativeOutcome(tentativeDir, outcomeID)
+	storeDir := ""
+	if spec.Jobs != nil {
+		storeDir = spec.Jobs.SessionStoreDir()
+	}
+	if storeDir == "" {
+		storeDir = subAgentSessionDir()
+	}
+	tentativeDir, inboxDir := subAgentProcessDirsIn(storeDir, parentSession)
+	allowedRoots := subAgentAllowedRootsFor(storeDir)
 	params := SubAgentRunParams{
 		Prompt:          prompt,
 		SystemPrompt:    spec.SystemPrompt,
@@ -1216,12 +1238,12 @@ func (t *SubAgentTool) executeProcess(ctx context.Context, spec SubAgentSpec, id
 		TentativeDir:    tentativeDir,
 		InboxDir:        inboxDir,
 		Correlation:     id,
-		AllowedRoots:    subAgentAllowedRoots(),
+		AllowedRoots:    allowedRoots,
 	}
 	if parentSession != "" {
 		// The subprocess environment is scrubbed of PIGO_HOME, so the parent
 		// resolves the store directory explicitly and forwards it.
-		params.SessionDir = subAgentSessionDir()
+		params.SessionDir = storeDir
 	}
 	if cfg.Compaction != nil {
 		params.Compaction = compactionSettingsFrom(*cfg.Compaction)
@@ -1234,6 +1256,12 @@ func (t *SubAgentTool) executeProcess(ctx context.Context, spec SubAgentSpec, id
 	if err != nil || (res.Status != "" && res.Status != OutcomeStatusDone) {
 		if tent, ok := ReadTentativeOutcome(tentativeDir, outcomeID); ok {
 			mergeTentativeResult(&res, tent)
+		}
+		if err != nil {
+			// A crash tentative may carry done; a parent transport failure still
+			// owns the terminal status and error class.
+			res.Status = ""
+			res.ErrorClass = ""
 		}
 	}
 	command := resolveProcessCommand(cfg)
@@ -1265,6 +1293,9 @@ func (t *SubAgentTool) executeProcess(ctx context.Context, spec SubAgentSpec, id
 			"command", outcome.Command, "child_pid", outcome.ChildPID, "exit_code", outcome.ExitCode, "signal", outcome.Signal,
 			"rpc_error_code", outcome.RPCErrorCode, "stderr_tail", outcome.StderrTail)
 		rerr := t.recordForegroundOutcome(ctx, spec, outcome, id)
+		if outcome.Durable {
+			RemoveTentativeOutcome(tentativeDir, outcomeID)
+		}
 		return agentcore.AgentToolResult{}, markFailureReservation(outcomeFailureResult(outcome, runErr), rerr)
 	}
 	text := res.Text
@@ -1274,6 +1305,7 @@ func (t *SubAgentTool) executeProcess(ctx context.Context, spec SubAgentSpec, id
 	if res.SessionID != "" && !strings.Contains(text, "[sub-agent session: "+res.SessionID+"]") {
 		text += fmt.Sprintf("\n\n[sub-agent session: %s]", res.SessionID)
 	}
+	res.Text = text
 	outcome := newSubAgentOutcome(ctx, spec, run, "", text, res.SessionID, nil)
 	outcome.OutcomeID = outcomeID
 	outcome = applyProcessResult(outcome, res, command, res.ChildPID, nil, "", rpcCode)
@@ -1283,13 +1315,29 @@ func (t *SubAgentTool) executeProcess(ctx context.Context, spec SubAgentSpec, id
 		outcome.Status = OutcomeStatusDone
 	}
 	rerr := t.recordForegroundOutcome(ctx, spec, outcome, id)
+	if outcome.Durable {
+		RemoveTentativeOutcome(tentativeDir, outcomeID)
+	}
 	details := outcomeDetails(outcome)
 	if res.SessionID != "" {
 		details["sessionId"] = res.SessionID
 	}
 	details["agent"] = spec.Name
+	report := text
+	if outcome.Report != "" {
+		report = outcome.Report
+	}
+	if spec.Jobs != nil && outcome.PersistError != "" &&
+		!strings.Contains(outcome.PersistError, "no sub-agent job registry") &&
+		!strings.Contains(outcome.PersistError, "no parent session") {
+		report += "\n\n[warning: sub-agent outcome was kept in memory only (not crash-durable): " + redact.Redact(outcome.PersistError) + "]"
+	}
+	if outcome.ReportTruncated {
+		details["reportTruncated"] = true
+		details["reportBytes"] = outcome.ReportBytes
+	}
 	result := agentcore.AgentToolResult{
-		Content: agentcore.ContentList{agentcore.NewTextContent(redact.Redact(text))},
+		Content: agentcore.ContentList{agentcore.NewTextContent(redact.Redact(report))},
 		Details: details, OutcomeIDs: []string{outcome.OutcomeID},
 	}
 	if rerr != nil {
@@ -1305,6 +1353,21 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+func envWithAllowedRoots(env, roots []string) []string {
+	out := make([]string, 0, len(env)+1)
+	prefix := SubAgentAllowedRootsEnv + "="
+	for _, kv := range env {
+		if strings.HasPrefix(kv, prefix) {
+			continue
+		}
+		out = append(out, kv)
+	}
+	if len(roots) > 0 {
+		out = append(out, prefix+strings.Join(roots, string(os.PathListSeparator)))
+	}
+	return out
 }
 
 // defaultProcessCall is the production subprocess transport: it launches the
@@ -1324,6 +1387,7 @@ func defaultProcessCall(ctx context.Context, cfg SubAgentProcessConfig, params S
 	if env == nil {
 		env = provider.ScrubEnv(os.Environ(), nil)
 	}
+	env = envWithAllowedRoots(env, params.AllowedRoots)
 	ring := newStderrRing(MaxOutcomeStderrBytes)
 	stderr := io.Writer(ring)
 	if cfg.Stderr != nil {
@@ -1350,12 +1414,18 @@ func defaultProcessCall(ctx context.Context, cfg SubAgentProcessConfig, params S
 	} else if sig != "" {
 		res.Signal = sig
 	}
-	if len(raw) > 0 {
+	trimmed := bytes.TrimSpace(raw)
+	decoded := false
+	if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
 		captured := res // parent-owned metadata captured before decoding child JSON
 		var childRes SubAgentRunResult
-		if uerr := json.Unmarshal(raw, &childRes); uerr == nil {
-			// Parent owns command/pid/exit/signal/stderr/log-dir: a child cannot
-			// forge process metadata by writing these JSON fields.
+		if uerr := json.Unmarshal(trimmed, &childRes); uerr != nil {
+			if callErr == nil {
+				return res, fmt.Errorf("%w: decode child result: %v", ErrRPC, uerr)
+			}
+		} else {
+			// Parent owns command/pid/exit/signal/stderr/log-dir/rpc error: a
+			// child cannot forge process metadata by writing these JSON fields.
 			childRes.Command = captured.Command
 			childRes.ChildPID = captured.ChildPID
 			childRes.ExitCode = captured.ExitCode
@@ -1363,17 +1433,23 @@ func defaultProcessCall(ctx context.Context, cfg SubAgentProcessConfig, params S
 			childRes.StderrTail = captured.StderrTail
 			childRes.LogDir = captured.LogDir
 			childRes.LogPath = captured.LogPath
-			res = childRes
+			childRes.RPCErrorCode = captured.RPCErrorCode
+			if childRes.Status == "" && childRes.Text == "" && childRes.PartialText == "" && childRes.ErrorMessage == "" && childRes.SessionID == "" {
+				if callErr == nil {
+					return res, fmt.Errorf("%w: empty child result", ErrRPC)
+				}
+			} else {
+				res = childRes
+				decoded = true
+			}
 		}
 	}
-	if exitErr != nil {
-		cause := ErrorCause{Class: "process", Message: trimUTF8(redact.Redact(exitErr.Error()), MaxOutcomeErrorBytes)}
-		res.ErrorCauses = mergeErrorCauses([]ErrorCause{cause}, res.ErrorCauses)
+	if callErr == nil && !decoded {
+		return res, fmt.Errorf("%w: empty or null child result", ErrRPC)
 	}
 	if callErr == nil && exitErr != nil {
-		// A non-zero child exit after a response is still process metadata; a
-		// clean RPC response remains the authoritative child result.
-		callErr = nil
+		cause := ErrorCause{Class: "process", Message: trimUTF8(redact.Redact(exitErr.Error()), MaxOutcomeErrorBytes)}
+		res.ErrorCauses = mergeErrorCauses(res.ErrorCauses, []ErrorCause{cause})
 	}
 	if callErr == nil {
 		return res, nil

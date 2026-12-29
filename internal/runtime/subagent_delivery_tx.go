@@ -87,8 +87,25 @@ func (b *DeliveryBatch) DurableAck() {
 	}
 	b.acked = true
 	b.mu.Unlock()
-	if b.jobs != nil {
-		b.jobs.commitOutcomeLeases(b.Leases)
+	if b.jobs == nil {
+		return
+	}
+	// Durable leases may only be committed by the parent persistence callback.
+	// Legacy/direct callers acknowledge memory-only deliveries; durable leases
+	// are released instead of pretending they were persisted.
+	var mem []DeliveryLease
+	r := b.jobs
+	r.mu.Lock()
+	for _, l := range b.Leases {
+		st := r.outcomes[l.OutcomeID]
+		if st != nil && st.Store != nil && st.Store.Durable() {
+			continue
+		}
+		mem = append(mem, l)
+	}
+	r.mu.Unlock()
+	if len(mem) > 0 {
+		r.commitOutcomeLeases(mem)
 	}
 }
 
@@ -141,8 +158,23 @@ func (r *SubAgentJobs) SetSessionStoreDir(dir string) {
 		return
 	}
 	r.storeMu.Lock()
+	changed := r.storeDir != dir
 	r.storeDir = dir
+	var old []*SubAgentOutcomeStore
+	if changed {
+		for sid, st := range r.stores {
+			if st != nil && !st.Durable() {
+				old = append(old, st)
+				delete(r.stores, sid)
+			}
+		}
+		r.recovered = nil
+		r.recovering = nil
+	}
 	r.storeMu.Unlock()
+	for _, st := range old {
+		_ = st.Close()
+	}
 }
 
 func (r *SubAgentJobs) outcomeStoreDir() string {
@@ -162,6 +194,12 @@ func (r *SubAgentJobs) storeForSession(sessionID string) *SubAgentOutcomeStore {
 	if sessionID == "" {
 		return newMemoryOutcomeStore("", errors.New("subagent outcome store: no parent session"))
 	}
+	r.mu.Lock()
+	closed := r.closed
+	r.mu.Unlock()
+	if closed {
+		return newMemoryOutcomeStore(sessionID, errors.New("subagent outcome store: registry closed"))
+	}
 	r.storeMu.Lock()
 	if r.stores == nil {
 		r.stores = make(map[string]*SubAgentOutcomeStore)
@@ -178,6 +216,11 @@ func (r *SubAgentJobs) storeForSession(sessionID string) *SubAgentOutcomeStore {
 		return newMemoryOutcomeStore(sessionID, errors.New("subagent outcome store: session store dir not configured"))
 	}
 	s := openOutcomeStore(dir, sessionID)
+	if !s.Durable() {
+		// Do not cache a failed open: a later retry after the root/permissions are
+		// repaired must be able to open the durable store again.
+		return s
+	}
 	r.storeMu.Lock()
 	if existing := r.stores[sessionID]; existing != nil {
 		r.storeMu.Unlock()
@@ -249,6 +292,7 @@ func (r *SubAgentJobs) ReserveOutcomes(ids []string, ownerRunID, toolCallID stri
 		st := r.outcomes[id]
 		if st == nil {
 			r.mu.Unlock()
+			r.releaseLeases(leases)
 			return nil, errors.New("subagent outcome: unknown outcome " + id)
 		}
 		if st.State == "delivered" || st.State == "persist_failed" {
@@ -423,6 +467,7 @@ func (r *SubAgentJobs) OnToolResultsAppended(ctx context.Context, results []agen
 		return
 	}
 	var appended []DeliveryLease
+	var release []DeliveryLease
 	r.mu.Lock()
 	for _, res := range results {
 		led := r.toolLedger[res.ToolCallID]
@@ -433,18 +478,31 @@ func (r *SubAgentJobs) OnToolResultsAppended(ctx context.Context, results []agen
 		for _, id := range res.OutcomeIDs {
 			ids[id] = true
 		}
+		matched := 0
 		for _, l := range led.Leases {
 			if ids[l.OutcomeID] {
+				matched++
 				if st := r.outcomes[l.OutcomeID]; st != nil && st.State == "reserved" {
 					st.State = "appended"
 					appended = append(appended, l)
 				}
+			} else {
+				// A partial result leaves unmatched reservations without an
+				// append/commit path; release them explicitly instead of losing
+				// them when the ledger entry is removed.
+				release = append(release, l)
 			}
+		}
+		if matched != len(led.Leases) {
+			logging.Resolve(ctx).With("component", "subagent.outcomes").Warn("tool result matched only part of reserved outcomes", "tool_call_id", res.ToolCallID, "matched", matched, "reserved", len(led.Leases))
 		}
 		led.Appended = true
 		delete(r.toolLedger, res.ToolCallID)
 	}
 	r.mu.Unlock()
+	if len(release) > 0 {
+		r.releaseLeases(release)
+	}
 	if len(appended) > 0 {
 		r.ackMemoryOutcomes(appended)
 	}

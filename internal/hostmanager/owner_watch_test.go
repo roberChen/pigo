@@ -179,12 +179,25 @@ func TestProdFactoryOwnerSubAgentDeliveryOptIn(t *testing.T) {
 		}
 	})
 
-	t.Run("opt-in detached at assembly stays deferred", func(t *testing.T) {
+	t.Run("opt-in starts AutoIdle gated until owner attaches", func(t *testing.T) {
 		cfg := SessionConfig{ownerWatch: newOwnerWatch(false)}
 		spec := agenthost.Spec{}
 		applyOwnerSubAgentDelivery(&spec, true, cfg)
-		if spec.SubAgentDelivery != agenthost.SubAgentDeliveryDeferred {
-			t.Fatalf("delivery = %v, want Deferred when the owner is not attached", spec.SubAgentDelivery)
+		if spec.SubAgentDelivery != agenthost.SubAgentDeliveryAutoIdle {
+			t.Fatalf("delivery = %v, want AutoIdle with server opt-in", spec.SubAgentDelivery)
+		}
+		if spec.OwnerAttached == nil || spec.OwnerAttached() {
+			t.Fatal("detached-at-assembly owner must report OwnerAttached=false")
+		}
+		wake := spec.OwnerWake()
+		cfg.ownerWatch.Set(true)
+		if !spec.OwnerAttached() {
+			t.Fatal("OwnerAttached did not follow later owner attach")
+		}
+		select {
+		case <-wake:
+		default:
+			t.Fatal("OwnerWake did not broadcast later owner attach")
 		}
 	})
 }
@@ -217,7 +230,7 @@ func TestObserverResumeKeepsOwnerWatchDetached(t *testing.T) {
 	}
 	spec := agenthost.Spec{}
 	applyOwnerSubAgentDelivery(&spec, true, cfg)
-	if spec.SubAgentDelivery != agenthost.SubAgentDeliveryDeferred {
-		t.Fatalf("observer session delivery = %v, want Deferred", spec.SubAgentDelivery)
+	if spec.OwnerAttached == nil || spec.OwnerAttached() {
+		t.Fatal("observer session must report OwnerAttached=false")
 	}
 }

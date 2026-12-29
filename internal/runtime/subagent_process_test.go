@@ -399,11 +399,22 @@ func main() {
 			// the parent's JSON-RPC reader sees EOF and fails the call.
 			os.Exit(1)
 		}
-		result, _ := json.Marshal(map[string]string{"text": "echo: " + r.Params.Prompt})
+		var result json.RawMessage
+		switch r.Params.Prompt {
+		case "MALFORMED":
+			result = json.RawMessage("\"not-an-object\"")
+		case "NULL":
+			result = json.RawMessage("null")
+		case "EMPTY":
+			result = json.RawMessage("{}")
+		default:
+			b, _ := json.Marshal(map[string]string{"text": "echo: " + r.Params.Prompt})
+			result = b
+		}
 		resp := map[string]any{
 			"jsonrpc": "2.0",
 			"id":      r.ID,
-			"result":  json.RawMessage(result),
+			"result":  result,
 		}
 		_ = enc.Encode(resp)
 	}

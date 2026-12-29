@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -114,6 +115,8 @@ func handleSubAgentRequest(ctx context.Context, enc *json.Encoder, req *jsonrpc.
 	// still return a structured JSON-RPC result so the parent can merge partial
 	// report/session/stderr metadata.
 	reqCtx := ctx
+	var logHandle *logging.Handle
+	var reqLogger *slog.Logger = logging.Logger("subagent.rpc")
 	if params.LogDir != "" {
 		seq := int(subAgentRPCReqSeq.Add(1))
 		level, _ := logging.LevelFromString(params.LogLevel)
@@ -121,13 +124,15 @@ func handleSubAgentRequest(ctx context.Context, enc *json.Encoder, req *jsonrpc.
 		if params.LogLevel != "" {
 			opt.Level = level
 		}
-		if err := logging.Configure(opt); err != nil {
+		if h, l, err := logging.Open(opt); err != nil {
 			diag.Diagf("subagent-rpc logging: %v", err)
 		} else {
-			defer func() { _ = logging.Close() }()
+			logHandle = h
+			reqLogger = l
+			defer func() { _ = h.Close() }()
 		}
 	}
-	reqCtx = logging.WithLogger(reqCtx, logging.Logger("subagent.rpc").With(
+	reqCtx = logging.WithLogger(reqCtx, reqLogger.With(
 		"correlation", params.Correlation, "outcome_id", params.OutcomeID,
 		"tool_call_id", params.ToolCallID, "job_id", params.JobID,
 		"parent_session_id", firstNonEmpty(params.ParentSessionID, params.ParentSession),
@@ -192,8 +197,8 @@ func handleSubAgentRequest(ctx context.Context, enc *json.Encoder, req *jsonrpc.
 		AgentName:     params.Agent,
 		StoreDir:      params.SessionDir,
 	})
-	if params.LogDir != "" {
-		res.LogDir = logging.ProcessDir()
+	if logHandle != nil {
+		res.LogDir = logHandle.ProcessDir()
 		if res.LogDir != "" {
 			res.LogPath = res.LogDir + "/" + logging.PartFileName(1)
 		}
@@ -287,22 +292,9 @@ func firstNonEmpty(vals ...string) string {
 // every path-bearing v2 field and pins InboxDir/TentativeDir to the parent
 // session's state base when supplied.
 func validateSubAgentRPCPaths(params runtime.SubAgentRunParams) error {
-	roots := make([]string, 0, len(params.AllowedRoots))
-	for _, r := range params.AllowedRoots {
-		if strings.TrimSpace(r) == "" {
-			continue
-		}
-		abs, err := filepath.Abs(r)
-		if err != nil {
-			return fmt.Errorf("allowed root %q: %w", r, err)
-		}
-		abs = filepath.Clean(abs)
-		if info, err := os.Lstat(abs); err == nil {
-			if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-				return fmt.Errorf("allowed root %q is not a real directory", abs)
-			}
-		}
-		roots = append(roots, abs)
+	roots, rootErr := trustedAllowedRoots()
+	if rootErr != nil {
+		return rootErr
 	}
 	paths := []struct {
 		name string
@@ -318,7 +310,7 @@ func validateSubAgentRPCPaths(params runtime.SubAgentRunParams) error {
 			continue
 		}
 		if len(roots) == 0 {
-			return fmt.Errorf("%s is set without allowedRoots", p.name)
+			return fmt.Errorf("%s is set without trusted allowed roots", p.name)
 		}
 		abs, err := filepath.Abs(p.val)
 		if err != nil {
@@ -333,22 +325,63 @@ func validateSubAgentRPCPaths(params runtime.SubAgentRunParams) error {
 		}
 	}
 	parentSession := firstNonEmpty(params.ParentSessionID, params.ParentSession)
-	if parentSession != "" && params.InboxDir != "" {
-		expectedBase := session.SessionStateBase(params.SessionDir, parentSession)
-		if params.SessionDir == "" {
-			return fmt.Errorf("inboxDir requires sessionDir")
+	if parentSession == "" {
+		if params.InboxDir != "" || params.TentativeDir != "" {
+			return fmt.Errorf("inboxDir/tentativeDir require a parent session")
 		}
-		if filepath.Clean(params.InboxDir) != filepath.Clean(expectedBase) {
-			return fmt.Errorf("inboxDir %q does not match parent session state base", params.InboxDir)
-		}
-		if params.TentativeDir != "" && filepath.Clean(params.TentativeDir) != filepath.Join(expectedBase, "tentative") {
-			return fmt.Errorf("tentativeDir %q is not the parent session tentative directory", params.TentativeDir)
-		}
+		return nil
 	}
-	if parentSession == "" && (params.InboxDir != "" || params.TentativeDir != "") {
-		return fmt.Errorf("inboxDir/tentativeDir require a parent session")
+	if params.InboxDir == "" && params.TentativeDir == "" {
+		return nil
+	}
+	if params.SessionDir == "" {
+		return fmt.Errorf("inboxDir/tentativeDir require sessionDir")
+	}
+	expectedBase := session.SessionStateBase(params.SessionDir, parentSession)
+	if params.InboxDir != "" && filepath.Clean(params.InboxDir) != filepath.Clean(expectedBase) {
+		return fmt.Errorf("inboxDir %q does not match parent session state base", params.InboxDir)
+	}
+	if params.TentativeDir != "" && filepath.Clean(params.TentativeDir) != filepath.Join(expectedBase, "tentative") {
+		return fmt.Errorf("tentativeDir %q is not the parent session tentative directory", params.TentativeDir)
 	}
 	return nil
+}
+
+// trustedAllowedRoots reads the parent-supplied whitelist from the process
+// environment (never from the RPC request). It rejects filesystem roots and
+// non-directory/symlink roots.
+func trustedAllowedRoots() ([]string, error) {
+	raw := strings.TrimSpace(os.Getenv(runtime.SubAgentAllowedRootsEnv))
+	if raw == "" {
+		return nil, nil
+	}
+	var roots []string
+	for _, entry := range filepath.SplitList(raw) {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		abs, err := filepath.Abs(entry)
+		if err != nil {
+			return nil, fmt.Errorf("trusted allowed root %q: %w", entry, err)
+		}
+		abs = filepath.Clean(abs)
+		vol := filepath.VolumeName(abs)
+		root := string(filepath.Separator)
+		if vol != "" {
+			root = vol + string(filepath.Separator)
+		}
+		if abs == root {
+			return nil, fmt.Errorf("trusted allowed root %q is too broad", abs)
+		}
+		if info, err := os.Lstat(abs); err == nil {
+			if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+				return nil, fmt.Errorf("trusted allowed root %q is not a real directory", abs)
+			}
+		}
+		roots = append(roots, abs)
+	}
+	return roots, nil
 }
 
 func withinAnyAllowedRoot(abs string, roots []string) bool {

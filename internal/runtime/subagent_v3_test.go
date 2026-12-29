@@ -1,0 +1,371 @@
+// This file implements regression tests for the third sub-agent dispatch
+// review: lease rollback, oversized writes/quota, closed-store leases,
+// suppression reset, recovery collisions/retries, process classification and
+// malformed RPC results, success report bounds and partial ledger cleanup.
+package runtime
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/roberChen/pigo/internal/agentcore"
+	"github.com/roberChen/pigo/internal/session"
+)
+
+func TestReserveOutcomesUnknownIDReleasesPriorLease(t *testing.T) {
+	jobs := NewSubAgentJobs()
+	defer jobs.Close()
+	ctx := context.Background()
+	id := newOutcomeID()
+	jobs.recordOutcome(ctx, &SubAgentOutcome{OutcomeID: id, Status: OutcomeStatusDone, Report: "r", FinishedAt: time.Now()})
+	if _, err := jobs.ReserveOutcomes([]string{id, "missing-outcome"}, "run", "call"); err == nil {
+		t.Fatal("ReserveOutcomes with unknown id returned nil error")
+	}
+	st := jobs.outcomeState(id)
+	if st == nil || st.State != "pending" || st.LeaseToken != "" {
+		t.Fatalf("prior lease not rolled back: %+v", st)
+	}
+	leases, err := jobs.ReserveOutcomes([]string{id}, "run2", "call2")
+	if err != nil || len(leases) != 1 {
+		t.Fatalf("second reserve after rollback = (%v, %v), want one lease", leases, err)
+	}
+	_ = jobs.ReserveOutcomes // keep import usage if edited
+	jobs.releaseLeases(leases)
+}
+
+func TestOversizedOutcomeWriteFallsBackToMemory(t *testing.T) {
+	t.Setenv("PIGO_HOME", t.TempDir())
+	root := t.TempDir()
+	jobs := NewSubAgentJobs()
+	defer jobs.Close()
+	jobs.SetSessionStoreDir(root)
+	ctx := agentcore.WithSessionID(context.Background(), "sess-big")
+	big := strings.Repeat("x", MaxOutcomeErrorBytes)
+	causes := make([]ErrorCause, MaxErrorCauses)
+	for i := range causes {
+		causes[i] = ErrorCause{Class: "runtime", Message: big + string(rune('a'+i)), Unwrap: big}
+	}
+	o := &SubAgentOutcome{
+		OutcomeID: newOutcomeID(), ParentSessionID: "sess-big", Status: OutcomeStatusFailed,
+		Error: big, ErrorMessage: big, ErrorCauses: causes,
+		Report: strings.Repeat("r", MaxOutcomeReportBytes), FinishedAt: time.Now(),
+	}
+	jobs.recordOutcome(ctx, o)
+	if o.Durable || o.PersistError == "" {
+		t.Fatalf("oversized outcome = Durable:%v PersistError:%q, want memory fallback", o.Durable, o.PersistError)
+	}
+	if _, err := os.Stat(filepath.Join(root, "state", "sess-big", "pending", o.OutcomeID+".json")); !os.IsNotExist(err) {
+		t.Fatalf("oversized pending file was written: %v", err)
+	}
+	if leases, err := jobs.ReserveOutcomes([]string{o.OutcomeID}, "run", "call"); err != nil || len(leases) != 1 {
+		t.Fatalf("memory fallback reserve = (%v, %v), want one lease", leases, err)
+	}
+}
+
+func TestClosedStoreRejectsLeaseCommitAndWrite(t *testing.T) {
+	root := t.TempDir()
+	store := openOutcomeStore(root, "sess-closed")
+	id := newOutcomeID()
+	o := &SubAgentOutcome{OutcomeID: id, ParentSessionID: "sess-closed", Status: OutcomeStatusDone, FinishedAt: time.Now()}
+	if _, err := store.PutPending(o); err != nil {
+		t.Fatalf("PutPending: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := store.Reserve(id, "run", "call"); err == nil {
+		t.Fatal("closed store issued a lease")
+	}
+	if _, err := store.PutPending(&SubAgentOutcome{OutcomeID: newOutcomeID(), ParentSessionID: "sess-closed", Status: OutcomeStatusDone}); err == nil {
+		t.Fatal("closed store accepted PutPending")
+	}
+	if err := store.Commit([]string{id}); err == nil {
+		t.Fatal("closed store accepted Commit")
+	}
+}
+
+func TestCloseIdleStoresExceptResetsSuppression(t *testing.T) {
+	root := t.TempDir()
+	jobs := NewSubAgentJobs()
+	defer jobs.Close()
+	jobs.SetSessionStoreDir(root)
+	ctx := agentcore.WithSessionID(context.Background(), "sess-switch")
+	job := jobs.Start("task", "switch", "p", ctx, func(context.Context, string) (string, string, error) {
+		return "switch report", "child-switch", nil
+	})
+	<-job.done
+	batch := jobs.ReserveFollowUpMessagesNow(ctx, nil)
+	if batch == nil {
+		t.Fatal("initial reserve was nil")
+	}
+	batch.Appended()
+	jobs.OnMessagesPersistenceFailed(ctx, batch.Messages, errors.New("disk full"))
+	if st := jobs.outcomeState(job.Outcome().OutcomeID); st == nil || st.State != "persist_failed" || !st.Suppressed {
+		t.Fatalf("state before switch = %+v, want persist_failed/suppressed", st)
+	}
+	jobs.CloseIdleStoresExcept("another-session")
+	st := jobs.outcomeState(job.Outcome().OutcomeID)
+	if st == nil || st.State != "pending" || st.Suppressed {
+		t.Fatalf("state after switch = %+v, want pending/unsuppressed", st)
+	}
+	if again := jobs.ReserveFollowUpMessagesNow(ctx, nil); again == nil {
+		t.Fatal("suppression was not cleared for the resumed session")
+	}
+}
+
+func TestRecoveryJobIDCollisionDoesNotOverwriteLiveJob(t *testing.T) {
+	root := t.TempDir()
+	ctx := agentcore.WithSessionID(context.Background(), "sess-collision")
+	jobs1 := NewSubAgentJobs()
+	jobs1.SetSessionStoreDir(root)
+	oldJob := jobs1.Start("task", "old", "p", ctx, func(context.Context, string) (string, string, error) {
+		return "old recovered report", "child-old", nil
+	})
+	<-oldJob.done
+	oldOutcome := oldJob.Outcome()
+	jobs1.Close()
+
+	jobs2 := NewSubAgentJobs()
+	defer jobs2.Close()
+	jobs2.SetSessionStoreDir(root)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	live := jobs2.Start("task", "new", "p", ctx, func(context.Context, string) (string, string, error) {
+		close(started)
+		<-release
+		return "new live report", "child-new", nil
+	})
+	<-started
+	jobs2.recoverForContext(ctx)
+	if got := live.Outcome(); got != nil && got.OutcomeID == oldOutcome.OutcomeID {
+		t.Fatalf("recovery attached old outcome %s to live replacement job", got.OutcomeID)
+	}
+	batch := jobs2.ReserveFollowUpMessagesNow(ctx, nil)
+	if batch == nil || len(batch.Messages) != 1 {
+		t.Fatalf("old recovered outcome not deliverable: %+v", batch)
+	}
+	if !strings.Contains(agentcore.ContentToText(batch.Messages[0].(agentcore.UserMessage).Content), "old recovered report") {
+		t.Fatal("recovered report content missing")
+	}
+	batch.Release()
+	close(release)
+	select {
+	case <-live.done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("live replacement job did not finish")
+	}
+}
+
+func TestRecoveryRetriesAfterRootRepair(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "sessions")
+	ctx := agentcore.WithSessionID(context.Background(), "sess-root-retry")
+	jobs1 := NewSubAgentJobs()
+	jobs1.SetSessionStoreDir(root)
+	job := jobs1.Start("task", "root", "p", ctx, func(context.Context, string) (string, string, error) {
+		return "root repaired report", "child-root", nil
+	})
+	<-job.done
+	jobs1.Close()
+
+	backup := filepath.Join(base, "sessions-backup")
+	if err := os.Rename(root, backup); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(root, []byte("not a dir"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	jobs2 := NewSubAgentJobs()
+	defer jobs2.Close()
+	jobs2.SetSessionStoreDir(root)
+	jobs2.recoverForContext(ctx)
+	jobs2.storeMu.Lock()
+	done := jobs2.recovered["sess-root-retry"]
+	jobs2.storeMu.Unlock()
+	if done {
+		t.Fatal("recovery marked complete after initial store-root failure")
+	}
+	if err := os.Remove(root); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(backup, root); err != nil {
+		t.Fatal(err)
+	}
+	if batch := jobs2.ReserveFollowUpMessagesNow(ctx, nil); batch == nil {
+		t.Fatal("recovery did not retry after the root was repaired")
+	}
+}
+
+func TestProcessClassificationMalformedAndTransportPrecedence(t *testing.T) {
+	if got := outcomeStatus(context.Background(), "", context.DeadlineExceeded); got != OutcomeStatusTimeout {
+		t.Fatalf("DeadlineExceeded status = %q, want timeout", got)
+	}
+	if got := outcomeStatus(context.Background(), "", context.Canceled); got != OutcomeStatusCancelled {
+		t.Fatalf("Canceled status = %q, want cancelled", got)
+	}
+	if got := errorClassOf(context.Background(), "", context.DeadlineExceeded); got != "timeout" {
+		t.Fatalf("DeadlineExceeded class = %q, want timeout", got)
+	}
+
+	// A parent process/transport error must lock status/class even if a
+	// tentative result says done.
+	ctx := agentcore.WithSessionID(context.Background(), "sess-proc-status")
+	o := newSubAgentOutcome(ctx, SubAgentSpec{Name: "proc"}, SubAgentRunInfo{ID: "call", Mode: SubAgentModeSync, Isolation: SubAgentIsolationProcess.String()}, "", "partial", "child", context.DeadlineExceeded)
+	o = applyProcessResult(o, SubAgentRunResult{Status: OutcomeStatusDone, Text: "child done"}, "pigo", 7, nil, "", 0)
+	if o.Status != OutcomeStatusTimeout || o.ErrorClass != "timeout" {
+		t.Fatalf("transport timeout overwritten: status=%q class=%q", o.Status, o.ErrorClass)
+	}
+
+	bin := buildSubAgentHelper(t)
+	cfg := SubAgentProcessConfig{Command: bin}
+	for _, prompt := range []string{"MALFORMED", "NULL", "EMPTY"} {
+		t.Run(prompt, func(t *testing.T) {
+			_, err := defaultProcessCall(context.Background(), cfg, SubAgentRunParams{Prompt: prompt, Model: "faux"})
+			if !errors.Is(err, ErrRPC) {
+				t.Fatalf("defaultProcessCall(%s) error = %v, want ErrRPC", prompt, err)
+			}
+		})
+	}
+}
+
+func TestSuccessReportsBoundedAndLedgerPartial(t *testing.T) {
+	// Async follow-up must use the bounded outcome report, not the raw result.
+	long := strings.Repeat("x", MaxOutcomeReportBytes+100)
+	o := normalizeOutcome(&SubAgentOutcome{
+		OutcomeID: newOutcomeID(), Status: OutcomeStatusDone, Report: long,
+		ReportBytes: int64(len(long)), ReportTruncated: true,
+	})
+	job := &subAgentJob{
+		id: "job-bound", agent: "task", startedAt: time.Now(), status: JobDone,
+		result: long, outcome: o,
+	}
+	msg := job.describeMessageLocked()
+	um, ok := msg.(agentcore.UserMessage)
+	if !ok {
+		t.Fatalf("follow-up message type = %T, want UserMessage", msg)
+	}
+	text := agentcore.ContentToText(um.Content)
+	if !strings.Contains(text, "report truncated at") {
+		t.Fatalf("follow-up missing truncation marker: suffix=%q", text[max(0, len(text)-120):])
+	}
+	if strings.Count(text, "x") > MaxOutcomeReportBytes+100 {
+		t.Fatalf("follow-up included unbounded raw result (%d bytes)", len(text))
+	}
+
+	// Partial tool-result match releases unmatched reservations and cleans the ledger.
+	jobs := NewSubAgentJobs()
+	defer jobs.Close()
+	jobs.SetSessionStoreDir(t.TempDir())
+	ctx := agentcore.WithSessionID(context.Background(), "sess-ledger-partial")
+	a, b := newOutcomeID(), newOutcomeID()
+	jobs.recordOutcome(ctx, &SubAgentOutcome{OutcomeID: a, ParentSessionID: "sess-ledger-partial", Status: OutcomeStatusDone, Report: "a", FinishedAt: time.Now()})
+	jobs.recordOutcome(ctx, &SubAgentOutcome{OutcomeID: b, ParentSessionID: "sess-ledger-partial", Status: OutcomeStatusDone, Report: "b", FinishedAt: time.Now()})
+	if _, err := jobs.ReserveOutcomes([]string{a, b}, "run", "call-partial"); err != nil {
+		t.Fatalf("ReserveOutcomes: %v", err)
+	}
+	jobs.OnToolResultsAppended(ctx, []agentcore.ToolResultMessage{{ToolCallID: "call-partial", OutcomeIDs: []string{a}}})
+	if st := jobs.outcomeState(a); st == nil || st.State != "appended" {
+		t.Fatalf("matched state = %+v, want appended", st)
+	}
+	if st := jobs.outcomeState(b); st == nil || st.State != "pending" || st.LeaseToken != "" {
+		t.Fatalf("unmatched state = %+v, want released pending", st)
+	}
+	jobs.mu.Lock()
+	_, ledger := jobs.toolLedger["call-partial"]
+	jobs.mu.Unlock()
+	if ledger {
+		t.Fatal("partial ledger was not removed")
+	}
+}
+
+func TestProcessUsesCustomSessionStoreRoot(t *testing.T) {
+	custom := t.TempDir()
+	jobs := NewSubAgentJobs()
+	defer jobs.Close()
+	jobs.SetSessionStoreDir(custom)
+	var got SubAgentRunParams
+	call := func(_ context.Context, _ SubAgentProcessConfig, p SubAgentRunParams) (SubAgentRunResult, error) {
+		got = p
+		return SubAgentRunResult{Text: "custom report", Status: OutcomeStatusDone, SessionID: "child-custom"}, nil
+	}
+	spec := SubAgentSpec{Name: "proc", Isolation: SubAgentIsolationProcess, Process: SubAgentProcessConfig{Model: "m"}, Jobs: jobs}
+	tool := NewSubAgentTool(spec)
+	tool.processCall = call
+	ctx := agentcore.WithSessionID(context.Background(), "sess-custom")
+	if _, err := tool.Execute(ctx, "call-custom", json.RawMessage(`{"prompt":"go","mode":"sync"}`), nil); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	expectedBase := session.SessionStateBase(custom, "sess-custom")
+	if got.SessionDir != custom || got.InboxDir != expectedBase || got.TentativeDir != filepath.Join(expectedBase, "tentative") {
+		t.Fatalf("process params did not use custom store: %+v", got)
+	}
+	found := false
+	for _, r := range got.AllowedRoots {
+		if r == custom {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("AllowedRoots %v missing custom store root %q", got.AllowedRoots, custom)
+	}
+}
+
+func TestCommitReturnsFsyncFailure(t *testing.T) {
+	root := t.TempDir()
+	store := openOutcomeStore(root, "sess-sync-fail")
+	defer store.Close()
+	id := newOutcomeID()
+	if _, err := store.PutPending(&SubAgentOutcome{OutcomeID: id, ParentSessionID: "sess-sync-fail", Status: OutcomeStatusDone, FinishedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	old := outcomeSyncDir
+	outcomeSyncDir = func(path string) error {
+		if strings.HasSuffix(filepath.Clean(path), "delivered") {
+			return errors.New("simulated fsync failure")
+		}
+		return syncDir(path)
+	}
+	defer func() { outcomeSyncDir = old }()
+	if err := store.Commit([]string{id}); err == nil {
+		t.Fatal("Commit ignored directory fsync failure")
+	}
+}
+
+func TestEnvWithAllowedRootsOverridesInherited(t *testing.T) {
+	env := envWithAllowedRoots([]string{"A=1", SubAgentAllowedRootsEnv + "=/old"}, []string{"/r1", "/r2"})
+	count := 0
+	for _, kv := range env {
+		if strings.HasPrefix(kv, SubAgentAllowedRootsEnv+"=") {
+			count++
+			if kv != SubAgentAllowedRootsEnv+"=/r1"+string(os.PathListSeparator)+"/r2" {
+				t.Fatalf("allowed roots env = %q", kv)
+			}
+		}
+	}
+	if count != 1 {
+		t.Fatalf("allowed roots env count = %d, want 1", count)
+	}
+}
+
+func TestProcessSuccessReportIsBounded(t *testing.T) {
+	long := strings.Repeat("x", MaxOutcomeReportBytes+512)
+	call := func(context.Context, SubAgentProcessConfig, SubAgentRunParams) (SubAgentRunResult, error) {
+		return SubAgentRunResult{Text: long, Status: OutcomeStatusDone, SessionID: "child-long"}, nil
+	}
+	tool, jobs, ctx := newProcessV2Tool(t, call, time.Second)
+	defer jobs.Close()
+	res, err := tool.Execute(ctx, "call-long", json.RawMessage(`{"prompt":"go","mode":"sync"}`), nil)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	text := agentcore.ContentToText(res.Content)
+	if strings.Count(text, "x") > MaxOutcomeReportBytes {
+		t.Fatalf("process success result used unbounded raw report (%d bytes)", len(text))
+	}
+}
