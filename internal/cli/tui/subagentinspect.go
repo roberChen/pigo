@@ -23,6 +23,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/roberChen/pigo/internal/agentcore"
 	"github.com/roberChen/pigo/internal/agenthost"
@@ -1700,6 +1701,19 @@ func inspectorBlockSource(theme Theme, blk agentcore.SubAgentTranscriptBlock, wi
 	return newSectionsRowSource(sections)
 }
 
+// clampANSIWidth truncates an already-styled row at a display-column boundary
+// without cutting through an SGR/escape sequence. It intentionally does not pad
+// short rows, keeping source rows identical to the main renderer's text stage.
+func clampANSIWidth(s string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	if ansi.StringWidth(s) <= width {
+		return s
+	}
+	return ansi.Truncate(s, width, "")
+}
+
 // widthClampedRowSource caps every rendered row to an ANSI-aware column width.
 // It is used by the fullscreen thinking source at pathological narrow widths
 // where a single wide glyph cannot fit the wrap width; the content is honestly
@@ -1720,7 +1734,7 @@ func (r *widthClampedRowSource) Rows(theme Theme, width, start, end int) []strin
 	rows := r.inner.Rows(theme, width, start, end)
 	out := make([]string, len(rows))
 	for i, row := range rows {
-		out[i] = TruncateToWidth(row, r.width)
+		out[i] = clampANSIWidth(row, r.width)
 	}
 	return out
 }
@@ -1762,7 +1776,7 @@ func inspectorThinkingSource(theme Theme, blk agentcore.SubAgentTranscriptBlock,
 	}
 	body = &widthClampedRowSource{inner: body, width: width}
 	return newSectionsRowSource([]cardSection{
-		{name: "thinking-header", kind: cardSectionHeader, rows: newRowsCacheSource([]string{TruncateToWidth(theme.System.Render("✻ thinking"), width)})},
+		{name: "thinking-header", kind: cardSectionHeader, rows: newRowsCacheSource([]string{clampANSIWidth(theme.System.Render("✻ thinking"), width)})},
 		{name: "thinking-body", kind: cardSectionBody, rows: body},
 	})
 }
