@@ -323,3 +323,36 @@ func TestRebuildFromLoadedCheckpointRejectsOverFit(t *testing.T) {
 		t.Fatalf("over-fit loaded-checkpoint rebuild returned a result: %+v", res)
 	}
 }
+
+func TestRebuildFromLoadedCheckpointRejectsBelowMinimumWithTinyBudget(t *testing.T) {
+	root := t.TempDir()
+	cfg := manualCompactCfg(nil)
+	cfg.ContextWindow = 100
+	const sessionID = "tiny"
+	msgs := bigUserMessages(12, 800)
+	before := len(msgs)
+	if err := WriteCheckpoint(sessionID, root, Checkpoint{
+		Watermark: 1, Summary: "## Goal\nx", CoveredMessages: 1,
+	}); err != nil {
+		t.Fatalf("WriteCheckpoint: %v", err)
+	}
+	path := CheckpointPath(sessionID, root)
+	checkpointBefore, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read checkpoint: %v", err)
+	}
+	res, err := RebuildFromCheckpoint(context.Background(), msgs, sessionID, root, &cfg, nil)
+	if !errors.Is(err, compaction.ErrNoRoomForConversation) {
+		t.Fatalf("err = %v, want ErrNoRoomForConversation", err)
+	}
+	if res != nil {
+		t.Fatalf("tiny-budget rebuild returned result: %+v", res)
+	}
+	if len(msgs) != before {
+		t.Fatalf("input mutated: %d -> %d", before, len(msgs))
+	}
+	checkpointAfter, err := os.ReadFile(path)
+	if err != nil || string(checkpointAfter) != string(checkpointBefore) {
+		t.Fatalf("checkpoint changed: err=%v", err)
+	}
+}

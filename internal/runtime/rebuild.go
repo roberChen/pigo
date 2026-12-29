@@ -136,6 +136,10 @@ func RebuildFromCheckpointWithProgress(
 	now := nowMillis()
 	replaysThinking := cfg.Compaction.ReplaysThinking()
 	budget := resolveRunBudget(cfg)
+	if budget.Disabled && budget.EffectiveInputTokens < compaction.MinSummaryInputTokens {
+		return nil, fmt.Errorf("%w: effective input budget %d is below %d",
+			compaction.ErrNoRoomForConversation, budget.EffectiveInputTokens, compaction.MinSummaryInputTokens)
+	}
 	tokensBefore := compaction.EstimateContextTokensForWire(msgs, replaysThinking).Tokens
 
 	cp, ok, err := LoadCheckpoint(sessionID, memoryRoot)

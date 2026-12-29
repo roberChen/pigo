@@ -9,6 +9,7 @@ import (
 
 	"github.com/roberChen/pigo/internal/agentcore"
 	"github.com/roberChen/pigo/internal/cli/config"
+	"github.com/roberChen/pigo/internal/compaction"
 	"github.com/roberChen/pigo/internal/diag"
 	"github.com/roberChen/pigo/internal/provider"
 	"github.com/roberChen/pigo/internal/runtime"
@@ -107,5 +108,26 @@ func TestPlanCompactionDeliversWarningsOnceToNoticeAndDiag(t *testing.T) {
 		if got := strings.Count(diagBuf.String(), warning); got != 1 {
 			t.Errorf("diag count for %q = %d, want 1: %q", warning, got, diagBuf.String())
 		}
+	}
+}
+
+func TestPlanWarningKeyScopesSessionsAndPlans(t *testing.T) {
+	plan := CompactionPlan{ProviderName: "p", Model: "m", ContextWindow: 8192, Settings: compaction.CompactionSettings{Enabled: true, ReserveTokens: 2048, KeepRecentTokens: 819}}
+	a := PlanWarningKey("sess-a", plan, "w1")
+	if a != PlanWarningKey("sess-a", plan, "w1") {
+		t.Fatal("same session/plan/warning must produce the same key")
+	}
+	if a == PlanWarningKey("sess-b", plan, "w1") {
+		t.Fatal("different session must produce a different key")
+	}
+	changed := plan
+	changed.ContextWindow = 16384
+	if a == PlanWarningKey("sess-a", changed, "w1") {
+		t.Fatal("changed plan must produce a different key")
+	}
+	regenerated := plan
+	regenerated.Generation = plan.Generation + 1
+	if a == PlanWarningKey("sess-a", regenerated, "w1") {
+		t.Fatal("new plan generation must produce a different key")
 	}
 }

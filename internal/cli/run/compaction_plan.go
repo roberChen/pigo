@@ -14,8 +14,10 @@
 package run
 
 import (
+	"fmt"
 	"os"
 	"sync"
+	"sync/atomic"
 
 	"github.com/roberChen/pigo/internal/agentcore"
 	"github.com/roberChen/pigo/internal/cli/config"
@@ -85,6 +87,9 @@ type CompactionPlan struct {
 	// Warnings are the budget clamp/adjustment messages; the plan emitter
 	// reports them once and the UI may display them.
 	Warnings []string
+	// Generation identifies one resolution of the plan; frontends use it to
+	// scope one-time visible warnings to a newly applied plan generation.
+	Generation uint64
 }
 
 // Enabled reports whether automatic compaction can fire for this plan.
@@ -125,6 +130,8 @@ func PlanCompaction(providerName, model string, opts ...Option) CompactionPlan {
 // session directory is not the process's own — the host serves sessions whose cwd
 // differ from its own, and an in-session model switch must resolve the plan where
 // that session's policy command belongs.
+var planGeneration atomic.Uint64
+
 func PlanCompactionIn(cwd, providerName, model string, opts ...Option) CompactionPlan {
 	o := resolveOptions(opts)
 	limits, source := provider.ModelContextLimits(providerName, model)
@@ -223,6 +230,7 @@ func PlanCompactionIn(cwd, providerName, model string, opts ...Option) Compactio
 		TriggerInfo:          triggerInfo,
 		TriggerPoint:         triggerInfo.Point,
 		Warnings:             append([]string(nil), resolved.Warnings...),
+		Generation:           planGeneration.Add(1),
 	}
 	for _, warning := range plan.Warnings {
 		emitPlanWarningOnce(warning)
@@ -246,6 +254,17 @@ func emitPlanWarningOnce(warning string) {
 	if _, loaded := emittedPlanWarnings.LoadOrStore(warning, struct{}{}); !loaded {
 		diag.Diagf("compaction: %s", warning)
 	}
+}
+
+// PlanWarningKey scopes a visible plan warning to a session and the applied
+// plan generation fingerprint. Frontends use it to suppress duplicates across
+// turns while still surfacing the warning once when a new session or a changed
+// plan starts.
+func PlanWarningKey(sessionID string, plan CompactionPlan, warning string) string {
+	return fmt.Sprintf("%s\x00%d\x00%s\x00%s\x00%d\x00%t\x00%d\x00%d\x00%d\x00%g\x00%d\x00%s\x00%s",
+		sessionID, plan.Generation, plan.ProviderName, plan.Model, plan.ContextWindow, plan.Settings.Enabled,
+		plan.Settings.ReserveTokens, plan.Settings.KeepRecentTokens, plan.Settings.MaxInputTokens,
+		plan.Settings.TriggerFraction, plan.Settings.TriggerTokens, plan.PolicyCommand, warning)
 }
 
 // ResolvePlanBudget re-resolves a plan's context budget from its current window

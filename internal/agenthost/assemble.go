@@ -542,15 +542,16 @@ func (h *agentHost) buildConfig(b *binding) (*turnConfig, runtime.RunConfig) {
 	}
 	run.AttachCompaction(&cfg, plan)
 	cfg.Notice = func(text string) {
+		key := run.PlanWarningKey(b.header.ID, plan, text)
 		h.stateMu.Lock()
 		defer h.stateMu.Unlock()
 		if h.warnedPlanWarnings == nil {
 			h.warnedPlanWarnings = make(map[string]bool)
 		}
-		if h.warnedPlanWarnings[text] {
+		if h.warnedPlanWarnings[key] {
 			return
 		}
-		h.warnedPlanWarnings[text] = true
+		h.warnedPlanWarnings[key] = true
 		h.publishLocked(Notice{Text: "warning: " + text})
 	}
 	// Persist the live context before an automatic compaction summarizes it so

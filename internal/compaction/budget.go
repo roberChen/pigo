@@ -20,7 +20,7 @@ var ErrCompactedContextStillTooLarge = errors.New("compaction: rebuilt context e
 // checkpoint plus retained tail must fit ResolvedBudget.FitInputTokens.
 func CheckPostCompactionFit(budget ResolvedBudget, rebuilt []agentcore.Message, replaysThinking bool) error {
 	post := EstimatePostCompactionTokensForWire(rebuilt, replaysThinking)
-	if budget.FitInputTokens > 0 && post > budget.FitInputTokens {
+	if post > budget.FitInputTokens {
 		return fmt.Errorf("%w: rebuilt context is %d tokens, fit budget is %d",
 			ErrCompactedContextStillTooLarge, post, budget.FitInputTokens)
 	}
@@ -176,10 +176,10 @@ func ResolveBudget(rawWindow, maxInputTokens, overhead int, settings CompactionS
 		keepMax = MinKeepRecentTokens
 	}
 	resolved.KeepRecentTokens = clampBudgetInt(keepRequested, MinKeepRecentTokens, keepMax)
-	if resolved.KeepRecentTokens != settings.KeepRecentTokens && settings.KeepRecentTokens != DefaultCompactionSettings.KeepRecentTokens {
+	if resolved.KeepRecentTokens != keepRequested {
 		resolved.Warnings = append(resolved.Warnings, fmt.Sprintf(
 			"keepRecent %d tokens clamped to %d for effective input budget %d",
-			settings.KeepRecentTokens, resolved.KeepRecentTokens, effective))
+			keepRequested, resolved.KeepRecentTokens, effective))
 	}
 
 	lo := resolved.ReserveTokens + TriggerGapTokens

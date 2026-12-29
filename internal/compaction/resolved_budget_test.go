@@ -62,8 +62,17 @@ func TestResolveBudgetClampsReserveKeepRecentAndTrigger(t *testing.T) {
 	if r.TriggerTokens != 6144 {
 		t.Errorf("TriggerTokens = %d, want 6144 (effective-reserve)", r.TriggerTokens)
 	}
-	if len(r.Warnings) == 0 {
-		t.Error("clamping should record warnings")
+	if len(r.Warnings) < 2 {
+		t.Errorf("clamping should record reserve and keepRecent warnings: %v", r.Warnings)
+	}
+	foundKeep := false
+	for _, w := range r.Warnings {
+		if strings.Contains(w, "keepRecent 20000 tokens clamped to 819") {
+			foundKeep = true
+		}
+	}
+	if !foundKeep {
+		t.Errorf("missing default keepRecent clamp warning: %v", r.Warnings)
 	}
 	if !(256 <= r.ReserveTokens && r.ReserveTokens < r.TriggerTokens && r.TriggerTokens < r.EffectiveInputTokens) {
 		t.Errorf("boundary invariant violated: %+v", r)
@@ -139,5 +148,39 @@ func TestCheckPostCompactionFitBounds(t *testing.T) {
 	unknown := ResolveBudget(0, 0, 30000, DefaultCompactionSettings, 0)
 	if unknown.FitInputTokens != 3584 {
 		t.Fatalf("unknown planning fit = %d, want 3584", unknown.FitInputTokens)
+	}
+}
+
+func TestResolveBudgetEmitsDefaultKeepRecentWarnings(t *testing.T) {
+	r := ResolveBudget(8192, 0, 0, DefaultCompactionSettings, 0)
+	found := false
+	for _, w := range r.Warnings {
+		if strings.Contains(w, "keepRecent 20000 tokens clamped to 819") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("warnings = %v, want default keepRecent clamp warning", r.Warnings)
+	}
+	zero := ResolveBudget(8192, 0, 0, CompactionSettings{Enabled: true}, 0)
+	found = false
+	for _, w := range zero.Warnings {
+		if strings.Contains(w, "keepRecent 20000 tokens clamped to 819") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("zero-value warnings = %v, want default-fallback keepRecent warning", zero.Warnings)
+	}
+}
+
+func TestCheckPostCompactionFitRejectsPositivePostWithZeroFit(t *testing.T) {
+	budget := ResolvedBudget{FitInputTokens: 0}
+	rebuilt := []agentcore.Message{agentcore.UserMessage{
+		RoleField: agentcore.RoleUser,
+		Content:   agentcore.ContentList{agentcore.NewTextContent("x")},
+	}}
+	if err := CheckPostCompactionFit(budget, rebuilt, true); !errors.Is(err, ErrCompactedContextStillTooLarge) {
+		t.Fatalf("zero fit err = %v, want ErrCompactedContextStillTooLarge", err)
 	}
 }

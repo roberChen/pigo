@@ -653,13 +653,14 @@ func streamRun(ctx context.Context, out io.Writer, deps *replDeps, prompt string
 	// assembly) is what makes a /model switch land on the next turn.
 	run.AttachCompaction(&cfg, deps.live.Compaction)
 	cfg.Notice = func(text string) {
+		key := run.PlanWarningKey(deps.header.ID, deps.live.Compaction, text)
 		if deps.warnedPlanWarnings == nil {
 			deps.warnedPlanWarnings = make(map[string]bool)
 		}
-		if deps.warnedPlanWarnings[text] {
+		if deps.warnedPlanWarnings[key] {
 			return
 		}
-		deps.warnedPlanWarnings[text] = true
+		deps.warnedPlanWarnings[key] = true
 		fmt.Fprintf(out, "warning: %s\n", text)
 	}
 	// Persist the live context before an automatic compaction summarizes it, so

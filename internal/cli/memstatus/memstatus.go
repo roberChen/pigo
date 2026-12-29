@@ -154,7 +154,7 @@ func printContextSection(out io.Writer, color bool, msgs agentcore.MessageList, 
 		fmt.Fprintf(out, "  %s %s\n",
 			ui.Colorize(color, ui.Dim, "compaction trigger:"),
 			ui.Colorize(color, ui.Yellow, "auto-compaction disabled (unknown window)"))
-	case trigger.Point <= 0 && trigger.Budget > 0 && trigger.Budget < compaction.MinSummaryInputTokens:
+	case trigger.Point <= 0 && trigger.Budget < compaction.MinSummaryInputTokens:
 		fmt.Fprintf(out, "  %s %s\n",
 			ui.Colorize(color, ui.Dim, "compaction trigger:"),
 			ui.Colorize(color, ui.Yellow, fmt.Sprintf("auto-compaction disabled (effective input budget %d is below %d)", trigger.Budget, compaction.MinSummaryInputTokens)))
