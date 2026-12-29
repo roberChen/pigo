@@ -52,6 +52,8 @@ var specOptionalFields = []string{
 	"DenySideEffects",
 	"OnSnapshotChanged",
 	"SessionID",
+	"SubAgentDelivery",
+	"MaxIdleAutoRuns",
 }
 
 // specTestOnlyFields are the eight test hooks. Graces is deliberately not among
@@ -71,6 +73,8 @@ var specTestOnlyFields = []string{
 // that are function-typed fields on Spec.
 var specProductionFuncFields = []string{
 	"OnSnapshotChanged",
+	"OwnerAttached",
+	"OwnerWake",
 }
 
 // TestP1_SpecFields counts Spec's fields rather than trusting the compiler: a
@@ -80,12 +84,12 @@ func TestP1_SpecFields(t *testing.T) {
 	typ := reflect.TypeOf(Spec{})
 
 	t.Run("field count", func(t *testing.T) {
-		if got := typ.NumField(); got != 37 {
-			t.Fatalf("Spec has %d fields, want 37 (18 required + 11 optional + 8 test-only)", got)
+		if got := typ.NumField(); got != 41 {
+			t.Fatalf("Spec has %d fields, want 41 (18 required + 13 optional + 8 test-only + 2 production callbacks)", got)
 		}
 		total := len(specRequiredFields) + len(specOptionalFields) + len(specTestOnlyFields)
-		if total != 37 {
-			t.Fatalf("the expected lists add up to %d, want 37", total)
+		if total != 39 {
+			t.Fatalf("the value-field lists add up to %d, want 39 (plus 2 production callbacks)", total)
 		}
 	})
 
@@ -102,6 +106,9 @@ func TestP1_SpecFields(t *testing.T) {
 				}
 				expected[name] = true
 			}
+		}
+		for _, name := range specProductionFuncFields {
+			expected[name] = true
 		}
 		var extra, missing []string
 		for name := range declared {

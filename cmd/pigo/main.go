@@ -42,6 +42,7 @@ import (
 	"github.com/roberChen/pigo/internal/diag"
 	"github.com/roberChen/pigo/internal/dream"
 	"github.com/roberChen/pigo/internal/imageload"
+	"github.com/roberChen/pigo/internal/logging"
 	"github.com/roberChen/pigo/internal/provider"
 	"github.com/roberChen/pigo/internal/selfupdate"
 	"github.com/roberChen/pigo/internal/sessionshell"
@@ -611,6 +612,14 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 	if opts.subagentRPC {
 		return headless.RunSubAgentRPC(ctx, os.Stdin, out, errOut)
 	}
+	// Agent runs write structured slog JSONL under the per-process log directory.
+	// --subagent-rpc deliberately skips this default and configures per request
+	// from its RPC parameters instead.
+	if err := logging.Configure(logging.Options{}); err != nil {
+		diag.Diagf("logging: %v", err)
+	} else {
+		defer func() { _ = logging.Close() }()
+	}
 
 	// --dream is the subprocess consolidation mode (SPEC §4.1/§4.2): run one
 	// memory-consolidation pass to completion, emit a single-line Report JSON on
@@ -719,6 +728,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 				ResumeExecutable: resume.Executable,
 				ResumeArgs:       resume.Args,
 			}, agenthost.Spec{
+				SubAgentDelivery:  agenthost.SubAgentDeliveryAutoIdle,
 				Model:             opts.model,
 				ProviderName:      env.ProviderName,
 				Provider:          env.Provider,

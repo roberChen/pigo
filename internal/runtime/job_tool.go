@@ -35,6 +35,11 @@ type TaskOutputTool struct {
 // Name implements AgentTool.
 func (t *TaskOutputTool) Name() string { return "task_output" }
 
+// Retryable implements agentcore.ToolRetryPolicy. A task_output call that waits
+// on sub-agents must never be retried by the executor: replaying it would wait
+// on a different snapshot and duplicate the failure/result the parent sees.
+func (t *TaskOutputTool) Retryable() bool { return false }
+
 // Description implements AgentTool.
 func (t *TaskOutputTool) Description() string {
 	return "Inspect the sub-agents you started with mode \"async\". With no job_id/job_ids it lists every job " +
@@ -153,7 +158,15 @@ func (t *TaskOutputTool) Execute(ctx context.Context, _ string, args json.RawMes
 		return agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent(line)}}, nil
 	}
 	if err != nil {
-		return agentcore.AgentToolResult{}, fmt.Errorf("job %s (agent %s) failed: %w", id, job.Agent(), err)
+		if outcome := job.Outcome(); outcome != nil {
+			return agentcore.AgentToolResult{}, outcomeFailureResult(outcome, fmt.Errorf("job %s (agent %s) %s: %w", id, job.Agent(), outcome.Status, err))
+		}
+		o := &SubAgentOutcome{
+			OutcomeID: newOutcomeID(), JobID: id, Agent: job.Agent(), Mode: SubAgentModeAsync,
+			Status: "failed", ErrorClass: "runtime", Error: err.Error(), ChildSessionID: sessionID,
+			StartedAt: job.StartedAt(), FinishedAt: time.Now(), DurationMS: time.Since(job.StartedAt()).Milliseconds(), Report: result,
+		}
+		return agentcore.AgentToolResult{}, outcomeFailureResult(o, fmt.Errorf("job %s (agent %s) failed: %w", id, job.Agent(), err))
 	}
 	var details any
 	if sessionID != "" {
@@ -241,7 +254,11 @@ func batchJobResult(jobs []*subAgentJob) agentcore.AgentToolResult {
 				b.WriteString("\nstill working; its report will arrive as a follow-up message.")
 			}
 		case JobFailed:
-			fmt.Fprintf(&b, "\nerror: %s", e.err)
+			if outcome := e.job.Outcome(); outcome != nil {
+				b.WriteString("\n" + formatSubAgentOutcome(outcome))
+			} else {
+				fmt.Fprintf(&b, "\nerror: %s", e.err)
+			}
 		default:
 			if e.result == "" {
 				b.WriteString("\n(no output)")
@@ -259,6 +276,10 @@ func batchJobResult(jobs []*subAgentJob) agentcore.AgentToolResult {
 		}
 		if e.err != nil {
 			entry["error"] = e.err.Error()
+		}
+		if outcome := e.job.Outcome(); outcome != nil {
+			entry["outcomeId"] = outcome.OutcomeID
+			entry["outcome"] = outcome
 		}
 		details = append(details, entry)
 	}

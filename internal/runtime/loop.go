@@ -31,6 +31,7 @@ import (
 	"github.com/roberChen/pigo/internal/agenttool"
 	"github.com/roberChen/pigo/internal/compaction"
 	"github.com/roberChen/pigo/internal/diag"
+	"github.com/roberChen/pigo/internal/logging"
 	"github.com/roberChen/pigo/internal/perf"
 	"github.com/roberChen/pigo/internal/provider"
 	"github.com/roberChen/pigo/internal/session"
@@ -199,6 +200,19 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 		cfg.TransformContext = cfg.Reminders.wrapTransform(cfg.TransformContext)
 	}
 	startIdx := len(agentCtx.Messages)
+	runStarted := time.Now()
+	runLog := logging.Resolve(ctx).With("component", "agent.loop", "session_id", agentcore.SessionIDFromContext(ctx), "model", cfg.Model)
+	runLog.Info("agent run start", "messages", len(agentCtx.Messages), "tools", len(agentCtx.Tools))
+	defer func() {
+		status := "done"
+		if ctx.Err() != nil {
+			status = ctx.Err().Error()
+		}
+		// Do not read agentCtx.Messages here: the stream closes after the loop
+		// exits, and a caller may append to the context once its drain returns.
+		// The start message count is captured before the loop instead.
+		runLog.Info("agent run end", "status", status, "start_messages", startIdx, "duration_ms", time.Since(runStarted).Milliseconds())
+	}()
 	// Failed-request recovery: see tool_fallback.go for the scenarios in which a
 	// rejected turn has its images removed, or the tool output it just added
 	// replaced by an abnormal placeholder, and is retried once. The policy touches

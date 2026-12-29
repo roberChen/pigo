@@ -12,6 +12,22 @@ interactive REPL/TUI.
 ## [Unreleased]
 
 ### Added
+- **Subagent dispatch reliability, structured `slog` logging and log-viewing tools.**
+  Subagent-triggering tool calls (`task`, `task_output`) opt out of the executor
+  retry loop, so a dispatch can never leave a hidden retried child while the
+  parent waits. Foreground sync/process dispatches now appear in `/jobs`,
+  `LiveSnapshot` and the status bar from dispatch until settlement, and every
+  terminal child outcome (done, error, abort, cancel, timeout) carries a
+  structured `SubAgentOutcome` (status, error class/causes, stop reason, child
+  session, partial report, `outcome_id`) surfaced in failure results and
+  follow-ups. `task_output` failures carry the same detail. Local TUI hosts
+  enable idle AutoIdle delivery of completed reports; detached owners defer
+  delivery. Added a per-process stdlib `log/slog` JSONL logging foundation
+  (`internal/logging`, `internal/processlock`, `internal/redact`) with bounded
+  rotation, redaction and safe permissions, instrumentation for subagent
+  dispatch/run/jobs, the agent loop, tool retries and the CLI, plus the
+  read-only `log_read` and `session_log` tools (bounded JSON envelopes; current
+  session/descendant authorization).
 - **Editor/IDE front-end: `pigo acp` (Agent Client Protocol v1 over stdio).** The
   new subcommand runs pigo as an ACP agent a client such as Zed or an ACP-aware
   Neovim plugin launches as a subprocess: ndjson JSON-RPC 2.0 on stdin/stdout,

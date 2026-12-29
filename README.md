@@ -398,6 +398,8 @@ pigo -P anthropic -m claude-3-5-sonnet-20241022 -p "..."
 | `websearch` | 联网搜索并返回标题/URL/摘要，按凭证自动选后端（`TAVILY_API_KEY`→Tavily，`BRAVE_API_KEY`→Brave，否则回落无 key 的 DuckDuckGo），支持 `allowed_domains`/`blocked_domains` 过滤 |
 | `memory_search` | 检索持久化记忆（`memory.enabled = false` 或 `--no-tools` 时不注册） |
 | `pigo_config` | 回显当前运行的生效配置：实际读取的配置文件（config.toml、全局/项目 config.json、pigorc、skills/plugins/memory 目录）、model/provider/endpoint、thinking 与输出格式、启用的工具及准入边界、skills、MCP 服务器（配置项 vs 实际连接）、hooks、自定义 sub-agent、memory/checkpoint/compaction。可用 `{"section": "hooks"}` 只看一节；只读，`--no-tools` 时不注册 |
+| `log_read` | 读取本进程/历史运行的结构化 `slog` JSONL 日志（默认只限当前会话及其子会话）：可按级别、组件、会话/job/tool call/subagent、时间过滤；输出固定为单个合法 JSON envelope `{"meta":...,"records":[...]}`，受 `lines`/`max_scan_bytes`/`max_bytes` 预算约束。日志不记录完整 prompt/助手正文，凭据字段会脱敏 |
+| `session_log` | 分页读取当前会话或其后代会话的 JSONL transcript（`session_id` 必填；`offset`/`limit` 或 `tail` 分页；`format=text|json`；`include_tools` 可过滤工具结果）。输出为单个合法 JSON envelope，受 `max_entry_bytes`/`max_scan_bytes`/`max_bytes` 预算约束；`/btw` 等无主会话场景无权读取 |
 | `task` | 派发通用子 Agent，子 Agent 继承父级工具边界且不能再次派发。必填 `mode`：`"sync"` 阻塞到报告返回，`"async"` 立即返回 job id（用 `task_output` 收取）。可选 `agent` 指定以哪个自定义 agent 为模板，并用 `model` / `provider` / `system_prompt` / `tools` / `thinking_level` / `context_window` / `timeout` / `isolation` 逐次覆盖它的任意属性。TUI 里 `task` 工具卡会在报告之上完整列出本次调用实际下发的每个参数与 prompt（折叠与展开一致，不截断），报告在折叠/展开时分别按 10/40 行预算渲染 Markdown |
 
 > **查可用模型**：`/models` 会按 provider 分组列出预设目录，并在组标题上标注该 provider 的凭据是否就绪
@@ -1180,6 +1182,7 @@ UserPromptSubmit() { echo '{"additionalContext":"branch: '"$(git branch --show-c
 | `PIGO_STREAM_IDLE_TIMEOUT` | 流式空闲超时 |
 | `PIGO_PIGORC_TIMEOUT` | pigorc 求值总超时（默认 15s）；脚本里要访问网络时调大，如 `45s` |
 | `PIGO_DEBUG` | 打开诊断输出（默认静默）。TUI 下诊断信息渲染进对话区而不是写 stderr，避免破坏全屏画面 |
+| `PIGO_LOG_LEVEL` | 结构化 `slog` JSONL 日志级别（`debug`/`info`/`warn`/`error`，默认 `info`）。日志写入 `$PIGO_HOME/logs/p-<pid>-<start>-r<seq>/part-*.jsonl`（默认 `~/.pigo/logs`，目录 0700/文件 0600）；`--subagent-rpc` 不默认写全局日志，由请求参数显式配置。用 `log_read` 查看 |
 | `PIGO_PERF` | 每次 run 结束时输出一行阶段耗时汇总（走 `diag`，因此需要 `PIGO_DEBUG=1` 才可见；TUI 里随诊断进对话区） |
 | `PIGO_PERF_LOG` | 每次 run 结束时把完整报告以一行 JSON 追加到该文件（与 `PIGO_PERF` 同时设置生效），便于长稳/基准逐轮 diff |
 | `PIGO_EVENT_LOG` | 事件日志路径 |
@@ -1303,6 +1306,8 @@ agent list                   # 看已定义了什么：tools / model 及它实�
   - `{"wait_all":true}` → 等调用时刻所有在跑的 job 全部结束并一次返回（扇出后不想记 id 时用）；
   - 省略选择器 → 列出所有 job（id、agent、状态、耗时、任务摘要）。`job_id` 与 `job_ids` / `wait_all` 互斥，混用会返回可执行的错误。
   - **读到即视为已投递**：从 `task_output` 读到已结束 job 的报告后，它不会再作为 follow-up 消息重复注入（仍在跑的 job 只是查看状态，之后照常回灌）。
+- **派发可靠性与可见性**：`task` / `task_output` 永不进入工具重试循环；派发开始就会在 `/jobs` 与状态栏显示为运行中（同步/process 也一样），结束后清理。子 Agent 无论正常结束、取消、超时还是失败都会返回结构化结果；失败时工具结果与错误信息包含状态、错误类别/原因、子会话 id、日志目录、部分报告与 `outcome_id`，便于主 Agent 定位。`log_read` 可查看本次派发与运行的日志，`session_log` 可查看子会话的完整 transcript。
+- **空闲投递**：本地 TUI 的 AutoIdle 策略会在会话空闲且后台子 Agent 结束时自动启动新一轮合成报告；远程 TUI 仅在所有者在场且服务端显式开启时自动运行；ACP/未开启自动投递的场景保留报告，待下一次 prompt 注入（协议限制）。owner 不在场时不自动运行。
 - **生命周期**：job 绑定**会话级任务注册表**，不属于启动它的那一次回答。前台 run 正常结束或被 Esc/Ctrl+C 中断都不会取消后台 job；会话真正退出时才统一取消并清理。当前 run 不会等待旧 run 启动的无关后台任务，但完成报告仍可在后续 run 投递，或随时用 `task_output` 查询。
 - **持久化与续跑**：后台子 agent 与同步子 agent 一致——独立会话文件（`parentSession`/`subAgent`），报告里带 `[sub-agent session: <id>]`，之后用 `session_id` 续跑。
 - **TUI 实时详情**：运行中的子 agent 以状态栏上的 `◈ N` 项呈现（常驻状态栏不被替换，见 [TUI 显示与工具卡](#tui-显示与工具卡)）；点击该项展开状态抽屉，每行给出派发序号、描述、当前活动（如 `Editing internal/parse.go`、`Running bash go test ./...`、`Thinking checking the call sites`）、耗时与子会话当前上下文总 token（provider usage + 后续消息的字符估算，不是累计输出 token），后台子 agent 在前台回答结束或中断后仍持续刷新，完成后自动移除。在抽屉内点击状态行或用 `↑`/`↓` 选中后按 `Enter` 打开**预览抽屉**看完整转录的头几行；再按 Enter 或点击预览进入**全屏查看器**，可滚动阅读子 agent 的完整对话（用户提示词、思考、正文 Markdown、每个工具调用的参数与结果/diff/todo/压缩检查点），按与主 transcript 相同的样式渲染但没有行数/参数截断预算；全屏里 `Tab`/`Shift+Tab` 在存活子 agent 间切换，`Esc` 退出。已结束子 agent 只在结束当下全屏打开时拉取最终快照并冻结，退出后不再提供重开入口。完整正文、推理和工具输出原本只存在于子会话里，现在按需拉取而不塞进主会话。

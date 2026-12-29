@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/roberChen/pigo/internal/agentcore"
+	"github.com/roberChen/pigo/internal/logging"
 )
 
 // JobStatus is the lifecycle state of a background sub-agent job.
@@ -56,6 +57,7 @@ type subAgentJob struct {
 	sessionID string
 	result    string
 	err       error
+	outcome   *SubAgentOutcome
 	delivered bool
 
 	done chan struct{}
@@ -79,6 +81,8 @@ type SubAgentJobs struct {
 	// child never pays for per-delta copies or wire events.
 	live      map[string]*liveChild
 	liveOrder []string
+	runs      map[string]*SubAgentRunInfo
+	runOrder  []string
 
 	// Full transcript state is separate from background job lifecycle. Instance
 	// spools belong to watchChild instances, never to a viewer or its pin.
@@ -118,11 +122,177 @@ type SubAgentJobs struct {
 
 // liveChild is one running child's inspector metadata.
 type liveChild struct {
-	id       string
-	desc     string
-	started  time.Time
-	activity string
-	digest   *subAgentDigest
+	id        string
+	agent     string
+	desc      string
+	started   time.Time
+	activity  string
+	mode      string
+	isolation string
+	state     string
+	digest    *subAgentDigest
+}
+
+// SubAgentRunInfo is the live visibility record for one dispatched sub-agent,
+// including sync and process runs that do not have a background job row.
+type SubAgentRunInfo struct {
+	ID          string
+	Agent       string
+	Description string
+	Mode        string
+	Isolation   string
+	State       string
+	Activity    string
+	StartedAt   time.Time
+}
+
+// SubAgentRunHandle updates and removes one live run registration.
+type SubAgentRunHandle struct {
+	jobs *SubAgentJobs
+	id   string
+	once sync.Once
+}
+
+// BeginRun registers an active sub-agent before it can block on a semaphore or
+// start its child session. It makes foreground sync/process runs visible to
+// /jobs, the status bar and LiveSnapshot from dispatch until settlement.
+func (r *SubAgentJobs) BeginRun(info SubAgentRunInfo) *SubAgentRunHandle {
+	h := &SubAgentRunHandle{jobs: r, id: info.ID}
+	if r == nil || info.ID == "" {
+		return h
+	}
+	info.ID = agentcore.CanonicalSubAgentID(info.ID)
+	h.id = info.ID
+	if info.StartedAt.IsZero() {
+		info.StartedAt = time.Now()
+	}
+	if info.State == "" {
+		info.State = "starting"
+	}
+	if info.Activity == "" {
+		info.Activity = "Starting"
+	}
+	r.mu.Lock()
+	r.ensureRunMapsLocked()
+	cp := info
+	r.runs[info.ID] = &cp
+	foundRun := false
+	for _, id := range r.runOrder {
+		if id == info.ID {
+			foundRun = true
+			break
+		}
+	}
+	if !foundRun {
+		r.runOrder = append(r.runOrder, info.ID)
+	}
+	if c := r.live[info.ID]; c != nil {
+		if c.agent == "" {
+			c.agent = info.Agent
+		}
+		if info.Mode != "" {
+			c.mode = info.Mode
+		}
+		if info.Isolation != "" {
+			c.isolation = info.Isolation
+		}
+		if info.State != "" {
+			c.state = info.State
+		}
+		if info.Description != "" {
+			c.desc = transcriptMeta(info.Description)
+		}
+	} else {
+		r.live[info.ID] = &liveChild{
+			id: info.ID, agent: info.Agent, desc: transcriptMeta(info.Description), started: info.StartedAt,
+			activity: info.Activity, mode: info.Mode, isolation: info.Isolation, state: info.State,
+		}
+		r.liveOrder = append(r.liveOrder, info.ID)
+	}
+	r.mu.Unlock()
+	return h
+}
+
+func (r *SubAgentJobs) ensureRunMapsLocked() {
+	if r.runs == nil {
+		r.runs = make(map[string]*SubAgentRunInfo)
+	}
+}
+
+// SetState updates the lifecycle state shown for an active run.
+func (h *SubAgentRunHandle) SetState(state string) {
+	if h == nil || h.jobs == nil || state == "" {
+		return
+	}
+	h.jobs.mu.Lock()
+	if info := h.jobs.runs[h.id]; info != nil {
+		info.State = state
+	}
+	if c := h.jobs.live[h.id]; c != nil {
+		c.state = state
+	}
+	h.jobs.mu.Unlock()
+}
+
+// SetActivity updates the activity string for an active run.
+func (h *SubAgentRunHandle) SetActivity(activity string) {
+	if h == nil || h.jobs == nil || activity == "" {
+		return
+	}
+	activity = transcriptMeta(activity)
+	h.jobs.mu.Lock()
+	if info := h.jobs.runs[h.id]; info != nil {
+		info.Activity = activity
+	}
+	if c := h.jobs.live[h.id]; c != nil {
+		c.activity = activity
+		h.jobs.mu.Unlock()
+		return
+	}
+	h.jobs.mu.Unlock()
+}
+
+// Finish removes a live run registration exactly once.
+func (h *SubAgentRunHandle) Finish(state string) {
+	if h == nil || h.jobs == nil {
+		return
+	}
+	h.once.Do(func() {
+		h.jobs.mu.Lock()
+		delete(h.jobs.runs, h.id)
+		for i, id := range h.jobs.runOrder {
+			if id == h.id {
+				h.jobs.runOrder = append(h.jobs.runOrder[:i], h.jobs.runOrder[i+1:]...)
+				break
+			}
+		}
+		if c := h.jobs.live[h.id]; c != nil && c.digest == nil {
+			delete(h.jobs.live, h.id)
+			for i, id := range h.jobs.liveOrder {
+				if id == h.id {
+					h.jobs.liveOrder = append(h.jobs.liveOrder[:i], h.jobs.liveOrder[i+1:]...)
+					break
+				}
+			}
+		}
+		h.jobs.mu.Unlock()
+	})
+}
+
+// ActiveRuns returns a snapshot of all live foreground/background runs.
+func (r *SubAgentJobs) ActiveRuns() []SubAgentRunInfo {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]SubAgentRunInfo, 0, len(r.runOrder))
+	for _, id := range r.runOrder {
+		if info := r.runs[id]; info != nil {
+			out = append(out, *info)
+		}
+	}
+	return out
 }
 
 // NewSubAgentJobs returns an empty session-scoped registry.
@@ -130,6 +300,7 @@ func NewSubAgentJobs() *SubAgentJobs {
 	base, stop := context.WithCancel(context.Background())
 	return &SubAgentJobs{
 		jobs: make(map[string]*subAgentJob), live: make(map[string]*liveChild),
+		runs:    make(map[string]*SubAgentRunInfo),
 		changed: make(chan struct{}), base: base, stop: stop,
 		pins: make(map[string]pinRecord), pinSeqSeen: make(map[string]pinSeen),
 		releasedAt: make(map[string]releasedMark), retired: make(map[string]*retiredChild),
@@ -289,6 +460,7 @@ func (r *SubAgentJobs) Start(agent, description, prompt string, ctx context.Cont
 	r.order = append(r.order, job.id)
 	r.broadcastLocked()
 	r.mu.Unlock()
+	logging.Resolve(ctx).With("component", "subagent.jobs").Info("subagent job start", "job_id", job.id, "agent", agent, "description", job.description)
 
 	go func() {
 		text, sessionID, err := run(ctx, job.id)
@@ -304,11 +476,20 @@ func (r *SubAgentJobs) finish(job *subAgentJob, text, sessionID string, err erro
 	job.sessionID = sessionID
 	job.err = err
 	if err != nil {
+		job.outcome = jobOutcomeFromError(job, sessionID, err)
+	}
+	if err != nil {
 		job.status = JobFailed
 	} else {
 		job.status = JobDone
 	}
+	status := string(job.status)
+	outcomeID := ""
+	if job.outcome != nil {
+		outcomeID = job.outcome.OutcomeID
+	}
 	job.mu.Unlock()
+	logging.Logger("subagent.jobs").Info("subagent job finish", "job_id", job.id, "agent", job.agent, "status", status, "child_session_id", sessionID, "outcome_id", outcomeID, "duration_ms", time.Since(job.startedAt).Milliseconds(), "error", err)
 	close(job.done)
 	r.mu.Lock()
 	r.broadcastLocked()
@@ -383,6 +564,14 @@ func (j *subAgentJob) setActivity(activity string) {
 	j.mu.Unlock()
 }
 
+// Outcome returns the structured terminal outcome, or nil while running or when
+// the job succeeded.
+func (j *subAgentJob) Outcome() *SubAgentOutcome {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.outcome
+}
+
 // Snapshot returns the job's current status, activity, report and error.
 func (j *subAgentJob) Snapshot() (status JobStatus, activity, result, sessionID string, err error) {
 	j.mu.Lock()
@@ -412,19 +601,23 @@ func (r *SubAgentJobs) watchChild(id, desc string, started time.Time, digest *su
 			r.removeSnapshotLocked(key)
 		}
 	}
-	if old := r.live[id]; old != nil {
-		delete(r.live, id)
-	}
+	existing := r.live[id]
 	r.instanceSeq++
 	instance := r.instanceSeq
 	digest.setInstance(instance)
 	digest.setOwner(r)
 	digest.setIdentity(desc, started)
 	digest.noteActivity("Starting")
-	if _, exists := r.live[id]; !exists {
+	child := existing
+	if child == nil {
+		child = &liveChild{id: id}
 		r.liveOrder = append(r.liveOrder, id)
 	}
-	r.live[id] = &liveChild{id: id, desc: transcriptMeta(desc), started: started, activity: "Starting", digest: digest}
+	child.desc = transcriptMeta(desc)
+	child.started = started
+	child.activity = "Starting"
+	child.digest = digest
+	r.live[id] = child
 	r.mu.Unlock()
 	r.removeSpoolPaths()
 	r.fitAllLive()
@@ -442,7 +635,9 @@ func (r *SubAgentJobs) setChildActivity(id, activity string) {
 	if c := r.live[id]; c != nil {
 		activity = transcriptMeta(activity)
 		c.activity = activity
-		c.digest.noteActivity(activity)
+		if c.digest != nil {
+			c.digest.noteActivity(activity)
+		}
 	}
 	r.mu.Unlock()
 }
@@ -458,6 +653,17 @@ func (r *SubAgentJobs) unwatchChild(id string) {
 	r.mu.Lock()
 	c := r.live[id]
 	if c == nil {
+		r.mu.Unlock()
+		return
+	}
+	if c.digest == nil {
+		delete(r.live, id)
+		for i, v := range r.liveOrder {
+			if v == id {
+				r.liveOrder = append(r.liveOrder[:i], r.liveOrder[i+1:]...)
+				break
+			}
+		}
 		r.mu.Unlock()
 		return
 	}
@@ -542,7 +748,11 @@ func (r *SubAgentJobs) LiveSnapshot() []agentcore.SubAgentProgressEvent {
 	r.mu.Unlock()
 	out := make([]agentcore.SubAgentProgressEvent, 0, len(children))
 	for _, c := range children {
-		tokens, blocks := c.digest.snapshot()
+		var blocks []agentcore.SubAgentBlock
+		tokens := 0
+		if c.digest != nil {
+			tokens, blocks = c.digest.snapshot()
+		}
 		out = append(out, agentcore.SubAgentProgressEvent{
 			ToolCallID: c.id, Description: c.desc, Activity: c.activity,
 			Tokens: tokens, Blocks: blocks, StartedAt: c.started,
@@ -677,8 +887,13 @@ func (j *subAgentJob) describeMessageLocked() agentcore.AgentMessage {
 		fmt.Fprintf(&b, "task: %s\n", task)
 	}
 	if j.err != nil {
-		b.WriteString("status: failed\n")
-		b.WriteString("error: " + j.err.Error())
+		if j.outcome != nil {
+			b.WriteString("status: " + j.outcome.Status + "\n")
+			b.WriteString(formatSubAgentOutcome(j.outcome))
+		} else {
+			b.WriteString("status: failed\n")
+			b.WriteString("error: " + j.err.Error())
+		}
 	} else {
 		b.WriteString("status: done\n")
 		b.WriteString("report:\n" + j.result)
@@ -795,4 +1010,26 @@ func clipLine(s string, max int) string {
 		return s
 	}
 	return string(runes[:max]) + "…"
+}
+
+// Changed returns the registry's current broadcast channel. Callers capture it
+// before checking for deliverable outcomes so a completion racing the check is
+// never missed.
+func (r *SubAgentJobs) Changed() <-chan struct{} {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.changed
+}
+
+// TakeDeliveries returns and marks delivered every settled background outcome
+// visible to ctx's owner scope. It is the idle-delivery counterpart of
+// FollowUpMessages: the host calls it while holding its own idle decision lock.
+func (r *SubAgentJobs) TakeDeliveries(ctx context.Context) []agentcore.AgentMessage {
+	if r == nil {
+		return nil
+	}
+	return r.deliverCompleted(subAgentOwnerScopeFrom(ctx))
 }

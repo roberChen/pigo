@@ -23,6 +23,17 @@ import (
 // optional and default sensibly. The last six exist only so tests can stop the
 // host at an exact point; production leaves them nil and the host ignores them.
 
+// SubAgentDeliveryMode controls whether a completed background sub-agent is
+// auto-run while the session is idle. Deferred (the zero value) leaves reports
+// pending until the next human prompt or task_output; AutoIdle starts a
+// synthetic report turn when the host is idle and the owner is attached.
+type SubAgentDeliveryMode int
+
+const (
+	SubAgentDeliveryDeferred SubAgentDeliveryMode = iota
+	SubAgentDeliveryAutoIdle
+)
+
 // Spec is the harness-side construction input for New. The zero value is not a
 // usable host (there is no model, no provider and no tools), but every field is
 // a plain value a caller fills from flags and config.
@@ -136,6 +147,20 @@ type Spec struct {
 	// ReloadBarrier is a test-only stop around the reloader call, called with
 	// phase "before" then "after". Production leaves it nil.
 	ReloadBarrier func(phase string)
+	// SubAgentDelivery selects the idle delivery policy for completed background
+	// sub-agents. The zero value (Deferred) preserves the ACP/remote default:
+	// reports wait for the next prompt. Local interactive hosts set AutoIdle.
+	SubAgentDelivery SubAgentDeliveryMode
+	// OwnerAttached reports whether the session owner is currently attached.
+	// Nil means attached (local TUI/REPL). AutoIdle delivery is skipped while it
+	// returns false and retried when OwnerWake fires.
+	OwnerAttached func() bool
+	// OwnerWake returns a channel closed when owner attachment may have changed.
+	// Nil disables the wake source.
+	OwnerWake func() <-chan struct{}
+	// MaxIdleAutoRuns caps consecutive synthetic idle report runs; zero uses 3.
+	// A human prompt resets the count.
+	MaxIdleAutoRuns int
 	// JobShutdownBarrier is a test-only stop around the sub-agent job shutdown,
 	// called with phase "before" then "after". Production leaves it nil.
 	JobShutdownBarrier func(phase string)

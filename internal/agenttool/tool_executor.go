@@ -13,11 +13,13 @@ package agenttool
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
 
 	"github.com/roberChen/pigo/internal/agentcore"
+	"github.com/roberChen/pigo/internal/logging"
 )
 
 // toolResultMaxBytes is the executor-layer budget for a single tool result's
@@ -220,6 +222,10 @@ func prepareToolCall(ctx context.Context, cfg ToolExecutorConfig, call agentcore
 // outer ctx is never retried.
 func runToolWithRetry(ctx context.Context, cfg ToolExecutorConfig, tool agentcore.AgentTool, call agentcore.AgentToolCall, args json.RawMessage, emit agentcore.EmitFunc, att agentcore.ToolCallAttachment) (agentcore.AgentToolResult, bool) {
 	retryCap := toolRetryCap(cfg.MaxToolRetries)
+	if policy, ok := tool.(agentcore.ToolRetryPolicy); ok && !policy.Retryable() {
+		retryCap = 0
+		logging.Resolve(ctx).With("component", "tool.executor").Debug("tool retry disabled by policy", "tool", call.Name, "tool_call_id", call.ID)
+	}
 
 	var lastResult agentcore.AgentToolResult
 	var lastIsError bool
@@ -232,6 +238,7 @@ func runToolWithRetry(ctx context.Context, cfg ToolExecutorConfig, tool agentcor
 		}
 
 		lastResult, lastIsError = result, isError
+		logging.Resolve(ctx).With("component", "tool.executor").Warn("tool attempt failed", "tool", call.Name, "tool_call_id", call.ID, "attempt", attempt+1, "error", err)
 
 		// Do not retry if the outer context is done (Canceled or its deadline
 		// has passed) — a dead context means stop.
@@ -246,6 +253,7 @@ func runToolWithRetry(ctx context.Context, cfg ToolExecutorConfig, tool agentcor
 		if !waitToolRetryBackoff(ctx, attempt) {
 			break
 		}
+		logging.Resolve(ctx).With("component", "tool.executor").Info("tool retry", "tool", call.Name, "tool_call_id", call.ID, "next_attempt", attempt+2)
 	}
 	return lastResult, lastIsError
 }
@@ -281,9 +289,13 @@ func runTool(ctx context.Context, tool agentcore.AgentTool, call agentcore.Agent
 
 	res, err := tool.Execute(ctx, call.ID, args, onUpdate)
 	if err != nil {
+		var failure agentcore.ToolFailure
+		if errors.As(err, &failure) {
+			return failure.ToolResult(), err, true
+		}
 		return errorResult(fmt.Sprintf("tool %q failed: %v", call.Name, err)), err, true
 	}
-	return res, nil, false
+	return res, nil, res.IsError
 }
 
 // applyAfterToolCall runs the optional afterToolCall hook and applies its
@@ -321,6 +333,7 @@ func buildToolResultMessage(call agentcore.AgentToolCall, result agentcore.Agent
 		Content:    result.Content,
 		Details:    result.Details,
 		IsError:    isError,
+		OutcomeIDs: append([]string(nil), result.OutcomeIDs...),
 	}, terminate
 }
 

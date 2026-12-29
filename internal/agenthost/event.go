@@ -202,6 +202,12 @@ type QueuedPrompt struct {
 	Text    string
 	Content agentcore.ContentList
 	Display string
+	// Origin marks a harness-injected synthetic prompt (for example an idle
+	// sub-agent report) so it bypasses UserPromptSubmit and persists its
+	// provenance. Empty means human input.
+	Origin string
+	// OutcomeIDs carries sub-agent outcome ids for delivery deduplication.
+	OutcomeIDs []string
 }
 
 func (RunStarted) isHostEvent()         {}

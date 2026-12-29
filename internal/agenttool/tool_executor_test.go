@@ -922,3 +922,77 @@ func TestExecutorAttachmentCounts(t *testing.T) {
 		})
 	}
 }
+
+// nonRetryTool opts out of the executor retry loop even for transient errors.
+type nonRetryTool struct{ execTool }
+
+func (nonRetryTool) Retryable() bool { return false }
+
+// failingResultTool returns a ToolFailure carrying structured details so the
+// executor preserves the result's content, details and OutcomeIDs.
+type failingResultTool struct {
+	execTool
+	attempts *int32
+}
+
+func (f failingResultTool) Execute(ctx context.Context, id string, args json.RawMessage, onUpdate agentcore.ToolUpdateFunc) (agentcore.AgentToolResult, error) {
+	atomic.AddInt32(f.attempts, 1)
+	res := agentcore.AgentToolResult{
+		Content:    agentcore.ContentList{agentcore.NewTextContent("detailed failure")},
+		Details:    map[string]any{"outcomeId": "out-1"},
+		IsError:    true,
+		OutcomeIDs: []string{"out-1"},
+	}
+	return agentcore.AgentToolResult{}, &testToolFailure{msg: "transient upstream reset", result: res}
+}
+
+type testToolFailure struct {
+	msg    string
+	result agentcore.AgentToolResult
+}
+
+func (e *testToolFailure) Error() string                         { return e.msg }
+func (e *testToolFailure) ToolResult() agentcore.AgentToolResult { return e.result }
+
+func TestExecutorRetryPolicyOptOut(t *testing.T) {
+	var attempts int32
+	base := execTool{name: "task", run: func(context.Context, string, json.RawMessage, agentcore.ToolUpdateFunc) (agentcore.AgentToolResult, error) {
+		atomic.AddInt32(&attempts, 1)
+		return agentcore.AgentToolResult{}, syscall.ECONNRESET
+	}}
+	cfg := newExecCfg(t, nonRetryTool{base})
+	msg, _ := executeToolCall(context.Background(), cfg, agentcore.AgentToolCall{ID: "1", Name: "task"}, nil)
+	if !msg.IsError {
+		t.Fatal("expected error result")
+	}
+	if got := atomic.LoadInt32(&attempts); got != 1 {
+		t.Fatalf("Retryable()==false tool must run once, got %d attempts", got)
+	}
+}
+
+func TestExecutorToolFailurePreservesStructuredResult(t *testing.T) {
+	var attempts int32
+	tool := failingResultTool{
+		execTool: execTool{name: "task"},
+		attempts: &attempts,
+	}
+	cfg := newExecCfg(t, tool)
+	// AfterToolCall may override fields, but must not be able to erase OutcomeIDs.
+	cfg.AfterToolCall = func(ctx context.Context, call agentcore.AgentToolCall, result agentcore.AgentToolResult, isError bool) *agentcore.AfterToolCallResult {
+		d := any(map[string]any{"hooked": true})
+		return &agentcore.AfterToolCallResult{Details: &d}
+	}
+	msg, _ := executeToolCall(context.Background(), cfg, agentcore.AgentToolCall{ID: "1", Name: "task"}, nil)
+	if !msg.IsError {
+		t.Fatal("ToolFailure must produce an error tool result")
+	}
+	if got := textOf(msg); got != "detailed failure" {
+		t.Fatalf("content = %q, want structured failure content", got)
+	}
+	if len(msg.OutcomeIDs) != 1 || msg.OutcomeIDs[0] != "out-1" {
+		t.Fatalf("OutcomeIDs = %v, want [out-1] (hook must not clear it)", msg.OutcomeIDs)
+	}
+	if got := atomic.LoadInt32(&attempts); got != 1 {
+		t.Fatalf("ToolFailure must not be retried: got %d attempts", got)
+	}
+}

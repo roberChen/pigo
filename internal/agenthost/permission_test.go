@@ -397,6 +397,8 @@ func TestP2_BuiltinToolClassificationInventory(t *testing.T) {
 		"webfetch":    agentcore.ToolSafetyReadOnly,
 		"websearch":   agentcore.ToolSafetyReadOnly,
 		"pigo_config": agentcore.ToolSafetyReadOnly,
+		"log_read":    agentcore.ToolSafetyReadOnly,
+		"session_log": agentcore.ToolSafetyReadOnly,
 		"bash_jobs":   agentcore.ToolSafetyReadOnly,
 		"question":    agentcore.ToolSafetyReadOnly,
 		// session

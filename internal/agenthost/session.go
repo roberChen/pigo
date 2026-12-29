@@ -79,6 +79,7 @@ func (h *agentHost) Submit(ctx context.Context, req SubmitRequest) (SubmitResult
 	changed := h.reloader != nil && h.reloader.Changed()
 
 	h.stateMu.Lock()
+	h.idleAutoRuns = 0
 	// The queue id is allocated lazily, at the first place the prompt can
 	// actually be seen (the queue or the reload payload), and reused through
 	// every later transition — see ensureQueueIDLocked. A Submit refused by

@@ -107,7 +107,8 @@ func TestP1_EventSealed(t *testing.T) {
 			t.Fatal("QueuedPrompt must not implement Event: it rides inside QueueUpdate and the queue")
 		}
 		names := structFieldNames(typ)
-		want := []string{"Content", "Display", "ID", "Text"}
+		// Origin and OutcomeIDs carry harness-injected sub-agent report provenance.
+		want := []string{"Content", "Display", "ID", "Origin", "OutcomeIDs", "Text"}
 		if !reflect.DeepEqual(names, want) {
 			t.Fatalf("QueuedPrompt fields = %v, want %v", names, want)
 		}

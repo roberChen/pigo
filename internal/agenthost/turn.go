@@ -62,6 +62,7 @@ func (h *agentHost) pump(run *activeRun) {
 		h.maybeResumeLocked(changed)
 		h.publishSnapshotLocked()
 		h.stateMu.Unlock()
+		h.kickIdleSubAgentWatcher()
 		// Closed outside the lock: a finalizer woken by done must see a published
 		// final state.
 		close(run.done)
@@ -94,7 +95,7 @@ func (h *agentHost) pump(run *activeRun) {
 	// block aborts the turn without leaving a dangling user message, and the
 	// notice goes through the one sequencer so its revision is monotonic.
 	hs := h.hookSurfaceSnapshot(b)
-	if hs.dispatcher != nil {
+	if hs.dispatcher != nil && run.prompt.Origin != agentcore.UserMessageOriginSubAgentReport {
 		pc := runtime.RunConfig{Reminders: h.remindersSnapshot()}
 		if block, reason := runcli.DispatchUserPromptSubmit(ctx, hs.dispatcher, &pc, hs.deps, run.prompt.Text); block {
 			h.stateMu.Lock()
@@ -117,8 +118,10 @@ func (h *agentHost) pump(run *activeRun) {
 		content = agentcore.ContentList{agentcore.NewTextContent(run.prompt.Text)}
 	}
 	b.agentCtx.Messages = append(b.agentCtx.Messages, agentcore.UserMessage{
-		RoleField: agentcore.RoleUser,
-		Content:   content,
+		RoleField:  agentcore.RoleUser,
+		Content:    content,
+		Origin:     run.prompt.Origin,
+		OutcomeIDs: append([]string(nil), run.prompt.OutcomeIDs...),
 	})
 	// The user message is now committed: publish the new history before the run
 	// starts producing frames, so a front-end that saw RunStarted can already see

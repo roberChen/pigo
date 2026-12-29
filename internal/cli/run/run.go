@@ -612,6 +612,8 @@ func BuiltinToolsIn(cwd string, disabled bool, sh *sessionshell.Shell) []agentco
 		&agenttool.QuestionTool{},
 		&agenttool.WebFetchTool{},
 		&agenttool.WebSearchTool{},
+		&runtime.LogReadTool{},
+		&runtime.SessionLogTool{},
 	}
 }
 

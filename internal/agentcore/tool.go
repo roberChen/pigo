@@ -61,7 +61,23 @@ type AgentToolCall struct {
 // *bool so "not set" is distinguishable from an explicit false — the loop only
 // signals early termination when every result in a batch has Terminate=true.
 type AgentToolResult struct {
-	Content   ContentList `json:"content"`
-	Details   any         `json:"details,omitempty"`
-	Terminate *bool       `json:"terminate,omitempty"`
+	Content    ContentList `json:"content"`
+	Details    any         `json:"details,omitempty"`
+	Terminate  *bool       `json:"terminate,omitempty"`
+	IsError    bool        `json:"isError,omitempty"`
+	OutcomeIDs []string    `json:"outcomeIds,omitempty"`
+}
+
+// ToolRetryPolicy lets a tool opt out of the agenttool executor's transient
+// error retry loop. Tools that do not implement it keep the default policy.
+type ToolRetryPolicy interface {
+	Retryable() bool
+}
+
+// ToolFailure is an error that carries a structured terminal AgentToolResult
+// (details, outcome IDs and error content). The agenttool executor preserves
+// that result while still reporting the error and applying the non-retry policy.
+type ToolFailure interface {
+	error
+	ToolResult() AgentToolResult
 }

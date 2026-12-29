@@ -26,6 +26,7 @@ package runtime
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -36,6 +37,7 @@ import (
 	"github.com/roberChen/pigo/internal/agentcore"
 	"github.com/roberChen/pigo/internal/compaction"
 	"github.com/roberChen/pigo/internal/jsonrpc"
+	"github.com/roberChen/pigo/internal/logging"
 	"github.com/roberChen/pigo/internal/provider"
 )
 
@@ -52,6 +54,14 @@ const (
 	// the parent as a tool error and never affects the parent loop.
 	SubAgentIsolationProcess
 )
+
+// String returns the wire/config spelling of the isolation mode.
+func (i SubAgentIsolation) String() string {
+	if i == SubAgentIsolationProcess {
+		return "process"
+	}
+	return "goroutine"
+}
 
 // SubAgentProcessConfig configures process-isolated sub-agent execution. It
 // carries the serializable provider config the subprocess needs to reconstruct
@@ -560,6 +570,11 @@ func (t *SubAgentTool) ExecutionMode() agentcore.ToolExecutionMode {
 	return agentcore.ToolExecutionParallel
 }
 
+// Retryable implements agentcore.ToolRetryPolicy. A task dispatch must never be
+// retried by the agenttool executor: a retry would start a second child and leave
+// the first one invisible to the parent that is waiting on this call.
+func (t *SubAgentTool) Retryable() bool { return false }
+
 // Execute spawns the child agent run and waits for it (sync mode) or starts it as
 // a background job (async mode). The required `mode` argument makes that choice
 // explicit on every call. In sync mode it blocks until the child settles and
@@ -607,21 +622,27 @@ func (t *SubAgentTool) Execute(ctx context.Context, id string, args json.RawMess
 	if spec.Isolation != SubAgentIsolationProcess && spec.NewRunConfig == nil {
 		return agentcore.AgentToolResult{}, fmt.Errorf("sub-agent %q: no run configuration", spec.Name)
 	}
+	log := logging.Resolve(ctx).With("component", "subagent.dispatch")
+	log.Info("subagent dispatch", "agent", spec.Name, "tool_call_id", id, "mode", string(mode), "isolation", spec.Isolation.String(), "parent_session_id", agentcore.SessionIDFromContext(ctx), "prompt_bytes", len(a.Prompt))
 
 	if spec.Isolation == SubAgentIsolationProcess {
 		if mode == SubAgentModeAsync {
 			return agentcore.AgentToolResult{}, fmt.Errorf("sub-agent %q: async mode is not supported in process isolation; use mode %q", spec.Name, SubAgentModeSync)
 		}
+		runHandle := t.beginRun(spec, id, a.Description, mode, SubAgentIsolationProcess)
+		defer runHandle.Finish("")
 		// Process mode returns only the child's final text (the JSON-RPC protocol
 		// does not stream partial updates), so onUpdate is intentionally not
 		// forwarded here; a caller supplying a sink gets no deltas in this mode.
 		// Continuation works the same way as goroutine mode: the child opens its
 		// own session from the id and stays on the same parent/agent.
-		return t.executeProcess(ctx, spec, a.Prompt, a.SessionID)
+		return t.executeProcess(ctx, spec, id, a.Prompt, a.SessionID)
 	}
 	if mode == SubAgentModeAsync {
 		return t.startBackground(ctx, spec, a.Prompt, a.Description, a.SessionID)
 	}
+	runHandle := t.beginRun(spec, id, a.Description, mode, SubAgentIsolationGoroutine)
+	defer runHandle.Finish("")
 	return t.executeGoroutine(ctx, spec, id, a.Prompt, a.Description, a.SessionID, onUpdate)
 }
 
@@ -663,6 +684,19 @@ func (t *SubAgentTool) specFor(a subAgentArgs) (SubAgentSpec, error) {
 	return spec, nil
 }
 
+// beginRun publishes the foreground child in the live registry before the run
+// can block on a semaphore or open its child session. A nil registry returns a
+// harmless handle.
+func (t *SubAgentTool) beginRun(spec SubAgentSpec, id, description, mode string, isolation SubAgentIsolation) *SubAgentRunHandle {
+	if spec.Jobs == nil {
+		return nil
+	}
+	return spec.Jobs.BeginRun(SubAgentRunInfo{
+		ID: id, Agent: spec.Name, Description: description,
+		Mode: mode, Isolation: isolation.String(), State: "running", StartedAt: time.Now(),
+	})
+}
+
 // executeGoroutine runs the child agent loop in-process and returns its final
 // text. This is the default mode and the original sub-agent behavior.
 //
@@ -675,15 +709,32 @@ func (t *SubAgentTool) specFor(a subAgentArgs) (SubAgentSpec, error) {
 // present (e.g. the tool is called directly in a unit test) progress reporting is
 // silently skipped.
 func (t *SubAgentTool) executeGoroutine(ctx context.Context, spec SubAgentSpec, id, prompt, description, continueID string, onUpdate agentcore.ToolUpdateFunc) (agentcore.AgentToolResult, error) {
+	started := time.Now()
 	text, sessionID, err := t.runChild(ctx, spec, id, prompt, description, continueID, onUpdate, nil)
 	if err != nil {
-		return agentcore.AgentToolResult{}, err
+		outcome := newSubAgentOutcome(ctx, spec, SubAgentRunInfo{
+			ID: id, Agent: spec.Name, Mode: SubAgentModeSync, Isolation: SubAgentIsolationGoroutine.String(),
+			StartedAt: started,
+		}, "", text, sessionID, err)
+		logging.Resolve(ctx).With("component", "subagent.dispatch").Error("subagent outcome", "agent", spec.Name, "tool_call_id", id, "outcome_id", outcome.OutcomeID, "status", outcome.Status, "error_class", outcome.ErrorClass, "child_session_id", sessionID, "error", err)
+		return agentcore.AgentToolResult{}, outcomeFailureResult(outcome, err)
 	}
+	outcome := newSubAgentOutcome(ctx, spec, SubAgentRunInfo{
+		ID: id, Agent: spec.Name, Mode: SubAgentModeSync, Isolation: SubAgentIsolationGoroutine.String(),
+		StartedAt: started,
+	}, "", text, sessionID, nil)
+	logging.Resolve(ctx).With("component", "subagent.dispatch").Info("subagent outcome", "agent", spec.Name, "tool_call_id", id, "outcome_id", outcome.OutcomeID, "status", outcome.Status, "child_session_id", sessionID, "duration_ms", outcome.DurationMS)
 	var details any
 	if sessionID != "" {
-		details = map[string]any{"sessionId": sessionID, "agent": spec.Name}
+		m := outcomeDetails(outcome)
+		m["sessionId"] = sessionID
+		m["agent"] = spec.Name
+		details = m
 	}
-	return agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent(text)}, Details: details}, nil
+	return agentcore.AgentToolResult{
+		Content: agentcore.ContentList{agentcore.NewTextContent(text)},
+		Details: details, OutcomeIDs: []string{outcome.OutcomeID},
+	}, nil
 }
 
 // startBackground launches the child run as a background job and returns at once
@@ -698,6 +749,11 @@ func (t *SubAgentTool) startBackground(ctx context.Context, spec SubAgentSpec, p
 	jobCtx, cleanup := spec.Jobs.detach(ctx)
 	job := spec.Jobs.Start(spec.Name, description, prompt, jobCtx, func(jctx context.Context, jobID string) (string, string, error) {
 		defer cleanup()
+		runHandle := spec.Jobs.BeginRun(SubAgentRunInfo{
+			ID: jobID, Agent: spec.Name, Description: description, Mode: SubAgentModeAsync,
+			Isolation: SubAgentIsolationGoroutine.String(), State: "running", StartedAt: time.Now(),
+		})
+		defer runHandle.Finish("")
 		job, _ := spec.Jobs.Get(jobID)
 		// Progress events carry the JOB id (not the finished tool call) so the
 		// status panel can show a background child after its launch returned.
@@ -723,6 +779,12 @@ func (t *SubAgentTool) runChild(ctx context.Context, spec SubAgentSpec, emitID, 
 	// per-agent timeout narrows ctx: the terminal SubAgentEndEvent must reach the
 	// parent stream even when the child was cut short by its own timeout (a
 	// timeout-cancelled ctx would drop the emit and strand the status row).
+	startedRun := time.Now()
+	log := logging.Resolve(ctx).With("component", "subagent.run", "agent", spec.Name, "run_id", emitID)
+	log.Info("subagent run start", "parent_session_id", agentcore.SessionIDFromContext(ctx), "prompt_bytes", len(prompt))
+	defer func() {
+		log.Info("subagent run end", "duration_ms", time.Since(startedRun).Milliseconds())
+	}()
 	emitCtx := ctx
 	parentEmit := agentcore.ProgressEmitterFromContext(ctx)
 	if parentEmit != nil {
@@ -911,10 +973,14 @@ func (t *SubAgentTool) runChild(ctx context.Context, spec SubAgentSpec, emitID, 
 		err = ctx.Err()
 	}
 	if err != nil {
-		// Persist whatever the child produced before failing, so the transcript on
-		// disk matches what the parent was told.
-		_ = sess.save(childCtx.Messages)
-		return "", "", fmt.Errorf("sub-agent %q: %w", spec.Name, err)
+		sessionID := ""
+		if sess != nil {
+			sessionID = sess.header.ID
+			// Persist whatever the child produced before failing, so the transcript on
+			// disk matches what the parent was told.
+			_ = sess.save(childCtx.Messages)
+		}
+		return lastAssistantText(childCtx.Messages), sessionID, fmt.Errorf("sub-agent %q: %w", spec.Name, err)
 	}
 	text := ""
 	if final != nil {
@@ -938,7 +1004,20 @@ func (t *SubAgentTool) runChild(ctx context.Context, spec SubAgentSpec, emitID, 
 	// IsError). A child whose final turn stopped on error/aborted otherwise
 	// looks like a successful delegation carrying error text.
 	if final != nil && (final.StopReason == agentcore.StopReasonError || final.StopReason == agentcore.StopReasonAborted) {
-		return "", sessionID, fmt.Errorf("sub-agent %q failed (%s): %s", spec.Name, final.StopReason, text)
+		o := &SubAgentOutcome{
+			OutcomeID: newOutcomeID(), Agent: spec.Name, Mode: SubAgentModeSync, Isolation: SubAgentIsolationGoroutine.String(),
+			Status: outcomeStatus(ctx, final.StopReason, nil), StopReason: final.StopReason,
+			ErrorMessage: final.ErrorMessage, ChildSessionID: sessionID, Report: text,
+			ParentSession: agentcore.SessionIDFromContext(ctx), StartedAt: started, FinishedAt: time.Now(),
+			ErrorClass: errorClassOf(ctx, final.StopReason, nil),
+		}
+		o.DurationMS = o.FinishedAt.Sub(o.StartedAt).Milliseconds()
+		msg := final.ErrorMessage
+		if msg == "" {
+			msg = text
+		}
+		o.Error = fmt.Sprintf("sub-agent %q failed (%s): %s", spec.Name, final.StopReason, msg)
+		return text, sessionID, &subAgentToolFailure{err: errors.New(o.Error), result: agentcore.AgentToolResult{Details: o}}
 	}
 	return text, sessionID, nil
 }
@@ -948,11 +1027,19 @@ func (t *SubAgentTool) runChild(ctx context.Context, spec SubAgentSpec, emitID, 
 // failed child run is surfaced as a tool error; the parent loop is unaffected.
 // Streamed child text is not forwarded (the process protocol returns only the
 // final result); the parent sees the complete result when the child settles.
-func (t *SubAgentTool) executeProcess(ctx context.Context, spec SubAgentSpec, prompt, continueID string) (agentcore.AgentToolResult, error) {
+func (t *SubAgentTool) executeProcess(ctx context.Context, spec SubAgentSpec, id, prompt, continueID string) (agentcore.AgentToolResult, error) {
 	cfg := spec.Process
+	started := time.Now()
+	if spec.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, spec.Timeout)
+		defer cancel()
+	}
 	if cfg.Model == "" {
 		return agentcore.AgentToolResult{}, fmt.Errorf("sub-agent %q: process mode requires Process.Model", spec.Name)
 	}
+	plog := logging.Resolve(ctx).With("component", "subagent.process", "agent", spec.Name, "run_id", id)
+	plog.Info("subagent process start", "parent_session_id", agentcore.SessionIDFromContext(ctx), "prompt_bytes", len(prompt), "timeout_ms", spec.Timeout.Milliseconds())
 	// Forward the child's tool names so the subprocess can rebuild a matching
 	// builtin set; an explicit ToolNames list wins over deriving from Tools.
 	toolNames := cfg.ToolNames
@@ -988,7 +1075,13 @@ func (t *SubAgentTool) executeProcess(ctx context.Context, spec SubAgentSpec, pr
 	}
 	res, err := call(ctx, cfg, params)
 	if err != nil {
-		return agentcore.AgentToolResult{}, fmt.Errorf("sub-agent %q (process): %w", spec.Name, err)
+		plog.Error("subagent process failed", "error", err, "duration_ms", time.Since(started).Milliseconds())
+		runErr := fmt.Errorf("sub-agent %q (process): %w", spec.Name, err)
+		outcome := newSubAgentOutcome(ctx, spec, SubAgentRunInfo{
+			ID: id, Agent: spec.Name, Mode: SubAgentModeSync, Isolation: SubAgentIsolationProcess.String(),
+			StartedAt: started,
+		}, "", res.Text, res.SessionID, runErr)
+		return agentcore.AgentToolResult{}, outcomeFailureResult(outcome, runErr)
 	}
 	text := res.Text
 	if text == "" {
@@ -997,11 +1090,20 @@ func (t *SubAgentTool) executeProcess(ctx context.Context, spec SubAgentSpec, pr
 	if res.SessionID != "" && !strings.Contains(text, "[sub-agent session: "+res.SessionID+"]") {
 		text += fmt.Sprintf("\n\n[sub-agent session: %s]", res.SessionID)
 	}
-	var details any
+	plog.Info("subagent process end", "status", "done", "duration_ms", time.Since(started).Milliseconds(), "child_session_id", res.SessionID)
+	outcome := newSubAgentOutcome(ctx, spec, SubAgentRunInfo{
+		ID: id, Agent: spec.Name, Mode: SubAgentModeSync, Isolation: SubAgentIsolationProcess.String(),
+		StartedAt: started,
+	}, "", text, res.SessionID, nil)
+	details := outcomeDetails(outcome)
 	if res.SessionID != "" {
-		details = map[string]any{"sessionId": res.SessionID, "agent": spec.Name}
+		details["sessionId"] = res.SessionID
 	}
-	return agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent(text)}, Details: details}, nil
+	details["agent"] = spec.Name
+	return agentcore.AgentToolResult{
+		Content: agentcore.ContentList{agentcore.NewTextContent(text)},
+		Details: details, OutcomeIDs: []string{outcome.OutcomeID},
+	}, nil
 }
 
 // defaultProcessCall is the production subprocess transport: it launches the

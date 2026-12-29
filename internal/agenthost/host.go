@@ -196,6 +196,12 @@ type agentHost struct {
 	// it, so human input queued behind the wait wakes it at once instead of
 	// sitting until the job finishes.
 	queueWake chan struct{}
+	// idleKick wakes the idle sub-agent delivery watcher after a run settles or
+	// ownership changes. Capacity one; non-blocking send.
+	idleKick chan struct{}
+	// idleAutoRuns counts consecutive synthetic idle report runs since the last
+	// human prompt (guarded by stateMu).
+	idleAutoRuns int
 	// runSeq names runs: each RunID is allocated in the critical section that
 	// registers the run, so a front-end can correlate a Done with its RunStarted.
 	runSeq uint64
@@ -375,6 +381,7 @@ func NewContext(ctx context.Context, spec Spec, p Prompter) (Host, error) {
 		attachments: make(map[string]*attachment),
 		jobScope:    &jobScopeToken{},
 		queueWake:   make(chan struct{}),
+		idleKick:    make(chan struct{}, 1),
 		// Spec.Approve is only the construction-time seed for sessionTrusted; it
 		// is never read again (a later ClearSessionGrants must not resurrect it).
 		sessionTrusted:  spec.Approve,
@@ -385,6 +392,9 @@ func NewContext(ctx context.Context, spec Spec, p Prompter) (Host, error) {
 		return nil, err
 	}
 	go h.dispatch()
+	if spec.SubAgentDelivery == SubAgentDeliveryAutoIdle && h.jobs != nil {
+		go h.idleSubAgentWatcher()
+	}
 	return h, nil
 }
 

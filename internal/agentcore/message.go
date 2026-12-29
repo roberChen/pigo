@@ -49,10 +49,11 @@ type Usage struct {
 // finished background sub-agent's report is delivered as a user-role turn so the
 // model sees it as input, but it is not something the human said.
 type UserMessage struct {
-	RoleField string      `json:"role"`
-	Content   ContentList `json:"content"`
-	Timestamp int64       `json:"timestamp"`
-	Origin    string      `json:"origin,omitempty"`
+	RoleField  string      `json:"role"`
+	Content    ContentList `json:"content"`
+	Timestamp  int64       `json:"timestamp"`
+	Origin     string      `json:"origin,omitempty"`
+	OutcomeIDs []string    `json:"outcomeIds,omitempty"`
 }
 
 func (UserMessage) isMessage()     {}
@@ -136,6 +137,7 @@ type ToolResultMessage struct {
 	Details    any         `json:"details,omitempty"`
 	IsError    bool        `json:"isError"`
 	Timestamp  int64       `json:"timestamp"`
+	OutcomeIDs []string    `json:"outcomeIds,omitempty"`
 }
 
 func (ToolResultMessage) isMessage()     {}

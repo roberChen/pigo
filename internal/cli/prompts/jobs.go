@@ -76,7 +76,9 @@ func FormatJobs(runningOnly bool, bashJobs *agenttool.BashJobStore, subJobs *run
 	}
 	var subRows []subRow
 	if subJobs != nil {
+		seen := map[string]bool{}
 		for _, job := range subJobs.List() {
+			seen[job.ID()] = true
 			status, activity, _, _, err := job.Snapshot()
 			running := status == runtime.JobRunning
 			if runningOnly && !running {
@@ -92,6 +94,31 @@ func FormatJobs(runningOnly bool, bashJobs *agenttool.BashJobStore, subJobs *run
 				detail += "  [" + clipOneLine(err.Error(), 60) + "]"
 			}
 			subRows = append(subRows, subRow{id: job.ID(), running: running, detail: detail})
+		}
+		// Foreground sync/process runs have no background job row; project the
+		// live registry so /jobs never claims nothing is running while the parent
+		// is blocked inside a task call.
+		for _, run := range subJobs.ActiveRuns() {
+			if seen[run.ID] {
+				continue
+			}
+			state := run.State
+			if state == "" {
+				state = "running"
+			}
+			if run.Mode != "" {
+				state += " (" + run.Mode
+				if run.Isolation != "" {
+					state += "/" + run.Isolation
+				}
+				state += ")"
+			}
+			if run.Activity != "" {
+				state += " " + clipOneLine(run.Activity, 40)
+			}
+			detail := fmt.Sprintf("%-8s  %-28s  %-8s  %s",
+				run.Agent, state, time.Since(run.StartedAt).Round(time.Second), clipOneLine(run.Description, 70))
+			subRows = append(subRows, subRow{id: run.ID, running: true, detail: detail})
 		}
 	}
 
