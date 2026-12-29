@@ -162,24 +162,26 @@ func sameModel(a, b turnConfig) bool {
 // explanation instead of recomputing window-minus-reserve, which is wrong
 // whenever the input ceiling or the ladder is the tighter rule.
 func budgetInfoOf(tc *turnConfig) BudgetInfo {
-	d := tc.Plan.TriggerInfo
+	plan := tc.Plan
+	d := plan.TriggerInfo
 	if d.Window == 0 && d.Budget == 0 && d.Reserve == 0 && d.Fraction == 0 && d.Point == 0 && d.Source == "" {
 		// A plan that was never resolved (a hand-built host in a test): explain
 		// through the C15 resolver so the readout still matches loop policy.
-		settings := tc.Plan.Settings
-		budget := compaction.ResolveBudget(tc.Plan.ContextWindow, settings.MaxInputTokens, 0, settings, 0)
+		settings := plan.Settings
+		budget := compaction.ResolveBudget(plan.ContextWindow, settings.MaxInputTokens, 0, settings, 0)
 		d = compaction.ExplainResolvedBudget(budget, settings)
+		plan.Budget = budget
 	}
 	return BudgetInfo{
 		LoopWindow:    d.Window,
-		LimitsSource:  string(tc.Plan.LimitsSource),
-		FallbackInUse: tc.Plan.LimitsSource == provider.LimitsFallback,
+		LimitsSource:  string(plan.LimitsSource),
+		FallbackInUse: plan.LimitsSource == provider.LimitsFallback,
 		InputBudget:   d.Budget,
 		TriggerPoint:  d.Point,
 		Reserve:       d.Reserve,
 		Fraction:      d.Fraction,
 		TriggerSource: string(d.Source),
-		TriggerDetail: renderTriggerDetail(d, tc.Plan),
+		TriggerDetail: renderTriggerDetail(d, plan),
 	}
 }
 
@@ -190,7 +192,7 @@ func renderTriggerDetail(d compaction.TriggerDetail, plan run.CompactionPlan) st
 		if d.Window <= 0 {
 			return "auto-compaction disabled (unknown window)"
 		}
-		if plan.Budget.Disabled && plan.Budget.EffectiveInputTokens > 0 && plan.Budget.EffectiveInputTokens < compaction.MinSummaryInputTokens {
+		if plan.Budget.Disabled && plan.Budget.EffectiveInputTokens < compaction.MinSummaryInputTokens {
 			return fmt.Sprintf("auto-compaction disabled (effective input budget %d is below %d)", plan.Budget.EffectiveInputTokens, compaction.MinSummaryInputTokens)
 		}
 		return "auto-compaction disabled (compaction.enabled is off)"

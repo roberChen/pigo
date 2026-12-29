@@ -127,6 +127,8 @@ type replDeps struct {
 	// must be persisted through the checkpoint path even when a carry-forward
 	// anchor keeps its length unchanged. Cleared by a successful persist.
 	compacted bool
+	// warnedPlanWarnings deduplicates C15 plan clamp notices across turns.
+	warnedPlanWarnings map[string]bool
 
 	// goal holds the session's autonomous-goal state (mirrors pi-goal), driven by
 	// the /goal command. It is always non-nil (Run seeds an idle
@@ -650,6 +652,16 @@ func streamRun(ctx context.Context, out io.Writer, deps *replDeps, prompt string
 	// user's policy command. Resolving it live (rather than copying a window at
 	// assembly) is what makes a /model switch land on the next turn.
 	run.AttachCompaction(&cfg, deps.live.Compaction)
+	cfg.Notice = func(text string) {
+		if deps.warnedPlanWarnings == nil {
+			deps.warnedPlanWarnings = make(map[string]bool)
+		}
+		if deps.warnedPlanWarnings[text] {
+			return
+		}
+		deps.warnedPlanWarnings[text] = true
+		fmt.Fprintf(out, "warning: %s\n", text)
+	}
 	// Persist the live context before an automatic compaction summarizes it, so
 	// the current user request is durable before it can be folded into a
 	// checkpoint. The persistence error is returned (no stdout) and aborts the

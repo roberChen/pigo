@@ -267,6 +267,9 @@ func ResolvePlanBudget(plan CompactionPlan) CompactionPlan {
 	plan.TriggerInfo = info
 	plan.TriggerPoint = info.Point
 	plan.Warnings = append([]string(nil), resolved.Warnings...)
+	for _, warning := range plan.Warnings {
+		emitPlanWarningOnce(warning)
+	}
 	return plan
 }
 
@@ -282,6 +285,7 @@ func AttachCompaction(cfg *runtime.RunConfig, plan CompactionPlan) {
 	cfg.ContextWindow = plan.ContextWindow
 	cfg.Compaction = plan.Settings
 	cfg.Budget = plan.Budget
+	cfg.Warnings = append([]string(nil), plan.Warnings...)
 	cfg.Trigger = plan.Trigger
 	cfg.ResponseMeta = plan.ResponseMeta
 }

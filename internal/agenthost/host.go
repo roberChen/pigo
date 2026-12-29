@@ -178,6 +178,8 @@ type agentHost struct {
 
 	// rev is the monotonically increasing revision of session-scoped frames.
 	rev uint64
+	// warnedPlanWarnings deduplicates C15 plan clamp notices per host lifetime.
+	warnedPlanWarnings map[string]bool
 	// txq holds session-scoped frames waiting for the single dispatcher.
 	txq []Event
 	// nextQueueID allocates QueuedPrompt ids. It increments once per prompt that

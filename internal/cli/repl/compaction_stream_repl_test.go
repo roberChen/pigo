@@ -401,7 +401,7 @@ func TestREPLManualRebuildFallbackStreamsChunks(t *testing.T) {
 		p := &replChunkProvider{thinkingChunks: []string{"re", "build"}, textChunks: []string{"## Goal\n", "rebuilt"}}
 		deps, _ := newTestDeps(t, p)
 		deps.memoryRoot = t.TempDir()
-		deps.agentCtx.Messages = fatHistory(40, 4000)
+		deps.agentCtx.Messages = fatHistory(20, 4000)
 
 		var out bytes.Buffer
 		runManualRebuild(&out, &deps)
@@ -436,7 +436,7 @@ func TestREPLManualRebuildFallbackStreamsChunks(t *testing.T) {
 		deps, _ := newTestDeps(t, p)
 		root := t.TempDir()
 		deps.memoryRoot = root
-		deps.agentCtx.Messages = fatHistory(40, 4000)
+		deps.agentCtx.Messages = fatHistory(20, 4000)
 		if err := runtime.WriteCheckpoint(deps.header.ID, root, runtime.Checkpoint{
 			Watermark: 4, Summary: "## Goal\nfrom checkpoint", CoveredMessages: 4,
 		}); err != nil {

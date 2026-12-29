@@ -176,7 +176,7 @@ func ResolveBudget(rawWindow, maxInputTokens, overhead int, settings CompactionS
 		keepMax = MinKeepRecentTokens
 	}
 	resolved.KeepRecentTokens = clampBudgetInt(keepRequested, MinKeepRecentTokens, keepMax)
-	if resolved.KeepRecentTokens != settings.KeepRecentTokens {
+	if resolved.KeepRecentTokens != settings.KeepRecentTokens && settings.KeepRecentTokens != DefaultCompactionSettings.KeepRecentTokens {
 		resolved.Warnings = append(resolved.Warnings, fmt.Sprintf(
 			"keepRecent %d tokens clamped to %d for effective input budget %d",
 			settings.KeepRecentTokens, resolved.KeepRecentTokens, effective))

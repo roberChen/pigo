@@ -541,6 +541,18 @@ func (h *agentHost) buildConfig(b *binding) (*turnConfig, runtime.RunConfig) {
 		MemoryRoot: b.memoryRoot,
 	}
 	run.AttachCompaction(&cfg, plan)
+	cfg.Notice = func(text string) {
+		h.stateMu.Lock()
+		defer h.stateMu.Unlock()
+		if h.warnedPlanWarnings == nil {
+			h.warnedPlanWarnings = make(map[string]bool)
+		}
+		if h.warnedPlanWarnings[text] {
+			return
+		}
+		h.warnedPlanWarnings[text] = true
+		h.publishLocked(Notice{Text: "warning: " + text})
+	}
 	// Persist the live context before an automatic compaction summarizes it so
 	// queued/steering/follow-up user input is durable before it can be folded into
 	// a checkpoint. A persistence failure aborts compaction without touching the

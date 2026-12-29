@@ -135,6 +135,7 @@ func RebuildFromCheckpointWithProgress(
 	}
 	now := nowMillis()
 	replaysThinking := cfg.Compaction.ReplaysThinking()
+	budget := resolveRunBudget(cfg)
 	tokensBefore := compaction.EstimateContextTokensForWire(msgs, replaysThinking).Tokens
 
 	cp, ok, err := LoadCheckpoint(sessionID, memoryRoot)
@@ -149,7 +150,11 @@ func RebuildFromCheckpointWithProgress(
 		ok = false
 	}
 	if ok {
-		return rebuildFromLoadedCheckpoint(msgs, cp, tokensBefore, now, replaysThinking), nil
+		rebuild := rebuildFromLoadedCheckpoint(msgs, cp, tokensBefore, now, replaysThinking)
+		if err := compaction.CheckPostCompactionFit(budget, rebuild.Messages, replaysThinking); err != nil {
+			return nil, err
+		}
+		return rebuild, nil
 	}
 
 	// No checkpoint: fall back to the ordinary lossy compaction path. Only this
@@ -182,6 +187,9 @@ func RebuildFromCheckpointWithProgress(
 		return nil, fmt.Errorf("%w: compaction cut %d exceeds persisted %d", session.ErrCompactionCutUnsaved, res.FirstKeptIndex, persisted)
 	}
 	rebuilt := res.RebuildContext(msgs, now)
+	if err := compaction.CheckPostCompactionFit(budget, rebuilt, replaysThinking); err != nil {
+		return nil, err
+	}
 	return &RebuildResult{
 		Messages:        rebuilt,
 		FromCheckpoint:  false,

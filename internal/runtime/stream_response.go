@@ -55,6 +55,12 @@ type LoopConfig struct {
 	// run.AttachCompaction; when zero the loop resolves one from ContextWindow
 	// and Compaction so hand-built configs use the same rules.
 	Budget compaction.ResolvedBudget
+	// Warnings carries one-shot budget/plan notices (C15). The loop delivers
+	// each distinct warning to Notice once at the start of the run.
+	Warnings []string
+	// Notice is the user-visible warning sink a frontend wires (REPL/TUI
+	// transcript/host Notice); nil means the warning is diagnostic-only.
+	Notice func(string)
 	// Trigger, when set, is consulted before the fixed threshold policy and may
 	// override its answer for the models it recognizes (see
 	// compaction.DecideCompact). Its input carries the bounded record of the last

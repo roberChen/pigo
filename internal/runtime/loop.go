@@ -167,6 +167,19 @@ func StartRun(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConf
 // runLoop is the producer: it drives the two-layer loop, emitting events onto
 // stream and setting the stream result to the messages produced during the run.
 func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfig, stream *LoopEventStream) {
+	if cfg.Notice != nil {
+		seen := make(map[string]struct{}, len(cfg.Warnings))
+		for _, warning := range cfg.Warnings {
+			if warning == "" {
+				continue
+			}
+			if _, dup := seen[warning]; dup {
+				continue
+			}
+			seen[warning] = struct{}{}
+			cfg.Notice(warning)
+		}
+	}
 	// Background jobs remember which foreground run launched them. This lets a
 	// later run deliver old reports without waiting for unrelated running jobs.
 	ctx = withSubAgentRunMarker(ctx)

@@ -280,3 +280,46 @@ func TestCompactContextRejectsPostFitOverflowWithoutCheckpoint(t *testing.T) {
 		t.Fatalf("rejected compaction wrote a checkpoint: stat err = %v", statErr)
 	}
 }
+
+func TestRebuildFromCheckpointRejectsOverFitFallback(t *testing.T) {
+	root := t.TempDir()
+	cfg := manualCompactCfg(summaryStream("## Goal\n" + strings.Repeat("s", 14000)))
+	cfg.Compaction.KeepRecentTokens = 409
+	cfg.SessionID = "sess-rebuild-fit"
+	cfg.MemoryRoot = root
+	msgs := bigUserMessages(12, 800)
+	before := len(msgs)
+	res, err := RebuildFromCheckpoint(context.Background(), msgs, cfg.SessionID, root, &cfg, nil)
+	if !errors.Is(err, compaction.ErrCompactedContextStillTooLarge) {
+		t.Fatalf("err = %v, want ErrCompactedContextStillTooLarge", err)
+	}
+	if res != nil {
+		t.Fatalf("over-fit rebuild returned a result: %+v", res)
+	}
+	if len(msgs) != before {
+		t.Fatalf("over-fit rebuild mutated input: %d -> %d", before, len(msgs))
+	}
+	if _, statErr := os.Stat(CheckpointPath(cfg.SessionID, root)); !os.IsNotExist(statErr) {
+		t.Fatalf("rejected rebuild wrote a checkpoint: stat err = %v", statErr)
+	}
+}
+
+func TestRebuildFromLoadedCheckpointRejectsOverFit(t *testing.T) {
+	root := t.TempDir()
+	cfg := manualCompactCfg(nil)
+	cfg.Compaction.KeepRecentTokens = 409
+	const sessionID = "sess-loaded-fit"
+	msgs := bigUserMessages(12, 800)
+	if err := WriteCheckpoint(sessionID, root, Checkpoint{
+		Watermark: 1, Summary: "## Goal\n" + strings.Repeat("s", 14000), CoveredMessages: 1,
+	}); err != nil {
+		t.Fatalf("WriteCheckpoint: %v", err)
+	}
+	res, err := RebuildFromCheckpoint(context.Background(), msgs, sessionID, root, &cfg, nil)
+	if !errors.Is(err, compaction.ErrCompactedContextStillTooLarge) {
+		t.Fatalf("err = %v, want ErrCompactedContextStillTooLarge", err)
+	}
+	if res != nil {
+		t.Fatalf("over-fit loaded-checkpoint rebuild returned a result: %+v", res)
+	}
+}
