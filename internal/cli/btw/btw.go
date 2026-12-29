@@ -236,7 +236,7 @@ func AskSide(setCancel func(context.CancelFunc), out io.Writer, host cli.Host, s
 	// compacted. When it names the same model this resolves to the same plan the
 	// main turn uses, so /btw still cannot exceed the budget it would have
 	// compacted.
-	run.AttachCompaction(&cfg, run.PlanCompaction(settings.ProviderName, settings.Model))
+	run.AttachCompaction(&cfg, run.PlanCompaction(settings.ProviderName, settings.Model, run.WithOverheadTokens(host.Live().OverheadTokens)))
 	// Wire the per-turn hook seams onto the side run's cfg; nil dispatcher is a
 	// no-op (FR-18).
 	if d := host.Dispatcher(); d != nil {

@@ -176,13 +176,14 @@ func Run(opts Options) error {
 	// takes effect on the next turn; header is updated so the switch is persisted
 	// with the session.
 	live := &cli.LiveConfig{
-		Model:         opts.Model,
-		ProviderName:  opts.ProviderName,
-		Provider:      opts.Provider,
-		BaseURL:       opts.BaseURL,
-		Protocol:      opts.Protocol,
-		ThinkingLevel: opts.ThinkingLevel,
-		Shell:         run.ShellFromTools(opts.Tools),
+		Model:          opts.Model,
+		ProviderName:   opts.ProviderName,
+		Provider:       opts.Provider,
+		BaseURL:        opts.BaseURL,
+		Protocol:       opts.Protocol,
+		ThinkingLevel:  opts.ThinkingLevel,
+		Shell:          run.ShellFromTools(opts.Tools),
+		OverheadTokens: run.EstimateOverheadTokens(agentCtx.SystemPrompt, agentCtx.Tools),
 	}
 	// The compaction plan (window, input ceiling, trigger ladder, reserve and any
 	// policy command) is resolved from the provider registry plus config.toml, so

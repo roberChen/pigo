@@ -114,7 +114,7 @@ func handleSubAgentRequest(ctx context.Context, enc *json.Encoder, req *jsonrpc.
 	// the same plan, honoring the forwarded window and, when the parent sent one,
 	// its exact policy. Without this a long process child would never compact and
 	// would overflow the model window instead of checkpointing.
-	plan := run.PlanCompaction(providerName, model, run.WithShell(sh), run.WithContextWindow(params.ContextWindow))
+	plan := run.PlanCompaction(providerName, model, run.WithShell(sh), run.WithContextWindow(params.ContextWindow), run.WithOverheadTokens(run.EstimateOverheadTokens(params.SystemPrompt, tools)))
 	if params.Compaction != nil {
 		plan.Settings = params.Compaction.Settings()
 		plan = run.ResolvePlanBudget(plan)

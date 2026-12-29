@@ -159,6 +159,11 @@ func PlanCompactionIn(cwd, providerName, model string, opts ...Option) Compactio
 
 	mem := config.CurrentMemory()
 	rawBudget := compaction.RawInputBudget(window, limits.MaxInputTokens)
+	overhead := o.overheadTokens
+	effectiveBase := rawBudget - overhead
+	if effectiveBase < 0 {
+		effectiveBase = 0
+	}
 
 	// The reserve: an explicit [checkpoint] reserved wins over pi's default. A
 	// percentage form is a share of the input budget, which is the budget the
@@ -169,7 +174,7 @@ func PlanCompactionIn(cwd, providerName, model string, opts ...Option) Compactio
 			settings.ReserveTokens = r.Int
 		case !r.IsInt:
 			if f, ok := config.ParseThresholdFraction(r.Str); ok && rawBudget > 0 {
-				settings.ReserveTokens = int(float64(rawBudget)*f + 0.5)
+				settings.ReserveTokens = int(float64(effectiveBase)*f + 0.5)
 			}
 		}
 	}
@@ -196,13 +201,13 @@ func PlanCompactionIn(cwd, providerName, model string, opts ...Option) Compactio
 	// ExplainTrigger always takes the smallest of the three.
 	caps := make([]int, 0, 2)
 	if mt := provider.ModelTriggerFor(providerName, model); !mt.IsZero() {
-		if cap := mt.Resolve(rawBudget); cap > 0 {
+		if cap := mt.Resolve(effectiveBase); cap > 0 {
 			settings.TriggerFraction = 0
 			caps = append(caps, cap)
 		}
 	}
 	if mem.MaxContext.IsSet() {
-		if cap := mem.MaxContext.Resolve(rawBudget); cap > 0 {
+		if cap := mem.MaxContext.Resolve(effectiveBase); cap > 0 {
 			caps = append(caps, cap)
 		}
 	}
@@ -212,7 +217,7 @@ func PlanCompactionIn(cwd, providerName, model string, opts ...Option) Compactio
 		}
 	}
 
-	resolved := compaction.ResolveBudget(window, limits.MaxInputTokens, 0, settings, 0)
+	resolved := compaction.ResolveBudget(window, limits.MaxInputTokens, overhead, settings, 0)
 	settings.ReserveTokens = resolved.ReserveTokens
 	settings.KeepRecentTokens = resolved.KeepRecentTokens
 	triggerInfo := compaction.ExplainResolvedBudget(resolved, settings)
@@ -274,7 +279,7 @@ func PlanWarningKey(sessionID string, plan CompactionPlan, warning string) strin
 // different window.
 func ResolvePlanBudget(plan CompactionPlan) CompactionPlan {
 	settings := plan.Settings
-	resolved := compaction.ResolveBudget(plan.ContextWindow, settings.MaxInputTokens, 0, settings, 0)
+	resolved := compaction.ResolveBudget(plan.ContextWindow, settings.MaxInputTokens, plan.Budget.OverheadTokens, settings, 0)
 	settings.ReserveTokens = resolved.ReserveTokens
 	settings.KeepRecentTokens = resolved.KeepRecentTokens
 	info := compaction.ExplainResolvedBudget(resolved, settings)

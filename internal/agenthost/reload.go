@@ -200,7 +200,11 @@ func (h *agentHost) applyReload(out ReloadOutcome) (ReloadResult, error) {
 	if prov == nil && h.desired.Load() != nil {
 		prov = h.desired.Load().Provider
 	}
-	planOpts := []run.Option{run.WithShell(shell)}
+	promptForOverhead := env.SysPrompt
+	if promptForOverhead == "" {
+		promptForOverhead = b.agentCtx.SystemPrompt
+	}
+	planOpts := []run.Option{run.WithShell(shell), run.WithOverheadTokens(run.EstimateOverheadTokens(promptForOverhead, env.Tools))}
 	if h.spec.ContextWindow > 0 {
 		planOpts = append(planOpts, run.WithContextWindow(h.spec.ContextWindow))
 	}

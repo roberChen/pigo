@@ -92,6 +92,7 @@ func applyReload(deps *replDeps, res *run.ReloadResult) {
 	}
 	deps.live.BaseURL = settings.BaseURL
 	deps.live.Protocol = settings.Protocol
+	deps.live.OverheadTokens = run.EstimateOverheadTokens(deps.agentCtx.SystemPrompt, deps.agentCtx.Tools)
 	// A reload may have changed the model (or the [checkpoint]/[compaction] tables
 	// that decide where it compacts), so the plan is re-resolved from the freshly
 	// published config. Skipping this is how a reloaded session kept the old

@@ -9,10 +9,10 @@ runtime config:
   context window: 128000 tokens
 
 context:
-  current: 4 / 128000 tokens
+  current: 4 / 127996 tokens
   utilization: 0%
   compactions: 0
-  before compact: 102396 tokens remaining (threshold: 102400, reserve: 16384; decided by the 80% threshold ladder)
+  before compact: 102393 tokens remaining (threshold: 102397, reserve: 16384, input budget: 127996; decided by the 80% threshold ladder)
 
 project & environment:
   cwd: <CWD>

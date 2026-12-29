@@ -180,7 +180,7 @@ func TestSubAgentProcessCompactionPersistsAndContinues(t *testing.T) {
 			Model:         "claude-test",
 			BaseURL:       srv.URL,
 			Protocol:      "anthropic",
-			ContextWindow: 6000,
+			ContextWindow: 10000,
 			Compaction:    &policy,
 			Dir:           dir,
 			Env: provider.ScrubEnv(os.Environ(), map[string]string{

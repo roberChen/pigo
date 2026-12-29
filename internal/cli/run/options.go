@@ -22,6 +22,10 @@ type options struct {
 	// shell is the session's shell. Nil means "no session shell was handed in":
 	// the assembly creates one in the working directory.
 	shell *sessionshell.Shell
+	// overheadTokens is the estimated system prompt + tool schema footprint
+	// subtracted by ResolveBudget (C16). Zero means unknown/not provided and
+	// preserves the previous budget behavior.
+	overheadTokens int
 	// contextWindow, when > 0, overrides the window the plan compacts against
 	// instead of the model's resolved one. An agent definition may state it for a
 	// model whose real budget pigo cannot infer; everything derived from the window
@@ -45,6 +49,16 @@ type options struct {
 	// replaces it, a new Name is appended. The global table itself is never
 	// modified.
 	mcpServers []mcp.ServerConfig
+}
+
+// WithOverheadTokens supplies the estimated fixed request overhead (system
+// prompt + tool schemas) for C16's ResolvedBudget. Zero keeps the old budget.
+func WithOverheadTokens(tokens int) Option {
+	return func(o *options) {
+		if tokens > 0 {
+			o.overheadTokens = tokens
+		}
+	}
 }
 
 // WithContextWindow overrides the context window PlanCompaction resolves for a

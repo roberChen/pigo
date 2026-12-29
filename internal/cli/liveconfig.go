@@ -39,6 +39,9 @@ type LiveConfig struct {
 	// model switch re-resolves the plan and copies its window here, so the status
 	// bar, /memory and the loop cannot disagree about the budget.
 	ContextWindow int
+	// OverheadTokens is the estimated system prompt + tool schema footprint
+	// subtracted by C16's ResolvedBudget. Zero means unknown/not provided.
+	OverheadTokens int
 
 	// Compaction is the resolved auto-compaction plan for Model/ProviderName: the
 	// window and input ceiling from the provider registry, the trigger ladder and
@@ -85,7 +88,7 @@ func (l *LiveConfig) RefreshCompaction() {
 	if l == nil {
 		return
 	}
-	l.Compaction = run.PlanCompaction(l.ProviderName, l.Model, run.WithShell(l.Shell))
+	l.Compaction = run.PlanCompaction(l.ProviderName, l.Model, run.WithShell(l.Shell), run.WithOverheadTokens(l.OverheadTokens))
 	l.ContextWindow = l.Compaction.ContextWindow
 }
 

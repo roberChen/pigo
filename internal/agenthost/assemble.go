@@ -262,7 +262,7 @@ func (h *agentHost) remindersSnapshot() *runtime.ReminderRegistry {
 // planCompaction resolves the compaction plan for a model on the session shell,
 // honouring a declared context window.
 func (h *agentHost) planCompaction(providerName, model string, _ agentcore.ThinkingLevel) run.CompactionPlan {
-	opts := []run.Option{run.WithShell(h.shellInst)}
+	opts := []run.Option{run.WithShell(h.shellInst), run.WithOverheadTokens(run.EstimateOverheadTokens(h.spec.SysPrompt, h.spec.Tools))}
 	if h.spec.ContextWindow > 0 {
 		opts = append(opts, run.WithContextWindow(h.spec.ContextWindow))
 	}

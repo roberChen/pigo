@@ -3,9 +3,10 @@ persistent memory:
   status: disabled
 
 context:
-  current: 4 / 128000 tokens
+  current: 4 / 127996 tokens
+  input budget: 127996 tokens
   utilization: 0%
-  compaction trigger: 102396 tokens until trigger (at 102400, reserve 16384, by the threshold ladder)
+  compaction trigger: 102393 tokens until trigger (at 102397, reserve 16384, by the threshold ladder)
 
 checkpoint:
   status: unavailable (no memory root or session id)

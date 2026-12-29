@@ -164,7 +164,7 @@ func TestReloadRefreshesTheCompactionPlan(t *testing.T) {
 		t.Fatalf("reloadNow reported failure:\n%s", out.String())
 	}
 
-	want := run.PlanCompaction(deps.live.ProviderName, deps.live.Model)
+	want := run.PlanCompaction(deps.live.ProviderName, deps.live.Model, run.WithOverheadTokens(deps.live.OverheadTokens))
 	if deps.live.Compaction.Model != deps.live.Model || deps.live.Compaction.ProviderName != deps.live.ProviderName {
 		t.Fatalf("plan resolved for (%q, %q), want (%q, %q)",
 			deps.live.Compaction.Model, deps.live.Compaction.ProviderName, deps.live.Model, deps.live.ProviderName)

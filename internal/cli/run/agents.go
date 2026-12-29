@@ -257,7 +257,7 @@ func (p agentPlan) spec(bc agentBuildContext) runtime.SubAgentSpec {
 		// delegation that outlives its budget must compact, not overflow — and it
 		// must use the same numbers the parent would for that model, unless the
 		// definition (or the call) stated the window.
-		AttachCompaction(&cfg, PlanCompaction(p.ProviderName, p.Model, WithShell(sh), WithContextWindow(p.ContextWindow)))
+		AttachCompaction(&cfg, PlanCompaction(p.ProviderName, p.Model, WithShell(sh), WithContextWindow(p.ContextWindow), WithOverheadTokens(EstimateOverheadTokens(p.SystemPrompt, tools))))
 		if d := hooks.NewDispatcher(own, bc.cwd, diag.Writer(), hooks.WithShell(sh)); d != nil {
 			deps := HookDeps{ProjectDir: bc.cwd, WarnLog: diag.Writer(), Shell: sh}
 			InstallToolSeams(&cfg, d, deps)
@@ -287,7 +287,7 @@ func (p agentPlan) spec(bc agentBuildContext) runtime.SubAgentSpec {
 		// without this a process child could compact against different settings
 		// or a window from a [[models]] declaration it cannot see than the
 		// in-process path.
-		processPlan := PlanCompaction(p.ProviderName, p.Model, WithContextWindow(p.ContextWindow))
+		processPlan := PlanCompaction(p.ProviderName, p.Model, WithContextWindow(p.ContextWindow), WithOverheadTokens(EstimateOverheadTokens(p.SystemPrompt, nil)))
 		spec.Process = runtime.SubAgentProcessConfig{
 			Model:         p.Model,
 			BaseURL:       bc.baseURL,

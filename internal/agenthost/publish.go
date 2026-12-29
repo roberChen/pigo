@@ -298,17 +298,18 @@ func liveFromTurn(tc *turnConfig) *cli.LiveConfig {
 		ids = append(ids, m.ID)
 	}
 	return &cli.LiveConfig{
-		Model:         tc.Model,
-		ProviderName:  tc.ProviderName,
-		Provider:      tc.Provider,
-		BaseURL:       tc.BaseURL,
-		Protocol:      tc.Protocol,
-		ThinkingLevel: tc.Thinking,
-		ContextWindow: tc.Plan.ContextWindow,
-		Compaction:    tc.Plan,
-		Shell:         tc.Shell,
-		FetchedModels: ids,
-		FetchedAt:     tc.FetchedAt,
+		Model:          tc.Model,
+		ProviderName:   tc.ProviderName,
+		Provider:       tc.Provider,
+		BaseURL:        tc.BaseURL,
+		Protocol:       tc.Protocol,
+		ThinkingLevel:  tc.Thinking,
+		ContextWindow:  tc.Plan.ContextWindow,
+		OverheadTokens: tc.Plan.Budget.OverheadTokens,
+		Compaction:     tc.Plan,
+		Shell:          tc.Shell,
+		FetchedModels:  ids,
+		FetchedAt:      tc.FetchedAt,
 	}
 }
 
@@ -391,7 +392,7 @@ func (h *agentHost) turnConfigFromLive(live, baseline *cli.LiveConfig, prev *tur
 	// host's session shell (the same resolver a reload uses), not adopted from
 	// the possibly-stale live copy.
 	if modelChanged {
-		planOpts := []run.Option{run.WithShell(next.Shell)}
+		planOpts := []run.Option{run.WithShell(next.Shell), run.WithOverheadTokens(prev.Plan.Budget.OverheadTokens)}
 		if h.spec.ContextWindow > 0 {
 			planOpts = append(planOpts, run.WithContextWindow(h.spec.ContextWindow))
 		}
