@@ -53,11 +53,18 @@ func (r *SubAgentJobs) recoverSession(sessionID string) {
 		if r.recovering[sessionID] == wait {
 			delete(r.recovering, sessionID)
 		}
-		if done && r.recoveryGen == gen {
+		sameGen := r.recoveryGen == gen
+		if done && sameGen {
 			r.recovered[sessionID] = true
 		}
 		close(wait)
 		r.storeMu.Unlock()
+		if !sameGen {
+			// The configured root changed while this attempt was running. Retry
+			// immediately against the new generation so outcomes already written
+			// under the new root are visible in this call.
+			continue
+		}
 		return
 	}
 }

@@ -205,24 +205,46 @@ func (r *SubAgentJobs) outcomeStoreDir() string {
 }
 
 func (r *SubAgentJobs) storeForSession(sessionID string) *SubAgentOutcomeStore {
+	return r.storeForSessionWithRef(sessionID, false)
+}
+
+// storeForSessionRef returns the store with an in-flight reference held, so a
+// concurrent CloseIdleStoresExcept/root change cannot close it between selection
+// and the caller's first use. The caller must releaseStoreRef when done.
+func (r *SubAgentJobs) storeForSessionRef(sessionID string) *SubAgentOutcomeStore {
+	return r.storeForSessionWithRef(sessionID, true)
+}
+
+func (r *SubAgentJobs) incStoreRefLocked(st *SubAgentOutcomeStore) {
+	if r.storeRefs == nil {
+		r.storeRefs = make(map[*SubAgentOutcomeStore]int)
+	}
+	r.storeRefs[st]++
+}
+
+func (r *SubAgentJobs) storeForSessionWithRef(sessionID string, ref bool) *SubAgentOutcomeStore {
 	if r == nil {
 		return newMemoryOutcomeStore(sessionID, errors.New("no job registry"))
 	}
 	if sessionID == "" {
 		return newMemoryOutcomeStore("", errors.New("subagent outcome store: no parent session"))
 	}
-	r.mu.Lock()
-	closed := r.closed
-	r.mu.Unlock()
-	if closed {
-		return newMemoryOutcomeStore(sessionID, errors.New("subagent outcome store: registry closed"))
-	}
 	for {
+		if r.isClosed() {
+			return newMemoryOutcomeStore(sessionID, errors.New("subagent outcome store: registry closed"))
+		}
 		r.storeMu.Lock()
+		if r.closed {
+			r.storeMu.Unlock()
+			return newMemoryOutcomeStore(sessionID, errors.New("subagent outcome store: registry closed"))
+		}
 		if r.stores == nil {
 			r.stores = make(map[string]*SubAgentOutcomeStore)
 		}
 		if s := r.stores[sessionID]; s != nil {
+			if ref {
+				r.incStoreRefLocked(s)
+			}
 			r.storeMu.Unlock()
 			return s
 		}
@@ -240,6 +262,11 @@ func (r *SubAgentJobs) storeForSession(sessionID string) *SubAgentOutcomeStore {
 			return s
 		}
 		r.storeMu.Lock()
+		if r.closed {
+			r.storeMu.Unlock()
+			_ = s.Close()
+			return newMemoryOutcomeStore(sessionID, errors.New("subagent outcome store: registry closed"))
+		}
 		if r.storeDir != dir {
 			// The root changed while this store was being opened; never cache a
 			// store for the old root. Retry against the current root.
@@ -248,14 +275,29 @@ func (r *SubAgentJobs) storeForSession(sessionID string) *SubAgentOutcomeStore {
 			continue
 		}
 		if existing := r.stores[sessionID]; existing != nil {
+			if ref {
+				r.incStoreRefLocked(existing)
+			}
 			r.storeMu.Unlock()
 			_ = s.Close()
 			return existing
 		}
 		r.stores[sessionID] = s
+		if ref {
+			r.incStoreRefLocked(s)
+		}
 		r.storeMu.Unlock()
 		return s
 	}
+}
+
+func (r *SubAgentJobs) isClosed() bool {
+	if r == nil {
+		return true
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.closed
 }
 
 func (r *SubAgentJobs) acquireStoreRef(st *SubAgentOutcomeStore) {
@@ -290,8 +332,7 @@ func (r *SubAgentJobs) recordOutcome(ctx context.Context, o *SubAgentOutcome) {
 		return
 	}
 	o = normalizeOutcome(o)
-	store := r.storeForSession(o.ParentSessionID)
-	r.acquireStoreRef(store)
+	store := r.storeForSessionRef(o.ParentSessionID)
 	defer r.releaseStoreRef(store)
 	if _, err := store.PutPending(o); err != nil {
 		logging.Resolve(ctx).With("component", "subagent.outcomes").Warn("outcome persist failed; using in-memory fallback", "outcome_id", o.OutcomeID, "session_id", o.ParentSessionID, "error", err)

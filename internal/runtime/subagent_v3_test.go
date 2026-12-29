@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -715,4 +716,69 @@ func TestAsyncReservationHeldUntilFinish(t *testing.T) {
 		t.Fatalf("second async call during finish error = %v, want ErrSubAgentRunConflict", err)
 	}
 	close(release)
+}
+
+func TestRecoveryGenerationRetriesCurrentRoot(t *testing.T) {
+	root1, root2 := t.TempDir(), t.TempDir()
+	const sid = "sess-root-gen-retry"
+	ctx := agentcore.WithSessionID(context.Background(), sid)
+
+	// Pre-seed root2 with a durable pending outcome.
+	store2 := openOutcomeStore(root2, sid)
+	out2 := &SubAgentOutcome{
+		OutcomeID: newOutcomeID(), ParentSessionID: sid, Status: OutcomeStatusDone,
+		Report: "root2 pending", FinishedAt: time.Now(),
+	}
+	if _, err := store2.PutPending(out2); err != nil {
+		t.Fatalf("root2 PutPending: %v", err)
+	}
+	if err := store2.Close(); err != nil {
+		t.Fatalf("root2 Close: %v", err)
+	}
+
+	jobs := NewSubAgentJobs()
+	defer jobs.Close()
+	jobs.SetSessionStoreDir(root1)
+	store1 := jobs.storeForSession(sid)
+	good1 := newOutcomeID()
+	if err := WriteTentativeOutcome(store1.tentativeDir, good1, SubAgentRunResult{Text: "root1 pending", SessionID: "child-1", Status: OutcomeStatusDone}); err != nil {
+		t.Fatal(err)
+	}
+
+	pendingStarted := make(chan struct{})
+	releasePending := make(chan struct{})
+	var once sync.Once
+	outcomePendingWriteHook = func() {
+		once.Do(func() {
+			close(pendingStarted)
+			<-releasePending
+		})
+	}
+	defer func() { outcomePendingWriteHook = nil }()
+
+	done := make(chan struct{})
+	go func() {
+		jobs.recoverForContext(ctx)
+		close(done)
+	}()
+	select {
+	case <-pendingStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("recovery did not reach root1 pending write barrier")
+	}
+	jobs.SetSessionStoreDir(root2)
+	close(releasePending)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("recovery did not finish after root generation change")
+	}
+	jobs.mu.Lock()
+	n := len(jobs.outcomes)
+	_, has1 := jobs.outcomes[good1]
+	_, has2 := jobs.outcomes[out2.OutcomeID]
+	jobs.mu.Unlock()
+	if !has1 || !has2 || n < 2 {
+		t.Fatalf("recovery after root generation change returned with %d outcomes (root1=%v root2=%v), want both", n, has1, has2)
+	}
 }
