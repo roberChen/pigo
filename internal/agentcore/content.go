@@ -158,8 +158,10 @@ func NewThinkingContent(thinking string) ThinkingContent {
 }
 
 // NewToolCallContent returns a ToolCallContent with the type discriminant set.
+// The ID is canonicalized here because it is the public identity later exposed
+// in events and used by sub-agent transcript registries.
 func NewToolCallContent(id, name string, arguments json.RawMessage) ToolCallContent {
-	return ToolCallContent{Type: ContentTypeToolCall, ID: id, Name: name, Arguments: arguments}
+	return ToolCallContent{Type: ContentTypeToolCall, ID: CanonicalSubAgentID(id), Name: name, Arguments: arguments}
 }
 
 // NewImageContent returns an ImageContent with the type discriminant set.

@@ -360,6 +360,11 @@ func newSubAgentDigest(prior agentcore.MessageList, prompt string, replaysThinki
 func (d *subAgentDigest) appendBlock(b agentcore.SubAgentBlock) int {
 	d.seq++
 	b.Seq = d.seq
+	b.Kind = agentcore.NormalizeUTF8(b.Kind)
+	b.ToolCallID = agentcore.CanonicalSubAgentID(b.ToolCallID)
+	b.ToolName = agentcore.NormalizeUTF8(b.ToolName)
+	b.Detail = agentcore.NormalizeUTF8(b.Detail)
+	b.Result = agentcore.NormalizeUTF8(b.Result)
 	d.blocks = append(d.blocks, b)
 	full := agentcore.SubAgentTranscriptBlock{
 		Seq: b.Seq, Kind: b.Kind, ToolCallID: b.ToolCallID, ToolName: b.ToolName,
@@ -387,13 +392,14 @@ func (d *subAgentDigest) appendFullBlock(b agentcore.SubAgentBlock, full agentco
 // answers it can land on the same line. callTokens is what the call alone costs;
 // the block's Tokens grows by the result's cost when it arrives.
 func (d *subAgentDigest) trackCall(idx int, b agentcore.SubAgentBlock) {
-	if b.Kind != agentcore.SubAgentBlockToolCall || b.ToolCallID == "" {
+	id := agentcore.CanonicalSubAgentID(b.ToolCallID)
+	if b.Kind != agentcore.SubAgentBlockToolCall || id == "" {
 		return
 	}
 	if d.toolResults == nil {
 		d.toolResults = make(map[string]*toolCallEntry)
 	}
-	d.toolResults[b.ToolCallID] = &toolCallEntry{idx: idx, callTokens: b.Tokens}
+	d.toolResults[id] = &toolCallEntry{idx: idx, callTokens: b.Tokens}
 }
 
 // toolResult applies one tool result to the metadata chain. The result lands on
@@ -406,9 +412,11 @@ func (d *subAgentDigest) trackCall(idx int, b agentcore.SubAgentBlock) {
 // context: the result's own size on a first sighting, the difference on a
 // re-announcement (the fallback path can report the same call twice).
 func (d *subAgentDigest) toolResult(tr agentcore.ToolResultMessage) (delta int) {
-	detail := toolResultDetail(tr.Content, tr.IsError)
+	toolID := agentcore.CanonicalSubAgentID(tr.ToolCallID)
+	toolName := agentcore.NormalizeUTF8(tr.ToolName)
+	detail := agentcore.NormalizeUTF8(toolResultDetail(tr.Content, tr.IsError))
 	cost := compaction.EstimateTokensForWire(tr, d.replaysThinking)
-	if entry, ok := d.toolResults[tr.ToolCallID]; ok && entry.idx < len(d.blocks) {
+	if entry, ok := d.toolResults[toolID]; ok && entry.idx < len(d.blocks) {
 		// The same call settled again: replace its outcome, never append a second
 		// block, and keep the call's own Detail (that is what identifies it). The
 		// token accounting moves by the difference, not by the new total.
@@ -435,14 +443,14 @@ func (d *subAgentDigest) toolResult(tr agentcore.ToolResultMessage) (delta int) 
 	}
 	idx := d.appendFullBlock(agentcore.SubAgentBlock{
 		Kind:       agentcore.SubAgentBlockToolResult,
-		ToolCallID: tr.ToolCallID,
-		ToolName:   tr.ToolName,
+		ToolCallID: toolID,
+		ToolName:   toolName,
 		Result:     detail,
 		Failed:     tr.IsError,
 		Tokens:     cost,
 		Done:       true,
 	}, agentcore.SubAgentTranscriptBlock{
-		Kind: agentcore.SubAgentBlockToolResult, ToolCallID: tr.ToolCallID, ToolName: tr.ToolName,
+		Kind: agentcore.SubAgentBlockToolResult, ToolCallID: toolID, ToolName: toolName,
 		Result: agentcore.ProjectToolResultText(tr.Content), Failed: tr.IsError,
 		Done: true, ResultDone: true, Tokens: cost,
 	})
@@ -452,7 +460,7 @@ func (d *subAgentDigest) toolResult(tr agentcore.ToolResultMessage) (delta int) 
 	if d.toolResults == nil {
 		d.toolResults = make(map[string]*toolCallEntry)
 	}
-	d.toolResults[tr.ToolCallID] = &toolCallEntry{idx: idx, resultTok: cost}
+	d.toolResults[toolID] = &toolCallEntry{idx: idx, resultTok: cost}
 	return cost
 }
 
@@ -665,7 +673,7 @@ func (d *subAgentDigest) observe(ev agentcore.AgentEvent) {
 			d.trailing += compaction.EstimateTokensForWire(m, d.replaysThinking)
 		}
 	case agentcore.ToolExecutionUpdateEvent:
-		if entry := d.toolResults[e.ToolCallID]; entry != nil && entry.idx < len(d.fblocks) {
+		if entry := d.toolResults[agentcore.CanonicalSubAgentID(e.ToolCallID)]; entry != nil && entry.idx < len(d.fblocks) {
 			full := d.fblocks[entry.idx].full
 			if full.Kind == agentcore.SubAgentBlockToolCall && !full.ResultDone {
 				d.setField(entry.idx, transcriptFieldResult, agentcore.ProjectToolResultText(e.PartialResult.Content), false)

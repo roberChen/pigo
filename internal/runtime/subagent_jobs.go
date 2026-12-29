@@ -397,6 +397,7 @@ func (r *SubAgentJobs) watchChild(id, desc string, started time.Time, digest *su
 	if r == nil || digest == nil {
 		return
 	}
+	id = agentcore.CanonicalSubAgentID(id)
 	r.mu.Lock()
 	r.ensureTranscriptMapsLocked()
 	now := r.nowLocked()
@@ -436,6 +437,7 @@ func (r *SubAgentJobs) setChildActivity(id, activity string) {
 	if r == nil || activity == "" {
 		return
 	}
+	id = agentcore.CanonicalSubAgentID(id)
 	r.mu.Lock()
 	if c := r.live[id]; c != nil {
 		activity = transcriptMeta(activity)
@@ -452,6 +454,7 @@ func (r *SubAgentJobs) unwatchChild(id string) {
 	if r == nil {
 		return
 	}
+	id = agentcore.CanonicalSubAgentID(id)
 	r.mu.Lock()
 	c := r.live[id]
 	if c == nil {

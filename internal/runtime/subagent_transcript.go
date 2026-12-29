@@ -49,6 +49,7 @@ type transcriptPageBuilder struct {
 // Transcript returns a consistent live/retired view. Non-cursor work is bounded
 // by two slots; cursor retries are idempotent and read only intersecting records.
 func (r *SubAgentJobs) Transcript(ctx context.Context, id string, q agentcore.SubAgentTranscriptQuery) (agentcore.SubAgentTranscriptSnapshot, error) {
+	id = agentcore.CanonicalSubAgentID(id)
 	empty := agentcore.SubAgentTranscriptSnapshot{ID: id, Blocks: []agentcore.SubAgentTranscriptBlock{}}
 	if err := ctx.Err(); err != nil {
 		return empty, fmt.Errorf("runtime: sub-agent transcript: %w", err)
@@ -139,8 +140,8 @@ func cloneRetiredBlocks(in []digestBlock) []digestBlock {
 }
 
 func snapshotForState(id string, state transcriptState, pinned bool) agentcore.SubAgentTranscriptSnapshot {
-	return agentcore.SubAgentTranscriptSnapshot{ID: id, Instance: state.instance,
-		Description: state.desc, Activity: state.activity, Tokens: state.tokens,
+	return agentcore.SubAgentTranscriptSnapshot{ID: agentcore.CanonicalSubAgentID(id), Instance: state.instance,
+		Description: agentcore.NormalizeUTF8(state.desc), Activity: agentcore.NormalizeUTF8(state.activity), Tokens: state.tokens,
 		StartedAt: state.startedAt, Rev: state.rev, Done: state.done, Pinned: pinned,
 		Blocks: []agentcore.SubAgentTranscriptBlock{}}
 }
@@ -739,7 +740,7 @@ func (b *transcriptPageBuilder) buildPage() (page agentcore.SubAgentTranscriptSn
 				setTranscriptField(&out, field, "", 0, false, false)
 				continue
 			}
-			if off < 0 || off > len(value) || off > 0 && !utf8.RuneStart(value[off]) {
+			if off < 0 || off > len(value) || (off > 0 && off < len(value) && !utf8.RuneStart(value[off])) {
 				return page, cur, false, agentcore.ErrTranscriptCursorExpired
 			}
 			if off == len(value) && cur.B == start.B {
@@ -748,10 +749,12 @@ func (b *transcriptPageBuilder) buildPage() (page agentcore.SubAgentTranscriptSn
 				setTranscriptField(&out, field, value[off:], off, true, false)
 			}
 		}
-		// Try the remainder of this block. If it does not fit, find the longest
-		// prefix of the current field (or leave it entirely for the next page).
+		// Try the remainder of this block. Sending the whole remaining body
+		// always completes the block, so HasMore only depends on whether later
+		// blocks exist; on the last block this trial is the exact final page
+		// (no cursor/hasMore pricing) rather than a speculative continuation.
 		trial := appendPageBlock(page, out)
-		trial.HasMore = cur.B < len(b.blocks)-1 || !fieldsAtEnd(body, offsets)
+		trial.HasMore = cur.B < len(b.blocks)-1
 		next := nextAfterBlock(cur, body, offsets)
 		trial.NextCursor = encodeCursor(next, trial.HasMore)
 		trialSize, sizeOK := sizer.candidate(trial, out)
@@ -766,23 +769,17 @@ func (b *transcriptPageBuilder) buildPage() (page agentcore.SubAgentTranscriptSn
 			continue
 		}
 
-		// At least one rune must fit when this page is otherwise empty.
+		// At least one rune must fit when this page is otherwise empty. Reset
+		// every body field first: only the one field selected below may be sent
+		// in this fragment, and the other fields keep their entry offsets.
 		fragment := out
-		// Fields already complete at entry must not contribute their original
-		// suffix to candidate size (they are Present=false on the wire).
-		if !fragment.TextPresent {
-			fragment.Text = ""
+		for field := transcriptFieldText; field <= transcriptFieldDiff; field++ {
+			setTranscriptField(&fragment, field, "", 0, false, false)
 		}
-		if !fragment.ArgsPresent {
-			fragment.Args = ""
-		}
-		if !fragment.ResultPresent {
-			fragment.Result = ""
-		}
-		if !fragment.DiffPresent {
-			fragment.Diff = ""
-		}
+		fragment.More = false
 		progressed := false
+		selectedField := transcriptFieldText
+		selectedCut := 0
 		for field := transcriptFieldText; field <= transcriptFieldDiff; field++ {
 			value := transcriptFieldValue(body, field)
 			off := offsets[field]
@@ -795,6 +792,7 @@ func (b *transcriptPageBuilder) buildPage() (page agentcore.SubAgentTranscriptSn
 			}
 			setTranscriptField(&fragment, field, value[off:cut], off, true, cut < len(value))
 			progressed = true
+			selectedField, selectedCut = field, cut
 			break
 		}
 		if !progressed {
@@ -811,10 +809,7 @@ func (b *transcriptPageBuilder) buildPage() (page agentcore.SubAgentTranscriptSn
 		fragment.More = true
 		page.Blocks = append(page.Blocks, fragment)
 		next = cur
-		next.T = fragment.TextStart + len(fragment.Text)
-		next.A = fragment.ArgsStart + len(fragment.Args)
-		next.R = fragment.ResultStart + len(fragment.Result)
-		next.D = fragment.DiffStart + len(fragment.Diff)
+		setCursorOffset(&next, selectedField, selectedCut)
 		next.M = fragmentMoreMask(fragment)
 		page.HasMore = true
 		page.NextCursor = encodeCursor(next, true)
@@ -918,13 +913,33 @@ func nextAfterBlock(cur transcriptCursor, body agentcore.SubAgentTranscriptBlock
 }
 
 func longestFittingFieldPrefix(page agentcore.SubAgentTranscriptSnapshot, block agentcore.SubAgentTranscriptBlock, field transcriptField, value string, off, budget int, cur transcriptCursor) int {
-	// Marshal one-rune fragment once to obtain fixed overhead. Later candidate
-	// sizes subtract that rune and the baseline cursor, then add their own exact
-	// escaped prefix and cursor. No whole-page remarshal occurs per probe.
+	// Test the complete remaining field as an exact candidate first. A field
+	// that reaches the end of value omits its `,"<field>More":true` member, so
+	// pricing it with the one-rune continuation baseline would over-charge and
+	// can reject a legal exact-budget page. Measuring the real candidate once
+	// keeps that boundary exact without marshaling every binary-search probe.
+	full := block
+	setTranscriptField(&full, field, value[off:], off, true, false)
+	full.More = true
+	fullNext := cur
+	setCursorOffset(&fullNext, field, len(value))
+	fullNext.M = fragmentMoreMask(full)
+	fullPage := appendPageBlock(page, full)
+	fullPage.HasMore = true
+	fullPage.NextCursor = encodeCursor(fullNext, true)
+	if raw, err := json.Marshal(fullPage); err == nil && len(raw) <= budget {
+		return len(value)
+	}
+
+	// Every remaining candidate ends before len(value), so fieldMore stays true
+	// exactly like the one-rune baseline; sparse arithmetic is then exact.
 	_, firstSize := utf8.DecodeRuneInString(value[off:])
 	firstEnd := off + firstSize
+	if firstEnd >= len(value) {
+		return off
+	}
 	one := block
-	setTranscriptField(&one, field, value[off:firstEnd], off, true, firstEnd < len(value))
+	setTranscriptField(&one, field, value[off:firstEnd], off, true, true)
 	one.More = true
 	oneNext := cur
 	setCursorOffset(&oneNext, field, firstEnd)
@@ -950,7 +965,8 @@ func longestFittingFieldPrefix(page agentcore.SubAgentTranscriptSnapshot, block 
 		i += size
 		boundaries = append(boundaries, i)
 	}
-	lo, hi := 1, len(boundaries)-1
+	// Exclude the full-field boundary: it was measured exactly above and failed.
+	lo, hi := 1, len(boundaries)-2
 	best := off
 	for lo <= hi {
 		i := lo + (hi-lo)/2
@@ -958,7 +974,7 @@ func longestFittingFieldPrefix(page agentcore.SubAgentTranscriptSnapshot, block 
 		next := cur
 		setCursorOffset(&next, field, mid)
 		trialBlock := one
-		setTranscriptField(&trialBlock, field, suffix[:mid-off], off, true, mid < len(value))
+		setTranscriptField(&trialBlock, field, suffix[:mid-off], off, true, true)
 		next.M = fragmentMoreMask(trialBlock)
 		nextCursor := encodeCursor(next, true)
 		escaped := jsonStringLenWithSpans(mid-off, spans)

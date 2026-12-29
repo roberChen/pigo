@@ -22,18 +22,31 @@ const (
 )
 
 func fullFromContent(c agentcore.Content, kind string, done bool) agentcore.SubAgentTranscriptBlock {
-	full := agentcore.SubAgentTranscriptBlock{Kind: kind, Done: done}
+	full := agentcore.SubAgentTranscriptBlock{Kind: agentcore.NormalizeUTF8(kind), Done: done}
 	switch c := c.(type) {
 	case agentcore.TextContent:
-		full.Text = c.Text
+		full.Text = agentcore.NormalizeUTF8(c.Text)
 	case agentcore.ThinkingContent:
-		full.Text = c.Thinking
+		full.Text = agentcore.NormalizeUTF8(c.Thinking)
 	case agentcore.ToolCallContent:
-		full.ToolCallID, full.ToolName, full.Args = c.ID, c.Name, string(c.Arguments)
+		full.ToolCallID, full.ToolName, full.Args = agentcore.CanonicalSubAgentID(c.ID), agentcore.NormalizeUTF8(c.Name), agentcore.NormalizeUTF8(string(c.Arguments))
 	case agentcore.ImageContent:
-		full.ImageMime, full.ImageBytes = c.MimeType, agentcore.DecodedBase64Len(c.Data)
+		full.ImageMime, full.ImageBytes = agentcore.NormalizeUTF8(c.MimeType), agentcore.DecodedBase64Len(c.Data)
 	}
 	return full
+}
+
+func normalizeTranscriptBlock(b agentcore.SubAgentTranscriptBlock) agentcore.SubAgentTranscriptBlock {
+	b.Kind = agentcore.NormalizeUTF8(b.Kind)
+	b.ToolCallID = agentcore.CanonicalSubAgentID(b.ToolCallID)
+	b.ToolName = agentcore.NormalizeUTF8(b.ToolName)
+	b.Text = agentcore.NormalizeUTF8(b.Text)
+	b.Args = agentcore.NormalizeUTF8(b.Args)
+	b.Result = agentcore.NormalizeUTF8(b.Result)
+	b.Diff = agentcore.NormalizeUTF8(b.Diff)
+	b.OmittedReason = agentcore.NormalizeUTF8(b.OmittedReason)
+	b.ImageMime = agentcore.NormalizeUTF8(b.ImageMime)
+	return b
 }
 
 func blockBodyLen(full agentcore.SubAgentTranscriptBlock) int {
@@ -53,6 +66,7 @@ func (d *subAgentDigest) setWholeBlock(idx int, next agentcore.SubAgentTranscrip
 	if idx < 0 || idx >= len(d.fblocks) {
 		return
 	}
+	next = normalizeTranscriptBlock(next)
 	fb := &d.fblocks[idx]
 	if fb.full == next {
 		return
@@ -106,6 +120,7 @@ func (d *subAgentDigest) setField(idx int, field transcriptField, value string, 
 	if idx < 0 || idx >= len(d.fblocks) {
 		return
 	}
+	value = agentcore.NormalizeUTF8(value)
 	old := d.field(idx, field)
 	if old == value {
 		return
@@ -194,7 +209,7 @@ func (d *subAgentDigest) setImage(idx int, mime string, bytes int) {
 func transcriptMeta(s string) string {
 	// Fields() collapses all whitespace (including newlines) to one space. No
 	// ellipsis is added: the 512-rune cap is an envelope bound, not body clipping.
-	s = strings.Join(strings.Fields(s), " ")
+	s = strings.Join(strings.Fields(agentcore.NormalizeUTF8(s)), " ")
 	runes := []rune(s)
 	if len(runes) > agentcore.SubAgentTranscriptMaxMetaRunes {
 		s = string(runes[:agentcore.SubAgentTranscriptMaxMetaRunes])

@@ -503,6 +503,16 @@ interactive REPL/TUI.
   new work".
 
 ### Fixed
+- **Sub-agent history no longer opens empty when a child contains invalid UTF-8
+  or oversized multi-field output.** Transcript bodies, metadata and the public
+  sub-agent target ID are now canonicalized per invalid byte (matching
+  `encoding/json`'s U+FFFD replacement) before any length, `Known` delta, spool
+  or cursor offset is recorded, so GBK and other invalid bytes no longer cause
+  TUI resync loops or remote lookup misses. Paged fragments now carry only the
+  field emitted on that page and advance only that field's cursor; exact
+  full-field and final-page candidates are measured before entering the
+  splitter, so large `args`/`result`/`diff` blocks page instead of failing with
+  `ErrTranscriptTooLarge`.
 - **Queued input no longer waits for a running background sub-agent.** When the
   foreground run had finished its turns and was parked in the follow-up seam
   waiting for an async `task` job to complete, a prompt submitted in the

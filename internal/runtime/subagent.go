@@ -567,6 +567,7 @@ func (t *SubAgentTool) ExecutionMode() agentcore.ToolExecutionMode {
 // synchronous children. Async goroutine children are detached from the answer's
 // cancellation and remain owned by their session job registry.
 func (t *SubAgentTool) Execute(ctx context.Context, id string, args json.RawMessage, onUpdate agentcore.ToolUpdateFunc) (agentcore.AgentToolResult, error) {
+	id = agentcore.CanonicalSubAgentID(id)
 	// Goroutine mode requires NewRunConfig (it supplies the in-process provider
 	// stream). Process mode does not - the subprocess resolves its own provider
 	// from Process.Model - so the check is guarded to goroutine mode. This
