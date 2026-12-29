@@ -31,7 +31,7 @@ func capturingSummaryStream(captured *provider.StreamConfig, llm *provider.LlmCo
 }
 
 func TestSummarizationDoesNotInheritThinkingLevel(t *testing.T) {
-	msgs := bigUserMessages(12, 800)
+	msgs := bigUserMessages(12, 3200)
 	cfg := newRunCfg(nil)
 	var got provider.StreamConfig
 	var llm provider.LlmContext

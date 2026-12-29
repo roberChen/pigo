@@ -291,8 +291,8 @@ func TestSubAgentCompactionPersistsAndContinues(t *testing.T) {
 			summaryCalls++
 			return baseSummary(ctx, model, llm, sc)
 		}
-		cfg.Compaction = compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100}
-		cfg.ContextWindow = 2700
+		cfg.Compaction = compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100, TriggerFraction: 0.5}
+		cfg.ContextWindow = 4096
 		return cfg
 	}
 	tool := NewTaskTool(factory, nil, nil)

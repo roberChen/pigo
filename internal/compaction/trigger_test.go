@@ -93,10 +93,23 @@ func TestExplainTriggerOffCases(t *testing.T) {
 	}
 }
 
+func resolvedTriggerInput(contextTokens, rawWindow, maxInput int, s CompactionSettings) TriggerInput {
+	r := ResolveBudget(rawWindow, maxInput, 0, s, 0)
+	return TriggerInput{
+		ContextTokens:        contextTokens,
+		ContextWindow:        rawWindow,
+		InputBudget:          r.EffectiveInputTokens,
+		EffectiveInputTokens: r.EffectiveInputTokens,
+		FitInputTokens:       r.FitInputTokens,
+		ReserveTokens:        r.ReserveTokens,
+		TriggerPoint:         r.TriggerTokens,
+	}
+}
+
 func TestDecideCompactMergesPolicyAndFixed(t *testing.T) {
 	s := CompactionSettings{Enabled: true, ReserveTokens: 16384, TriggerFraction: 0.80}
-	// 200K budget -> ladder at 160K.
-	base := TriggerInput{ContextWindow: 200_000, InputBudget: 200_000}
+	// 200K effective budget -> ladder at 160K.
+	base := resolvedTriggerInput(0, 200_000, 0, s)
 
 	tests := []struct {
 		name      string
@@ -218,7 +231,7 @@ func TestCommandTriggerNoOpinionFallsBack(t *testing.T) {
 	trig := &CommandTrigger{Command: `cat >/dev/null; echo '{"decide":false}'`, Timeout: 5 * time.Second}
 	s := CompactionSettings{Enabled: true, ReserveTokens: 1000, TriggerFraction: 0.80}
 	// 170K is past the 160K ladder, so the fixed policy has a firm answer.
-	in := TriggerInput{ContextTokens: 170_000, ContextWindow: 200_000, InputBudget: 200_000}
+	in := resolvedTriggerInput(170_000, 200_000, 0, s)
 	got := DecideCompact(context.Background(), in, s, trig.Func())
 	if !got.Compact || got.Reason != TriggerFixed {
 		t.Fatalf("outcome = %+v, want the fixed threshold to decide", got)
@@ -230,7 +243,7 @@ func TestCommandTriggerNoOpinionFallsBack(t *testing.T) {
 // timeout all mean "no opinion".
 func TestCommandTriggerFailureIsFailOpen(t *testing.T) {
 	s := CompactionSettings{Enabled: true, ReserveTokens: 1000, TriggerFraction: 0.80}
-	over := TriggerInput{ContextTokens: 170_000, ContextWindow: 200_000, InputBudget: 200_000}
+	over := resolvedTriggerInput(170_000, 200_000, 0, s)
 
 	cases := []struct {
 		name    string

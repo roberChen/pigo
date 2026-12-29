@@ -66,9 +66,9 @@ func TestAutoCompactionEmitsProgressStampedWithAttempt(t *testing.T) {
 	})
 	cfg := newRunCfg(main)
 	cfg.SummaryStream = progressSummaryStream("weighing the history", "## Goal\ncompacted")
-	cfg.ContextWindow = 2700
+	cfg.ContextWindow = 4096
 	cfg.Compaction = compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100}
-	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 800)}
+	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 3200)}
 
 	events := collectEvents(t, agentLoop(context.Background(), agentCtx, cfg))
 	progress := findCompactionProgress(events)
@@ -121,7 +121,7 @@ func TestAutoCompactionEmitsProgressStampedWithAttempt(t *testing.T) {
 // signature silent.
 func TestCompactContextWithProgressStampsAttemptOne(t *testing.T) {
 	cfg := manualCompactCfg(progressSummaryStream("manual reasoning", "## Goal\nmanual summary"))
-	msgs := bigUserMessages(12, 800)
+	msgs := bigUserMessages(12, 3200)
 	var got []agentcore.CompactionProgressEvent
 	res, err := CompactContextWithProgress(context.Background(), msgs, &cfg, "manual",
 		func(ev agentcore.CompactionProgressEvent) { got = append(got, ev) })
@@ -156,7 +156,7 @@ func TestCompactContextWithProgressStampsAttemptOne(t *testing.T) {
 func TestRebuildFallbackStreamsProgress(t *testing.T) {
 	t.Run("no checkpoint fallback streams", func(t *testing.T) {
 		cfg := manualCompactCfg(progressSummaryStream("fallback reasoning", "## Goal\nfallback summary"))
-		msgs := bigUserMessages(12, 800)
+		msgs := bigUserMessages(12, 3200)
 		var got []agentcore.CompactionProgressEvent
 		res, err := RebuildFromCheckpointWithProgress(context.Background(), msgs, "sess-fallback", t.TempDir(), &cfg, nil,
 			func(ev agentcore.CompactionProgressEvent) { got = append(got, ev) })

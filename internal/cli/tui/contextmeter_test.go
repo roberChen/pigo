@@ -377,3 +377,17 @@ func TestCompactionTriggerDoesNotDropThinking(t *testing.T) {
 		}
 	}
 }
+
+func TestContextWindowUsesResolvedEffectiveInputBudget(t *testing.T) {
+	h := &fakeHost{snapshot: agenthost.Snapshot{
+		Model: agenthost.ModelInfo{Budget: agenthost.BudgetInfo{LoopWindow: 128_000, InputBudget: 32_000}},
+		Usage: agenthost.UsageInfo{Known: true, Measured: true, Used: 20_000},
+	}}
+	m := NewModel(Options{}, h, agentcore.MessageList{}, nil)
+	if got := m.contextWindow(); got != 32_000 {
+		t.Fatalf("contextWindow = %d, want effective input budget 32000 (not raw 128000)", got)
+	}
+	if got := m.contextPercent(); got != 63 {
+		t.Errorf("contextPercent = %d, want 63%% of the effective 32000 budget", got)
+	}
+}

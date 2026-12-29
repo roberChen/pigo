@@ -125,13 +125,17 @@ func printContextSection(out io.Writer, color bool, msgs agentcore.MessageList, 
 
 	fmt.Fprintf(out, "%s\n", ui.Colorize(color, ui.Bold, "context:"))
 	if trigger.Window > 0 {
+		effectiveWindow := trigger.Window
+		if trigger.Budget > 0 {
+			effectiveWindow = trigger.Budget
+		}
 		fmt.Fprintf(out, "  %s %d / %d tokens\n",
-			ui.Colorize(color, ui.Dim, "current:"), tokens, trigger.Window)
+			ui.Colorize(color, ui.Dim, "current:"), tokens, effectiveWindow)
 		if trigger.Budget > 0 && trigger.Budget != trigger.Window {
 			fmt.Fprintf(out, "  %s %d tokens\n",
 				ui.Colorize(color, ui.Dim, "input budget:"), trigger.Budget)
 		}
-		util := int(float64(tokens) / float64(trigger.Window) * 100)
+		util := int(float64(tokens) / float64(effectiveWindow) * 100)
 		utilColor := ui.Green
 		if util >= 90 {
 			utilColor = ui.Red
@@ -150,6 +154,10 @@ func printContextSection(out io.Writer, color bool, msgs agentcore.MessageList, 
 		fmt.Fprintf(out, "  %s %s\n",
 			ui.Colorize(color, ui.Dim, "compaction trigger:"),
 			ui.Colorize(color, ui.Yellow, "auto-compaction disabled (unknown window)"))
+	case trigger.Point <= 0 && trigger.Budget > 0 && trigger.Budget < compaction.MinSummaryInputTokens:
+		fmt.Fprintf(out, "  %s %s\n",
+			ui.Colorize(color, ui.Dim, "compaction trigger:"),
+			ui.Colorize(color, ui.Yellow, fmt.Sprintf("auto-compaction disabled (effective input budget %d is below %d)", trigger.Budget, compaction.MinSummaryInputTokens)))
 	case trigger.Point <= 0:
 		fmt.Fprintf(out, "  %s %s\n",
 			ui.Colorize(color, ui.Dim, "compaction trigger:"),

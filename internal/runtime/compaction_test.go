@@ -10,6 +10,8 @@ package runtime
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -80,11 +82,11 @@ func TestAutoCompactionFiresOnThreshold(t *testing.T) {
 	cfg := newRunCfg(main)
 	cfg.SummaryStream = summaryStream("## Goal\ncompacted")
 	// Small window + reserve so a handful of fat messages exceed the threshold.
-	cfg.ContextWindow = 2700
+	cfg.ContextWindow = 4096
 	cfg.Compaction = compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100}
 
 	// Seed a long history so EstimateContextTokens > window-reserve.
-	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 800)}
+	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 3200)}
 
 	events := collectEvents(t, agentLoop(context.Background(), agentCtx, cfg))
 	ce := findCompaction(events)
@@ -142,9 +144,9 @@ func TestRunResultSurvivesAutoCompaction(t *testing.T) {
 	})
 	cfg := newRunCfg(main)
 	cfg.SummaryStream = summaryStream("## Goal\ncompacted")
-	cfg.ContextWindow = 2700
+	cfg.ContextWindow = 4096
 	cfg.Compaction = compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100}
-	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 800)}
+	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 3200)}
 
 	s := agentLoop(context.Background(), agentCtx, cfg)
 	var end *agentcore.AgentEndEvent
@@ -184,7 +186,7 @@ func TestAutoCompactionDisabledWhenWindowUnknown(t *testing.T) {
 	cfg.ContextWindow = 0 // unknown → disabled
 	cfg.Compaction = compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100}
 
-	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 800)}
+	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 3200)}
 	before := len(agentCtx.Messages)
 
 	events := collectEvents(t, agentLoop(context.Background(), agentCtx, cfg))
@@ -292,10 +294,10 @@ func TestAutoCompactionRetriesUntilItSucceeds(t *testing.T) {
 		}
 		return summary(ctx, model, llm, c)
 	}
-	cfg.ContextWindow = 2700
+	cfg.ContextWindow = 4096
 	cfg.Compaction = compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100}
 
-	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 800)}
+	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 3200)}
 
 	events := collectEvents(t, agentLoop(context.Background(), agentCtx, cfg))
 
@@ -359,10 +361,10 @@ func TestAutoCompactionRetryStopsOnCancel(t *testing.T) {
 	cfg.SummaryStream = func(ctx context.Context, model string, llm provider.LlmContext, c provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {
 		return nil, errors.New("summarizer down")
 	}
-	cfg.ContextWindow = 2700
+	cfg.ContextWindow = 4096
 	cfg.Compaction = compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100}
 
-	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 800)}
+	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 3200)}
 	ctx, cancel := context.WithCancel(context.Background())
 	// Cancel shortly after the first failure, which happens on the first turn end.
 	go func() {
@@ -428,10 +430,10 @@ func TestAutoCompactionKeepsUserInstructions(t *testing.T) {
 	})
 	cfg := newRunCfg(main)
 	cfg.SummaryStream = summaryStream("## Goal\ncompacted\n\n<user-instructions>\n- never write to deploy/\n</user-instructions>")
-	cfg.ContextWindow = 2700
+	cfg.ContextWindow = 4096
 	cfg.Compaction = compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100}
 
-	msgs := bigUserMessages(12, 800)
+	msgs := bigUserMessages(12, 3200)
 	// One short, distinctive request early on: it must survive the collapse
 	// verbatim even though its own text is negligible next to the big messages.
 	msgs[2] = agentcore.UserMessage{
@@ -457,49 +459,39 @@ func TestAutoCompactionKeepsUserInstructions(t *testing.T) {
 	}
 }
 
-// TestAutoCompactionStopsOnPermanentNoRoom verifies a deterministic failure is
-// not retried forever: when the model's window is smaller than the fixed
-// summarization prompt, the loop reports one final failure (Retrying=false),
-// leaves the history intact and ends the run normally.
-func TestAutoCompactionStopsOnPermanentNoRoom(t *testing.T) {
-	main := scriptedStream([]agentcore.AssistantMessage{
-		{RoleField: agentcore.RoleAssistant, StopReason: agentcore.StopReasonEndTurn, Content: agentcore.ContentList{agentcore.NewTextContent("ok")}},
-	})
-	cfg := newRunCfg(main)
-	cfg.SummaryStream = summaryStream("unused")
-	cfg.ContextWindow = 1000
-	cfg.Compaction = compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100}
-	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 800)}
+// TestAutoCompactionDisabledBelowMinimumBudget pins C15's 4096-token floor:
+// a known effective budget below it disables automatic compaction, leaves the
+// history untouched and still ends the run normally.
+func TestAutoCompactionDisabledBelowMinimumBudget(t *testing.T) {
+	for _, window := range []int{2047, 4095} {
+		t.Run(fmt.Sprintf("window=%d", window), func(t *testing.T) {
+			main := scriptedStream([]agentcore.AssistantMessage{
+				{RoleField: agentcore.RoleAssistant, StopReason: agentcore.StopReasonEndTurn, Content: agentcore.ContentList{agentcore.NewTextContent("ok")}},
+			})
+			cfg := newRunCfg(main)
+			cfg.SummaryStream = summaryStream("unused")
+			cfg.ContextWindow = window
+			cfg.Compaction = compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100}
+			agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 3200)}
 
-	events := collectEvents(t, agentLoop(context.Background(), agentCtx, cfg))
-	var compactions []agentcore.CompactionEvent
-	for _, ev := range events {
-		if ce, ok := ev.(agentcore.CompactionEvent); ok {
-			compactions = append(compactions, ce)
-		}
-	}
-	if len(compactions) != 1 {
-		t.Fatalf("compaction events = %d, want exactly one final failure: %+v", len(compactions), compactions)
-	}
-	ce := compactions[0]
-	if !strings.Contains(ce.ErrorMessage, "no room for the conversation") {
-		t.Errorf("error = %q, want the no-room diagnostic", ce.ErrorMessage)
-	}
-	if ce.Retrying {
-		t.Error("a permanent no-room failure must not be reported as retrying")
-	}
-	if len(agentCtx.Messages) == 0 || agentCtx.Messages[0].Role() == agentcore.RoleCompaction {
-		t.Error("history must be left intact when summarization cannot fit")
-	}
-	if events[len(events)-1].EventType() != agentcore.EventAgentEnd {
-		t.Errorf("run must end with agent_end, got %q", events[len(events)-1].EventType())
+			events := collectEvents(t, agentLoop(context.Background(), agentCtx, cfg))
+			if ce := findCompaction(events); ce != nil {
+				t.Fatalf("sub-minimum window compacted: %+v", ce)
+			}
+			if len(agentCtx.Messages) == 0 || agentCtx.Messages[0].Role() == agentcore.RoleCompaction {
+				t.Error("disabled auto-compaction must leave history intact")
+			}
+			if events[len(events)-1].EventType() != agentcore.EventAgentEnd {
+				t.Errorf("run must end with agent_end, got %q", events[len(events)-1].EventType())
+			}
+		})
 	}
 }
 
 func TestAutoCompactionNoopEmitsTerminalEvent(t *testing.T) {
 	cfg := newRunCfg(scriptedStream(nil))
 	cfg.SummaryStream = summaryStream("unused")
-	cfg.ContextWindow = 2700
+	cfg.ContextWindow = 4096
 	cfg.Compaction = compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100}
 	cfg.Trigger = func(context.Context, compaction.TriggerInput) compaction.TriggerDecision {
 		return compaction.TriggerDecision{Decided: true, Compact: true, Reason: "force no-op"}
@@ -529,5 +521,34 @@ func TestAutoCompactionNoopEmitsTerminalEvent(t *testing.T) {
 	}
 	if len(agentCtx.Messages) != 1 {
 		t.Fatalf("no-op mutated messages: %d", len(agentCtx.Messages))
+	}
+}
+
+func TestAutoCompactionRejectsPostFitOverflow(t *testing.T) {
+	root := t.TempDir()
+	main := scriptedStream([]agentcore.AssistantMessage{
+		{RoleField: agentcore.RoleAssistant, StopReason: agentcore.StopReasonEndTurn, Content: agentcore.ContentList{agentcore.NewTextContent("ok")}},
+	})
+	cfg := newRunCfg(main)
+	cfg.SummaryStream = summaryStream("## Goal\n" + strings.Repeat("s", 14000))
+	cfg.ContextWindow = 4096
+	cfg.Compaction = compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 409}
+	cfg.SessionID = "sess-auto-fit"
+	cfg.MemoryRoot = root
+	msgs := bigUserMessages(12, 3200)
+	agentCtx := &agentcore.AgentContext{Messages: msgs}
+	events := collectEvents(t, agentLoop(context.Background(), agentCtx, cfg))
+	ce := findCompaction(events)
+	if ce == nil {
+		t.Fatal("expected a CompactionEvent")
+	}
+	if !strings.Contains(ce.ErrorMessage, "fit budget") || ce.Retrying {
+		t.Fatalf("compaction event = %+v, want permanent fit-budget failure", ce)
+	}
+	if len(agentCtx.Messages) == 0 || agentCtx.Messages[0].Role() == agentcore.RoleCompaction {
+		t.Error("rejected compaction must leave live history intact")
+	}
+	if _, err := os.Stat(CheckpointPath("sess-auto-fit", root)); !os.IsNotExist(err) {
+		t.Fatalf("rejected auto compaction wrote a checkpoint: stat err = %v", err)
 	}
 }

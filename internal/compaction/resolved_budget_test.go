@@ -4,8 +4,11 @@
 package compaction
 
 import (
+	"errors"
 	"strings"
 	"testing"
+
+	"github.com/roberChen/pigo/internal/agentcore"
 )
 
 func TestResolveBudgetTruthTable(t *testing.T) {
@@ -114,5 +117,27 @@ func TestExplainResolvedBudgetUsesEffectiveAndTrigger(t *testing.T) {
 	}
 	if !strings.Contains(r.Warnings[0], "reserve") && len(r.Warnings) == 0 {
 		t.Errorf("unexpected warnings: %v", r.Warnings)
+	}
+}
+
+func TestCheckPostCompactionFitBounds(t *testing.T) {
+	budget := ResolvedBudget{FitInputTokens: 100}
+	exact := []agentcore.Message{agentcore.UserMessage{
+		RoleField: agentcore.RoleUser,
+		Content:   agentcore.ContentList{agentcore.NewTextContent(strings.Repeat("a", 400))},
+	}}
+	if err := CheckPostCompactionFit(budget, exact, true); err != nil {
+		t.Fatalf("post estimate == Fit must pass: %v", err)
+	}
+	over := []agentcore.Message{agentcore.UserMessage{
+		RoleField: agentcore.RoleUser,
+		Content:   agentcore.ContentList{agentcore.NewTextContent(strings.Repeat("a", 404))},
+	}}
+	if err := CheckPostCompactionFit(budget, over, true); !errors.Is(err, ErrCompactedContextStillTooLarge) {
+		t.Fatalf("Fit+1 err = %v, want ErrCompactedContextStillTooLarge", err)
+	}
+	unknown := ResolveBudget(0, 0, 30000, DefaultCompactionSettings, 0)
+	if unknown.FitInputTokens != 3584 {
+		t.Fatalf("unknown planning fit = %d, want 3584", unknown.FitInputTokens)
 	}
 }

@@ -65,14 +65,14 @@ func TestAutoCompactionBeforeCompactionHookOrderAndPersistence(t *testing.T) {
 			order = append(order, "summarize")
 			return base(ctx, model, llm, sc)
 		}
-		cfg.ContextWindow = 2700
+		cfg.ContextWindow = 4096
 		cfg.Compaction = continuitySettings()
 		cfg.BeforeCompaction = func(_ context.Context, msgs agentcore.MessageList) (int, error) {
 			order = append(order, "before")
 			hookMsgsLen = len(msgs)
 			return len(msgs), nil
 		}
-		agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 800)}
+		agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 3200)}
 		beforeLen := len(agentCtx.Messages)
 
 		events := collectEvents(t, agentLoop(context.Background(), agentCtx, cfg))
@@ -102,14 +102,14 @@ func TestAutoCompactionBeforeCompactionHookOrderAndPersistence(t *testing.T) {
 			summaryCalls++
 			return summaryStream("unused")(ctx, model, llm, sc)
 		}
-		cfg.ContextWindow = 2700
+		cfg.ContextWindow = 4096
 		cfg.Compaction = continuitySettings()
 		cfg.SessionID = "sess-cont-hook-fail"
 		cfg.MemoryRoot = t.TempDir()
 		cfg.BeforeCompaction = func(context.Context, agentcore.MessageList) (int, error) {
 			return 0, persistErr
 		}
-		agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 800)}
+		agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 3200)}
 		before := append(agentcore.MessageList(nil), agentCtx.Messages...)
 
 		events := collectEvents(t, agentLoop(context.Background(), agentCtx, cfg))
@@ -161,14 +161,14 @@ func TestAutoCompactionRefusesCutBeyondPersisted(t *testing.T) {
 		summaryCalls++
 		return summaryStream("## Goal\ncompacted")(ctx, model, llm, sc)
 	}
-	cfg.ContextWindow = 2700
+	cfg.ContextWindow = 4096
 	cfg.Compaction = continuitySettings()
 	cfg.SessionID = "sess-cont-cut"
 	cfg.MemoryRoot = t.TempDir()
 	cfg.BeforeCompaction = func(context.Context, agentcore.MessageList) (int, error) {
 		return 1, nil // claims only the first message is durable
 	}
-	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 800)}
+	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 3200)}
 	before := append(agentcore.MessageList(nil), agentCtx.Messages...)
 
 	events := collectEvents(t, agentLoop(context.Background(), agentCtx, cfg))
@@ -219,7 +219,7 @@ func TestAutoCompactionStopsOnSummaryTruncated(t *testing.T) {
 	cfg.Compaction = continuitySettings()
 	cfg.SessionID = "sess-cont-trunc"
 	cfg.MemoryRoot = t.TempDir()
-	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(80, 800)}
+	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(80, 3200)}
 	before := append(agentcore.MessageList(nil), agentCtx.Messages...)
 
 	events := collectEvents(t, agentLoop(context.Background(), agentCtx, cfg))
@@ -276,7 +276,7 @@ func TestAutoCompactionAnchorEndToEnd(t *testing.T) {
 	}
 	cfg := newFauxRunCfg(p, bigTool)
 	cfg.SummaryStream = summaryStream("## Goal\nloop checkpoint")
-	cfg.ContextWindow = 2700
+	cfg.ContextWindow = 4096
 	cfg.Compaction = continuitySettings()
 	var preLenByAttempt []int
 	cfg.BeforeCompaction = func(_ context.Context, msgs agentcore.MessageList) (int, error) {
@@ -369,7 +369,7 @@ func TestCompactContextBeforeCompactionAndCounting(t *testing.T) {
 		cfg.BeforeCompaction = func(context.Context, agentcore.MessageList) (int, error) {
 			return 0, errors.New("persist boom")
 		}
-		msgs := bigUserMessages(12, 800)
+		msgs := bigUserMessages(12, 3200)
 		res, err := CompactContext(context.Background(), msgs, &cfg, "manual")
 		if err == nil || !strings.Contains(err.Error(), "persist boom") {
 			t.Fatalf("error = %v, want the persistence failure", err)
@@ -390,7 +390,7 @@ func TestCompactContextBeforeCompactionAndCounting(t *testing.T) {
 		cfg.SessionID = "sess-manual-cut"
 		cfg.MemoryRoot = t.TempDir()
 		cfg.BeforeCompaction = func(context.Context, agentcore.MessageList) (int, error) { return 1, nil }
-		msgs := bigUserMessages(12, 800)
+		msgs := bigUserMessages(12, 3200)
 		_, err := CompactContext(context.Background(), msgs, &cfg, "manual")
 		if !errors.Is(err, session.ErrCompactionCutUnsaved) {
 			t.Fatalf("error = %v, want ErrCompactionCutUnsaved", err)
@@ -536,14 +536,14 @@ func TestRebuildFromCheckpoint_AnchorRules(t *testing.T) {
 
 func TestRebuildFallbackBeforeCompactionSeam(t *testing.T) {
 	root := t.TempDir()
-	msgs := bigUserMessages(12, 800)
+	msgs := bigUserMessages(12, 3200)
 	cfg := newRunCfg(scriptedStream(nil))
 	summaryCalls := 0
 	cfg.SummaryStream = func(ctx context.Context, model string, llm provider.LlmContext, sc provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {
 		summaryCalls++
 		return summaryStream("## Goal\nx")(ctx, model, llm, sc)
 	}
-	cfg.ContextWindow = 2700
+	cfg.ContextWindow = 4096
 	cfg.Compaction = continuitySettings()
 	cfg.BeforeCompaction = func(context.Context, agentcore.MessageList) (int, error) {
 		return 0, errors.New("fallback persist boom")
@@ -609,7 +609,7 @@ func TestCompactionContinuityAcrossProviderSwitch(t *testing.T) {
 	cfg.Provider = "anthropic"
 	cfg.Model = "claude-test"
 	cfg.SummaryStream = summaryStream("## Goal\nSUMMARY_TOKEN_ANTHROPIC")
-	cfg.ContextWindow = 2700
+	cfg.ContextWindow = 4096
 	cfg.Compaction = continuitySettings()
 	cfg.BeforeCompaction = func(_ context.Context, msgs agentcore.MessageList) (int, error) {
 		return len(msgs), nil
@@ -715,7 +715,7 @@ func TestSubAgentCompactionAnchorsDelegatedPrompt(t *testing.T) {
 		return baseSummary(ctx, model, llm, sc)
 	}
 	cfg.Compaction = continuitySettings()
-	cfg.ContextWindow = 2700
+	cfg.ContextWindow = 4096
 	cfg.BeforeCompaction = func(_ context.Context, msgs agentcore.MessageList) (int, error) { return len(msgs), nil }
 
 	text, err := RunSubAgentOnce(context.Background(), "child system prompt", delegated, []agentcore.AgentTool{bigEcho}, cfg)

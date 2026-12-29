@@ -286,7 +286,9 @@ const charsPerToken = 4
 func (m *Model) seedContextMeter() {
 	snap := m.snapshot()
 	window := cli.DefaultContextWindow
-	if w := snap.Model.Budget.LoopWindow; w > 0 {
+	if w := snap.Model.Budget.InputBudget; w > 0 {
+		window = w
+	} else if w := snap.Model.Budget.LoopWindow; w > 0 {
 		window = w
 	}
 	m.ctxMeter.reset(window)

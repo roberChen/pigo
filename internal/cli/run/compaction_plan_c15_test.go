@@ -2,9 +2,12 @@
 package run
 
 import (
+	"bytes"
+	"strings"
 	"testing"
 
 	"github.com/roberChen/pigo/internal/cli/config"
+	"github.com/roberChen/pigo/internal/diag"
 	"github.com/roberChen/pigo/internal/provider"
 )
 
@@ -29,5 +32,17 @@ func TestPlanCompactionExposesResolvedBudget(t *testing.T) {
 	}
 	if len(plan.Warnings) == 0 || len(plan.Budget.Warnings) == 0 {
 		t.Error("clamping the default reserve/keepRecent must surface a warning")
+	}
+}
+
+func TestPlanWarningsEmittedOnce(t *testing.T) {
+	var buf bytes.Buffer
+	diag.Install(&buf)
+	t.Cleanup(func() { diag.Install(nil) })
+	warning := "c15 unique warning emit-once check"
+	emitPlanWarningOnce(warning)
+	emitPlanWarningOnce(warning)
+	if got := strings.Count(buf.String(), warning); got != 1 {
+		t.Fatalf("warning emitted %d times, want 1: %q", got, buf.String())
 	}
 }

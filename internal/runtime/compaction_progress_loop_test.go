@@ -110,9 +110,9 @@ func TestAutoCompactionStreamsProgressThroughTheLoop(t *testing.T) {
 		[]string{"## Goal\n", "streamed summary"},
 		"## Goal\nstreamed summary",
 	)
-	cfg.ContextWindow = 2700
+	cfg.ContextWindow = 4096
 	cfg.Compaction = compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100}
-	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 800)}
+	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 3200)}
 
 	events := collectEvents(t, agentLoop(context.Background(), agentCtx, cfg))
 
@@ -205,9 +205,9 @@ func TestAutoCompactionRetryAttemptsStampProgress(t *testing.T) {
 		}
 		return okStream(ctx, model, llm, sc)
 	}
-	cfg.ContextWindow = 2700
+	cfg.ContextWindow = 4096
 	cfg.Compaction = compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100}
-	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 800)}
+	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 3200)}
 
 	events := collectEvents(t, agentLoop(context.Background(), agentCtx, cfg))
 
@@ -287,9 +287,9 @@ func TestDoneOnlySummarizerEmitsNoProgress(t *testing.T) {
 	})
 	cfg := newRunCfg(main)
 	cfg.SummaryStream = summaryStream("## Goal\ndone-only summary")
-	cfg.ContextWindow = 2700
+	cfg.ContextWindow = 4096
 	cfg.Compaction = compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100}
-	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 800)}
+	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 3200)}
 
 	events := collectEvents(t, agentLoop(context.Background(), agentCtx, cfg))
 
@@ -324,7 +324,7 @@ func TestManualCompactionProgressAndLegacyCompact(t *testing.T) {
 	}
 	t.Run("with progress", func(t *testing.T) {
 		cfg := manualCompactCfg(streamFor())
-		msgs := bigUserMessages(12, 800)
+		msgs := bigUserMessages(12, 3200)
 		var got []agentcore.CompactionProgressEvent
 		res, err := CompactContextWithProgress(context.Background(), msgs, &cfg, "manual",
 			func(ev agentcore.CompactionProgressEvent) { got = append(got, ev) })
@@ -363,8 +363,8 @@ func TestManualCompactionProgressAndLegacyCompact(t *testing.T) {
 	t.Run("legacy CompactContext still works and matches", func(t *testing.T) {
 		cfgA := manualCompactCfg(streamFor())
 		cfgB := manualCompactCfg(streamFor())
-		msgsA := bigUserMessages(12, 800)
-		msgsB := bigUserMessages(12, 800)
+		msgsA := bigUserMessages(12, 3200)
+		msgsB := bigUserMessages(12, 3200)
 
 		legacy, err := CompactContext(context.Background(), msgsA, &cfgA, "manual")
 		if err != nil {
@@ -401,7 +401,7 @@ func TestRebuildProgressOnlyOnFallback(t *testing.T) {
 			[]string{"## Goal\n", "fallback summary"},
 			"## Goal\nfallback summary",
 		))
-		msgs := bigUserMessages(12, 800)
+		msgs := bigUserMessages(12, 3200)
 		var got []agentcore.CompactionProgressEvent
 		res, err := RebuildFromCheckpointWithProgress(context.Background(), msgs,
 			"independent-fallback-session", t.TempDir(), &cfg, nil,
@@ -481,9 +481,9 @@ func TestHeadlessStreamJSONEmitsCompactionProgress(t *testing.T) {
 		})
 		cfg := newRunCfg(main)
 		cfg.SummaryStream = summary
-		cfg.ContextWindow = 2700
+		cfg.ContextWindow = 4096
 		cfg.Compaction = compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100}
-		agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 800)}
+		agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 3200)}
 		var out bytes.Buffer
 		if err := RunHeadless(context.Background(), agentCtx, HeadlessConfig{Run: cfg, Mode: StreamJSONMode, Out: &out}); err != nil {
 			t.Fatalf("RunHeadless stream-json: %v", err)

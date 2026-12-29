@@ -17,7 +17,7 @@ import (
 )
 
 // triggerRunCfg is the shared setup: a main stream that ends the turn, a real
-// summary stream, and a window small enough that bigUserMessages(12, 800)
+// summary stream, and a window small enough that bigUserMessages(12, 3200)
 // (~2.5K estimated tokens) is measurable against every trigger point used below.
 func triggerRunCfg(t *testing.T, settings compaction.CompactionSettings) RunConfig {
 	t.Helper()
@@ -31,25 +31,28 @@ func triggerRunCfg(t *testing.T, settings compaction.CompactionSettings) RunConf
 }
 
 func TestAutoCompactionHonorsCustomPolicy(t *testing.T) {
-	// 99% of a 4K window ≈ 3960 tokens: the seeded context (~2.5K) is below it,
-	// so the fixed policy alone would not compact. Only the policy can fire here.
-	cfg := triggerRunCfg(t, compaction.CompactionSettings{
+	// The seeded context (~1.2K tokens) is below the resolved 3,584-token
+	// trigger, so the fixed policy alone would not compact. Only the policy can
+	// fire here.
+	settings := compaction.CompactionSettings{
 		Enabled: true, ReserveTokens: 0, TriggerFraction: 0.99, KeepRecentTokens: 100,
-	})
-	cfg.ContextWindow = 4000
+	}
+	cfg := triggerRunCfg(t, settings)
+	cfg.ContextWindow = 4096
+	wantTrigger := compaction.ResolveBudget(cfg.ContextWindow, 0, 0, settings, 0).TriggerTokens
 	var sawTrigger bool
 	cfg.Trigger = func(_ context.Context, in compaction.TriggerInput) compaction.TriggerDecision {
 		sawTrigger = true
 		if in.Model != cfg.Model || in.Provider != cfg.Provider {
 			t.Errorf("trigger input lost the model identity: model=%q provider=%q", in.Model, in.Provider)
 		}
-		if in.TriggerPoint != compaction.TriggerPoint(cfg.ContextWindow, cfg.Compaction) {
-			t.Errorf("trigger input trigger point = %d, want the fixed policy's %d",
-				in.TriggerPoint, compaction.TriggerPoint(cfg.ContextWindow, cfg.Compaction))
+		if in.TriggerPoint != wantTrigger || in.EffectiveInputTokens != 4096 {
+			t.Errorf("trigger input = (%d, effective %d), want resolved (%d, 4096)",
+				in.TriggerPoint, in.EffectiveInputTokens, wantTrigger)
 		}
 		return compaction.TriggerDecision{Decided: true, Compact: true, Reason: "gateway quota header says 3% left"}
 	}
-	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 800)}
+	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 400)}
 
 	events := collectEvents(t, agentLoop(context.Background(), agentCtx, cfg))
 	if !sawTrigger {
@@ -74,8 +77,8 @@ func TestAutoCompactionFixedReasonStaysThreshold(t *testing.T) {
 	cfg := triggerRunCfg(t, compaction.CompactionSettings{
 		Enabled: true, ReserveTokens: 0, TriggerFraction: 0.5, KeepRecentTokens: 100,
 	})
-	cfg.ContextWindow = 4000
-	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 800)}
+	cfg.ContextWindow = 4096
+	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 3200)}
 
 	events := collectEvents(t, agentLoop(context.Background(), agentCtx, cfg))
 	ce := findCompaction(events)
@@ -88,19 +91,17 @@ func TestAutoCompactionFixedReasonStaysThreshold(t *testing.T) {
 }
 
 func TestAutoCompactionBudgetGuardOverridesDecliningPolicy(t *testing.T) {
-	// Combined window 4000 with a 2900-token input ceiling: the request budget is
-	// 2900, the budget guard fires past 2900 - 500 = 2400, and the fixed policy's
-	// 99% ladder fires only past 2871, so the seeded context (~2.7K) is past the
-	// guard but below the fixed ladder. A policy that declines must not be allowed
-	// to send that request, because the provider would reject it outright.
+	// Effective input budget 5000 with a 500 reserve: the budget guard fires past
+	// 5000 - 500 = 4500. A policy that declines must not be allowed to send a
+	// request over that line, because the provider would reject it outright.
 	cfg := triggerRunCfg(t, compaction.CompactionSettings{
-		Enabled: true, MaxInputTokens: 2900, ReserveTokens: 500, TriggerFraction: 0.99, KeepRecentTokens: 100,
+		Enabled: true, MaxInputTokens: 5000, ReserveTokens: 500, TriggerFraction: 0.99, KeepRecentTokens: 100,
 	})
-	cfg.ContextWindow = 4000
+	cfg.ContextWindow = 8192
 	cfg.Trigger = func(context.Context, compaction.TriggerInput) compaction.TriggerDecision {
 		return compaction.TriggerDecision{Decided: true, Compact: false, Reason: "policy prefers a long context"}
 	}
-	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 900)}
+	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 3600)}
 
 	events := collectEvents(t, agentLoop(context.Background(), agentCtx, cfg))
 	ce := findCompaction(events)
@@ -126,7 +127,7 @@ func TestCompactionTriggerReceivesUsageAndResponseMeta(t *testing.T) {
 	cfg := triggerRunCfg(t, compaction.CompactionSettings{
 		Enabled: true, ReserveTokens: 0, TriggerFraction: 0.99, KeepRecentTokens: 100,
 	})
-	cfg.ContextWindow = 4000
+	cfg.ContextWindow = 4096
 	scripted := scriptedStream([]agentcore.AssistantMessage{msg})
 	cfg.Stream = func(ctx context.Context, model string, llm provider.LlmContext, sc provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {
 		// A real transport fills this record while the response streams.
@@ -149,7 +150,7 @@ func TestCompactionTriggerReceivesUsageAndResponseMeta(t *testing.T) {
 		gotMeta = in.ResponseMeta.Snapshot()
 		return compaction.TriggerDecision{Decided: true, Compact: true, Reason: "usage-aware"}
 	}
-	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 800)}
+	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 3200)}
 
 	collectEvents(t, agentLoop(context.Background(), agentCtx, cfg))
 	if gotUsage == nil || gotUsage.InputTokens != 1234 {
@@ -173,15 +174,18 @@ func TestCompactionTriggerNilPolicyLeavesFixedPolicyAlone(t *testing.T) {
 	// With no policy configured, DecideCompact must reproduce the old behavior:
 	// no compaction below the trigger point, compaction above it.
 	settings := compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100}
+	resolved := compaction.ResolveBudget(8192, 0, 0, settings, 0)
 	if compaction.DecideCompact(context.Background(), compaction.TriggerInput{
-		ContextTokens: 100, ContextWindow: 4000, ReserveTokens: 500,
-		TriggerPoint: compaction.TriggerPoint(4000, settings),
+		ContextTokens: 100, ContextWindow: 8192, InputBudget: resolved.EffectiveInputTokens,
+		EffectiveInputTokens: resolved.EffectiveInputTokens, ReserveTokens: resolved.ReserveTokens,
+		TriggerPoint: resolved.TriggerTokens,
 	}, settings, nil).Compact {
 		t.Error("a small context must not trigger with no policy")
 	}
 	if !compaction.DecideCompact(context.Background(), compaction.TriggerInput{
-		ContextTokens: 3800, ContextWindow: 4000, ReserveTokens: 500,
-		TriggerPoint: compaction.TriggerPoint(4000, settings),
+		ContextTokens: 9000, ContextWindow: 8192, InputBudget: resolved.EffectiveInputTokens,
+		EffectiveInputTokens: resolved.EffectiveInputTokens, ReserveTokens: resolved.ReserveTokens,
+		TriggerPoint: resolved.TriggerTokens,
 	}, settings, nil).Compact {
 		t.Error("an over-threshold context must trigger with no policy")
 	}

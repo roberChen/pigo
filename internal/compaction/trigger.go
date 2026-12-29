@@ -130,14 +130,6 @@ func DecideCompact(ctx context.Context, in TriggerInput, settings CompactionSett
 	if reserve <= 0 {
 		reserve = settings.ReserveTokens
 	}
-	if fixed <= 0 && in.EffectiveInputTokens <= 0 && in.FitInputTokens <= 0 {
-		// Legacy callers that did not populate a resolved budget: preserve the
-		// old fixed-policy derivation.
-		fixed = TriggerPoint(in.ContextWindow, settings)
-		if effective <= 0 {
-			effective = InputBudget(in.ContextWindow, settings)
-		}
-	}
 	atBudget := effective > 0 && in.ContextTokens > effective-reserve
 
 	if policy != nil {

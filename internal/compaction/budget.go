@@ -4,9 +4,28 @@
 package compaction
 
 import (
+	"errors"
 	"fmt"
 	"math"
+
+	"github.com/roberChen/pigo/internal/agentcore"
 )
+
+// ErrCompactedContextStillTooLarge marks a compaction result whose rebuilt
+// (checkpoint + retained tail) context still exceeds the resolved fit budget.
+// It is permanent for the turn and must not be installed.
+var ErrCompactedContextStillTooLarge = errors.New("compaction: rebuilt context exceeds fit budget")
+
+// CheckPostCompactionFit enforces C15/C11's installation gate: the rebuilt
+// checkpoint plus retained tail must fit ResolvedBudget.FitInputTokens.
+func CheckPostCompactionFit(budget ResolvedBudget, rebuilt []agentcore.Message, replaysThinking bool) error {
+	post := EstimatePostCompactionTokensForWire(rebuilt, replaysThinking)
+	if budget.FitInputTokens > 0 && post > budget.FitInputTokens {
+		return fmt.Errorf("%w: rebuilt context is %d tokens, fit budget is %d",
+			ErrCompactedContextStillTooLarge, post, budget.FitInputTokens)
+	}
+	return nil
+}
 
 // Budget constants frozen by the C15 SPEC.
 const (

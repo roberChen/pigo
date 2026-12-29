@@ -9,6 +9,7 @@ package runtime
 import (
 	"context"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 
@@ -23,7 +24,7 @@ import (
 func manualCompactCfg(summary provider.StreamFn) RunConfig {
 	cfg := newRunCfg(nil)
 	cfg.SummaryStream = summary
-	cfg.ContextWindow = 2700
+	cfg.ContextWindow = 4096
 	cfg.Compaction = compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100}
 	return cfg
 }
@@ -34,7 +35,7 @@ func TestCompactContext_CompactsAndWritesCheckpoint(t *testing.T) {
 	cfg.SessionID = "sess-manual"
 	cfg.MemoryRoot = root
 
-	msgs := bigUserMessages(12, 800)
+	msgs := bigUserMessages(12, 3200)
 	before := len(msgs)
 
 	res, err := CompactContext(context.Background(), msgs, &cfg, "manual")
@@ -127,7 +128,7 @@ func TestCompactContext_ErrorLeavesContextAlone(t *testing.T) {
 	cfg.SessionID = "sess-err"
 	cfg.MemoryRoot = t.TempDir()
 
-	msgs := bigUserMessages(12, 800)
+	msgs := bigUserMessages(12, 3200)
 
 	res, err := CompactContext(context.Background(), msgs, &cfg, "manual")
 	if err == nil {
@@ -149,7 +150,7 @@ func TestCompactContext_ContinuesPriorCheckpoint(t *testing.T) {
 	cfg.SessionID = "sess-roll"
 	cfg.MemoryRoot = t.TempDir()
 
-	msgs := bigUserMessages(12, 800)
+	msgs := bigUserMessages(12, 3200)
 	first, err := CompactContext(context.Background(), msgs, &cfg, "manual")
 	if err != nil {
 		t.Fatalf("first CompactContext: %v", err)
@@ -158,7 +159,7 @@ func TestCompactContext_ContinuesPriorCheckpoint(t *testing.T) {
 	// Grow the compacted context and compact again: the existing checkpoint must be
 	// consolidated (one summary), not treated as ordinary history to re-summarize.
 	grown := append(agentcore.MessageList{}, first.Messages...)
-	grown = append(grown, bigUserMessages(8, 800)...)
+	grown = append(grown, bigUserMessages(8, 3200)...)
 
 	second, err := CompactContext(context.Background(), grown, &cfg, "manual")
 	if err != nil {
@@ -192,7 +193,7 @@ func TestCompactContext_ReportsRealPostCompactionSize(t *testing.T) {
 	// The tail keeps an assistant turn that reports a huge request size: that
 	// request carried the history this compaction drops.
 	stale := &agentcore.Usage{InputTokens: 90_000, OutputTokens: 500}
-	msgs := bigUserMessages(12, 800)
+	msgs := bigUserMessages(12, 3200)
 	msgs = append(msgs, agentcore.AssistantMessage{
 		RoleField:  agentcore.RoleAssistant,
 		Content:    agentcore.ContentList{agentcore.NewTextContent("tail answer")},
@@ -241,12 +242,41 @@ func TestCompactContextUnknownWindowUsesMaxInputBudget(t *testing.T) {
 	cfg.Compaction = compaction.CompactionSettings{
 		Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100, MaxInputTokens: 32768,
 	}
-	msgs := bigUserMessages(12, 800)
+	msgs := bigUserMessages(12, 3200)
 	res, err := CompactContext(context.Background(), msgs, &cfg, "manual")
 	if err != nil {
 		t.Fatalf("CompactContext with unknown window + MaxInputTokens: %v", err)
 	}
 	if res.NoOp || len(res.Messages) == 0 || res.Messages[0].Role() != agentcore.RoleCompaction {
 		t.Fatalf("manual compaction did not install a checkpoint: %+v", res)
+	}
+}
+
+func TestCompactContextRejectsBelowMinimumBudget(t *testing.T) {
+	for _, window := range []int{2047, 4095} {
+		cfg := newRunCfg(nil)
+		cfg.SummaryStream = summaryStream("## Goal\nunused")
+		cfg.ContextWindow = window
+		cfg.Compaction = compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100}
+		_, err := CompactContext(context.Background(), bigUserMessages(12, 800), &cfg, "manual")
+		if !errors.Is(err, compaction.ErrNoRoomForConversation) {
+			t.Errorf("window=%d: err = %v, want ErrNoRoomForConversation", window, err)
+		}
+	}
+}
+
+func TestCompactContextRejectsPostFitOverflowWithoutCheckpoint(t *testing.T) {
+	root := t.TempDir()
+	cfg := manualCompactCfg(summaryStream("## Goal\n" + strings.Repeat("s", 14000)))
+	cfg.Compaction.KeepRecentTokens = 409
+	cfg.SessionID = "sess-fit"
+	cfg.MemoryRoot = root
+	msgs := bigUserMessages(12, 800)
+	_, err := CompactContext(context.Background(), msgs, &cfg, "manual")
+	if !errors.Is(err, compaction.ErrCompactedContextStillTooLarge) {
+		t.Fatalf("err = %v, want ErrCompactedContextStillTooLarge", err)
+	}
+	if _, statErr := os.Stat(CheckpointPath("sess-fit", root)); !os.IsNotExist(statErr) {
+		t.Fatalf("rejected compaction wrote a checkpoint: stat err = %v", statErr)
 	}
 }

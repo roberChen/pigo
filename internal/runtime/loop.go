@@ -458,9 +458,15 @@ func afterTurn(ctx context.Context, agentCtx *agentcore.AgentContext, cfg *RunCo
 	// any compaction), so the telemetry summary reports the current used/window
 	// figure. This runs even when auto-compaction is disabled so utilization is
 	// still observable whenever the context window is known.
-	if tel != nil && cfg.ContextWindow > 0 {
-		tokens := estimateContextTokens(agentCtx.Messages, cfg.Compaction.ReplaysThinking())
-		tel.recordContext(tokens, cfg.ContextWindow)
+	if tel != nil {
+		window := resolveRunBudget(cfg).EffectiveInputTokens
+		if window <= 0 {
+			window = cfg.ContextWindow
+		}
+		if window > 0 {
+			tokens := estimateContextTokens(agentCtx.Messages, cfg.Compaction.ReplaysThinking())
+			tel.recordContext(tokens, window)
+		}
 	}
 	if cfg.ShouldStopAfterTurn != nil {
 		return cfg.ShouldStopAfterTurn(ctx, agentCtx)
@@ -493,26 +499,6 @@ func resolveRunBudget(cfg *RunConfig) compaction.ResolvedBudget {
 		b.PlanningInputTokens == 0 && b.FitInputTokens == 0 && b.TriggerTokens == 0 &&
 		b.ReserveTokens == 0 && b.KeepRecentTokens == 0 && !b.Disabled && len(b.Warnings) == 0 {
 		b = compaction.ResolveBudget(cfg.ContextWindow, cfg.Compaction.MaxInputTokens, 0, cfg.Compaction, 0)
-		// Hand-built RunConfigs that predate the C15 resolved plan and explicitly
-		// request a sub-4096 window keep their legacy threshold behavior. Every
-		// production driver attaches a plan through run.AttachCompaction, so it
-		// always takes the resolved C15 path (including the documented 4096
-		// minimum).
-		if b.Disabled && cfg.ContextWindow > 0 && cfg.ContextWindow < compaction.MinSummaryInputTokens {
-			legacy := compaction.ResolvedBudget{
-				RawContextWindow:     cfg.ContextWindow,
-				RawInputBudget:       compaction.InputBudget(cfg.ContextWindow, cfg.Compaction),
-				EffectiveInputTokens: compaction.InputBudget(cfg.ContextWindow, cfg.Compaction),
-				FitInputTokens:       compaction.InputBudget(cfg.ContextWindow, cfg.Compaction),
-				ReserveTokens:        cfg.Compaction.ReserveTokens,
-				KeepRecentTokens:     cfg.Compaction.KeepRecentTokens,
-				TriggerTokens:        compaction.TriggerPoint(cfg.ContextWindow, cfg.Compaction),
-				Disabled:             false,
-			}
-			if legacy.TriggerTokens > 0 {
-				return legacy
-			}
-		}
 	}
 	return b
 }
@@ -650,14 +636,18 @@ func maybeAutoCompact(ctx context.Context, agentCtx *agentcore.AgentContext, cfg
 				fmt.Errorf("%w: compaction cut %d exceeds persisted %d", session.ErrCompactionCutUnsaved, att.res.FirstKeptIndex, persisted), false))
 			return
 		}
+		preLen := len(agentCtx.Messages)
+		rebuilt := att.res.RebuildContext(agentCtx.Messages, nowMillis())
+		if err := compaction.CheckPostCompactionFit(budget, rebuilt, cfg.Compaction.ReplaysThinking()); err != nil {
+			emitFinal(attemptFailure(before, reason, len(agentCtx.Messages), attempt, err, false))
+			return
+		}
 		// Persist a checkpoint of the collapsed prefix before rewriting the context
 		// so a later run can reload it (infinite context, #480/#481). It reuses the
 		// summary compaction just produced — no extra LLM call — and is
 		// best-effort: a write failure is logged and the run continues on the
 		// compacted context.
 		writeCompactionCheckpoint(ctx, agentCtx.Messages, att.res, cfg)
-		preLen := len(agentCtx.Messages)
-		rebuilt := att.res.RebuildContext(agentCtx.Messages, nowMillis())
 		// A carry-forward anchor is not a retained original message: count only
 		// the raw retained tail so the accounting matches the cut point.
 		summarized := att.res.FirstKeptIndex

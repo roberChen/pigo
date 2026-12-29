@@ -43,11 +43,11 @@ func TestE2E_LongSession_TriggersCompaction(t *testing.T) {
 	cfg.SummaryStream = summaryStream("## Goal\nlong session compacted")
 	// Deliberately tiny window so a handful of fat seeded messages exceed the
 	// threshold (ContextWindow − ReserveTokens) the moment the first turn settles.
-	cfg.ContextWindow = 2700
+	cfg.ContextWindow = 4096
 	cfg.Compaction = compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100}
 
 	// Seed a long history: 16 messages × 800 chars each blows past the usable window.
-	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(16, 800)}
+	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(16, 3200)}
 
 	events := collectEvents(t, agentLoop(context.Background(), agentCtx, cfg))
 

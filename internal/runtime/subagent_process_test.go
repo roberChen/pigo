@@ -199,7 +199,7 @@ func TestSubAgentProcessModeFake(t *testing.T) {
 			Isolation: SubAgentIsolationProcess,
 			Process: SubAgentProcessConfig{
 				Model:         "faux",
-				ContextWindow: 2700,
+				ContextWindow: 4096,
 				Compaction:    &policy,
 			},
 		})
@@ -225,8 +225,8 @@ func TestSubAgentProcessModeFake(t *testing.T) {
 		if got.Compaction == nil || got.Compaction.ReserveTokens != 500 || got.Compaction.KeepRecentTokens != 100 || got.Compaction.TriggerFraction != 0.8 {
 			t.Errorf("forwarded compaction = %+v, want the resolved policy", got.Compaction)
 		}
-		if got.ContextWindow != 2700 {
-			t.Errorf("ContextWindow = %d, want 2700", got.ContextWindow)
+		if got.ContextWindow != 4096 {
+			t.Errorf("ContextWindow = %d, want 4096", got.ContextWindow)
 		}
 		text := agentcore.ContentToText(res.Content)
 		if !strings.Contains(text, "[sub-agent session: child-sess-1]") {

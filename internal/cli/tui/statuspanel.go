@@ -524,8 +524,12 @@ func (m Model) contextSummary() string {
 // precedence would let a stale seed pin the drawer to a budget the run no longer
 // uses — the exact drift this drawer exists to rule out.
 func (m Model) contextWindow() int {
-	if w := m.displayModel().Budget.LoopWindow; w > 0 {
-		return w
+	b := m.displayModel().Budget
+	if b.InputBudget > 0 {
+		return b.InputBudget
+	}
+	if b.LoopWindow > 0 {
+		return b.LoopWindow
 	}
 	return m.ctxMeter.window
 }
@@ -548,7 +552,8 @@ func (m Model) contextPercent() int {
 // loop has no budget at all and auto-compaction cannot fire — the drawer must not
 // present the meter's fallback budget as if the loop used it.
 func (m Model) contextWindowKnown() bool {
-	return m.displayModel().Budget.LoopWindow > 0
+	b := m.displayModel().Budget
+	return b.InputBudget > 0 || b.LoopWindow > 0
 }
 
 // statusPanelCapacity is how many data rows the drawer may draw: at most

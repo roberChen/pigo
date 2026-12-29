@@ -146,9 +146,9 @@ func TestLoopTelemetryCountsCompaction(t *testing.T) {
 	})
 	cfg := newRunCfg(main)
 	cfg.SummaryStream = summaryStream("## Goal\ncompacted")
-	cfg.ContextWindow = 2700
+	cfg.ContextWindow = 4096
 	cfg.Compaction = compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100}
-	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 800)}
+	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 3200)}
 
 	events := collectEvents(t, agentLoop(context.Background(), agentCtx, cfg))
 	te := findTelemetry(events)
@@ -158,8 +158,8 @@ func TestLoopTelemetryCountsCompaction(t *testing.T) {
 	if te.CompactionCount != 1 {
 		t.Errorf("telemetry compactionCount = %d, want 1", te.CompactionCount)
 	}
-	if te.ContextWindow != 2700 {
-		t.Errorf("telemetry contextWindow = %d, want 2700", te.ContextWindow)
+	if te.ContextWindow != 4096 {
+		t.Errorf("telemetry contextWindow = %d, want 4096", te.ContextWindow)
 	}
 	if te.ContextUtilization <= 0 {
 		t.Errorf("telemetry contextUtilization = %v, want > 0", te.ContextUtilization)
@@ -273,4 +273,22 @@ func eventKinds(events []agentcore.AgentEvent) []string {
 		out[i] = ev.EventType()
 	}
 	return out
+}
+
+func TestTelemetryUsesResolvedEffectiveWindow(t *testing.T) {
+	main := scriptedStream([]agentcore.AssistantMessage{
+		{RoleField: agentcore.RoleAssistant, StopReason: agentcore.StopReasonEndTurn, Content: agentcore.ContentList{agentcore.NewTextContent("ok")}},
+	})
+	cfg := newRunCfg(main)
+	cfg.ContextWindow = 128000
+	cfg.Compaction = compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100, MaxInputTokens: 32000}
+	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(2, 800)}
+	events := collectEvents(t, agentLoop(context.Background(), agentCtx, cfg))
+	te := findTelemetry(events)
+	if te == nil {
+		t.Fatal("expected a TelemetryEvent")
+	}
+	if te.ContextWindow != 32000 {
+		t.Errorf("telemetry contextWindow = %d, want resolved effective 32000", te.ContextWindow)
+	}
 }

@@ -120,14 +120,16 @@ func CompactContextWithProgress(ctx context.Context, msgs agentcore.MessageList,
 	if persisted >= 0 && res.FirstKeptIndex > persisted {
 		return nil, fmt.Errorf("%w: compaction cut %d exceeds persisted %d", session.ErrCompactionCutUnsaved, res.FirstKeptIndex, persisted)
 	}
+	rebuilt := res.RebuildContext(msgs, nowMillis())
+	if err := compaction.CheckPostCompactionFit(budget, rebuilt, replaysThinking); err != nil {
+		return nil, err
+	}
 	// Persist the checkpoint before rewriting the context: a crash after applying
 	// the rebuilt list would otherwise leave the session on disk with the old,
 	// unfolded history and no record of the summary that replaced it.
 	if !cfg.DeferCheckpointWrite {
 		writeCompactionCheckpoint(ctx, msgs, res, cfg)
 	}
-
-	rebuilt := res.RebuildContext(msgs, nowMillis())
 	// A carry-forward anchor is not a retained original message; count the cut
 	// point and the raw retained tail.
 	kept := len(msgs) - res.FirstKeptIndex

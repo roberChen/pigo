@@ -155,11 +155,11 @@ func TestRebuildFromCheckpoint_FallsBackToCompaction(t *testing.T) {
 	const sessionID = "sess-nocp"
 
 	// Seed a long history so FindCutPoint leaves a summarizable prefix.
-	msgs := bigUserMessages(12, 800)
+	msgs := bigUserMessages(12, 3200)
 
 	cfg := newRunCfg(scriptedStream(nil))
 	cfg.SummaryStream = summaryStream("## Goal\nfallback compaction summary")
-	cfg.ContextWindow = 2700
+	cfg.ContextWindow = 4096
 	cfg.Compaction = compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100}
 
 	res, err := RebuildFromCheckpoint(context.Background(), msgs, sessionID, root, &cfg, nil)
@@ -197,7 +197,7 @@ func TestRebuildFromCheckpoint_FallbackNoOpWhenNothingToCompact(t *testing.T) {
 	msgs := agentcore.MessageList{textUser("only")}
 	cfg := newRunCfg(scriptedStream(nil))
 	cfg.SummaryStream = summaryStream("unused")
-	cfg.ContextWindow = 2700
+	cfg.ContextWindow = 4096
 	cfg.Compaction = compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100}
 
 	res, err := RebuildFromCheckpoint(context.Background(), msgs, sessionID, root, &cfg, nil)

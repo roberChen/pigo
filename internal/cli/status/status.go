@@ -118,6 +118,10 @@ func printContextStatus(out io.Writer, color bool, host cli.Host) {
 	msgs := host.AgentCtx().Messages
 	contextWindow := host.Live().ContextWindow
 	trigger := host.Live().CompactionDetail()
+	effectiveWindow := trigger.Budget
+	if effectiveWindow <= 0 {
+		effectiveWindow = contextWindow
+	}
 	tokens := compaction.EstimateContextTokensForWire(msgs, !trigger.DropsThinking).Tokens
 
 	compactions := 0
@@ -128,11 +132,11 @@ func printContextStatus(out io.Writer, color bool, host cli.Host) {
 	}
 
 	fmt.Fprintf(out, "%s\n", ui.Colorize(color, ui.Bold, "context:"))
-	fmt.Fprintf(out, "  %s %d / %d tokens\n", ui.Colorize(color, ui.Dim, "current:"), tokens, contextWindow)
+	fmt.Fprintf(out, "  %s %d / %d tokens\n", ui.Colorize(color, ui.Dim, "current:"), tokens, effectiveWindow)
 
 	// Calculate utilization percentage if possible
-	if contextWindow > 0 {
-		utilization := int(float64(tokens) / float64(contextWindow) * 100)
+	if effectiveWindow > 0 {
+		utilization := int(float64(tokens) / float64(effectiveWindow) * 100)
 		utilColor := ""
 		if utilization >= 90 {
 			utilColor = ui.Red
@@ -157,6 +161,11 @@ func printContextStatus(out io.Writer, color bool, host cli.Host) {
 		fmt.Fprintf(out, "  %s %s\n",
 			ui.Colorize(color, ui.Dim, "before compact:"),
 			ui.Colorize(color, ui.Yellow, "auto-compaction disabled (unknown window)"),
+		)
+	case trigger.Point <= 0 && trigger.Budget > 0 && trigger.Budget < compaction.MinSummaryInputTokens:
+		fmt.Fprintf(out, "  %s %s\n",
+			ui.Colorize(color, ui.Dim, "before compact:"),
+			ui.Colorize(color, ui.Yellow, fmt.Sprintf("auto-compaction disabled (effective input budget %d is below %d)", trigger.Budget, compaction.MinSummaryInputTokens)),
 		)
 	case trigger.Point <= 0:
 		fmt.Fprintf(out, "  %s %s\n",

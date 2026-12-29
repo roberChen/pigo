@@ -179,16 +179,19 @@ func budgetInfoOf(tc *turnConfig) BudgetInfo {
 		Reserve:       d.Reserve,
 		Fraction:      d.Fraction,
 		TriggerSource: string(d.Source),
-		TriggerDetail: renderTriggerDetail(d),
+		TriggerDetail: renderTriggerDetail(d, tc.Plan),
 	}
 }
 
 // renderTriggerDetail renders the trigger explanation a UI shows beside the
 // numbers, in the same words /status uses.
-func renderTriggerDetail(d compaction.TriggerDetail) string {
+func renderTriggerDetail(d compaction.TriggerDetail, plan run.CompactionPlan) string {
 	if d.Point <= 0 {
 		if d.Window <= 0 {
 			return "auto-compaction disabled (unknown window)"
+		}
+		if plan.Budget.Disabled && plan.Budget.EffectiveInputTokens > 0 && plan.Budget.EffectiveInputTokens < compaction.MinSummaryInputTokens {
+			return fmt.Sprintf("auto-compaction disabled (effective input budget %d is below %d)", plan.Budget.EffectiveInputTokens, compaction.MinSummaryInputTokens)
 		}
 		return "auto-compaction disabled (compaction.enabled is off)"
 	}

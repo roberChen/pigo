@@ -106,7 +106,7 @@ func configureAutoCompaction(t *testing.T, deps replDeps) {
 	deps.live.Compaction = run.CompactionPlan{
 		ProviderName:  deps.live.ProviderName,
 		Model:         deps.live.Model,
-		ContextWindow: 2700,
+		ContextWindow: 4096,
 		Settings:      compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100},
 	}
 }

@@ -15,6 +15,7 @@ package run
 
 import (
 	"os"
+	"sync"
 
 	"github.com/roberChen/pigo/internal/agentcore"
 	"github.com/roberChen/pigo/internal/cli/config"
@@ -224,7 +225,7 @@ func PlanCompactionIn(cwd, providerName, model string, opts ...Option) Compactio
 		Warnings:             append([]string(nil), resolved.Warnings...),
 	}
 	for _, warning := range plan.Warnings {
-		diag.Diagf("compaction: %s", warning)
+		emitPlanWarningOnce(warning)
 	}
 	// A configured policy gets a capture record; without one there is nothing to
 	// read the metadata, so capture stays off and the transport pays nothing.
@@ -237,6 +238,14 @@ func PlanCompactionIn(cwd, providerName, model string, opts ...Option) Compactio
 		plan.ResponseMeta = agentcore.NewResponseMeta()
 	}
 	return plan
+}
+
+var emittedPlanWarnings sync.Map
+
+func emitPlanWarningOnce(warning string) {
+	if _, loaded := emittedPlanWarnings.LoadOrStore(warning, struct{}{}); !loaded {
+		diag.Diagf("compaction: %s", warning)
+	}
 }
 
 // ResolvePlanBudget re-resolves a plan's context budget from its current window
