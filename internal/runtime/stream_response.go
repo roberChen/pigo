@@ -74,6 +74,9 @@ type LoopConfig struct {
 	// recent response. nil disables capture (and leaves TriggerInput.ResponseMeta
 	// nil).
 	ResponseMeta *agentcore.ResponseMeta
+	// Clock stamps every terminal assistant/tool/checkpoint message with a
+	// run-monotonic timestamp (C14). nil falls back to the wall clock.
+	Clock *agentcore.MessageClock
 	// SummaryStream produces the provider stream used to generate compaction
 	// summaries. Defaults to Stream when nil.
 	SummaryStream provider.StreamFn
@@ -209,6 +212,7 @@ func streamAssistantResponse(ctx context.Context, agentCtx *agentcore.AgentConte
 				return agentcore.AssistantMessage{}, err
 			}
 		case provider.StreamDoneEvent:
+			e.Message = stampAssistantMessage(cfg, e.Message)
 			finalizeMessage(agentCtx, e.Message, &addedPartial)
 			if err := emit(ctx, agentcore.MessageEndEvent{Message: e.Message}); err != nil {
 				return agentcore.AssistantMessage{}, err
@@ -225,6 +229,7 @@ func streamAssistantResponse(ctx context.Context, agentCtx *agentcore.AgentConte
 					msg.Content = mergePartialText(msg.Content, prev.Content)
 				}
 			}
+			msg = stampAssistantMessage(cfg, msg)
 			finalizeMessage(agentCtx, msg, &addedPartial)
 			if err := emit(ctx, agentcore.MessageEndEvent{Message: msg}); err != nil {
 				return agentcore.AssistantMessage{}, err
@@ -250,10 +255,12 @@ func streamAssistantResponse(ctx context.Context, agentCtx *agentcore.AgentConte
 				msg.Content = mergePartialText(msg.Content, prev.Content)
 			}
 		}
+		msg = stampAssistantMessage(cfg, msg)
 		finalizeMessage(agentCtx, msg, &addedPartial)
 		_ = emit(ctx, agentcore.MessageEndEvent{Message: msg})
 		return msg, nil
 	}
+	final = stampAssistantMessage(cfg, final)
 	finalizeMessage(agentCtx, final, &addedPartial)
 	if err := emit(ctx, agentcore.MessageEndEvent{Message: final}); err != nil {
 		return agentcore.AssistantMessage{}, err
@@ -298,10 +305,15 @@ func recordCancelledTurn(agentCtx *agentcore.AgentContext, cfg LoopConfig) {
 				// Already terminal: the cancel arrived while the terminal message was
 				// itself being emitted (the error event was recorded, then its emit
 				// failed). Appending another turn would leave an empty ghost message.
+				if a.Timestamp == 0 {
+					a.Timestamp = cfg.Clock.Next()
+					agentCtx.Messages[n-1] = a
+				}
 				return
 			}
 			a.StopReason = agentcore.StopReasonAborted
 			a.Content = mergePartialText(nil, a.Content)
+			a.Timestamp = cfg.Clock.Next()
 			agentCtx.Messages[n-1] = a
 			return
 		}
@@ -311,6 +323,7 @@ func recordCancelledTurn(agentCtx *agentcore.AgentContext, cfg LoopConfig) {
 		Model:      cfg.Model,
 		Provider:   cfg.Provider,
 		StopReason: agentcore.StopReasonAborted,
+		Timestamp:  cfg.Clock.Next(),
 	})
 }
 
@@ -339,5 +352,13 @@ func newErrorAssistantMessage(cfg LoopConfig, err error) agentcore.AssistantMess
 		Provider:     cfg.Provider,
 		StopReason:   agentcore.StopReasonError,
 		ErrorMessage: err.Error(),
+		Timestamp:    cfg.Clock.Next(),
 	}
+}
+
+// stampAssistantMessage gives a terminal assistant turn its real run-monotonic
+// timestamp (C14).
+func stampAssistantMessage(cfg LoopConfig, msg agentcore.AssistantMessage) agentcore.AssistantMessage {
+	msg.Timestamp = cfg.Clock.Next()
+	return msg
 }

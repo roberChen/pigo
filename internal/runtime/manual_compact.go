@@ -74,6 +74,21 @@ func CompactContext(ctx context.Context, msgs agentcore.MessageList, cfg *RunCon
 // the summary's thinking and content blocks while /compact is in flight. The
 // callback runs synchronously on the caller's goroutine.
 func CompactContextWithProgress(ctx context.Context, msgs agentcore.MessageList, cfg *RunConfig, reason string, onProgress func(agentcore.CompactionProgressEvent)) (*ManualCompaction, error) {
+	clock := cfg.Clock
+	if clock == nil {
+		clock = agentcore.NewMessageClock(agentcore.MaxMessageTimestamp(msgs))
+	}
+	cfg.compactionBlocked = false
+	installed := false
+	defer func() {
+		if cfg.ResponseMeta != nil {
+			if installed {
+				cfg.ResponseMeta.Invalidate()
+			} else {
+				cfg.ResponseMeta.MarkStale()
+			}
+		}
+	}()
 	replaysThinking := cfg.Compaction.ReplaysThinking()
 	before := compaction.EstimateContextTokensForWire(msgs, replaysThinking).Tokens
 	budget := resolveRunBudget(cfg)
@@ -120,7 +135,7 @@ func CompactContextWithProgress(ctx context.Context, msgs agentcore.MessageList,
 	if persisted >= 0 && res.FirstKeptIndex > persisted {
 		return nil, fmt.Errorf("%w: compaction cut %d exceeds persisted %d", session.ErrCompactionCutUnsaved, res.FirstKeptIndex, persisted)
 	}
-	rebuilt := res.RebuildContext(msgs, nowMillis())
+	rebuilt := res.RebuildContext(msgs, clock.Next())
 	if err := compaction.CheckPostCompactionFit(budget, rebuilt, replaysThinking); err != nil {
 		return nil, err
 	}
@@ -133,6 +148,7 @@ func CompactContextWithProgress(ctx context.Context, msgs agentcore.MessageList,
 	// A carry-forward anchor is not a retained original message; count the cut
 	// point and the raw retained tail.
 	kept := len(msgs) - res.FirstKeptIndex
+	installed = true
 	return &ManualCompaction{
 		Messages: rebuilt,
 		Result:   res,

@@ -218,6 +218,7 @@ func pump(ctx context.Context, stream *AssistantMessageEventStream, resp *http.R
 				RoleField:    agentcore.RoleAssistant,
 				StopReason:   agentcore.StopReasonError,
 				ErrorMessage: msg,
+				Timestamp:    time.Now().UnixMilli(),
 			},
 			Err: err,
 		})

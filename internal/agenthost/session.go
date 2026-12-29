@@ -890,15 +890,11 @@ func usageForMessages(msgs agentcore.MessageList, replaysThinking ...bool) Usage
 	return usage
 }
 
-// lastAssistantUsage returns the newest assistant message's usage block, if any
-// carried one.
+// lastAssistantUsage returns the fresh assistant usage block (C14); usage
+// invalidated by a checkpoint is hidden from the context readout.
 func lastAssistantUsage(msgs agentcore.MessageList) *agentcore.Usage {
-	for i := len(msgs) - 1; i >= 0; i-- {
-		if am, ok := msgs[i].(agentcore.AssistantMessage); ok && am.Usage != nil {
-			return am.Usage
-		}
-	}
-	return nil
+	usage, _ := compaction.FreshAssistantUsage(msgs)
+	return usage
 }
 
 // imageNoticeFor renders the up-front warning for a prompt that attached an

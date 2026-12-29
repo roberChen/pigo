@@ -36,10 +36,6 @@ import (
 	"github.com/roberChen/pigo/internal/session"
 )
 
-// nowMillis returns the current Unix time in milliseconds, the timestamp unit
-// used for CompactionMessage checkpoints.
-func nowMillis() int64 { return time.Now().UnixMilli() }
-
 // TurnUpdate is the optional result of PrepareNextTurn: any non-nil field
 // replaces the corresponding piece of loop state before the next turn. It lets
 // a caller swap the trimmed context, system prompt, tool set, model, or
@@ -140,6 +136,11 @@ type RunConfig struct {
 	// compaction result whose cut point lies beyond the persisted prefix is
 	// refused so a checkpoint never folds a user turn that never reached disk.
 	BeforeCompaction func(ctx context.Context, msgs agentcore.MessageList) (persisted int, err error)
+
+	// compactionBlocked suppresses another automatic compaction in the same
+	// response epoch (C11/C14): a failed/installed/no-op attempt blocks retries
+	// until a fresh assistant response or new user turn resets it.
+	compactionBlocked bool
 }
 
 // LoopEventStream is the stream returned by the loop entry points: it carries
@@ -167,6 +168,13 @@ func StartRun(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConf
 // runLoop is the producer: it drives the two-layer loop, emitting events onto
 // stream and setting the stream result to the messages produced during the run.
 func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfig, stream *LoopEventStream) {
+	// C14: initialize the run's monotonic message clock from the loaded history
+	// so a resume never reuses a timestamp from before the last persisted turn.
+	if cfg.Clock == nil {
+		cfg.Clock = agentcore.NewMessageClock(agentcore.MaxMessageTimestamp(agentCtx.Messages))
+	} else {
+		cfg.Clock.Observe(agentcore.MaxMessageTimestamp(agentCtx.Messages))
+	}
 	if cfg.Notice != nil {
 		seen := make(map[string]struct{}, len(cfg.Warnings))
 		for _, warning := range cfg.Warnings {
@@ -322,12 +330,15 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 				finish()
 				return
 			}
+			if assistant.StopReason != agentcore.StopReasonError && assistant.StopReason != agentcore.StopReasonAborted {
+				cfg.compactionBlocked = false
+			}
 
 			switch assistant.StopReason {
 			case agentcore.StopReasonLength:
 				// Truncated by the token cap: fail every tool call so the model
 				// resends, then continue feeding back.
-				toolResults := failToolCallsFromTruncatedMessage(agentCtx, assistant)
+				toolResults := failToolCallsFromTruncatedMessage(agentCtx, assistant, cfg.Clock)
 				record(assistant)
 				for _, tr := range toolResults {
 					record(tr)
@@ -391,6 +402,11 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 			// to this conversation so a later continuation call can find it.
 			toolCtx = agentcore.WithSessionID(toolCtx, cfg.SessionID)
 			toolResults, allTerminate := agenttool.ExecuteToolCalls(toolCtx, cfg.Batch, calls, emitFrom)
+			for i := range toolResults {
+				if toolResults[i].Timestamp == 0 {
+					toolResults[i].Timestamp = cfg.Clock.Next()
+				}
+			}
 			record(assistant)
 			for _, tr := range toolResults {
 				agentCtx.Messages = append(agentCtx.Messages, tr)
@@ -417,6 +433,7 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 			if follow := cfg.GetFollowUpMessages(ctx, agentCtx); len(follow) > 0 {
 				agentCtx.Messages = append(agentCtx.Messages, follow...)
 				record(follow...)
+				cfg.compactionBlocked = false
 				continue // outer loop with the follow-ups as new input
 			}
 		}
@@ -438,6 +455,7 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 					agentCtx.Messages = append(agentCtx.Messages, guidance)
 					record(guidance)
 				}
+				cfg.compactionBlocked = false
 				continue // outer loop: keep the run alive
 			}
 		}
@@ -459,6 +477,7 @@ func afterTurn(ctx context.Context, agentCtx *agentcore.AgentContext, cfg *RunCo
 			if record != nil {
 				record(steer...)
 			}
+			cfg.compactionBlocked = false
 		}
 	}
 	if cfg.PrepareNextTurn != nil {
@@ -537,6 +556,9 @@ func maybeAutoCompact(ctx context.Context, agentCtx *agentcore.AgentContext, cfg
 	if !cfg.Compaction.Enabled {
 		return
 	}
+	if cfg.compactionBlocked {
+		return
+	}
 	budget := resolveRunBudget(cfg)
 	if budget.Disabled || budget.TriggerTokens <= 0 {
 		return
@@ -567,10 +589,17 @@ func maybeAutoCompact(ctx context.Context, agentCtx *agentcore.AgentContext, cfg
 		Model:                cfg.Model,
 		Provider:             cfg.Provider,
 		Usage:                lastAssistantUsage(agentCtx.Messages),
-		ResponseMeta:         cfg.ResponseMeta,
+		ResponseMeta:         freshResponseMeta(cfg.ResponseMeta),
 	}, cfg.Compaction, cfg.Trigger)
 	if !outcome.Compact {
 		return
+	}
+	// Mark the attempt as the current epoch's one auto-compaction and invalidate
+	// the previous response record before touching the context. A failure, no-op
+	// or successful install all leave it stale until a fresh response resets it.
+	cfg.compactionBlocked = true
+	if cfg.ResponseMeta != nil {
+		cfg.ResponseMeta.MarkStale()
 	}
 	// Name the reason in the events so the TUI/status panel can explain a
 	// compaction the user did not expect ("custom policy", "input budget guard").
@@ -650,7 +679,7 @@ func maybeAutoCompact(ctx context.Context, agentCtx *agentcore.AgentContext, cfg
 			return
 		}
 		preLen := len(agentCtx.Messages)
-		rebuilt := att.res.RebuildContext(agentCtx.Messages, nowMillis())
+		rebuilt := att.res.RebuildContext(agentCtx.Messages, cfg.Clock.Next())
 		if err := compaction.CheckPostCompactionFit(budget, rebuilt, cfg.Compaction.ReplaysThinking()); err != nil {
 			emitFinal(attemptFailure(before, reason, len(agentCtx.Messages), attempt, err, false))
 			return
@@ -666,6 +695,9 @@ func maybeAutoCompact(ctx context.Context, agentCtx *agentcore.AgentContext, cfg
 		summarized := att.res.FirstKeptIndex
 		kept := preLen - att.res.FirstKeptIndex
 		agentCtx.Messages = rebuilt
+		if cfg.ResponseMeta != nil {
+			cfg.ResponseMeta.Invalidate()
+		}
 		// Measure the rebuilt list rather than preferring its retained usage block:
 		// that block reports the request before the cut, so it would report the
 		// pre-compaction size back (see compaction.EstimatePostCompactionTokens).
@@ -719,21 +751,19 @@ func autoCompactReason(outcome compaction.TriggerOutcome) string {
 	}
 }
 
-// lastAssistantUsage returns the usage block of the most recent assistant message
-// that carries one, or nil. It is what TriggerInput.Usage reports: the trigger
-// policy sees the provider's own accounting for the turn that just finished,
-// rather than a second estimate pigo made up.
+// lastAssistantUsage returns the fresh assistant usage block (C14): a stale
+// block from before a checkpoint is hidden from trigger policies.
 func lastAssistantUsage(msgs agentcore.MessageList) *agentcore.Usage {
-	for i := len(msgs) - 1; i >= 0; i-- {
-		am, ok := msgs[i].(agentcore.AssistantMessage)
-		if !ok {
-			continue
-		}
-		if am.Usage != nil {
-			return am.Usage
-		}
+	usage, _ := compaction.FreshAssistantUsage(msgs)
+	return usage
+}
+
+// freshResponseMeta hides a stale response record (C14) from trigger policies.
+func freshResponseMeta(meta *agentcore.ResponseMeta) *agentcore.ResponseMeta {
+	if meta == nil || meta.IsStale() {
+		return nil
 	}
-	return nil
+	return meta
 }
 
 // runCompaction invokes compaction.Compact with the loop's summarization config,
@@ -877,7 +907,7 @@ func applyTurnUpdate(agentCtx *agentcore.AgentContext, cfg *RunConfig, upd *Turn
 // every tool call in a truncated (stopReason=length) assistant message, telling
 // the model the response was cut off and to resend. The results are appended to
 // the context and returned. Mirrors pi's failToolCallsFromTruncatedMessage.
-func failToolCallsFromTruncatedMessage(agentCtx *agentcore.AgentContext, assistant agentcore.AssistantMessage) []agentcore.ToolResultMessage {
+func failToolCallsFromTruncatedMessage(agentCtx *agentcore.AgentContext, assistant agentcore.AssistantMessage, clock *agentcore.MessageClock) []agentcore.ToolResultMessage {
 	calls := assistant.ToolCalls()
 	if len(calls) == 0 {
 		return nil
@@ -891,7 +921,8 @@ func failToolCallsFromTruncatedMessage(agentCtx *agentcore.AgentContext, assista
 			Content: agentcore.ContentList{agentcore.NewTextContent(
 				"The previous response was truncated because it hit the output token limit, " +
 					"so this tool call was not executed. Please send a shorter response and retry.")},
-			IsError: true,
+			IsError:   true,
+			Timestamp: clock.Next(),
 		})
 	}
 	for _, r := range results {

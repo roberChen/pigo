@@ -183,6 +183,48 @@ func assistantUsage(msg agentcore.Message) (agentcore.Usage, bool) {
 	return *a.Usage, true
 }
 
+// FreshAssistantUsage returns the most recent assistant Usage block that is
+// fresh for the current context, plus its message index. A checkpoint invalidates
+// every usage before it: a checkpoint with Timestamp<=0 makes all existing usage
+// stale (legacy/unknown), while a timestamped checkpoint only trusts assistant
+// messages after it with a strictly newer timestamp. With no checkpoint the
+// historical last-usage rule applies for compatibility with pre-timestamp
+// histories.
+func FreshAssistantUsage(msgs []agentcore.Message) (*agentcore.Usage, int) {
+	cpIndex := -1
+	var cpTimestamp int64
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if cm, ok := msgs[i].(agentcore.CompactionMessage); ok {
+			cpIndex = i
+			cpTimestamp = cm.Timestamp
+			break
+		}
+	}
+	if cpIndex >= 0 {
+		if cpTimestamp <= 0 {
+			return nil, -1
+		}
+		for i := len(msgs) - 1; i > cpIndex; i-- {
+			u, ok := assistantUsage(msgs[i])
+			if !ok {
+				continue
+			}
+			a, ok := msgs[i].(agentcore.AssistantMessage)
+			if !ok || a.Timestamp <= cpTimestamp {
+				continue
+			}
+			return &u, i
+		}
+		return nil, -1
+	}
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if u, ok := assistantUsage(msgs[i]); ok {
+			return &u, i
+		}
+	}
+	return nil, -1
+}
+
 // ContextUsageEstimate reports the derived context-token usage for a message
 // list, mirroring pi's ContextUsageEstimate.
 type ContextUsageEstimate struct {
@@ -209,17 +251,8 @@ func EstimateContextTokens(msgs []agentcore.Message) ContextUsageEstimate {
 // that still pass a wire-capability flag. Thinking blocks are always counted;
 // the flag is ignored.
 func EstimateContextTokensForWire(msgs []agentcore.Message, _ bool) ContextUsageEstimate {
-	lastIdx := -1
-	var lastUsage agentcore.Usage
-	for i := len(msgs) - 1; i >= 0; i-- {
-		if u, ok := assistantUsage(msgs[i]); ok {
-			lastIdx = i
-			lastUsage = u
-			break
-		}
-	}
-
-	if lastIdx < 0 {
+	usage, lastIdx := FreshAssistantUsage(msgs)
+	if lastIdx < 0 || usage == nil {
 		estimated := estimateAllTokens(msgs)
 		return ContextUsageEstimate{
 			Tokens:         estimated,
@@ -229,7 +262,7 @@ func EstimateContextTokensForWire(msgs []agentcore.Message, _ bool) ContextUsage
 		}
 	}
 
-	usageTokens := calculateContextTokens(lastUsage)
+	usageTokens := calculateContextTokens(*usage)
 	trailing := 0
 	for i := lastIdx + 1; i < len(msgs); i++ {
 		trailing += EstimateTokens(msgs[i])

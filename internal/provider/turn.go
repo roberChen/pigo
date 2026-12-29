@@ -32,6 +32,7 @@ import (
 	"encoding/json"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/roberChen/pigo/internal/agentcore"
 )
@@ -361,6 +362,7 @@ func toolIDRandomSuffix() string {
 func (t *assistantTurn) doneMessage() agentcore.AssistantMessage {
 	t.finalize()
 	msg := t.message()
+	msg.Timestamp = time.Now().UnixMilli()
 	msg.StopReason = t.stopReason
 	if msg.StopReason == "" {
 		msg.StopReason = agentcore.StopReasonEndTurn

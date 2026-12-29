@@ -152,8 +152,10 @@ func TestEstimatePostCompactionTokensIgnoresStaleUsage(t *testing.T) {
 		assistantMsg("tail answer", stale, "end_turn"),
 	}
 
-	if got := EstimateContextTokens(rebuilt).Tokens; got != 90_500 {
-		t.Fatalf("precondition: the stale block should dominate the naive reading, got %d", got)
+	// C14: a legacy checkpoint (Timestamp 0) invalidates all earlier usage, so
+	// even the general estimator must not trust the stale 90_500 block.
+	if got := EstimateContextTokens(rebuilt).Tokens; got >= 90_500 {
+		t.Fatalf("precondition: legacy checkpoint usage should be stale, got %d", got)
 	}
 	got := EstimatePostCompactionTokens(rebuilt)
 	if got >= 90_500 {

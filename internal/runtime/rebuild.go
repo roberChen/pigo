@@ -133,7 +133,22 @@ func RebuildFromCheckpointWithProgress(
 	if waitForCheckpoint != nil {
 		waitForCheckpoint()
 	}
-	now := nowMillis()
+	clock := cfg.Clock
+	if clock == nil {
+		clock = agentcore.NewMessageClock(agentcore.MaxMessageTimestamp(msgs))
+	}
+	cfg.compactionBlocked = false
+	installed := false
+	defer func() {
+		if cfg.ResponseMeta != nil {
+			if installed {
+				cfg.ResponseMeta.Invalidate()
+			} else {
+				cfg.ResponseMeta.MarkStale()
+			}
+		}
+	}()
+	now := clock.Next()
 	replaysThinking := cfg.Compaction.ReplaysThinking()
 	budget := resolveRunBudget(cfg)
 	if budget.Disabled && budget.EffectiveInputTokens < compaction.MinSummaryInputTokens {
@@ -158,6 +173,7 @@ func RebuildFromCheckpointWithProgress(
 		if err := compaction.CheckPostCompactionFit(budget, rebuild.Messages, replaysThinking); err != nil {
 			return nil, err
 		}
+		installed = true
 		return rebuild, nil
 	}
 
@@ -194,6 +210,7 @@ func RebuildFromCheckpointWithProgress(
 	if err := compaction.CheckPostCompactionFit(budget, rebuilt, replaysThinking); err != nil {
 		return nil, err
 	}
+	installed = true
 	return &RebuildResult{
 		Messages:        rebuilt,
 		FromCheckpoint:  false,

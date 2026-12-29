@@ -69,6 +69,10 @@ type ResponseMeta struct {
 	bodyTail string
 	// bodies counts how many response bodies were captured into this record.
 	bodies int
+	// stale marks a record whose response no longer describes the current
+	// context (after a compaction install or failure). A stale record is hidden
+	// from trigger policies until a new response resets it.
+	stale bool
 }
 
 // NewResponseMeta returns an empty record ready to be filled by a transport.
@@ -162,6 +166,44 @@ func (m *ResponseMeta) Reset() {
 	m.payloads = nil
 	m.bodyTail = ""
 	m.bodies = 0
+	m.stale = false
+}
+
+// MarkStale marks the recorded response as no longer describing the current
+// context (C14). Trigger policies receive nil for a stale record.
+func (m *ResponseMeta) MarkStale() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.stale = true
+	m.mu.Unlock()
+}
+
+// Invalidate clears the old response and marks the record stale, used when a
+// compaction installs a new context before any response has described it.
+func (m *ResponseMeta) Invalidate() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.status = 0
+	m.headers = nil
+	m.payloads = nil
+	m.bodyTail = ""
+	m.bodies = 0
+	m.stale = true
+}
+
+// IsStale reports whether the recorded response is stale.
+func (m *ResponseMeta) IsStale() bool {
+	if m == nil {
+		return true
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.stale
 }
 
 // ResponseMetaSnapshot is an immutable, JSON-friendly copy of a ResponseMeta.
