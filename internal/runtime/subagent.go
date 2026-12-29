@@ -888,7 +888,6 @@ func (t *SubAgentTool) startBackground(ctx context.Context, spec SubAgentSpec, p
 	}
 	jobCtx, cleanup := spec.Jobs.detach(ctx)
 	job := spec.Jobs.Start(spec.Name, description, prompt, jobCtx, func(jctx context.Context, jobID string) (string, string, error) {
-		defer releaseCall()
 		defer cleanup()
 		runHandle := spec.Jobs.BeginRun(SubAgentRunInfo{
 			ID: jobID, Agent: spec.Name, Description: description, Mode: SubAgentModeAsync,
@@ -902,7 +901,7 @@ func (t *SubAgentTool) startBackground(ctx context.Context, spec SubAgentSpec, p
 		// Progress events carry the JOB id (not the finished tool call) so the
 		// status panel can show a background child after its launch returned.
 		return t.runChild(jctx, spec, jobID, prompt, description, continueID, nil, job)
-	})
+	}, releaseCall)
 	text := fmt.Sprintf("Started sub-agent %q in the background (mode: async) as %s.\n"+
 		"It keeps running while you continue; its report is also delivered as a follow-up message when it finishes.\n"+
 		"Collect it with task_output: job_id %q (wait true to block), or job_ids with wait to await a batch, or wait_all for every running job.", t.spec.Name, job.ID(), job.ID())

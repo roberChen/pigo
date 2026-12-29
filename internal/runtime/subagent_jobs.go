@@ -66,6 +66,7 @@ type subAgentJob struct {
 	err       error
 	outcome   *SubAgentOutcome
 	delivered bool
+	releaseFn func()
 
 	done chan struct{}
 }
@@ -133,11 +134,13 @@ type SubAgentJobs struct {
 	storeDir      string
 	stores        map[string]*SubAgentOutcomeStore
 	retiredStores []*SubAgentOutcomeStore
+	storeRefs     map[*SubAgentOutcomeStore]int
 	activeCalls   map[string]bool
 	outcomes      map[string]*subAgentOutcomeState
 	toolLedger    map[string]*toolOutcomeReservation
 	recovered     map[string]bool
 	recovering    map[string]chan struct{}
+	recoveryGen   uint64
 	closed        bool
 }
 
@@ -460,13 +463,37 @@ func (r *SubAgentJobs) CloseIdleStoresExcept(keep string) {
 			delete(r.recovered, sid)
 		}
 	}
+	// Snapshot outcome store references while holding the lock order
+	// storeMu -> r.mu; recordOutcome publishes state before releasing its ref.
+	r.mu.Lock()
+	referencedStores := make(map[*SubAgentOutcomeStore]bool)
+	for _, st := range r.outcomes {
+		if st != nil && st.Store != nil && st.State != "delivered" {
+			referencedStores[st.Store] = true
+		}
+	}
+	r.mu.Unlock()
 	var closeList []*SubAgentOutcomeStore
 	for sid, st := range r.stores {
-		if sid == keep || active[sid] || nonDelivered[sid] {
+		if st == nil || sid == keep || active[sid] || nonDelivered[sid] || referencedStores[st] {
 			continue
 		}
 		closeList = append(closeList, st)
 		delete(r.stores, sid)
+	}
+	if len(r.retiredStores) > 0 {
+		kept := r.retiredStores[:0]
+		for _, st := range r.retiredStores {
+			if st == nil {
+				continue
+			}
+			if referencedStores[st] || r.storeRefs[st] > 0 {
+				kept = append(kept, st)
+				continue
+			}
+			closeList = append(closeList, st)
+		}
+		r.retiredStores = kept
 	}
 	r.storeMu.Unlock()
 	for _, st := range closeList {
@@ -596,9 +623,13 @@ func followUpWakeFrom(ctx context.Context) <-chan struct{} {
 // Start launches run on its own goroutine and returns the job handle. Callers
 // choose the lifetime through ctx; startBackground passes a detached context.
 // run receives the job id and returns its report, session id and error.
-func (r *SubAgentJobs) Start(agent, description, prompt string, ctx context.Context, run func(ctx context.Context, jobID string) (text, sessionID string, err error)) *subAgentJob {
+func (r *SubAgentJobs) Start(agent, description, prompt string, ctx context.Context, run func(ctx context.Context, jobID string) (text, sessionID string, err error), release ...func()) *subAgentJob {
 	r.mu.Lock()
 	r.seq++
+	var releaseFn func()
+	if len(release) > 0 {
+		releaseFn = release[0]
+	}
 	job := &subAgentJob{
 		id:              fmt.Sprintf("job-%d", r.seq),
 		agent:           agent,
@@ -609,6 +640,7 @@ func (r *SubAgentJobs) Start(agent, description, prompt string, ctx context.Cont
 		startedAt:       time.Now(),
 		ownerScope:      subAgentOwnerScopeFrom(ctx),
 		originSessionID: agentcore.SessionIDFromContext(ctx),
+		releaseFn:       releaseFn,
 		status:          JobRunning,
 		activity:        "Starting",
 		done:            make(chan struct{}),
@@ -651,10 +683,16 @@ func (r *SubAgentJobs) finish(job *subAgentJob, text, sessionID string, err erro
 	// safe "report deliverable" signal and the spool freeze cannot race a
 	// completed waiter's temp-dir cleanup.
 	r.unwatchChild(job.id)
-	close(job.done)
 	r.mu.Lock()
 	r.broadcastLocked()
 	r.mu.Unlock()
+	// Keep the parent tool-call reservation active until finish has published the
+	// terminal outcome/status; release just before done so sequential reuse after
+	// job.done is allowed.
+	if job.releaseFn != nil {
+		job.releaseFn()
+	}
+	close(job.done)
 }
 
 // broadcastLocked closes the current change channel and installs a fresh one, the

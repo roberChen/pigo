@@ -24,48 +24,55 @@ func (r *SubAgentJobs) recoverSession(sessionID string) {
 	if r == nil || sessionID == "" {
 		return
 	}
-	r.storeMu.Lock()
-	if r.recovered == nil {
-		r.recovered = make(map[string]bool)
-	}
-	if r.recovering == nil {
-		r.recovering = make(map[string]chan struct{})
-	}
-	if r.recovered[sessionID] {
+	for {
+		r.storeMu.Lock()
+		if r.recovered == nil {
+			r.recovered = make(map[string]bool)
+		}
+		if r.recovering == nil {
+			r.recovering = make(map[string]chan struct{})
+		}
+		if r.recovered[sessionID] {
+			r.storeMu.Unlock()
+			return
+		}
+		if ch := r.recovering[sessionID]; ch != nil {
+			r.storeMu.Unlock()
+			<-ch
+			// Re-check recovered and retry if the leader failed.
+			continue
+		}
+		wait := make(chan struct{})
+		r.recovering[sessionID] = wait
+		gen := r.recoveryGen
 		r.storeMu.Unlock()
-		return
-	}
-	if ch := r.recovering[sessionID]; ch != nil {
-		r.storeMu.Unlock()
-		<-ch
-		return
-	}
-	wait := make(chan struct{})
-	r.recovering[sessionID] = wait
-	r.storeMu.Unlock()
-	done := false
-	defer func() {
+
+		done := r.recoverSessionAttempt(sessionID)
+
 		r.storeMu.Lock()
 		if r.recovering[sessionID] == wait {
 			delete(r.recovering, sessionID)
 		}
-		if done {
+		if done && r.recoveryGen == gen {
 			r.recovered[sessionID] = true
 		}
 		close(wait)
 		r.storeMu.Unlock()
-	}()
+		return
+	}
+}
 
+func (r *SubAgentJobs) recoverSessionAttempt(sessionID string) bool {
 	store := r.storeForSession(sessionID)
 	if store == nil || !store.Durable() {
 		if r.outcomeStoreDir() == "" {
 			// Explicitly sessionless/memory-only: there is no durable source to
 			// recover, so repeated reads need not retry.
-			done = true
+			return true
 		}
 		// A configured root that failed to open (permissions, regular file, race)
 		// is transient: leave recovery unmarked so a later retry can reopen it.
-		return
+		return false
 	}
 	// Full-session dedupe: if the parent session file already contains an
 	// OutcomeID, it was persisted before a crash/restart and must be committed
@@ -74,12 +81,12 @@ func (r *SubAgentJobs) recoverSession(sessionID string) {
 		st, err := session.NewStore(dir)
 		if err != nil {
 			logging.Resolve(context.Background()).With("component", "subagent.recovery", "session_id", sessionID).Warn("session store open failed during outcome recovery", "error", err)
-			return
+			return false
 		}
 		_, entries, lerr := st.LoadEntries(sessionID)
 		if lerr != nil && !errors.Is(lerr, os.ErrNotExist) {
 			logging.Resolve(context.Background()).With("component", "subagent.recovery", "session_id", sessionID).Warn("session history read failed during outcome recovery", "error", lerr)
-			return
+			return false
 		}
 		if lerr == nil {
 			var ids []string
@@ -94,7 +101,7 @@ func (r *SubAgentJobs) recoverSession(sessionID string) {
 			if len(ids) > 0 {
 				if err := store.Commit(ids); err != nil {
 					logging.Resolve(context.Background()).With("component", "subagent.recovery", "session_id", sessionID).Warn("outcome history dedupe commit failed", "error", err)
-					return
+					return false
 				}
 			}
 		}
@@ -124,9 +131,9 @@ func (r *SubAgentJobs) recoverSession(sessionID string) {
 		// Preserve diagnostics and retry; valid records above are already visible,
 		// and recovery stays retryable until all tentative/pending reads succeed.
 		logging.Resolve(context.Background()).With("component", "subagent.recovery", "session_id", sessionID).Warn("outcome recovery incomplete", "promotion_error", promotionErr, "pending_error", loadErr, "delivered_error", derr)
-		return
+		return false
 	}
-	done = true
+	return true
 }
 
 // promoteTentatives converts crash-left process tentative results into durable

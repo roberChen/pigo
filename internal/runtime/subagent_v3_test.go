@@ -482,8 +482,59 @@ func TestSetSessionStoreDirRebindsDurableStore(t *testing.T) {
 	if s2 == nil || s2.StateBase() != sessionStatePath(root2, "sess-rebind") {
 		t.Fatalf("store after root change = %v, want root2 base", s2)
 	}
+	jobs.CloseIdleStoresExcept("sess-rebind")
 	if _, err := s1.PutPending(&SubAgentOutcome{OutcomeID: newOutcomeID(), ParentSessionID: "sess-rebind", Status: OutcomeStatusDone}); err == nil {
-		t.Fatal("old store still accepted writes after root change")
+		t.Fatal("retired old store still accepted writes after cleanup")
+	}
+}
+
+func TestRetiredStoreClosesAfterDelivered(t *testing.T) {
+	root1, root2 := t.TempDir(), t.TempDir()
+	jobs := NewSubAgentJobs()
+	defer jobs.Close()
+	jobs.SetSessionStoreDir(root1)
+	const sid = "sess-retired-close"
+	ctx := agentcore.WithSessionID(context.Background(), sid)
+	job := jobs.Start("task", "retire", "p", ctx, func(context.Context, string) (string, string, error) {
+		return "retired report", "child-retire", nil
+	})
+	<-job.done
+	old := jobs.storeForSession(sid)
+	jobs.SetSessionStoreDir(root2)
+	batch := jobs.ReserveFollowUpMessagesNow(ctx, nil)
+	if batch == nil {
+		t.Fatal("pending outcome not deliverable after root change")
+	}
+	batch.Appended()
+	jobs.OnMessagesPersisted(ctx, batch.Messages)
+	batch.Release()
+	jobs.CloseIdleStoresExcept(root2)
+	if !old.isClosed() {
+		t.Fatal("retired store remained open after outcome delivered and CloseIdleStoresExcept")
+	}
+}
+
+func TestAsyncSequentialReuseAfterFinish(t *testing.T) {
+	child := newGatedProvider("done")
+	tool, jobs, ctx := backgroundTool(t, child)
+	args := json.RawMessage(`{"prompt":"go","mode":"async"}`)
+	if _, err := tool.Execute(ctx, "reuse-async-call", args, nil); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-child.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first child did not start")
+	}
+	if _, err := tool.Execute(ctx, "reuse-async-call", args, nil); err == nil {
+		close(child.release)
+		t.Fatal("duplicate active async call unexpectedly succeeded")
+	}
+	close(child.release)
+	job := jobs.List()[0]
+	<-job.done
+	if _, err := tool.Execute(ctx, "reuse-async-call", args, nil); err != nil {
+		t.Fatalf("same tool call ID was not reusable after finish: %v", err)
 	}
 }
 
@@ -576,4 +627,92 @@ func TestDuplicateAsyncToolCallOnlyStartsOneChild(t *testing.T) {
 	if err == nil || len(jobs.List()) > 1 {
 		t.Fatalf("duplicate async call: err=%v jobs=%d, want conflict and one job", err, len(jobs.List()))
 	}
+}
+
+func TestRootChangeFinishRacePreservesPending(t *testing.T) {
+	root1, root2 := t.TempDir(), t.TempDir()
+	jobs := NewSubAgentJobs()
+	defer jobs.Close()
+	jobs.SetSessionStoreDir(root1)
+	const sid = "sess-root-finish-race"
+	ctx := agentcore.WithSessionID(context.Background(), sid)
+	store := jobs.storeForSession(sid)
+	pendingStarted := make(chan struct{})
+	releasePending := make(chan struct{})
+	rootReady := make(chan struct{})
+	outcomePendingWriteHook = func() {
+		close(pendingStarted)
+		<-releasePending
+	}
+	outcomeRootChangeHook = func() { close(rootReady) }
+	defer func() {
+		outcomePendingWriteHook = nil
+		outcomeRootChangeHook = nil
+	}()
+	job := jobs.Start("task", "root race", "p", ctx, func(context.Context, string) (string, string, error) {
+		return "root race report", "child-root-race", nil
+	})
+	select {
+	case <-pendingStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("pending write did not start")
+	}
+	rootDone := make(chan struct{})
+	go func() {
+		jobs.SetSessionStoreDir(root2)
+		close(rootDone)
+	}()
+	select {
+	case <-rootReady:
+	case <-time.After(3 * time.Second):
+		t.Fatal("root change did not reach completion")
+	}
+	close(releasePending)
+	select {
+	case <-job.done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("job did not finish")
+	}
+	<-rootDone
+	batch := jobs.ReserveFollowUpMessagesNow(ctx, nil)
+	if batch == nil {
+		t.Fatalf("pending outcome was lost or closed during concurrent root change and finish (old.closed=%v)", store.isClosed())
+	}
+	batch.Release()
+}
+
+func TestAsyncReservationHeldUntilFinish(t *testing.T) {
+	child := newGatedProvider("done")
+	tool, jobs, ctx := backgroundTool(t, child)
+	jobs.SetSessionStoreDir(t.TempDir())
+	args := json.RawMessage(`{"prompt":"go","mode":"async"}`)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	outcomePendingWriteHook = func() {
+		if calls.Add(1) == 1 {
+			close(started)
+			<-release
+		}
+	}
+	defer func() { outcomePendingWriteHook = nil }()
+	if _, err := tool.Execute(ctx, "async-active-until-finish", args, nil); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-child.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first child did not start")
+	}
+	close(child.release)
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first finish did not reach pending write barrier")
+	}
+	if _, err := tool.Execute(ctx, "async-active-until-finish", args, nil); !errors.Is(err, ErrSubAgentRunConflict) {
+		close(release)
+		t.Fatalf("second async call during finish error = %v, want ErrSubAgentRunConflict", err)
+	}
+	close(release)
 }

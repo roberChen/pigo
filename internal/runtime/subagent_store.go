@@ -28,6 +28,10 @@ var errOutcomeStoreClosed = errors.New("outcome store: closed")
 // to exercise a post-rename fsync failure without root/filesystem tricks.
 var outcomeSyncDir = syncDir
 
+// outcomePendingWriteHook is a test-only barrier called after a durable pending
+// record has been written and fsynced. Production leaves it nil.
+var outcomePendingWriteHook func()
+
 const (
 	outcomeStoreVersion      = 1
 	outcomeInboxMaxBytes     = int64(256 << 20)
@@ -208,6 +212,15 @@ func (s *SubAgentOutcomeStore) StateBase() string {
 // Durable reports whether writes go to the per-session state directory.
 func (s *SubAgentOutcomeStore) Durable() bool { return s != nil && s.durable }
 
+func (s *SubAgentOutcomeStore) isClosed() bool {
+	if s == nil {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
+}
+
 // PersistError returns the reason a store degraded to memory-only.
 func (s *SubAgentOutcomeStore) PersistError() string {
 	if s == nil {
@@ -289,6 +302,9 @@ func (s *SubAgentOutcomeStore) PutPending(o *SubAgentOutcome) (bool, error) {
 		o.Durable = false
 		o.PersistError = err.Error()
 		return false, err
+	}
+	if outcomePendingWriteHook != nil {
+		outcomePendingWriteHook()
 	}
 	o.Durable = true
 	o.PersistError = ""

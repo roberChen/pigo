@@ -155,6 +155,10 @@ func collectOutcomeIDs(msgs []agentcore.AgentMessage) []string {
 	return out
 }
 
+// outcomeRootChangeHook is a test-only barrier called after a root change has
+// retired old stores and before returning. Production leaves it nil.
+var outcomeRootChangeHook func()
+
 // SetSessionStoreDir overrides the session store root used for durable outcome
 // stores. It is intended for assembly/tests; empty uses session.DefaultDir().
 func (r *SubAgentJobs) SetSessionStoreDir(dir string) {
@@ -166,6 +170,7 @@ func (r *SubAgentJobs) SetSessionStoreDir(dir string) {
 	r.storeDir = dir
 	var candidates []*SubAgentOutcomeStore
 	if changed {
+		r.recoveryGen++
 		for sid, st := range r.stores {
 			if st != nil {
 				candidates = append(candidates, st)
@@ -175,38 +180,17 @@ func (r *SubAgentJobs) SetSessionStoreDir(dir string) {
 		r.stores = nil
 		r.recovered = nil
 		r.recovering = nil
+		// Retire every old store instead of closing it synchronously: a finish or
+		// sync recordOutcome may already hold this store's pointer while writing
+		// pending. CloseIdleStoresExcept/Close reclaim unreferenced retired stores
+		// once in-flight refs and non-delivered outcomes are gone.
+		if len(candidates) > 0 {
+			r.retiredStores = append(r.retiredStores, candidates...)
+		}
 	}
 	r.storeMu.Unlock()
-	if !changed || len(candidates) == 0 {
-		return
-	}
-	// New work uses the new root, while outcome states that are still pending/
-	// leased keep their immutable origin store open until delivered. This preserves
-	// old pending outcomes across a root switch without rebinding them to a root
-	// that does not contain their files.
-	r.mu.Lock()
-	referenced := make(map[*SubAgentOutcomeStore]bool)
-	for _, st := range r.outcomes {
-		if st != nil && st.Store != nil && st.State != "delivered" {
-			referenced[st.Store] = true
-		}
-	}
-	r.mu.Unlock()
-	var closeList, retire []*SubAgentOutcomeStore
-	for _, st := range candidates {
-		if referenced[st] {
-			retire = append(retire, st)
-		} else {
-			closeList = append(closeList, st)
-		}
-	}
-	if len(retire) > 0 {
-		r.storeMu.Lock()
-		r.retiredStores = append(r.retiredStores, retire...)
-		r.storeMu.Unlock()
-	}
-	for _, st := range closeList {
-		_ = st.Close()
+	if changed && outcomeRootChangeHook != nil {
+		outcomeRootChangeHook()
 	}
 }
 
@@ -233,36 +217,70 @@ func (r *SubAgentJobs) storeForSession(sessionID string) *SubAgentOutcomeStore {
 	if closed {
 		return newMemoryOutcomeStore(sessionID, errors.New("subagent outcome store: registry closed"))
 	}
-	r.storeMu.Lock()
-	if r.stores == nil {
-		r.stores = make(map[string]*SubAgentOutcomeStore)
-	}
-	if s := r.stores[sessionID]; s != nil {
+	for {
+		r.storeMu.Lock()
+		if r.stores == nil {
+			r.stores = make(map[string]*SubAgentOutcomeStore)
+		}
+		if s := r.stores[sessionID]; s != nil {
+			r.storeMu.Unlock()
+			return s
+		}
+		dir := r.storeDir
+		r.storeMu.Unlock()
+		if dir == "" {
+			// No session store dir configured: stay memory-only rather than writing
+			// into the developer's real ~/.pigo state from tests/embedded callers.
+			return newMemoryOutcomeStore(sessionID, errors.New("subagent outcome store: session store dir not configured"))
+		}
+		s := openOutcomeStore(dir, sessionID)
+		if !s.Durable() {
+			// Do not cache a failed open: a later retry after the root/permissions are
+			// repaired must be able to open the durable store again.
+			return s
+		}
+		r.storeMu.Lock()
+		if r.storeDir != dir {
+			// The root changed while this store was being opened; never cache a
+			// store for the old root. Retry against the current root.
+			r.storeMu.Unlock()
+			_ = s.Close()
+			continue
+		}
+		if existing := r.stores[sessionID]; existing != nil {
+			r.storeMu.Unlock()
+			_ = s.Close()
+			return existing
+		}
+		r.stores[sessionID] = s
 		r.storeMu.Unlock()
 		return s
 	}
-	dir := r.storeDir
-	r.storeMu.Unlock()
-	if dir == "" {
-		// No session store dir configured: stay memory-only rather than writing
-		// into the developer's real ~/.pigo state from tests/embedded callers.
-		return newMemoryOutcomeStore(sessionID, errors.New("subagent outcome store: session store dir not configured"))
-	}
-	s := openOutcomeStore(dir, sessionID)
-	if !s.Durable() {
-		// Do not cache a failed open: a later retry after the root/permissions are
-		// repaired must be able to open the durable store again.
-		return s
+}
+
+func (r *SubAgentJobs) acquireStoreRef(st *SubAgentOutcomeStore) {
+	if r == nil || st == nil {
+		return
 	}
 	r.storeMu.Lock()
-	if existing := r.stores[sessionID]; existing != nil {
-		r.storeMu.Unlock()
-		_ = s.Close()
-		return existing
+	if r.storeRefs == nil {
+		r.storeRefs = make(map[*SubAgentOutcomeStore]int)
 	}
-	r.stores[sessionID] = s
+	r.storeRefs[st]++
 	r.storeMu.Unlock()
-	return s
+}
+
+func (r *SubAgentJobs) releaseStoreRef(st *SubAgentOutcomeStore) {
+	if r == nil || st == nil {
+		return
+	}
+	r.storeMu.Lock()
+	if n := r.storeRefs[st]; n <= 1 {
+		delete(r.storeRefs, st)
+	} else {
+		r.storeRefs[st] = n - 1
+	}
+	r.storeMu.Unlock()
 }
 
 // recordOutcome durably enqueues an outcome in its origin session store and
@@ -273,6 +291,8 @@ func (r *SubAgentJobs) recordOutcome(ctx context.Context, o *SubAgentOutcome) {
 	}
 	o = normalizeOutcome(o)
 	store := r.storeForSession(o.ParentSessionID)
+	r.acquireStoreRef(store)
+	defer r.releaseStoreRef(store)
 	if _, err := store.PutPending(o); err != nil {
 		logging.Resolve(ctx).With("component", "subagent.outcomes").Warn("outcome persist failed; using in-memory fallback", "outcome_id", o.OutcomeID, "session_id", o.ParentSessionID, "error", err)
 		// The durable write failed (quota/disk/permission). Keep the outcome in a
