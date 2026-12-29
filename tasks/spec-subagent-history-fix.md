@@ -4,10 +4,58 @@
 subagent 历史显示问题修复方案。实现前先完成设计评审，评审通过后再改代码；每个
 批次单独提交、推送并由独立只读 agent 审查。
 
-> 修订状态：v1 经 Kimi 设计审核 REJECT（报告
-> `/tmp/pigo-spec-reports/design-review-subagent-fix-kimi.md`）。本稿为 v2，
-> 已补齐其两个 BLOCKER 与 P2 测试要求：精确字段 `More` 边界、最终页游标定价、
-> 目标 ID 规范化，以及真实 inspector/真实帧上限回归。
+> 修订状态：v3 经 Kimi 实现审核 commit `006098b` REJECT（报告
+> `/tmp/pigo-spec-reports/impl-subagent-history-fix-kimi.md`）后追加两项实现
+> 约束：① 流式 `MessageUpdate` 的公开 metadata 也必须经过统一规范化；② 非法
+> ID 规范化后的 U+FFFD 扩展必须与 hostmanager 校验一致（支持规范形式，不能
+> 让已注册目标不可达）。v1/v2 原有设计保留。
+
+## 0. v3 补充约束（实现审核闭环）
+
+### 0.1 所有 metadata 更新路径统一规范化
+
+`streamAssistant` 的 existing-block 分支必须和 `appendBlock` 使用同一个
+`normalizeSubAgentBlock` 辅助函数：在 `metaBlockForWire` 之后、写入
+`d.blocks[idx]` / `d.fblocks[idx].meta` / `LiveSnapshot` / progress 事件之前
+规范化 `Kind/ToolCallID/ToolName/Detail/Result`。任何直接赋值 metadata 的路径
+（包括 `appendMessage`、流式 update、tool result 合并）都不得留下原始非法字节。
+回归测试必须走真实 `MessageStart -> MessageUpdate/MessageEnd`，并检查
+`LiveSnapshot` 与进度块中 `ToolName/Detail/Result/image metadata` 的逐字节
+规范化结果（不是只测试 `appendFullBlock`）。
+
+### 0.2 规范 ID 的长度与 hostmanager 校验
+
+继续使用逐字节 U+FFFD 规范化，因为缓存、线缆和恢复后的 JSON 必须一致；非法
+字节扩展为 3 字节后，hostmanager 的目标 ID 校验必须接受这一**规范形式**：
+
+- `len(id) <= 256` 直接接受（保持现有行为）。
+- 若 `len(id) > 256`，仅当该 ID 处于 canonical 扩展形态时接受：包含 U+FFFD
+  且 `utf8.RuneCountInString(id) <= 256` 且 `len(id) <= 256*3`。
+- 对纯合法超长 ID（如 257 个 `'i'`）继续按现有 `id is too long` 拒绝，不修改
+  既有验证测试；对 canonical rune 数超过 256 的超长原始 ID，`SubAgentTool.Execute`
+  在注册前直接拒绝，不创建 hostmanager 无法查询的子 agent。
+- `SubAgentTool.Execute`、tool-call 构造、registry、progress/end 与 Transcript
+  返回的同一规范 ID 均可被 hostmanager 接受；不会注册一个查询时必被拒绝的
+  目标。边界测试覆盖 raw 长度 255/256、单个和多个非法字节、raw 与 canonical
+  remote 查询，以及 progress/end/LiveSnapshot 身份一致性。
+
+### 0.3 追加测试要求
+
+- 精确 field-end 测试同时覆盖 `budget=L` 与 `budget=L-1`、四字段实际发出的
+  `<field>More` 布尔值、最大合法部分片段和最终完整页。
+- spool 测试直接断言 `spoolRef.rawTextLen/rawArgsLen/rawResultLen/rawDiffLen`
+  与规范化 rehydrate 后的字段长度逐项一致。
+- hostmanager 多字段测试对 args 做完整逐字节比较（不是前缀/最小长度）。
+- TUI 测试必须用真实 runtime `SubAgentJobs.Transcript` 产生的分页（含非法
+  UTF-8 与超大 `args/result/diff`）驱动 `applyFirstPage/applyPendingResponse`，
+  断言一次提交、完整字段、规范 `Known` 长度和最终 `ErrTranscriptTooLarge` 行为。
+
+> 修订状态：v2 经 Kimi 设计审核 PASS（报告
+> `/tmp/pigo-spec-reports/design-review-subagent-fix-kimi-v2.md`），其 v1
+> REJECT 报告为 `/tmp/pigo-spec-reports/design-review-subagent-fix-kimi.md`。
+> v2 已补齐字段 `More` 精确边界、最终页游标定价、目标 ID 规范化，以及真实
+> inspector/真实帧上限回归。v3 仅追加 v3 实现审核后的上述约束，不改变 v2 的
+> 其余设计。
 
 ## 1. 问题一：GBK 等非法 UTF-8 导致 transcript desync
 

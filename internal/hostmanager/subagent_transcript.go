@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 
+	"github.com/roberChen/pigo/internal/agentcore"
 	"github.com/roberChen/pigo/internal/agenthost"
 	"github.com/roberChen/pigo/internal/hostapi"
 	"github.com/roberChen/pigo/internal/hostwire"
@@ -32,7 +33,7 @@ func (m *Manager) opSessionSubagentTranscript(ctx context.Context, lease *Lease,
 	if p.ID == "" {
 		return nil, hostapi.NewError(hostapi.CodeInvalidParams, "id is required")
 	}
-	if len(p.ID) > hostapi.SubAgentTranscriptMaxIDBytes {
+	if !agentcore.ValidSubAgentTranscriptID(p.ID) {
 		return nil, hostapi.NewError(hostapi.CodeInvalidParams, "id is too long")
 	}
 	if len(p.WatchID) > hostapi.SubAgentTranscriptMaxWatchIDBytes {

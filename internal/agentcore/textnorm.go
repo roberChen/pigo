@@ -38,3 +38,26 @@ func NormalizeUTF8(s string) string {
 func CanonicalSubAgentID(id string) string {
 	return NormalizeUTF8(id)
 }
+
+// ValidSubAgentTranscriptID reports whether id is accepted by the transcript
+// protocol's target-ID validation. Plain IDs have the raw 256-byte bound. A
+// canonical ID expanded by U+FFFD replacement is also accepted when the
+// expansion is bounded by one replacement rune per original byte (at most 256
+// runes and 768 bytes). Out-of-contract raw IDs remain rejected.
+func ValidSubAgentTranscriptID(id string) bool {
+	if len(id) <= SubAgentTranscriptMaxIDBytes {
+		return true
+	}
+	hasReplacement := false
+	for _, r := range id {
+		if r == utf8.RuneError {
+			hasReplacement = true
+			break
+		}
+	}
+	if !hasReplacement {
+		return false
+	}
+	return len(id) <= SubAgentTranscriptMaxIDBytes*3 &&
+		utf8.RuneCountInString(id) <= SubAgentTranscriptMaxIDBytes
+}

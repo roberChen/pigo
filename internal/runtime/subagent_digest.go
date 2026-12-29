@@ -355,16 +355,21 @@ func newSubAgentDigest(prior agentcore.MessageList, prompt string, replaysThinki
 	return d
 }
 
-// appendBlock places one metadata block at the end of the chain, stamping the
-// next global Seq. It returns the block's index.
-func (d *subAgentDigest) appendBlock(b agentcore.SubAgentBlock) int {
-	d.seq++
-	b.Seq = d.seq
+func normalizeSubAgentBlock(b agentcore.SubAgentBlock) agentcore.SubAgentBlock {
 	b.Kind = agentcore.NormalizeUTF8(b.Kind)
 	b.ToolCallID = agentcore.CanonicalSubAgentID(b.ToolCallID)
 	b.ToolName = agentcore.NormalizeUTF8(b.ToolName)
 	b.Detail = agentcore.NormalizeUTF8(b.Detail)
 	b.Result = agentcore.NormalizeUTF8(b.Result)
+	return b
+}
+
+// appendBlock places one metadata block at the end of the chain, stamping the
+// next global Seq. It returns the block's index.
+func (d *subAgentDigest) appendBlock(b agentcore.SubAgentBlock) int {
+	d.seq++
+	b = normalizeSubAgentBlock(b)
+	b.Seq = d.seq
 	d.blocks = append(d.blocks, b)
 	full := agentcore.SubAgentTranscriptBlock{
 		Seq: b.Seq, Kind: b.Kind, ToolCallID: b.ToolCallID, ToolName: b.ToolName,
@@ -487,12 +492,14 @@ func (d *subAgentDigest) appendMessage(m agentcore.Message) {
 				}
 			}
 			b.Done = true
+			b = normalizeSubAgentBlock(b)
 			d.appendFullBlock(b, fullFromContent(c, b.Kind, true))
 		}
 	case agentcore.AssistantMessage:
 		for _, c := range msg.Content {
 			b := metaBlockForWire(c, d.replaysThinking)
 			b.Done = true
+			b = normalizeSubAgentBlock(b)
 			d.trackCall(d.appendFullBlock(b, fullFromContent(c, b.Kind, true)), b)
 		}
 	case agentcore.ToolResultMessage:
@@ -540,7 +547,7 @@ func (d *subAgentDigest) streamAssistant(a agentcore.AssistantMessage) {
 	}
 	d.beginAssistant()
 	for i, c := range a.Content {
-		b := metaBlockForWire(c, d.replaysThinking)
+		b := normalizeSubAgentBlock(metaBlockForWire(c, d.replaysThinking))
 		if idx := d.activeBase + i; i < d.activeLen && idx < len(d.blocks) {
 			// Keep the block's identity and anything already merged into it: a
 			// replayed partial must not erase the result that landed on its tool

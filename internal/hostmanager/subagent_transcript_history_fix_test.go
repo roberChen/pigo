@@ -34,12 +34,16 @@ func (historyFixBigTool) Execute(_ context.Context, _ string, _ json.RawMessage,
 	}, nil
 }
 
-func startManagerHistoryFixJob(t *testing.T, jobs *runtime.SubAgentJobs) string {
-	t.Helper()
-	args := string(mustJSON(map[string]string{
+func historyFixArgs() string {
+	return string(mustJSON(map[string]string{
 		"description": "big multi-field transcript",
 		"payload":     strings.Repeat("a", 30000),
 	}))
+}
+
+func startManagerHistoryFixJob(t *testing.T, jobs *runtime.SubAgentJobs) string {
+	t.Helper()
+	args := historyFixArgs()
 	reg := agenttool.NewToolRegistry()
 	if err := reg.Register(historyFixBigTool{}); err != nil {
 		t.Fatal(err)
@@ -208,8 +212,8 @@ func TestManagerSubAgentTranscriptRealRuntimeMultiFieldPaging(t *testing.T) {
 			for _, b := range blocks {
 				if b.args != "" || b.result != "" || b.diff != "" {
 					found = true
-					if !strings.HasPrefix(b.args, `{"description":"big multi-field transcript"`) || len(b.args) < 30000 {
-						t.Fatalf("args reconstruction = %d bytes", len(b.args))
+					if b.args != historyFixArgs() {
+						t.Fatalf("args reconstruction differs: got %d bytes, want %d", len(b.args), len(historyFixArgs()))
 					}
 					if b.result != strings.Repeat("界", 12000) || b.diff != strings.Repeat("diff\n", 9000) {
 						t.Fatalf("result/diff reconstruction = %d/%d bytes", len(b.result), len(b.diff))
@@ -253,30 +257,70 @@ func startManagerHistoryFixTextJob(t *testing.T, jobs *runtime.SubAgentJobs, id 
 	return id
 }
 
-func TestManagerSubAgentTranscriptCanonicalizesInvalidTargetID(t *testing.T) {
+func TestManagerSubAgentTranscriptCanonicalIDExpansionBoundary(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{"raw-255-one-invalid", strings.Repeat("m", 254) + string([]byte{0xff})},
+		{"raw-256-one-invalid", strings.Repeat("m", 255) + string([]byte{0xff})},
+		{"raw-256-two-invalid", strings.Repeat("m", 254) + string([]byte{0xff, 0xfe})},
+		{"raw-256-valid", strings.Repeat("m", 256)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("PIGO_HOME", t.TempDir())
+			f, th := transcriptFixture(t)
+			lease := f.localLease()
+			sid := f.create(lease).Session.ID
+			jobs := runtime.NewSubAgentJobs()
+			t.Cleanup(jobs.ShutdownTranscript)
+			th.current().set(func(ctx context.Context, _, id string, q agentcore.SubAgentTranscriptQuery) (agentcore.SubAgentTranscriptSnapshot, error) {
+				return jobs.Transcript(ctx, id, q)
+			})
+			canonical := agentcore.CanonicalSubAgentID(tc.raw)
+			startManagerHistoryFixTextJob(t, jobs, tc.raw)
+			p := transcriptParams(sid)
+			// remote raw query goes through JSON; the client-side raw bytes become
+			// the same canonical U+FFFD form before the manager validates them.
+			p.ID = tc.raw
+			page, err := transcriptCall(t, f, lease, p)
+			if err != nil {
+				t.Fatalf("transcript with raw target ID: %v", err)
+			}
+			if page.ID != canonical || !utf8.ValidString(page.ID) {
+				t.Fatalf("snapshot ID = %q, want canonical %q", page.ID, canonical)
+			}
+			p.ID = canonical
+			if page, err = transcriptCall(t, f, lease, p); err != nil {
+				t.Fatalf("transcript with canonical target ID: %v", err)
+			}
+			if page.ID != canonical {
+				t.Fatalf("canonical snapshot ID = %q, want %q", page.ID, canonical)
+			}
+		})
+	}
+}
+
+func TestSubAgentRejectsUnreachableLongTargetID(t *testing.T) {
 	t.Setenv("PIGO_HOME", t.TempDir())
-	f, th := transcriptFixture(t)
-	lease := f.localLease()
-	sid := f.create(lease).Session.ID
 	jobs := runtime.NewSubAgentJobs()
 	t.Cleanup(jobs.ShutdownTranscript)
-	th.current().set(func(ctx context.Context, _, id string, q agentcore.SubAgentTranscriptQuery) (agentcore.SubAgentTranscriptSnapshot, error) {
-		return jobs.Transcript(ctx, id, q)
+	tool := runtime.NewSubAgentTool(runtime.SubAgentSpec{
+		Name: "task", Description: "id reject", Jobs: jobs,
+		NewRunConfig: func() runtime.RunConfig {
+			return runtime.RunConfig{LoopConfig: runtime.LoopConfig{Model: "unused"}, Batch: agenttool.BatchConfig{ToolExecutorConfig: agenttool.ToolExecutorConfig{Registry: agenttool.NewToolRegistry()}}}
+		},
 	})
-	rawID := "manager-" + string([]byte{0xff, 0xfe})
-	canonical := agentcore.CanonicalSubAgentID(rawID)
-	startManagerHistoryFixTextJob(t, jobs, rawID)
-	p := transcriptParams(sid)
-	p.ID = rawID
-	page, err := transcriptCall(t, f, lease, p)
-	if err != nil {
-		t.Fatalf("transcript with invalid raw target ID: %v", err)
-	}
-	if page.ID != canonical || !utf8.ValidString(page.ID) {
-		t.Fatalf("snapshot ID = %q, want canonical %q", page.ID, canonical)
-	}
-	p.ID = canonical
-	if _, err := transcriptCall(t, f, lease, p); err != nil {
-		t.Fatalf("transcript with canonical target ID: %v", err)
+	// Plain >256 and expanded-canonical >256 IDs must fail before registration,
+	// so no child exists under an ID hostmanager will reject.
+	for _, raw := range []string{strings.Repeat("m", 257), strings.Repeat("m", 255) + string([]byte{0xff, 0xfe})} {
+		if _, err := tool.Execute(context.Background(), raw, json.RawMessage(`{"mode":"sync","prompt":"go"}`), nil); err == nil {
+			t.Fatalf("Execute accepted unreachable target ID len=%d", len(raw))
+		}
+		snap, err := jobs.Transcript(context.Background(), raw, agentcore.SubAgentTranscriptQuery{})
+		if err == nil {
+			t.Fatalf("unreachable target ID was registered: %+v", snap)
+		}
 	}
 }
