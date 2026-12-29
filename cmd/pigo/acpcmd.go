@@ -85,6 +85,7 @@ func acpRejectedArgs(fs *flag.FlagSet, opts cliOptions) string {
 // runACPSubcommand parses `pigo acp`, resolves the configuration layers once
 // and runs the ACP server until stdin closes or a signal arrives.
 func runACPSubcommand(args []string, buildVersion string, out, errOut io.Writer) int {
+	defer configureCLILogging()()
 	var af acpFlags
 	fs := flag.NewFlagSet("acp", flag.ContinueOnError)
 	fs.SetOutput(errOut)

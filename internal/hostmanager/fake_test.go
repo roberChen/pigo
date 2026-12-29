@@ -32,6 +32,11 @@ type fakeHost struct {
 	grantClears int
 	closes      int
 
+	// recorded owner-detach auto-run cancellations (agenthost.AutoRunCanceller).
+	autoCancelCalls  int
+	autoCancelCause  error
+	autoCancelReturn bool
+
 	// optional observers of the policy/close calls, used by the ordering tests.
 	// They run after the fake's own mutex is released so a hook can call back
 	// into the manager (an owner-lookup or a mid-shutdown Call) without

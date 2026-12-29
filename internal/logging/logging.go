@@ -335,6 +335,10 @@ func start(opts Options) (*process, error) {
 	if err != nil {
 		return nil, err
 	}
+	if _, cerr := CleanupDead(root, 0); cerr != nil {
+		// Cleanup is best-effort: a failed dead-owner sweep must not stop this
+		// process from logging.
+	}
 	reqSeq := opts.ReqSeq
 	if reqSeq < 0 {
 		reqSeq = 0
@@ -419,6 +423,9 @@ func ensureRootDir(dir string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("logging: resolve log directory: %w", err)
 	}
+	if err := rejectSymlinkAncestors(abs); err != nil {
+		return "", err
+	}
 	info, err := os.Lstat(abs)
 	switch {
 	case err == nil:
@@ -448,4 +455,36 @@ func ensureRootDir(dir string) (string, error) {
 		return "", fmt.Errorf("logging: secure log directory %s: %w", abs, err)
 	}
 	return abs, nil
+}
+
+// rejectSymlinkAncestors checks every existing component of abs below the
+// filesystem root and refuses symbolic links so MkdirAll cannot be redirected
+// outside the intended log tree.
+func rejectSymlinkAncestors(abs string) error {
+	clean := filepath.Clean(abs)
+	volume := filepath.VolumeName(clean)
+	rest := strings.TrimPrefix(clean, volume)
+	sep := string(filepath.Separator)
+	parts := strings.Split(strings.TrimPrefix(rest, sep), sep)
+	cur := volume + sep
+	if volume == "" {
+		cur = sep
+	}
+	for _, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		info, err := os.Lstat(cur)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("logging: stat %s: %w", cur, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("logging: %s is a symlink", cur)
+		}
+	}
+	return nil
 }

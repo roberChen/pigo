@@ -115,6 +115,13 @@ func (h *agentHost) authorizeToolCall(ctx context.Context, call agentcore.AgentT
 		return nil
 	}
 
+	// An unattended synthetic run (an idle sub-agent report) has no human to
+	// answer an Approver prompt: reject instead of hanging the auto-run on an
+	// owner that may never come back.
+	if isNonInteractiveRun(ctx) {
+		return blockDecision(fmt.Sprintf("tool %q blocked: this unattended sub-agent report run has no interactive approver (%s)", call.Name, PermissionGuidanceText))
+	}
+
 	if h.spec.Approver == nil {
 		return blockDecision(fmt.Sprintf("tool %q blocked: %s is not trusted (use /trust to trust this project, or start pigo with --approve)", call.Name, h.cwd))
 	}

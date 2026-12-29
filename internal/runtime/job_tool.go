@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/roberChen/pigo/internal/agentcore"
+	"github.com/roberChen/pigo/internal/logging"
+	"github.com/roberChen/pigo/internal/redact"
 )
 
 // taskOutputArgs is the JSON argument shape for task_output. job_id (one) and
@@ -72,7 +74,7 @@ func (t *TaskOutputTool) ExecutionMode() agentcore.ToolExecutionMode {
 }
 
 // Execute implements AgentTool.
-func (t *TaskOutputTool) Execute(ctx context.Context, _ string, args json.RawMessage, _ agentcore.ToolUpdateFunc) (agentcore.AgentToolResult, error) {
+func (t *TaskOutputTool) Execute(ctx context.Context, callID string, args json.RawMessage, _ agentcore.ToolUpdateFunc) (agentcore.AgentToolResult, error) {
 	var a taskOutputArgs
 	if len(args) > 0 {
 		if err := json.Unmarshal(args, &a); err != nil {
@@ -94,7 +96,7 @@ func (t *TaskOutputTool) Execute(ctx context.Context, _ string, args json.RawMes
 		return agentcore.AgentToolResult{}, fmt.Errorf("task_output: wait needs job_id or job_ids; use wait_all to await every running job")
 	}
 	if a.WaitAll {
-		jobs := t.Jobs.List()
+		jobs := t.Jobs.ListForContext(ctx)
 		if len(jobs) == 0 {
 			return agentcore.AgentToolResult{}, fmt.Errorf("task_output: no background sub-agents have been started")
 		}
@@ -104,12 +106,12 @@ func (t *TaskOutputTool) Execute(ctx context.Context, _ string, args json.RawMes
 			return agentcore.AgentToolResult{}, fmt.Errorf("task_output: cancelled while waiting for the batch: %w", ctx.Err())
 		}
 		t.Jobs.markRead(jobs)
-		return batchJobResult(jobs), nil
+		return t.finishBatch(ctx, callID, jobs), nil
 	}
 	if len(ids) > 0 {
 		jobs := make([]*subAgentJob, 0, len(ids))
 		for _, jobID := range ids {
-			job, ok := t.Jobs.Get(jobID)
+			job, ok := t.Jobs.GetForContext(ctx, jobID)
 			if !ok {
 				return agentcore.AgentToolResult{}, fmt.Errorf("task_output: unknown job %q (use task_output without a job_id to list jobs)", jobID)
 			}
@@ -121,10 +123,10 @@ func (t *TaskOutputTool) Execute(ctx context.Context, _ string, args json.RawMes
 			}
 		}
 		t.Jobs.markRead(jobs)
-		return batchJobResult(jobs), nil
+		return t.finishBatch(ctx, callID, jobs), nil
 	}
 	if id == "" {
-		lines := t.Jobs.statusLines()
+		lines := t.scopedStatusLines(ctx)
 		if len(lines) == 0 {
 			return agentcore.AgentToolResult{}, fmt.Errorf("task_output: no background sub-agents have been started")
 		}
@@ -132,7 +134,7 @@ func (t *TaskOutputTool) Execute(ctx context.Context, _ string, args json.RawMes
 			agentcore.NewTextContent("background sub-agents:\n  " + strings.Join(lines, "\n  ")),
 		}}, nil
 	}
-	job, ok := t.Jobs.Get(id)
+	job, ok := t.Jobs.GetForContext(ctx, id)
 	if !ok {
 		return agentcore.AgentToolResult{}, fmt.Errorf("task_output: unknown job %q (use task_output without a job_id to list jobs)", id)
 	}
@@ -157,24 +159,76 @@ func (t *TaskOutputTool) Execute(ctx context.Context, _ string, args json.RawMes
 		line += fmt.Sprintf(" after %s; its report will arrive as a follow-up message.", time.Since(job.StartedAt()).Round(time.Second))
 		return agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent(line)}}, nil
 	}
+	outcome := job.Outcome()
+	if outcome == nil && status != JobRunning {
+		outcome = buildJobOutcome(job, result, sessionID, err)
+		job.mu.Lock()
+		if job.outcome == nil {
+			job.outcome = outcome
+		}
+		job.mu.Unlock()
+		t.Jobs.recordOutcome(ctx, outcome)
+	}
 	if err != nil {
-		if outcome := job.Outcome(); outcome != nil {
-			return agentcore.AgentToolResult{}, outcomeFailureResult(outcome, fmt.Errorf("job %s (agent %s) %s: %w", id, job.Agent(), outcome.Status, err))
+		if outcome == nil {
+			outcome = buildJobOutcome(job, result, sessionID, err)
 		}
-		o := &SubAgentOutcome{
-			OutcomeID: newOutcomeID(), JobID: id, Agent: job.Agent(), Mode: SubAgentModeAsync,
-			Status: "failed", ErrorClass: "runtime", Error: err.Error(), ChildSessionID: sessionID,
-			StartedAt: job.StartedAt(), FinishedAt: time.Now(), DurationMS: time.Since(job.StartedAt()).Milliseconds(), Report: result,
-		}
-		return agentcore.AgentToolResult{}, outcomeFailureResult(o, fmt.Errorf("job %s (agent %s) failed: %w", id, job.Agent(), err))
+		t.reserveOutcomeIDs(ctx, callID, []string{outcome.OutcomeID})
+		return agentcore.AgentToolResult{}, outcomeFailureResult(outcome, fmt.Errorf("job %s (agent %s) %s: %w", id, job.Agent(), outcome.Status, err))
 	}
-	var details any
+	var outIDs []string
+	if outcome != nil {
+		outIDs = append(outIDs, outcome.OutcomeID)
+	}
+	t.reserveOutcomeIDs(ctx, callID, outIDs)
+	details := map[string]any{"jobId": id, "agent": job.Agent()}
 	if sessionID != "" {
-		details = map[string]any{"jobId": id, "agent": job.Agent(), "sessionId": sessionID}
-	} else {
-		details = map[string]any{"jobId": id, "agent": job.Agent()}
+		details["sessionId"] = sessionID
 	}
-	return agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent(result)}, Details: details}, nil
+	if outcome != nil {
+		details["outcomeId"] = outcome.OutcomeID
+		details["outcome"] = outcome
+		details["durable"] = outcome.Durable
+	}
+	return agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent(redact.Redact(result))}, Details: details, OutcomeIDs: outIDs}, nil
+}
+
+func (t *TaskOutputTool) reserveOutcomeIDs(ctx context.Context, callID string, ids []string) {
+	if t == nil || t.Jobs == nil || len(ids) == 0 {
+		return
+	}
+	if _, err := t.Jobs.ReserveOutcomes(ids, callID, callID); err != nil {
+		logging.Resolve(ctx).With("component", "task_output").Warn("reserve outcome lease failed", "tool_call_id", callID, "outcome_ids", ids, "error", err)
+	}
+}
+
+func (t *TaskOutputTool) finishBatch(ctx context.Context, callID string, jobs []*subAgentJob) agentcore.AgentToolResult {
+	res := batchJobResult(jobs)
+	t.reserveOutcomeIDs(ctx, callID, res.OutcomeIDs)
+	return res
+}
+
+func (t *TaskOutputTool) scopedStatusLines(ctx context.Context) []string {
+	jobs := t.Jobs.ListForContext(ctx)
+	if len(jobs) == 0 {
+		return nil
+	}
+	lines := make([]string, 0, len(jobs))
+	for _, job := range jobs {
+		status, activity, result, _, err := job.Snapshot()
+		line := fmt.Sprintf("%s  %-6s  %-10s  %-8s  %s", job.id, job.agent, status, time.Since(job.StartedAt()).Round(time.Second), clipLine(job.Description(), 80))
+		if status == JobRunning && activity != "" {
+			line += " (" + activity + ")"
+		}
+		if err != nil {
+			line += " [" + clipLine(err.Error(), 80) + "]"
+		}
+		if status == JobDone && len(result) == 0 {
+			line += " (no output)"
+		}
+		lines = append(lines, line)
+	}
+	return lines
 }
 
 // cleanJobIDs trims the requested ids, dropping blanks and duplicates while
@@ -240,6 +294,7 @@ func batchJobResult(jobs []*subAgentJob) agentcore.AgentToolResult {
 	}
 	b.WriteByte(':')
 	details := make([]map[string]any, 0, len(entries))
+	var outcomeIDs []string
 	for _, e := range entries {
 		b.WriteString("\n\n")
 		fmt.Fprintf(&b, "%s (agent %s) %s after %s", e.job.ID(), e.job.Agent(), e.status, e.elapsed)
@@ -263,7 +318,10 @@ func batchJobResult(jobs []*subAgentJob) agentcore.AgentToolResult {
 			if e.result == "" {
 				b.WriteString("\n(no output)")
 			} else {
-				b.WriteString("\nreport:\n" + e.result)
+				b.WriteString("\nreport:\n" + redact.Redact(e.result))
+			}
+			if outcome := e.job.Outcome(); outcome != nil {
+				fmt.Fprintf(&b, "\noutcome_id: %s", outcome.OutcomeID)
 			}
 		}
 		entry := map[string]any{
@@ -280,11 +338,16 @@ func batchJobResult(jobs []*subAgentJob) agentcore.AgentToolResult {
 		if outcome := e.job.Outcome(); outcome != nil {
 			entry["outcomeId"] = outcome.OutcomeID
 			entry["outcome"] = outcome
+			entry["durable"] = outcome.Durable
+			if e.status != JobRunning {
+				outcomeIDs = append(outcomeIDs, outcome.OutcomeID)
+			}
 		}
 		details = append(details, entry)
 	}
 	return agentcore.AgentToolResult{
-		Content: agentcore.ContentList{agentcore.NewTextContent(b.String())},
-		Details: map[string]any{"jobs": details},
+		Content:    agentcore.ContentList{agentcore.NewTextContent(b.String())},
+		Details:    map[string]any{"jobs": details},
+		OutcomeIDs: outcomeIDs,
 	}
 }

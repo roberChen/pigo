@@ -45,6 +45,10 @@ type Session struct {
 	// policy switch (§3.4).
 	policyMu sync.Mutex
 
+	// ownerWatch broadcasts the owner-attached state to the host's auto-idle
+	// watcher (set true on claim, false on detach/lease release).
+	ownerWatch *ownerWatch
+
 	// cancelledRun marks the run the operator cancelled, so its done frame
 	// carries ERR_CANCELLED (1015) rather than looking like a clean finish.
 	cancelledRun atomic.Pointer[cancelMark]
@@ -213,6 +217,7 @@ func (s *Session) becomeOwnerLocked(lease *Lease, isNew bool) {
 	s.ownerLease = lease.ID
 	delete(s.observers, lease.ID)
 	s.mu.Unlock()
+	s.ownerWatch.Set(true)
 }
 
 // claimOwner is the resume ownership matrix of §6.1 as one atomic decision: the
@@ -299,6 +304,19 @@ func (s *Session) becomeOwnerless() {
 	s.mu.Lock()
 	s.ownerLease = ""
 	s.mu.Unlock()
+	s.ownerWatch.Set(false)
+	// The host cancels only an in-flight synthetic sub-agent report run (and
+	// drops a queued one): human runs and async children keep going.
+	s.cancelAutoRun()
+}
+
+// cancelAutoRun tells the host (when it supports idle auto-runs) that the owner
+// detached. The host's CancelAutoRun implementation is optional and leaves a
+// human run and every async child untouched.
+func (s *Session) cancelAutoRun() {
+	if c, ok := s.host.(agenthost.AutoRunCanceller); ok {
+		c.CancelAutoRun(agenthost.ErrOwnerDetached)
+	}
 }
 
 // addObserver registers leaseID as an observer.

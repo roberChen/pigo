@@ -21,8 +21,11 @@ interactive REPL/TUI.
   structured `SubAgentOutcome` (status, error class/causes, stop reason, child
   session, partial report, `outcome_id`) surfaced in failure results and
   follow-ups. `task_output` failures carry the same detail. Local TUI hosts
-  enable idle AutoIdle delivery of completed reports; detached owners defer
-  delivery. Added a per-process stdlib `log/slog` JSONL logging foundation
+  and the line REPL enable idle AutoIdle delivery of completed reports;
+  remote `pigo serve` hosts stay Deferred unless `--subagent-auto-idle` is
+  passed, and then only for an attached owner (owner detach cancels only the
+  synthetic auto-run). `/btw` side threads use a private ephemeral sub-agent
+  job registry and tool view. Added a per-process stdlib `log/slog` JSONL logging foundation
   (`internal/logging`, `internal/processlock`, `internal/redact`) with bounded
   rotation, redaction and safe permissions, instrumentation for subagent
   dispatch/run/jobs, the agent loop, tool retries and the CLI, plus the

@@ -486,6 +486,9 @@ type FactoryOptions struct {
 	Policy             run.ToolPolicy
 	SystemPrompt       string
 	AppendSystemPrompt []string
+	// SubAgentAutoIdle is the server opt-in for idle sub-agent report runs on
+	// remote sessions. False (the default) keeps them Deferred.
+	SubAgentAutoIdle bool
 }
 
 // NewFactory builds the production session factory from the CLI's resolved
@@ -509,5 +512,6 @@ func NewFactory(o FactoryOptions) (hostmanager.SpecFactory, error) {
 		Policy:             o.Policy,
 		SystemPrompt:       o.SystemPrompt,
 		AppendSystemPrompt: o.AppendSystemPrompt,
+		SubAgentAutoIdle:   o.SubAgentAutoIdle,
 	}), nil
 }

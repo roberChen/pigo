@@ -11,6 +11,7 @@ import (
 	"github.com/roberChen/pigo/internal/agentcore"
 	"github.com/roberChen/pigo/internal/compaction"
 	"github.com/roberChen/pigo/internal/imageload"
+	"github.com/roberChen/pigo/internal/logging"
 	"github.com/roberChen/pigo/internal/perf"
 	"github.com/roberChen/pigo/internal/provider"
 )
@@ -94,7 +95,17 @@ type LoopConfig struct {
 // (transformContext → convertToLlm → resolve key → stream → drain) is kept
 // identical to pi. It never returns an error for a request failure — such
 // failures arrive as a terminal assistant message with stopReason error/aborted.
-func streamAssistantResponse(ctx context.Context, agentCtx *agentcore.AgentContext, cfg LoopConfig, emit agentcore.EmitFunc) (agentcore.AssistantMessage, error) {
+func streamAssistantResponse(ctx context.Context, agentCtx *agentcore.AgentContext, cfg LoopConfig, emit agentcore.EmitFunc) (returnMsg agentcore.AssistantMessage, returnErr error) {
+	requestStart := time.Now()
+	reqLog := logging.Resolve(ctx).With("component", "agent.stream", "model", cfg.Model)
+	reqLog.Debug("assistant request start", "messages", len(agentCtx.Messages))
+	defer func() {
+		status := returnMsg.StopReason
+		if status == "" {
+			status = "error"
+		}
+		reqLog.Info("assistant request end", "stop_reason", status, "duration_ms", time.Since(requestStart).Milliseconds(), "error", returnErr)
+	}()
 	// Request assembly is O(history): transformContext, filtering, image
 	// sanitation and key resolution all walk the message list, once per turn.
 	// context.estimate (loop.go) and llm.build_request together separate that

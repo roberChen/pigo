@@ -205,6 +205,31 @@ func runGoalLoop(setCancel func(context.CancelFunc), out io.Writer, host cli.Hos
 	// settle folds in only the assistant turns produced since the previous one:
 	// their output tokens (budget) and whether any tool ran (no-progress guard).
 	lastSeen := len(host.AgentCtx().Messages)
+	jobs := runtime.SubAgentJobsFromTools(host.Registry().List())
+
+	// goalFollowUp accounts for the turns produced since the last settle and
+	// decides whether the goal loop continues. Background sub-agent reports are
+	// delivered first by the reserve seam below.
+	goalFollowUp := func(_ context.Context, agentCtx *agentcore.AgentContext) []agentcore.AgentMessage {
+		if lastSeen > len(agentCtx.Messages) {
+			lastSeen = len(agentCtx.Messages)
+		}
+		outputTokens, hadTool := goalTurnActivity(agentCtx.Messages[lastSeen:])
+		lastSeen = len(agentCtx.Messages)
+		host.Goal().RecordIteration(outputTokens, hadTool)
+		cont, terminal := goalFollowUpDecision(host.Goal().Snapshot())
+		if !cont {
+			if terminal != agenttool.GoalIdle {
+				host.Goal().SetStatus(terminal)
+			}
+			return nil
+		}
+		return []agentcore.AgentMessage{agentcore.UserMessage{
+			RoleField: agentcore.RoleUser,
+			Content:   agentcore.ContentList{agentcore.NewTextContent(goalContinuationPrompt)},
+			Origin:    agentcore.UserMessageOriginGoalContinuation,
+		}}
+	}
 
 	cfg := runtime.RunConfig{
 		LoopConfig: runtime.LoopConfig{
@@ -221,45 +246,22 @@ func runGoalLoop(setCancel func(context.CancelFunc), out io.Writer, host cli.Hos
 			},
 		},
 		Reminders: reminders,
-		GetFollowUpMessages: func(ctx context.Context, agentCtx *agentcore.AgentContext) []agentcore.AgentMessage {
-			// Background sub-agent reports arrive first: they are new information the
-			// goal loop should act on, and delivering them keeps the goal's own
-			// continuation decision from running on stale context.
-			if jobs := runtime.SubAgentJobsFromTools(host.Registry().List()); jobs != nil {
-				if msgs := jobs.FollowUpMessages(ctx, agentCtx); len(msgs) > 0 {
-					return msgs
-				}
-			}
-			// Account for the turns produced since the last settle. Auto-compaction
-			// can shrink agentCtx.Messages in place (summary + tail) between settles,
-			// dropping its length below lastSeen; clamp so the slice never goes out
-			// of bounds. The compacted turn's tokens are then under-counted, which is
-			// acceptable for a soft budget guard (a crash is not).
-			if lastSeen > len(agentCtx.Messages) {
-				lastSeen = len(agentCtx.Messages)
-			}
-			outputTokens, hadTool := goalTurnActivity(agentCtx.Messages[lastSeen:])
-			lastSeen = len(agentCtx.Messages)
-			host.Goal().RecordIteration(outputTokens, hadTool)
-
-			cont, terminal := goalFollowUpDecision(host.Goal().Snapshot())
-			if !cont {
-				if terminal != agenttool.GoalIdle {
-					host.Goal().SetStatus(terminal)
-				}
-				return nil
-			}
-			// Origin marks the nudge as harness-injected so compaction's
-			// user-instruction ledger keeps the human's objective and drops this
-			// boilerplate (agentcore.UserMessage.IsSynthetic).
-			return []agentcore.AgentMessage{agentcore.UserMessage{
-				RoleField: agentcore.RoleUser,
-				Content:   agentcore.ContentList{agentcore.NewTextContent(goalContinuationPrompt)},
-				Origin:    agentcore.UserMessageOriginGoalContinuation,
-			}}
-		},
 	}
 
+	if jobs != nil {
+		cfg.ReserveFollowUpMessages = func(ctx context.Context, agentCtx *agentcore.AgentContext) *runtime.DeliveryBatch {
+			if b := jobs.ReserveFollowUpMessagesWait(ctx, agentCtx); b != nil {
+				return b
+			}
+			if msgs := goalFollowUp(ctx, agentCtx); len(msgs) > 0 {
+				return &runtime.DeliveryBatch{Messages: msgs}
+			}
+			return nil
+		}
+		run.AttachSubAgentOutcomes(&cfg, jobs)
+	} else {
+		cfg.GetFollowUpMessages = goalFollowUp
+	}
 	// The autonomous run compacts against the same plan as an interactive turn: a
 	// /goal that runs for many turns must not keep writing into a context whose
 	// budget the loop has stopped enforcing.
@@ -268,7 +270,12 @@ func runGoalLoop(setCancel func(context.CancelFunc), out io.Writer, host cli.Hos
 	// the objective/continuation inputs are durable before being folded into a
 	// checkpoint. A persistence failure aborts compaction without touching the
 	// context.
-	cfg.BeforeCompaction = goalBeforeCompaction(out, host)
+	cfg.BeforeCompaction = func(ctx context.Context, _ agentcore.MessageList) (int, error) {
+		if err := goalPersistWithOutcomes(ctx, out, host, cfg); err != nil {
+			return 0, err
+		}
+		return host.Persisted(), nil
+	}
 	// Mark the compacted flag on the LOOP goroutine (right before the
 	// CompactionEvent is emitted), so the next BeforeCompaction call and the
 	// end-of-run persist see it without racing the event drain.
@@ -287,7 +294,46 @@ func runGoalLoop(setCancel func(context.CancelFunc), out io.Writer, host cli.Hos
 	drainGoalStream(runCtx, out, host, stream)
 
 	printGoalOutcome(out, host.Goal().Snapshot())
-	cli.PersistTurn(out, host)
+	if perr := goalPersistWithOutcomes(context.Background(), out, host, cfg); perr != nil {
+		fmt.Fprintf(out, "pigo: session save failed: %v\n", perr)
+	}
+}
+
+// goalPersistWithOutcomes persists the goal driver's session tail and invokes
+// the sub-agent outcome callbacks with the exact persisted/attempted slice.
+func goalPersistWithOutcomes(ctx context.Context, out io.Writer, host cli.Host, runCfg runtime.RunConfig) error {
+	if host == nil || host.Store() == nil || host.AgentCtx() == nil {
+		return nil
+	}
+	msgs := host.AgentCtx().Messages
+	before := host.Persisted()
+	compactionPath := host.Compacted() || before > len(msgs)
+	var attempted []agentcore.AgentMessage
+	if compactionPath {
+		attempted = append(attempted, msgs...)
+	} else if before < len(msgs) {
+		attempted = append(attempted, msgs[before:]...)
+	}
+	if len(attempted) == 0 {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if sid := host.Header().ID; sid != "" {
+		ctx = agentcore.WithSessionID(ctx, sid)
+	}
+	err := cli.PersistTurnErr(out, host)
+	if err != nil {
+		if runCfg.OnMessagesPersistenceFailed != nil {
+			runCfg.OnMessagesPersistenceFailed(ctx, attempted, err)
+		}
+		return err
+	}
+	if runCfg.OnMessagesPersisted != nil {
+		runCfg.OnMessagesPersisted(ctx, attempted)
+	}
+	return nil
 }
 
 // goalToolRegistry returns a registry holding every tool from base plus the two

@@ -1205,3 +1205,520 @@ func TestSessionLogToolRedactionAndUntrustedBoundary(t *testing.T) {
 		t.Fatalf("entry JSON outcomeIds = %v", msg["outcomeIds"])
 	}
 }
+
+// --- lineage, job scope, enumeration bounds and root resolution ------------
+
+// TestLogToolsRejectNonSubAgentForkSessions locks the §3.9 lineage rule: only
+// the current session and recursively reachable sub-agent sessions (header
+// SubAgent non-empty) are readable. A /fork or /clone top-level session has
+// ParentSession set but no SubAgent, so neither log_read scope=session nor
+// session_log may admit it (or a sub-agent child hanging off it).
+func TestLogToolsRejectNonSubAgentForkSessions(t *testing.T) {
+	sessDir := t.TempDir()
+	saveTestSession(t, sessDir, "parent", "", "", agentcore.MessageList{userTextMsg("parent hello")})
+	saveTestSession(t, sessDir, "child", "parent", "task", agentcore.MessageList{userTextMsg("child hello")})
+	saveTestSession(t, sessDir, "grand", "child", "task", agentcore.MessageList{userTextMsg("grand hello")})
+	// A real fork through the store: top-level session with ParentSession but
+	// no SubAgent. A sub-agent launched from the fork is unreachable too.
+	store, err := session.NewStore(sessDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forkHeader, _, err := store.Fork("parent", "", time.Now().UTC())
+	if err != nil {
+		t.Fatalf("fork: %v", err)
+	}
+	forkID := forkHeader.ID
+	if forkHeader.SubAgent != "" || forkHeader.ParentSession != "parent" {
+		t.Fatalf("fork header = %+v, want ParentSession=parent and SubAgent empty", forkHeader)
+	}
+	saveTestSession(t, sessDir, "fork-child", forkID, "task", agentcore.MessageList{userTextMsg("fork child hello")})
+	saveTestSession(t, sessDir, "clone", "parent", "", agentcore.MessageList{userTextMsg("clone hello")})
+
+	root := t.TempDir()
+	base := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
+	lines := []string{
+		logTestLine(t, base.Add(1*time.Second), "info", "parent-info", map[string]any{"session_id": "parent", "seq": 1}),
+		logTestLine(t, base.Add(2*time.Second), "info", "child-info", map[string]any{"session_id": "child", "parent_session_id": "parent", "seq": 2}),
+		logTestLine(t, base.Add(3*time.Second), "info", "grand-info", map[string]any{"session_id": "grand", "parent_session_id": "child", "seq": 3}),
+		// The fork record names its source as parent_session_id, exactly the
+		// shape that must not leak into the parent's session scope.
+		logTestLine(t, base.Add(4*time.Second), "info", "fork-info", map[string]any{"session_id": forkID, "parent_session_id": "parent", "seq": 4}),
+		logTestLine(t, base.Add(5*time.Second), "info", "forkchild-info", map[string]any{"session_id": "fork-child", "parent_session_id": forkID, "seq": 5}),
+		logTestLine(t, base.Add(6*time.Second), "info", "clone-info", map[string]any{"session_id": "clone", "parent_session_id": "parent", "seq": 6}),
+	}
+	writeLogPart(t, root, "p-70-700-r0", logging.PartFileName(1), lines)
+
+	ctx := toolTestCtx("parent")
+	logTool := &LogReadTool{LogDir: root, SessionDir: sessDir}
+	res, err := logTool.Execute(ctx, "c", json.RawMessage(`{"scope":"session"}`), nil)
+	if err != nil {
+		t.Fatalf("log_read scope=session: %v", err)
+	}
+	env, _ := envelopeOf(t, res)
+	recs := env["records"].([]any)
+	got := map[string]bool{}
+	for _, r := range recs {
+		got[r.(map[string]any)["msg"].(string)] = true
+	}
+	for _, want := range []string{"parent-info", "child-info", "grand-info"} {
+		if !got[want] {
+			t.Errorf("log_read scope=session missing %q (got %v)", want, got)
+		}
+	}
+	for _, leak := range []string{"fork-info", "forkchild-info", "clone-info"} {
+		if got[leak] {
+			t.Errorf("log_read scope=session leaked non-subagent descendant record %q", leak)
+		}
+	}
+
+	// Explicit session_id must be refused for the fork, its sub-agent child
+	// and the clone; true sub-agent descendants remain readable.
+	for _, id := range []string{forkID, "fork-child", "clone"} {
+		if _, err := logTool.Execute(ctx, "c", json.RawMessage(`{"scope":"session","session_id":"`+id+`"}`), nil); err == nil {
+			t.Errorf("log_read scope=session accepted non-subagent session %q", id)
+		}
+	}
+	for _, id := range []string{"child", "grand"} {
+		if _, err := logTool.Execute(ctx, "c", json.RawMessage(`{"scope":"session","session_id":"`+id+`"}`), nil); err != nil {
+			t.Errorf("log_read scope=session rejected sub-agent session %q: %v", id, err)
+		}
+	}
+
+	sessionTool := &SessionLogTool{SessionDir: sessDir}
+	for _, id := range []string{forkID, "fork-child", "clone"} {
+		if _, err := sessionTool.Execute(ctx, "c", json.RawMessage(`{"session_id":"`+id+`","format":"json"}`), nil); err == nil {
+			t.Errorf("session_log accepted non-subagent session %q", id)
+		}
+	}
+	for _, id := range []string{"child", "grand"} {
+		res, err := sessionTool.Execute(ctx, "c", json.RawMessage(`{"session_id":"`+id+`","format":"json"}`), nil)
+		if err != nil {
+			t.Errorf("session_log rejected sub-agent session %q: %v", id, err)
+			continue
+		}
+		env, _ := envelopeOf(t, res)
+		if metaOf(t, env)["session_id"] != id {
+			t.Errorf("session_log session_id %q meta = %v", id, metaOf(t, env)["session_id"])
+		}
+	}
+}
+
+// TestSessionLogToolJobScopeFiltering verifies that job_id resolution through
+// a wired Jobs registry only resolves jobs launched by the current session and
+// owner scope: the registry is shared across runs, so another session's (or
+// another owner's) job must not be readable.
+func TestSessionLogToolJobScopeFiltering(t *testing.T) {
+	sessDir := t.TempDir()
+	saveTestSession(t, sessDir, "cur-sess", "", "", agentcore.MessageList{userTextMsg("cur hello")})
+	saveTestSession(t, sessDir, "cur-child", "cur-sess", "task", agentcore.MessageList{userTextMsg("current job child")})
+	saveTestSession(t, sessDir, "other-sess", "", "", agentcore.MessageList{userTextMsg("other hello")})
+	saveTestSession(t, sessDir, "other-child", "other-sess", "task", agentcore.MessageList{userTextMsg("other job child")})
+
+	jobs := NewSubAgentJobs()
+	t.Cleanup(jobs.Shutdown)
+	waitJob := func(job *subAgentJob) {
+		t.Helper()
+		waitCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if !job.wait(waitCtx) {
+			t.Fatalf("job %s did not settle", job.ID())
+		}
+	}
+	startJob := func(ctx context.Context, sessionID string) *subAgentJob {
+		job := jobs.Start("task", "desc", "prompt", ctx, func(context.Context, string) (string, string, error) {
+			return "report", sessionID, nil
+		})
+		waitJob(job)
+		return job
+	}
+
+	ownerA := "owner-a"
+	ownerB := "owner-b"
+	ctxCurA := WithSubAgentOwnerScope(toolTestCtx("cur-sess"), ownerA)
+	curJob := startJob(ctxCurA, "cur-child")
+
+	tool := &SessionLogTool{SessionDir: sessDir, Jobs: jobs}
+
+	// A job created under the current session and owner scope resolves.
+	res, err := tool.Execute(ctxCurA, "c", json.RawMessage(`{"job_id":"`+curJob.ID()+`","format":"json"}`), nil)
+	if err != nil {
+		t.Fatalf("job_id for current session: %v", err)
+	}
+	env, _ := envelopeOf(t, res)
+	if got := metaOf(t, env)["session_id"]; got != "cur-child" {
+		t.Fatalf("job_id meta.session_id = %v, want cur-child", got)
+	}
+
+	// Same session id but a different owner scope must not resolve the job.
+	ctxCurB := WithSubAgentOwnerScope(toolTestCtx("cur-sess"), ownerB)
+	if _, err := tool.Execute(ctxCurB, "c", json.RawMessage(`{"job_id":"`+curJob.ID()+`"}`), nil); err == nil {
+		t.Fatal("job_id resolved under a different owner scope")
+	} else if !strings.Contains(err.Error(), "scope") {
+		t.Fatalf("owner-scope refusal error = %v, want scope message", err)
+	}
+
+	// Same owner scope but another session must not resolve the current job.
+	ctxOtherA := WithSubAgentOwnerScope(toolTestCtx("other-sess"), ownerA)
+	if _, err := tool.Execute(ctxOtherA, "c", json.RawMessage(`{"job_id":"`+curJob.ID()+`"}`), nil); err == nil {
+		t.Fatal("job_id resolved from another session")
+	}
+
+	// A job launched from another session (same owner) is invisible from cur-sess.
+	otherJob := startJob(ctxOtherA, "other-child")
+	if _, err := tool.Execute(ctxCurA, "c", json.RawMessage(`{"job_id":"`+otherJob.ID()+`"}`), nil); err == nil {
+		t.Fatal("job_id resolved another session's job")
+	} else if !strings.Contains(err.Error(), "scope") {
+		t.Fatalf("cross-session refusal error = %v, want scope message", err)
+	}
+
+	// A job with no origin session (sessionless launch) is not attributable
+	// to the current session and must be refused.
+	originless := startJob(context.Background(), "cur-child")
+	if _, err := tool.Execute(ctxCurA, "c", json.RawMessage(`{"job_id":"`+originless.ID()+`"}`), nil); err == nil {
+		t.Fatal("job_id resolved a sessionless job from a session context")
+	}
+
+	// A job in scope that names a non-descendant session is still refused by
+	// the lineage check.
+	escaped := startJob(ctxCurA, "other-sess")
+	if _, err := tool.Execute(ctxCurA, "c", json.RawMessage(`{"job_id":"`+escaped.ID()+`"}`), nil); err == nil {
+		t.Fatal("job_id resolved a non-descendant child session")
+	}
+}
+
+// TestLogReadToolSnapshotEnumerationBounds verifies that snapshotLogFiles
+// enumeration is bounded and explicitly reported in meta, so a log root full
+// of shards or junk entries cannot make one log_read call walk without limit.
+func TestLogReadToolSnapshotEnumerationBounds(t *testing.T) {
+	base := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	line := func(seq int, msg string) string {
+		return logTestLine(t, base.Add(time.Duration(seq)*time.Second), "info", msg, map[string]any{"seq": seq})
+	}
+	readAll := func(t *testing.T, root, sessDir string) map[string]any {
+		t.Helper()
+		tool := &LogReadTool{LogDir: root, SessionDir: sessDir}
+		res, err := tool.Execute(toolTestCtx("sess-bound"), "c", json.RawMessage(`{"scope":"all"}`), nil)
+		if err != nil {
+			t.Fatalf("log_read: %v", err)
+		}
+		env, _ := envelopeOf(t, res)
+		return env
+	}
+	recordMsgs := func(t *testing.T, env map[string]any) []string {
+		t.Helper()
+		var out []string
+		for _, r := range env["records"].([]any) {
+			out = append(out, r.(map[string]any)["msg"].(string))
+		}
+		return out
+	}
+
+	t.Run("directory entry bound", func(t *testing.T) {
+		prevDirs, prevFiles := logSnapshotMaxDirs, logSnapshotMaxFiles
+		logSnapshotMaxDirs, logSnapshotMaxFiles = 2, 100
+		t.Cleanup(func() { logSnapshotMaxDirs, logSnapshotMaxFiles = prevDirs, prevFiles })
+
+		root := t.TempDir()
+		writeLogPart(t, root, "p-1-100-r0", logging.PartFileName(1), []string{line(1, "dir1")})
+		writeLogPart(t, root, "p-2-200-r0", logging.PartFileName(1), []string{line(2, "dir2")})
+		writeLogPart(t, root, "p-3-300-r0", logging.PartFileName(1), []string{line(3, "dir3")})
+
+		env := readAll(t, root, t.TempDir())
+		meta := metaOf(t, env)
+		if !mustBoolField(t, meta, "snapshot_truncated") {
+			t.Fatal("snapshot_truncated = false at the directory enumeration bound")
+		}
+		if !mustBoolField(t, meta, "scan_truncated") || !mustBoolField(t, meta, "truncated") {
+			t.Fatal("scan_truncated/truncated not set for a truncated snapshot")
+		}
+		if got := mustIntField(t, meta, "files_scanned"); got > 2 {
+			t.Fatalf("files_scanned = %d, want <= 2 under the directory bound", got)
+		}
+		if msgs := recordMsgs(t, env); len(msgs) == 0 || len(msgs) > 2 {
+			t.Fatalf("records = %v, want 1..2 within the enumeration bound", msgs)
+		}
+	})
+
+	t.Run("file entry bound", func(t *testing.T) {
+		prevDirs, prevFiles := logSnapshotMaxDirs, logSnapshotMaxFiles
+		logSnapshotMaxDirs, logSnapshotMaxFiles = 100, 3
+		t.Cleanup(func() { logSnapshotMaxDirs, logSnapshotMaxFiles = prevDirs, prevFiles })
+
+		root := t.TempDir()
+		for part := 1; part <= 4; part++ {
+			writeLogPart(t, root, "p-9-900-r0", logging.PartFileName(part),
+				[]string{line(part, "part-"+strconv.Itoa(part))})
+		}
+		env := readAll(t, root, t.TempDir())
+		meta := metaOf(t, env)
+		if !mustBoolField(t, meta, "snapshot_truncated") {
+			t.Fatal("snapshot_truncated = false at the file enumeration bound")
+		}
+		if !mustBoolField(t, meta, "scan_truncated") || !mustBoolField(t, meta, "truncated") {
+			t.Fatal("scan_truncated/truncated not set for a truncated snapshot")
+		}
+		if got := mustIntField(t, meta, "files_scanned"); got != 3 {
+			t.Fatalf("files_scanned = %d, want 3 (the enumeration bound)", got)
+		}
+		if msgs := recordMsgs(t, env); len(msgs) != 3 {
+			t.Fatalf("records = %v, want 3 within the file bound", msgs)
+		}
+	})
+
+	t.Run("junk entries consume the file bound", func(t *testing.T) {
+		prevDirs, prevFiles := logSnapshotMaxDirs, logSnapshotMaxFiles
+		logSnapshotMaxDirs, logSnapshotMaxFiles = 100, 2
+		t.Cleanup(func() { logSnapshotMaxDirs, logSnapshotMaxFiles = prevDirs, prevFiles })
+
+		root := t.TempDir()
+		dir := filepath.Join(root, "p-10-1000-r0")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"junk-a", "junk-b", "junk-c"} {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(dir, logging.PartFileName(1)), []byte(line(1, "hidden")+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		env := readAll(t, root, t.TempDir())
+		meta := metaOf(t, env)
+		if !mustBoolField(t, meta, "snapshot_truncated") {
+			t.Fatal("snapshot_truncated = false when junk entries exhaust the file bound")
+		}
+		if !mustBoolField(t, meta, "scan_truncated") {
+			t.Fatal("scan_truncated = false when junk entries exhaust the file bound")
+		}
+		// Enumeration stops at the bound regardless of directory order, so at
+		// most the single shard can have been reached.
+		if msgs := recordMsgs(t, env); len(msgs) > 1 {
+			t.Fatalf("records = %v, want at most one shard within the file bound", msgs)
+		}
+	})
+
+	t.Run("under the bounds nothing is marked truncated", func(t *testing.T) {
+		root := t.TempDir()
+		writeLogPart(t, root, "p-1-100-r0", logging.PartFileName(1), []string{line(1, "only")})
+		env := readAll(t, root, t.TempDir())
+		meta := metaOf(t, env)
+		if v, ok := meta["snapshot_truncated"]; ok && v != false {
+			t.Fatalf("snapshot_truncated = %v under the bounds", v)
+		}
+		if mustBoolField(t, meta, "scan_truncated") || mustBoolField(t, meta, "truncated") {
+			t.Fatalf("unexpected truncation under the bounds: %v", meta)
+		}
+	})
+}
+
+// TestLogReadToolResolveLogRootNoDefaultFallback verifies that an unconfigured
+// process does not silently read the default home log directory: only an
+// explicit LogDir or this process's configured logging root is used.
+func TestLogReadToolResolveLogRootNoDefaultFallback(t *testing.T) {
+	// Start from an unconfigured logging state and restore it afterwards.
+	logging.Close()
+	t.Cleanup(func() { logging.Close() })
+	if got := logging.RootDir(); got != "" {
+		t.Skipf("logging is configured outside this test (%q); cannot assert the unconfigured path", got)
+	}
+
+	home := t.TempDir()
+	t.Setenv("PIGO_HOME", home)
+	defaultRoot := logging.DefaultDir()
+	if defaultRoot == "" {
+		t.Fatal("logging.DefaultDir() is empty with PIGO_HOME set")
+	}
+	base := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
+	writeLogPart(t, defaultRoot, "p-77-7700-r0", logging.PartFileName(1), []string{
+		logTestLine(t, base, "info", "from-default-dir", map[string]any{"session_id": "sess-default", "seq": 1}),
+	})
+
+	ctx := toolTestCtx("sess-default")
+	tool := &LogReadTool{SessionDir: t.TempDir()}
+	if _, err := tool.Execute(ctx, "c", json.RawMessage(`{"scope":"session"}`), nil); err == nil {
+		t.Fatal("unconfigured log_read silently read the default home log directory")
+	} else if !strings.Contains(err.Error(), "no log directory configured") {
+		t.Fatalf("unconfigured log_read error = %v, want a no-log-directory-configured error", err)
+	}
+
+	// An explicit LogDir (the run wiring / a tool pointing at a directory)
+	// still reads that directory without configuring logging.
+	explicit := &LogReadTool{LogDir: defaultRoot, SessionDir: t.TempDir()}
+	res, err := explicit.Execute(ctx, "c", json.RawMessage(`{"scope":"session"}`), nil)
+	if err != nil {
+		t.Fatalf("explicit LogDir: %v", err)
+	}
+	env, _ := envelopeOf(t, res)
+	if metaOf(t, env)["log_dir"] != defaultRoot {
+		t.Fatalf("explicit LogDir meta.log_dir = %v, want %v", metaOf(t, env)["log_dir"], defaultRoot)
+	}
+	if recs := env["records"].([]any); len(recs) != 1 || recs[0].(map[string]any)["msg"] != "from-default-dir" {
+		t.Fatalf("explicit LogDir records = %v", env["records"])
+	}
+
+	// Configured logging root is used when LogDir is empty, and an explicit
+	// LogDir still wins over it.
+	configured := t.TempDir()
+	if err := logging.ConfigureForTest(t, logging.Options{Dir: configured, Level: slog.LevelDebug}); err != nil {
+		t.Fatalf("ConfigureForTest: %v", err)
+	}
+	logging.Logger("subagent").Info("from-configured-root", "session_id", "sess-default")
+	confTool := &LogReadTool{SessionDir: t.TempDir()}
+	res, err = confTool.Execute(ctx, "c", json.RawMessage(`{"scope":"session"}`), nil)
+	if err != nil {
+		t.Fatalf("configured root: %v", err)
+	}
+	env, _ = envelopeOf(t, res)
+	if metaOf(t, env)["log_dir"] != configured {
+		t.Fatalf("configured meta.log_dir = %v, want %v", metaOf(t, env)["log_dir"], configured)
+	}
+	override := &LogReadTool{LogDir: defaultRoot, SessionDir: t.TempDir()}
+	res, err = override.Execute(ctx, "c", json.RawMessage(`{"scope":"session"}`), nil)
+	if err != nil {
+		t.Fatalf("explicit LogDir over configured root: %v", err)
+	}
+	env, _ = envelopeOf(t, res)
+	if metaOf(t, env)["log_dir"] != defaultRoot {
+		t.Fatalf("explicit LogDir lost to configured root: %v", metaOf(t, env)["log_dir"])
+	}
+}
+
+// TestLogReadToolRefusesSymlinkAndNonRegularShards verifies the read-side
+// no-follow hardening for log part files: a symlinked shard is ignored during
+// discovery, a shard swapped for a symlink after the snapshot is refused by the
+// anchored no-follow open (the TOCTOU window), and non-regular entries are
+// refused instead of read.
+func TestLogReadToolRefusesSymlinkAndNonRegularShards(t *testing.T) {
+	base := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
+	line := func(msg string) string {
+		return logTestLine(t, base, "info", msg, map[string]any{"seq": 1})
+	}
+
+	t.Run("symlinked shard ignored by discovery", func(t *testing.T) {
+		root := t.TempDir()
+		outside := t.TempDir()
+		target := filepath.Join(outside, "secret.jsonl")
+		if err := os.WriteFile(target, []byte(line("secret-outside-root")+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		dir := filepath.Join(root, "p-11-1100-r0")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, filepath.Join(dir, logging.PartFileName(1))); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+		tool := &LogReadTool{LogDir: root, SessionDir: t.TempDir()}
+		res, err := tool.Execute(toolTestCtx("s"), "c", json.RawMessage(`{"scope":"all"}`), nil)
+		if err != nil {
+			t.Fatalf("log_read with symlinked shard: %v", err)
+		}
+		env, _ := envelopeOf(t, res)
+		if recs := env["records"].([]any); len(recs) != 0 {
+			t.Fatalf("log_read read a symlinked shard outside the root: %v", recs)
+		}
+		if v, ok := metaOf(t, env)["files_scanned"]; ok && v != float64(0) {
+			t.Fatalf("files_scanned = %v, want 0", v)
+		}
+	})
+
+	t.Run("shard swapped for symlink after snapshot is refused", func(t *testing.T) {
+		root := t.TempDir()
+		part := writeLogPart(t, root, "p-12-1200-r0", logging.PartFileName(1), []string{line("original")})
+		files, truncated, err := snapshotLogFiles(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if truncated || len(files) != 1 {
+			t.Fatalf("snapshot = %d files, truncated=%v", len(files), truncated)
+		}
+		target := filepath.Join(t.TempDir(), "outside.jsonl")
+		if err := os.WriteFile(target, []byte(line("swapped")+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(part); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, part); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+		_, err = scanLogFiles(context.Background(), root, files,
+			logFilters{minRank: 0, scope: "all"}, 10, 1<<20, 1<<20)
+		if err == nil {
+			t.Fatal("scanLogFiles followed a shard replaced by a symlink after the snapshot")
+		}
+		if !strings.Contains(err.Error(), "symbolic link") {
+			t.Fatalf("swap refusal error = %v, want symbolic-link refusal", err)
+		}
+	})
+
+	t.Run("process directory swapped for symlink after snapshot is refused", func(t *testing.T) {
+		root := t.TempDir()
+		part := writeLogPart(t, root, "p-13-1300-r0", logging.PartFileName(1), []string{line("original")})
+		files, _, err := snapshotLogFiles(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(files) != 1 {
+			t.Fatalf("snapshot = %d files, want 1", len(files))
+		}
+		other := writeLogPart(t, root, "p-14-1400-r0", logging.PartFileName(1), []string{line("moved")})
+		dir := filepath.Dir(part)
+		if err := os.RemoveAll(dir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Dir(other), dir); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+		_, err = scanLogFiles(context.Background(), root, files,
+			logFilters{minRank: 0, scope: "all"}, 10, 1<<20, 1<<20)
+		if err == nil {
+			t.Fatal("scanLogFiles followed a process directory replaced by a symlink")
+		}
+		if !strings.Contains(err.Error(), "symbolic link") {
+			t.Fatalf("directory swap refusal error = %v, want symbolic-link refusal", err)
+		}
+	})
+
+	t.Run("non-regular shard refused by openLogPartFile", func(t *testing.T) {
+		root := t.TempDir()
+		dir := filepath.Join(root, "p-15-1500-r0")
+		partDir := filepath.Join(dir, logging.PartFileName(1))
+		if err := os.MkdirAll(partDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		r, err := openLogRootDir(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		_, err = openLogPartFile(r, logFile{
+			path: partDir, rel: "p-15-1500-r0/" + logging.PartFileName(1), size: 10,
+		})
+		if err == nil {
+			t.Fatal("openLogPartFile accepted a directory")
+		}
+		if !strings.Contains(err.Error(), "not a regular file") {
+			t.Fatalf("non-regular error = %v", err)
+		}
+	})
+
+	t.Run("non-regular part entry ignored by discovery", func(t *testing.T) {
+		root := t.TempDir()
+		dir := filepath.Join(root, "p-16-1600-r0")
+		if err := os.MkdirAll(filepath.Join(dir, logging.PartFileName(1)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		tool := &LogReadTool{LogDir: root, SessionDir: t.TempDir()}
+		res, err := tool.Execute(toolTestCtx("s"), "c", json.RawMessage(`{"scope":"all"}`), nil)
+		if err != nil {
+			t.Fatalf("log_read with directory shard: %v", err)
+		}
+		env, _ := envelopeOf(t, res)
+		if v, ok := metaOf(t, env)["files_scanned"]; ok && v != float64(0) {
+			t.Fatalf("files_scanned = %v, want 0", v)
+		}
+	})
+}

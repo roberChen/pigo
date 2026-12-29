@@ -30,6 +30,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -39,6 +40,7 @@ import (
 	"github.com/roberChen/pigo/internal/jsonrpc"
 	"github.com/roberChen/pigo/internal/logging"
 	"github.com/roberChen/pigo/internal/provider"
+	"github.com/roberChen/pigo/internal/redact"
 )
 
 // SubAgentIsolation selects how a sub-agent runs relative to its parent.
@@ -140,6 +142,21 @@ type SubAgentRunParams struct {
 	// scrubbed of PIGO_HOME, so the parent resolves and forwards it explicitly;
 	// empty falls back to the child's default store.
 	SessionDir string `json:"sessionDir,omitempty"`
+
+	// RPC v2 correlation/outcome/log fields (subagent dispatch reliability §3.7).
+	RPCVersion      int    `json:"rpcVersion,omitempty"`
+	OutcomeID       string `json:"outcomeId,omitempty"`
+	ToolCallID      string `json:"toolCallId,omitempty"`
+	JobID           string `json:"jobId,omitempty"`
+	ParentSessionID string `json:"parentSessionId,omitempty"`
+	ScopeKind       string `json:"scopeKind,omitempty"`
+	ScopeToken      string `json:"scopeToken,omitempty"`
+	TimeoutMS       int64  `json:"timeoutMs,omitempty"`
+	LogDir          string `json:"logDir,omitempty"`
+	LogLevel        string `json:"logLevel,omitempty"`
+	TentativeDir    string `json:"tentativeDir,omitempty"`
+	InboxDir        string `json:"inboxDir,omitempty"`
+	Correlation     string `json:"correlation,omitempty"`
 }
 
 // SubAgentCompactionSettings is the JSON-RPC form of a compaction policy. It
@@ -187,8 +204,26 @@ func compactionSettingsFrom(s compaction.CompactionSettings) *SubAgentCompaction
 // assistant text and, when the child was persisted, its session id so the parent
 // can continue that conversation.
 type SubAgentRunResult struct {
-	Text      string `json:"text"`
-	SessionID string `json:"sessionId,omitempty"`
+	Text            string       `json:"text"`
+	PartialText     string       `json:"partialText,omitempty"`
+	SessionID       string       `json:"sessionId,omitempty"`
+	Status          string       `json:"status,omitempty"`
+	ErrorClass      string       `json:"errorClass,omitempty"`
+	StopReason      string       `json:"stopReason,omitempty"`
+	ErrorMessage    string       `json:"errorMessage,omitempty"`
+	ErrorCauses     []ErrorCause `json:"errorCauses,omitempty"`
+	ReportBytes     int64        `json:"reportBytes,omitempty"`
+	ReportTruncated bool         `json:"reportTruncated,omitempty"`
+	Durable         bool         `json:"durable,omitempty"`
+	LogDir          string       `json:"logDir,omitempty"`
+	LogPath         string       `json:"logPath,omitempty"`
+	SessionPath     string       `json:"sessionPath,omitempty"`
+	StderrTail      string       `json:"stderrTail,omitempty"`
+	ChildPID        int          `json:"childPid,omitempty"`
+	Command         string       `json:"command,omitempty"`
+	ExitCode        *int         `json:"exitCode,omitempty"`
+	Signal          string       `json:"signal,omitempty"`
+	RPCErrorCode    int          `json:"rpcErrorCode,omitempty"`
 }
 
 // SubAgentRPCMethod is the JSON-RPC method name the parent calls on the
@@ -713,28 +748,45 @@ func (t *SubAgentTool) executeGoroutine(ctx context.Context, spec SubAgentSpec, 
 	text, sessionID, err := t.runChild(ctx, spec, id, prompt, description, continueID, onUpdate, nil)
 	if err != nil {
 		outcome := newSubAgentOutcome(ctx, spec, SubAgentRunInfo{
-			ID: id, Agent: spec.Name, Mode: SubAgentModeSync, Isolation: SubAgentIsolationGoroutine.String(),
+			ID: id, Description: description, Agent: spec.Name, Mode: SubAgentModeSync, Isolation: SubAgentIsolationGoroutine.String(),
 			StartedAt: started,
 		}, "", text, sessionID, err)
+		t.recordForegroundOutcome(ctx, spec, outcome, id)
 		logging.Resolve(ctx).With("component", "subagent.dispatch").Error("subagent outcome", "agent", spec.Name, "tool_call_id", id, "outcome_id", outcome.OutcomeID, "status", outcome.Status, "error_class", outcome.ErrorClass, "child_session_id", sessionID, "error", err)
 		return agentcore.AgentToolResult{}, outcomeFailureResult(outcome, err)
 	}
 	outcome := newSubAgentOutcome(ctx, spec, SubAgentRunInfo{
-		ID: id, Agent: spec.Name, Mode: SubAgentModeSync, Isolation: SubAgentIsolationGoroutine.String(),
+		ID: id, Description: description, Agent: spec.Name, Mode: SubAgentModeSync, Isolation: SubAgentIsolationGoroutine.String(),
 		StartedAt: started,
 	}, "", text, sessionID, nil)
+	t.recordForegroundOutcome(ctx, spec, outcome, id)
 	logging.Resolve(ctx).With("component", "subagent.dispatch").Info("subagent outcome", "agent", spec.Name, "tool_call_id", id, "outcome_id", outcome.OutcomeID, "status", outcome.Status, "child_session_id", sessionID, "duration_ms", outcome.DurationMS)
-	var details any
+	m := outcomeDetails(outcome)
 	if sessionID != "" {
-		m := outcomeDetails(outcome)
 		m["sessionId"] = sessionID
-		m["agent"] = spec.Name
-		details = m
 	}
+	m["agent"] = spec.Name
 	return agentcore.AgentToolResult{
-		Content: agentcore.ContentList{agentcore.NewTextContent(text)},
-		Details: details, OutcomeIDs: []string{outcome.OutcomeID},
+		Content: agentcore.ContentList{agentcore.NewTextContent(redact.Redact(text))},
+		Details: m, OutcomeIDs: []string{outcome.OutcomeID},
 	}, nil
+}
+
+// recordForegroundOutcome persists a terminal foreground outcome (when a job
+// registry exists) and reserves its delivery lease for the returning tool
+// result. The lease is acknowledged by OnToolResultsAppended and committed once
+// the parent session persists the ToolResultMessage.
+func (t *SubAgentTool) recordForegroundOutcome(ctx context.Context, spec SubAgentSpec, outcome *SubAgentOutcome, callID string) {
+	if spec.Jobs == nil {
+		outcome.Durable = false
+		outcome.PersistError = "no sub-agent job registry"
+		return
+	}
+	outcome = normalizeOutcome(outcome)
+	spec.Jobs.recordOutcome(ctx, outcome)
+	if _, err := spec.Jobs.ReserveOutcomes([]string{outcome.OutcomeID}, callID, callID); err != nil {
+		logging.Resolve(ctx).With("component", "subagent.dispatch").Warn("reserve sync outcome failed", "outcome_id", outcome.OutcomeID, "tool_call_id", callID, "error", err)
+	}
 }
 
 // startBackground launches the child run as a background job and returns at once
@@ -774,7 +826,13 @@ func (t *SubAgentTool) startBackground(ctx context.Context, spec SubAgentSpec, p
 // events (the parent tool call id, or the job id for a background child) and
 // job, when non-nil, receives the same immutable digest for session-lifetime
 // observation after the foreground event stream has closed.
-func (t *SubAgentTool) runChild(ctx context.Context, spec SubAgentSpec, emitID, prompt, description, continueID string, onUpdate agentcore.ToolUpdateFunc, job *subAgentJob) (string, string, error) {
+func (t *SubAgentTool) runChild(ctx context.Context, spec SubAgentSpec, emitID, prompt, description, continueID string, onUpdate agentcore.ToolUpdateFunc, job *subAgentJob) (text string, sessionID string, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("%w: %v\n%s", ErrSubAgentPanic, r, trimUTF8(string(debug.Stack()), MaxOutcomeStackBytes))
+			logging.Resolve(ctx).With("component", "subagent.run", "agent", spec.Name, "run_id", emitID).Error("subagent panic", "panic", fmt.Sprint(r))
+		}
+	}()
 	// Capture the caller's ctx and the run-level progress emitter BEFORE the
 	// per-agent timeout narrows ctx: the terminal SubAgentEndEvent must reach the
 	// parent stream even when the child was cut short by its own timeout (a
@@ -797,10 +855,13 @@ func (t *SubAgentTool) runChild(ctx context.Context, spec SubAgentSpec, emitID, 
 	// still frees the slot. A full channel blocks (queues) the acquire; a
 	// cancelled parent ctx abandons the wait instead of blocking forever.
 	if spec.Sem != nil {
+		logging.Resolve(ctx).With("component", "subagent.run", "agent", spec.Name, "run_id", emitID).Debug("subagent waiting for concurrency slot")
 		select {
 		case spec.Sem <- struct{}{}:
 			defer func() { <-spec.Sem }()
+			logging.Resolve(ctx).With("component", "subagent.run", "agent", spec.Name, "run_id", emitID).Debug("subagent acquired concurrency slot")
 		case <-ctx.Done():
+			logging.Resolve(ctx).With("component", "subagent.run", "agent", spec.Name, "run_id", emitID).Info("subagent cancelled while queued", "error", ctx.Err())
 			return "", "", ctx.Err()
 		}
 	}
@@ -819,7 +880,7 @@ func (t *SubAgentTool) runChild(ctx context.Context, spec SubAgentSpec, emitID, 
 	// a runaway delegation cannot hold the parent turn forever.
 	if spec.Timeout > 0 {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, spec.Timeout)
+		ctx, cancel = context.WithTimeoutCause(ctx, spec.Timeout, ErrSubAgentTimeout)
 		defer cancel()
 	}
 	// Advertise the child's tools to the model. A spec may pin an explicit set
@@ -973,7 +1034,7 @@ func (t *SubAgentTool) runChild(ctx context.Context, spec SubAgentSpec, emitID, 
 		err = ctx.Err()
 	}
 	if err != nil {
-		sessionID := ""
+		sessionID = ""
 		if sess != nil {
 			sessionID = sess.header.ID
 			// Persist whatever the child produced before failing, so the transcript on
@@ -982,14 +1043,14 @@ func (t *SubAgentTool) runChild(ctx context.Context, spec SubAgentSpec, emitID, 
 		}
 		return lastAssistantText(childCtx.Messages), sessionID, fmt.Errorf("sub-agent %q: %w", spec.Name, err)
 	}
-	text := ""
+	text = ""
 	if final != nil {
 		text = agentcore.ContentToText(final.Content)
 	}
 	if text == "" {
 		text = fmt.Sprintf("(sub-agent %q produced no text output)", spec.Name)
 	}
-	sessionID := ""
+	sessionID = ""
 	if sess != nil {
 		sessionID = sess.header.ID
 		if saveErr := sess.save(childCtx.Messages); saveErr != nil {
@@ -1004,20 +1065,29 @@ func (t *SubAgentTool) runChild(ctx context.Context, spec SubAgentSpec, emitID, 
 	// IsError). A child whose final turn stopped on error/aborted otherwise
 	// looks like a successful delegation carrying error text.
 	if final != nil && (final.StopReason == agentcore.StopReasonError || final.StopReason == agentcore.StopReasonAborted) {
-		o := &SubAgentOutcome{
-			OutcomeID: newOutcomeID(), Agent: spec.Name, Mode: SubAgentModeSync, Isolation: SubAgentIsolationGoroutine.String(),
-			Status: outcomeStatus(ctx, final.StopReason, nil), StopReason: final.StopReason,
-			ErrorMessage: final.ErrorMessage, ChildSessionID: sessionID, Report: text,
-			ParentSession: agentcore.SessionIDFromContext(ctx), StartedAt: started, FinishedAt: time.Now(),
-			ErrorClass: errorClassOf(ctx, final.StopReason, nil),
+		mode := SubAgentModeSync
+		jobID := ""
+		if job != nil {
+			mode = SubAgentModeAsync
+			jobID = job.id
 		}
-		o.DurationMS = o.FinishedAt.Sub(o.StartedAt).Milliseconds()
+		scopeKind, scopeToken := subAgentScopeFromContext(ctx)
 		msg := final.ErrorMessage
 		if msg == "" {
 			msg = text
 		}
-		o.Error = fmt.Sprintf("sub-agent %q failed (%s): %s", spec.Name, final.StopReason, msg)
-		return text, sessionID, &subAgentToolFailure{err: errors.New(o.Error), result: agentcore.AgentToolResult{Details: o}}
+		errMsg := fmt.Sprintf("sub-agent %q failed (%s): %s", spec.Name, final.StopReason, msg)
+		o := normalizeOutcome(&SubAgentOutcome{
+			OutcomeID: newOutcomeID(), RunID: emitID, ToolCallID: emitID, JobID: jobID,
+			Agent: spec.Name, Description: description, Mode: mode, Isolation: spec.Isolation.String(),
+			Status: outcomeStatus(ctx, final.StopReason, nil), StopReason: final.StopReason,
+			ErrorMessage: final.ErrorMessage, ChildSessionID: sessionID, Report: text,
+			ParentSessionID: agentcore.SessionIDFromContext(ctx), ScopeKind: scopeKind, ScopeToken: scopeToken,
+			StartedAt: started, FinishedAt: time.Now(), ErrorClass: errorClassOf(ctx, final.StopReason, nil),
+			LogDir: loggingDir(), LogPath: loggingPath(), Error: errMsg,
+			ErrorCauses: errorChainToCauses(errors.New(errMsg), MaxErrorCauses),
+		})
+		return text, sessionID, &subAgentToolFailure{err: errors.New(o.Error), result: agentcore.AgentToolResult{IsError: true, OutcomeIDs: []string{o.OutcomeID}, Details: o}}
 	}
 	return text, sessionID, nil
 }
@@ -1032,7 +1102,7 @@ func (t *SubAgentTool) executeProcess(ctx context.Context, spec SubAgentSpec, id
 	started := time.Now()
 	if spec.Timeout > 0 {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, spec.Timeout)
+		ctx, cancel = context.WithTimeoutCause(ctx, spec.Timeout, ErrSubAgentTimeout)
 		defer cancel()
 	}
 	if cfg.Model == "" {
@@ -1040,8 +1110,6 @@ func (t *SubAgentTool) executeProcess(ctx context.Context, spec SubAgentSpec, id
 	}
 	plog := logging.Resolve(ctx).With("component", "subagent.process", "agent", spec.Name, "run_id", id)
 	plog.Info("subagent process start", "parent_session_id", agentcore.SessionIDFromContext(ctx), "prompt_bytes", len(prompt), "timeout_ms", spec.Timeout.Milliseconds())
-	// Forward the child's tool names so the subprocess can rebuild a matching
-	// builtin set; an explicit ToolNames list wins over deriving from Tools.
 	toolNames := cfg.ToolNames
 	if len(toolNames) == 0 {
 		for _, tl := range spec.Tools {
@@ -1049,17 +1117,32 @@ func (t *SubAgentTool) executeProcess(ctx context.Context, spec SubAgentSpec, id
 		}
 	}
 	parentSession := agentcore.SessionIDFromContext(ctx)
+	scopeKind, scopeToken := subAgentScopeFromContext(ctx)
+	outcomeID := newOutcomeID()
+	tentativeDir, inboxDir := subAgentProcessDirs(parentSession)
 	params := SubAgentRunParams{
-		Prompt:        prompt,
-		SystemPrompt:  spec.SystemPrompt,
-		Model:         cfg.Model,
-		BaseURL:       cfg.BaseURL,
-		Protocol:      cfg.Protocol,
-		Tools:         toolNames,
-		ContextWindow: cfg.ContextWindow,
-		ParentSession: parentSession,
-		SessionID:     continueID,
-		Agent:         spec.Name,
+		Prompt:          prompt,
+		SystemPrompt:    spec.SystemPrompt,
+		Model:           cfg.Model,
+		BaseURL:         cfg.BaseURL,
+		Protocol:        cfg.Protocol,
+		Tools:           toolNames,
+		ContextWindow:   cfg.ContextWindow,
+		ParentSession:   parentSession,
+		ParentSessionID: parentSession,
+		SessionID:       continueID,
+		Agent:           spec.Name,
+		RPCVersion:      2,
+		OutcomeID:       outcomeID,
+		ToolCallID:      id,
+		ScopeKind:       scopeKind,
+		ScopeToken:      scopeToken,
+		TimeoutMS:       spec.Timeout.Milliseconds(),
+		LogDir:          logging.RootDir(),
+		LogLevel:        os.Getenv("PIGO_LOG_LEVEL"),
+		TentativeDir:    tentativeDir,
+		InboxDir:        inboxDir,
+		Correlation:     id,
 	}
 	if parentSession != "" {
 		// The subprocess environment is scrubbed of PIGO_HOME, so the parent
@@ -1074,13 +1157,41 @@ func (t *SubAgentTool) executeProcess(ctx context.Context, spec SubAgentSpec, id
 		call = defaultProcessCall
 	}
 	res, err := call(ctx, cfg, params)
-	if err != nil {
-		plog.Error("subagent process failed", "error", err, "duration_ms", time.Since(started).Milliseconds())
-		runErr := fmt.Errorf("sub-agent %q (process): %w", spec.Name, err)
-		outcome := newSubAgentOutcome(ctx, spec, SubAgentRunInfo{
-			ID: id, Agent: spec.Name, Mode: SubAgentModeSync, Isolation: SubAgentIsolationProcess.String(),
-			StartedAt: started,
-		}, "", res.Text, res.SessionID, runErr)
+	if err != nil || (res.Status != "" && res.Status != OutcomeStatusDone) {
+		if tent, ok := ReadTentativeOutcome(tentativeDir, outcomeID); ok {
+			mergeTentativeResult(&res, tent)
+		}
+	}
+	command := resolveProcessCommand(cfg)
+	rpcCode := 0
+	var je *jsonrpc.Error
+	if errors.As(err, &je) {
+		rpcCode = je.Code
+	}
+	failed := err != nil || (res.Status != "" && res.Status != OutcomeStatusDone)
+	run := SubAgentRunInfo{
+		ID: id, Description: descriptionForProcess(spec, prompt), Agent: spec.Name,
+		Mode: SubAgentModeSync, Isolation: SubAgentIsolationProcess.String(), StartedAt: started,
+	}
+	if failed {
+		runErr := err
+		if runErr == nil {
+			runErr = errors.New(firstNonEmpty(res.ErrorMessage, res.ErrorClass, "sub-agent process failed"))
+		}
+		if errors.Is(context.Cause(ctx), ErrSubAgentTimeout) {
+			runErr = fmt.Errorf("%w: %v", ErrSubAgentTimeout, runErr)
+		}
+		if rpcCode != 0 || errors.Is(err, ErrRPC) {
+			runErr = fmt.Errorf("%w: %v", ErrRPC, runErr)
+		}
+		plog.Error("subagent process failed", "error", runErr, "duration_ms", time.Since(started).Milliseconds(), "outcome_id", outcomeID)
+		outcome := newSubAgentOutcome(ctx, spec, run, "", firstNonEmpty(res.PartialText, res.Text), res.SessionID, runErr)
+		outcome.OutcomeID = outcomeID
+		outcome = applyProcessResult(outcome, res, command, res.ChildPID, nil, "", rpcCode)
+		if res.Status != "" {
+			outcome.Status = res.Status
+		}
+		t.recordForegroundOutcome(ctx, spec, outcome, id)
 		return agentcore.AgentToolResult{}, outcomeFailureResult(outcome, runErr)
 	}
 	text := res.Text
@@ -1090,20 +1201,32 @@ func (t *SubAgentTool) executeProcess(ctx context.Context, spec SubAgentSpec, id
 	if res.SessionID != "" && !strings.Contains(text, "[sub-agent session: "+res.SessionID+"]") {
 		text += fmt.Sprintf("\n\n[sub-agent session: %s]", res.SessionID)
 	}
-	plog.Info("subagent process end", "status", "done", "duration_ms", time.Since(started).Milliseconds(), "child_session_id", res.SessionID)
-	outcome := newSubAgentOutcome(ctx, spec, SubAgentRunInfo{
-		ID: id, Agent: spec.Name, Mode: SubAgentModeSync, Isolation: SubAgentIsolationProcess.String(),
-		StartedAt: started,
-	}, "", text, res.SessionID, nil)
+	plog.Info("subagent process end", "status", "done", "duration_ms", time.Since(started).Milliseconds(), "child_session_id", res.SessionID, "outcome_id", outcomeID)
+	outcome := newSubAgentOutcome(ctx, spec, run, "", text, res.SessionID, nil)
+	outcome.OutcomeID = outcomeID
+	outcome = applyProcessResult(outcome, res, command, res.ChildPID, nil, "", rpcCode)
+	if outcome.Status == "" {
+		outcome.Status = OutcomeStatusDone
+	}
+	t.recordForegroundOutcome(ctx, spec, outcome, id)
 	details := outcomeDetails(outcome)
 	if res.SessionID != "" {
 		details["sessionId"] = res.SessionID
 	}
 	details["agent"] = spec.Name
 	return agentcore.AgentToolResult{
-		Content: agentcore.ContentList{agentcore.NewTextContent(text)},
+		Content: agentcore.ContentList{agentcore.NewTextContent(redact.Redact(text))},
 		Details: details, OutcomeIDs: []string{outcome.OutcomeID},
 	}, nil
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 // defaultProcessCall is the production subprocess transport: it launches the
@@ -1113,44 +1236,72 @@ func (t *SubAgentTool) executeProcess(ctx context.Context, spec SubAgentSpec, id
 // not exit on its own) before returning. A crash, transport error, or RPC error
 // is returned as a Go error so executeProcess surfaces it as a tool error.
 func defaultProcessCall(ctx context.Context, cfg SubAgentProcessConfig, params SubAgentRunParams) (SubAgentRunResult, error) {
-	command := cfg.Command
+	command := resolveProcessCommand(cfg)
+	res := SubAgentRunResult{Command: command, LogDir: params.LogDir}
 	if command == "" {
-		exe, err := os.Executable()
-		if err != nil {
-			return SubAgentRunResult{}, fmt.Errorf("resolve pigo executable: %w", err)
-		}
-		command = exe
+		return res, fmt.Errorf("resolve pigo executable: %w", ErrProcessExited)
 	}
 	args := append([]string{SubAgentRPCFlag}, cfg.Args...)
-	// Credential hygiene (issue #568): when the caller does not build the child
-	// environment explicitly, default to a scrubbed one — the child must not
-	// inherit credential-shaped variables it did not ask for. A parent that
-	// knows the child needs a specific key builds cfg.Env from
-	// provider.ScrubEnv with an allow entry.
 	env := cfg.Env
 	if env == nil {
 		env = provider.ScrubEnv(os.Environ(), nil)
+	}
+	ring := newStderrRing(MaxOutcomeStderrBytes)
+	stderr := io.Writer(ring)
+	if cfg.Stderr != nil {
+		stderr = io.MultiWriter(cfg.Stderr, ring)
 	}
 	client, err := jsonrpc.NewClient(jsonrpc.Config{
 		Command: command,
 		Args:    args,
 		Env:     env,
 		Dir:     cfg.Dir,
-		Stderr:  cfg.Stderr,
+		Stderr:  stderr,
 	})
 	if err != nil {
-		return SubAgentRunResult{}, err
+		res.StderrTail = ring.String()
+		return res, fmt.Errorf("%w: start process: %v", ErrProcessExited, err)
 	}
-	defer client.Close()
-	raw, err := client.Call(ctx, SubAgentRPCMethod, params)
-	if err != nil {
-		return SubAgentRunResult{}, err
+	res.ChildPID = client.PID()
+	raw, callErr := client.Call(ctx, SubAgentRPCMethod, params)
+	_ = client.Close()
+	exitErr := client.ExitErr()
+	res.StderrTail = ring.String()
+	if code, sig := processExitInfo(exitErr); code != nil {
+		res.ExitCode = code
+	} else if sig != "" {
+		res.Signal = sig
 	}
-	var res SubAgentRunResult
-	if err := json.Unmarshal(raw, &res); err != nil {
-		return SubAgentRunResult{}, fmt.Errorf("decode sub-agent result: %w", err)
+	if len(raw) > 0 {
+		if uerr := json.Unmarshal(raw, &res); uerr == nil && res.Command == "" {
+			res.Command = command
+		}
 	}
-	return res, nil
+	if callErr == nil && exitErr != nil {
+		// A non-zero child exit after a response is still process metadata; a
+		// clean RPC response remains the authoritative child result.
+		callErr = nil
+	}
+	if callErr == nil {
+		return res, nil
+	}
+	var je *jsonrpc.Error
+	if errors.As(callErr, &je) {
+		res.RPCErrorCode = je.Code
+		return res, fmt.Errorf("%w: %v", ErrRPC, callErr)
+	}
+	if cause := context.Cause(ctx); cause != nil {
+		if errors.Is(cause, ErrSubAgentTimeout) {
+			return res, fmt.Errorf("%w: %v", ErrSubAgentTimeout, callErr)
+		}
+		if errors.Is(cause, ErrSubAgentCancelled) || errors.Is(ctx.Err(), context.Canceled) {
+			return res, fmt.Errorf("%w: %v", ErrSubAgentCancelled, callErr)
+		}
+	}
+	if exitErr != nil || ctx.Err() != nil {
+		return res, fmt.Errorf("%w: %v", ErrProcessExited, callErr)
+	}
+	return res, fmt.Errorf("%w: %v", ErrRPC, callErr)
 }
 
 // RunSubAgentOnce runs one sub-agent loop to completion and returns the child's
@@ -1165,4 +1316,11 @@ func defaultProcessCall(ctx context.Context, cfg SubAgentProcessConfig, params S
 func RunSubAgentOnce(ctx context.Context, systemPrompt, prompt string, tools []agentcore.AgentTool, runCfg RunConfig) (string, error) {
 	res, err := RunSubAgentOncePersisted(ctx, systemPrompt, prompt, tools, runCfg, SubAgentSessionRun{})
 	return res.Text, err
+}
+
+func descriptionForProcess(spec SubAgentSpec, prompt string) string {
+	if spec.Name != "" {
+		return spec.Name + ": process task"
+	}
+	return prompt
 }

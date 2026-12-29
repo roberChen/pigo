@@ -74,6 +74,11 @@ func RunBtw(setCancel func(context.CancelFunc), out io.Writer, host cli.Host, ed
 	// session defaults overlaid with btw.json (#282). Re-read each call so an
 	// edit takes effect next time with no restart.
 	settings := ResolveBtwSettings(out, host)
+	// The side thread gets its own private ephemeral sub-agent registry and
+	// tool view, so the main session's background jobs are invisible to /btw and
+	// a side thread's child reports never enter the main session.
+	view := newSideView(host.Registry())
+	defer view.shutdown()
 	if question == "" {
 		// Bare /btw: reopen the most recent side thread if one exists this process,
 		// replaying its history; otherwise guide the user to supply a question.
@@ -84,24 +89,25 @@ func RunBtw(setCancel func(context.CancelFunc), out io.Writer, host cli.Host, ed
 		printBtwHeader(out)
 		replaySideHistory(out, host.LastBtw(), host.LastBtwBase())
 		if editor != nil {
-			btwFollowUpLoop(setCancel, out, host, editor, host.LastBtw(), settings)
+			btwFollowUpLoop(setCancel, out, host, editor, host.LastBtw(), settings, view)
 		}
 		return
 	}
 
 	side := NewSideContext(host.AgentCtx())
+	view.applyTools(side)
 	// Remember this thread so a later bare /btw can reopen it. LastBtwBase marks
 	// where the copied background ends and the side Q&A begins, so a reopen only
 	// replays the side turns, not the whole main transcript.
 	host.SetLastBtw(side)
 	host.SetLastBtwBase(len(side.Messages))
 	printBtwHeader(out)
-	AskSide(setCancel, out, host, side, settings, question)
+	askSide(setCancel, out, host, side, settings, question, view)
 	// Follow-up loop: keep answering in the same ephemeral thread until the user
 	// exits. A nil editor (direct test callers that only ask one question) skips
 	// the loop entirely, so a single /btw asks exactly one question and returns.
 	if editor != nil {
-		btwFollowUpLoop(setCancel, out, host, editor, side, settings)
+		btwFollowUpLoop(setCancel, out, host, editor, side, settings, view)
 	}
 }
 
@@ -140,7 +146,7 @@ func replaySideHistory(out io.Writer, side *agentcore.AgentContext, base int) {
 // /quit, EOF, or an idle Ctrl+C (errLineInterrupted) — the same exit affordances
 // as the main REPL, but confined to the side thread (FR-5). A blank line is
 // ignored (stays in the thread). Nothing here touches the main context.
-func btwFollowUpLoop(setCancel func(context.CancelFunc), out io.Writer, host cli.Host, editor cli.Editor, side *agentcore.AgentContext, settings BtwRunSettings) {
+func btwFollowUpLoop(setCancel func(context.CancelFunc), out io.Writer, host cli.Host, editor cli.Editor, side *agentcore.AgentContext, settings BtwRunSettings, view *sideView) {
 	for {
 		raw, err := editor.ReadLine(btwPrompt)
 		if errors.Is(err, cli.ErrLineInterrupted) {
@@ -162,7 +168,7 @@ func btwFollowUpLoop(setCancel func(context.CancelFunc), out io.Writer, host cli
 		if q == "" {
 			continue
 		}
-		AskSide(setCancel, out, host, side, settings, q)
+		askSide(setCancel, out, host, side, settings, q, view)
 	}
 }
 
@@ -192,7 +198,27 @@ func printBtwHeader(out io.Writer) {
 // cancel plumbing via setCancel. The model/provider/thinking come from settings
 // (session defaults overlaid with btw.json, #282), never from host.Live(), so a
 // /btw override cannot leak into the main session.
+//
+// The exported entry builds a private ephemeral view for this one question, so
+// direct callers that invoke AskSide repeatedly still get the /btw isolation
+// guarantee (a future integration that wants the same side thread for several
+// questions can use askSide with a shared view, as RunBtw does).
 func AskSide(setCancel func(context.CancelFunc), out io.Writer, host cli.Host, side *agentcore.AgentContext, settings BtwRunSettings, question string) {
+	view := newSideView(host.Registry())
+	defer view.shutdown()
+	view.applyTools(side)
+	askSide(setCancel, out, host, side, settings, question, view)
+}
+
+// askSide is AskSide against a caller-owned ephemeral side view. RunBtw shares
+// one view across the follow-up loop so a side thread's background jobs stay
+// visible to that thread (and invisible to the main session).
+func askSide(setCancel func(context.CancelFunc), out io.Writer, host cli.Host, side *agentcore.AgentContext, settings BtwRunSettings, question string, view *sideView) {
+	if view == nil {
+		view = newSideView(host.Registry())
+		defer view.shutdown()
+	}
+	view.applyTools(side)
 	content, err := ui.BuildUserContent(question)
 	if err != nil {
 		fmt.Fprintf(out, "pigo: %v\n", err)
@@ -204,6 +230,9 @@ func AskSide(setCancel func(context.CancelFunc), out io.Writer, host cli.Host, s
 	})
 
 	runCtx, cancel := context.WithCancel(context.Background())
+	// Tag the side run with its private owner scope so any sub-agent job it
+	// launches carries the ephemeral identity, never the main session's.
+	runCtx = runtime.WithSubAgentOwnerScope(runCtx, view.scope)
 	setCancel(cancel)
 	defer func() {
 		cancel()
@@ -224,12 +253,16 @@ func AskSide(setCancel func(context.CancelFunc), out io.Writer, host cli.Host, s
 		},
 		Batch: agenttool.BatchConfig{
 			ToolExecutorConfig: agenttool.ToolExecutorConfig{
-				Registry:       host.Registry(),
+				Registry:       view.registry,
 				BeforeToolCall: trust.BeforeToolCall(host.Trust(), host.Cwd(), host.Input(), out, host.ConfirmMu()),
 			},
 		},
 		Reminders: host.Reminders(),
 	}
+	// Background sub-agent reports a side thread launches stay in the side
+	// thread's private ephemeral registry; the main session's follow-up seam
+	// never sees them.
+	cfg.GetFollowUpMessages = view.jobs.FollowUpMessages
 	// The side run compacts against the plan for the model it actually talks to.
 	// A btw.json that names a different model must not inherit the main
 	// conversation's window: a smaller one would overflow before the side run

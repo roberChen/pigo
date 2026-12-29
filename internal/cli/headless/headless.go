@@ -103,7 +103,12 @@ func Run(ctx context.Context, p RunParams, out, errOut io.Writer) int {
 	// Persist the live context before an automatic compaction summarizes it so the
 	// current prompt is durable before it can be folded into a checkpoint; a
 	// persistence failure aborts compaction without touching the context.
-	runCfg.BeforeCompaction = headlessBeforeCompaction(&hs, agentCtx)
+	runCfg.BeforeCompaction = func(ctx context.Context, _ agentcore.MessageList) (int, error) {
+		if err := headlessPersistWithOutcomes(ctx, &hs, agentCtx, runCfg); err != nil {
+			return 0, err
+		}
+		return hs.persisted, nil
+	}
 	// Mark the compacted flag on the LOOP goroutine right before the
 	// CompactionEvent is emitted, so the next BeforeCompaction call (same
 	// goroutine) and the end-of-run persist see it without a data race and even
@@ -159,7 +164,7 @@ func Run(ctx context.Context, p RunParams, out, errOut io.Writer) int {
 	// Persist the run's messages regardless of run outcome so a partial run is
 	// still resumable; a persistence failure is reported but does not mask a run
 	// error.
-	if perr := hs.persist(agentCtx); perr != nil {
+	if perr := headlessPersistWithOutcomes(ctx, &hs, agentCtx, runCfg); perr != nil {
 		fmt.Fprintf(errOut, "pigo: warning: could not persist session %s: %v\n", hs.header.ID, perr)
 	}
 	if runErr != nil {
@@ -231,6 +236,38 @@ func ParseOutputMode(outputFmt string) (runtime.HeadlessMode, error) {
 	default:
 		return 0, fmt.Errorf("unknown --output-format %q (want text|stream-json)", outputFmt)
 	}
+}
+
+// headlessPersistWithOutcomes persists the headless session and notifies the
+// run's sub-agent outcome callbacks with the exact message slice written (or
+// attempted). A compaction-path save writes the whole context; an incremental
+// save writes only the tail past the previous cursor.
+func headlessPersistWithOutcomes(ctx context.Context, hs *headlessSession, agentCtx *agentcore.AgentContext, runCfg runtime.RunConfig) error {
+	before := hs.persisted
+	compactionPath := hs.compacted || before > len(agentCtx.Messages)
+	var msgs []agentcore.AgentMessage
+	if compactionPath {
+		msgs = append(msgs, agentCtx.Messages...)
+	} else if before < len(agentCtx.Messages) {
+		msgs = append(msgs, agentCtx.Messages[before:]...)
+	}
+	if len(msgs) == 0 {
+		return nil
+	}
+	if sid := hs.header.ID; sid != "" {
+		ctx = agentcore.WithSessionID(ctx, sid)
+	}
+	err := hs.persist(agentCtx)
+	if err != nil {
+		if runCfg.OnMessagesPersistenceFailed != nil {
+			runCfg.OnMessagesPersistenceFailed(ctx, msgs, err)
+		}
+		return err
+	}
+	if runCfg.OnMessagesPersisted != nil {
+		runCfg.OnMessagesPersisted(ctx, msgs)
+	}
+	return nil
 }
 
 // headlessBeforeCompaction returns the loop's BeforeCompaction callback for a

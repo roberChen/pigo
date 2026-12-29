@@ -69,6 +69,16 @@ type replDeps struct {
 	// a finished background child's report reaches the model as a user turn. nil
 	// when no sub-agent tools are present (e.g. --no-tools).
 	subagentJobs *runtime.SubAgentJobs
+	// subAgentAutoSuppressed is set when a synthetic idle report run was
+	// cancelled (Ctrl-C) before it completed; further automatic idle runs are
+	// suppressed until the next human input so a cancelled report is not
+	// retried in a loop.
+	subAgentAutoSuppressed bool
+	// outcome callbacks copied from the latest RunConfig (AttachSubAgentOutcomes)
+	// so end-of-turn persistence commits/fails reserved outcomes with the exact
+	// persisted message slice.
+	onMessagesPersisted         func(context.Context, []agentcore.AgentMessage)
+	onMessagesPersistenceFailed func(context.Context, []agentcore.AgentMessage, error)
 	// mcp is the connected MCP server manager, or nil when no MCP servers are
 	// configured. Each turn re-advertises its tools when a server announces a list
 	// change.
@@ -320,10 +330,7 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 	// double-prompt. When remote control is off, remoteCh is nil (blocks
 	// forever), so the select degenerates to a plain local read — behavior is
 	// identical to before.
-	type lineResult struct {
-		raw string
-		err error
-	}
+	type lineResult = replLineResult
 	promptReq := make(chan string)
 	localCh := make(chan lineResult, 1)
 	go func() {
@@ -342,7 +349,13 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 			promptReq <- replPrompt
 			readerBusy = true
 		}
-		res := <-localCh
+		res, autoRan := waitForInputOrIdleReport(out, &deps, localCh, setCancel)
+		if autoRan {
+			// The reader goroutine stays blocked in ReadLine (readerBusy stays
+			// true), so the next iteration re-enters the same select without
+			// printing a second prompt.
+			continue
+		}
 		readerBusy = false
 		raw, err := res.raw, res.err
 		if errors.Is(err, errLineInterrupted) {
@@ -356,6 +369,9 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 			}
 			return err
 		}
+		// A human line re-enables automatic idle delivery after a previously
+		// cancelled synthetic run.
+		deps.subAgentAutoSuppressed = false
 		line := strings.TrimSpace(raw)
 		editor.remember(line)
 		if line == "" {
@@ -586,7 +602,9 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 		// than a truncated linear rewrite.
 		deps.header.Model = deps.live.Model
 		deps.header.Provider = deps.live.ProviderName
-		cli.PersistTurn(out, &deps)
+		if perr := persistREPLWithOutcomes(context.Background(), out, &deps); perr != nil {
+			fmt.Fprintf(out, "pigo: session save failed: %v\n", perr)
+		}
 		// Group this turn's file mutations (if any) into a rewind restore point.
 		deps.snap.Commit(preTurnLeaf, rewindLabel(prompt))
 	}
@@ -597,10 +615,27 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 // the run ends. The context grows in place so the next prompt continues the
 // conversation.
 func streamRun(ctx context.Context, out io.Writer, deps *replDeps, prompt string) {
-	content, err := ui.BuildUserContent(prompt)
-	if err != nil {
-		fmt.Fprintf(out, "pigo: %v\n", err)
-		return
+	streamRunInput(ctx, out, deps, replRunInput{Prompt: prompt})
+}
+
+// streamRunInput is the shared run path for both a human prompt and a
+// synthetic idle sub-agent report. A synthetic input bypasses UserPromptSubmit
+// and the interactive question/ask seams, and records its Origin/OutcomeIDs on
+// the persisted user message.
+func streamRunInput(ctx context.Context, out io.Writer, deps *replDeps, input replRunInput) {
+	prompt := input.Prompt
+	synthetic := input.Origin == agentcore.UserMessageOriginSubAgentReport
+	if input.Batch != nil {
+		defer input.Batch.Release()
+	}
+	content := input.Content
+	var err error
+	if content == nil {
+		content, err = ui.BuildUserContent(prompt)
+		if err != nil {
+			fmt.Fprintf(out, "pigo: %v\n", err)
+			return
+		}
 	}
 	// Warn once here rather than letting the turn assemble and silently drop the
 	// picture: the request layer strips images the model cannot accept, so
@@ -611,8 +646,10 @@ func streamRun(ctx context.Context, out io.Writer, deps *replDeps, prompt string
 	}
 	// UserPromptSubmit runs before the prompt is committed to the shared context,
 	// so a block aborts the turn without leaving a dangling user message; any
-	// additionalContext is injected into this turn only (one-shot reminder).
-	if deps.dispatcher != nil {
+	// additionalContext is injected into this turn only (one-shot reminder). A
+	// synthetic sub-agent report bypasses the interactive hook, as it was not
+	// typed by the human.
+	if deps.dispatcher != nil && !synthetic {
 		pc := runtime.RunConfig{Reminders: deps.reminders}
 		if block, reason := run.DispatchUserPromptSubmit(ctx, deps.dispatcher, &pc, deps.hookDeps, prompt); block {
 			fmt.Fprintf(out, "pigo: prompt blocked by hook: %s\n", reason)
@@ -621,9 +658,14 @@ func streamRun(ctx context.Context, out io.Writer, deps *replDeps, prompt string
 		deps.reminders = pc.Reminders
 	}
 	deps.agentCtx.Messages = append(deps.agentCtx.Messages, agentcore.UserMessage{
-		RoleField: agentcore.RoleUser,
-		Content:   content,
+		RoleField:  agentcore.RoleUser,
+		Content:    content,
+		Origin:     input.Origin,
+		OutcomeIDs: append([]string(nil), input.OutcomeIDs...),
 	})
+	if input.Batch != nil {
+		input.Batch.Appended()
+	}
 	// Configuration a command in the session changed (a `option`/`hook`/`model`
 	// run in the bash tool, in a hook or in /sh) is applied before the turn is
 	// built, so the turn runs with what the session is configured for now.
@@ -639,8 +681,10 @@ func streamRun(ctx context.Context, out io.Writer, deps *replDeps, prompt string
 		Batch: agenttool.BatchConfig{
 			ToolExecutorConfig: agenttool.ToolExecutorConfig{
 				Registry: deps.reg,
-				// Side-effect tools on an untrusted directory ask on the terminal.
-				BeforeToolCall: trust.BeforeToolCall(deps.trust, deps.cwd, deps.in, out, deps.confirmMu),
+				// Side-effect tools on an untrusted directory ask on the terminal. A
+				// synthetic idle report run is unattended, so it fails closed instead
+				// of reading the human's input channel.
+				BeforeToolCall: beforeToolCallForRun(deps, out, synthetic),
 			},
 		},
 		Reminders:  deps.reminders,
@@ -667,7 +711,12 @@ func streamRun(ctx context.Context, out io.Writer, deps *replDeps, prompt string
 	// the current user request is durable before it can be folded into a
 	// checkpoint. The persistence error is returned (no stdout) and aborts the
 	// compaction without touching the context.
-	cfg.BeforeCompaction = replBeforeCompaction(out, deps)
+	cfg.BeforeCompaction = func(ctx context.Context, _ agentcore.MessageList) (int, error) {
+		if err := persistREPLWithOutcomes(ctx, out, deps); err != nil {
+			return 0, err
+		}
+		return deps.Persisted(), nil
+	}
 	// Mark the compacted flag on the LOOP goroutine (OnHistoryCommit fires there
 	// right before the CompactionEvent is emitted), so the next BeforeCompaction
 	// call — also on the loop goroutine — sees it without a race against the
@@ -684,12 +733,27 @@ func streamRun(ctx context.Context, out io.Writer, deps *replDeps, prompt string
 	// follow-up seam: finished job reports arrive as user turns (a run does not
 	// settle while a background child it started is still running), followed by any
 	// due schedule reminder. With neither configured the seam stays unwired.
-	cfg.GetFollowUpMessages = run.FollowUps(deps.subagentJobs, deps.schedule)
+	if deps.subagentJobs != nil {
+		cfg.ReserveFollowUpMessages = run.ReserveFollowUps(deps.subagentJobs, deps.schedule)
+		run.AttachSubAgentOutcomes(&cfg, deps.subagentJobs)
+	} else {
+		cfg.GetFollowUpMessages = run.FollowUps(deps.subagentJobs, deps.schedule)
+	}
+	deps.onMessagesPersisted = cfg.OnMessagesPersisted
+	deps.onMessagesPersistenceFailed = cfg.OnMessagesPersistenceFailed
 	run.AttachMCP(&cfg, deps.mcp)
 	// Install the human-in-the-loop seam for this turn: the question tool reads
 	// the operator's answer from the shared input (serialized with the tool-call
-	// confirmation prompt), so a run can pause for a decision and continue.
-	stream := runtime.StartRun(withAsker(ctx, out, deps), deps.agentCtx, cfg)
+	// confirmation prompt), so a run can pause for a decision and continue. A
+	// synthetic idle sub-agent report is unattended: it installs no asker so the
+	// question tool fails fast instead of waiting on a human prompt.
+	runCtx := ctx
+	if synthetic {
+		runCtx = withNonInteractiveRun(ctx)
+	} else {
+		runCtx = withAsker(ctx, out, deps)
+	}
+	stream := runtime.StartRun(runCtx, deps.agentCtx, cfg)
 
 	// The assistant reply is Markdown, which can only be laid out once the whole
 	// block is known, so streamed text is buffered here and rendered at turn end
@@ -795,6 +859,43 @@ func streamRun(ctx context.Context, out io.Writer, deps *replDeps, prompt string
 			fmt.Fprintf(out, "error: %v\n", err)
 		}
 	}
+}
+
+// persistREPLWithOutcomes persists the REPL session tail and invokes the
+// sub-agent outcome callbacks with the exact persisted/attempted message slice.
+func persistREPLWithOutcomes(ctx context.Context, out io.Writer, deps *replDeps) error {
+	if deps == nil || deps.store == nil || deps.agentCtx == nil {
+		return nil
+	}
+	msgs := deps.agentCtx.Messages
+	before := deps.persisted
+	compactionPath := deps.compacted || before > len(msgs)
+	var attempted []agentcore.AgentMessage
+	if compactionPath {
+		attempted = append(attempted, msgs...)
+	} else if before < len(msgs) {
+		attempted = append(attempted, msgs[before:]...)
+	}
+	if len(attempted) == 0 {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if sid := deps.header.ID; sid != "" {
+		ctx = agentcore.WithSessionID(ctx, sid)
+	}
+	err := cli.PersistTurnErr(out, deps)
+	if err != nil {
+		if deps.onMessagesPersistenceFailed != nil {
+			deps.onMessagesPersistenceFailed(ctx, attempted, err)
+		}
+		return err
+	}
+	if deps.onMessagesPersisted != nil {
+		deps.onMessagesPersisted(ctx, attempted)
+	}
+	return nil
 }
 
 // replBeforeCompaction returns the loop's BeforeCompaction callback for a REPL

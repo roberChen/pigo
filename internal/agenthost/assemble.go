@@ -614,36 +614,55 @@ func (h *agentHost) buildConfig(b *binding) (*turnConfig, runtime.RunConfig) {
 		run.InstallSeams(&cfg, hs.dispatcher, hs.deps)
 	}
 	// Background sub-agent reports and due reminders ride the follow-up seam.
-	cfg.GetFollowUpMessages = run.FollowUps(shared.jobs, shared.schedule)
+	// When a job registry is present, use the durable reserve seam (leases +
+	// commit-after-persist); human input always drains first.
+	if shared.jobs != nil {
+		cfg.ReserveFollowUpMessages = run.ReserveFollowUps(shared.jobs, shared.schedule)
+		run.AttachSubAgentOutcomes(&cfg, shared.jobs)
+	} else {
+		cfg.GetFollowUpMessages = run.FollowUps(shared.jobs, shared.schedule)
+	}
 	// Human input wins over background follow-ups at both boundaries: right after
 	// a tool batch (steering) and before the run would settle (follow-up). The
 	// drains run on the run goroutine, so the AgentContext still has one owner.
 	cfg.GetSteeringMessages = func(context.Context) []agentcore.AgentMessage {
 		return h.drainQueuedPrompts()
 	}
+	previousReserve := cfg.ReserveFollowUpMessages
 	previousFollowUps := cfg.GetFollowUpMessages
-	cfg.GetFollowUpMessages = func(ctx context.Context, agentCtx *agentcore.AgentContext) []agentcore.AgentMessage {
-		// Capture the wake before checking the queue: an enqueue racing with an
-		// empty drain closes this channel, so the wait below is not missed.
-		wake := h.queueWakeCh()
-		if msgs := h.drainQueuedPrompts(); len(msgs) > 0 {
-			return msgs
-		}
-		if previousFollowUps != nil {
+	if previousReserve != nil {
+		cfg.ReserveFollowUpMessages = func(ctx context.Context, agentCtx *agentcore.AgentContext) *runtime.DeliveryBatch {
+			wake := h.queueWakeCh()
+			if msgs := h.drainQueuedPrompts(); len(msgs) > 0 {
+				return &runtime.DeliveryBatch{Messages: msgs}
+			}
 			if h.spec.QueueBarrier != nil {
 				h.spec.QueueBarrier(BarrierBeforeFollowUpWait)
 			}
-			// The previous follow-ups may wait for a background sub-agent job to
-			// finish. WithFollowUpWake lets a prompt queued during that wait wake
-			// it, so human input is not held behind a long-running child.
-			if msgs := previousFollowUps(runtime.WithFollowUpWake(ctx, wake), agentCtx); len(msgs) > 0 {
+			if batch := previousReserve(runtime.WithFollowUpWake(ctx, wake), agentCtx); batch != nil {
+				return batch
+			}
+			if msgs := h.drainQueuedPrompts(); len(msgs) > 0 {
+				return &runtime.DeliveryBatch{Messages: msgs}
+			}
+			return nil
+		}
+	} else {
+		cfg.GetFollowUpMessages = func(ctx context.Context, agentCtx *agentcore.AgentContext) []agentcore.AgentMessage {
+			wake := h.queueWakeCh()
+			if msgs := h.drainQueuedPrompts(); len(msgs) > 0 {
 				return msgs
 			}
+			if previousFollowUps != nil {
+				if h.spec.QueueBarrier != nil {
+					h.spec.QueueBarrier(BarrierBeforeFollowUpWait)
+				}
+				if msgs := previousFollowUps(runtime.WithFollowUpWake(ctx, wake), agentCtx); len(msgs) > 0 {
+					return msgs
+				}
+			}
+			return h.drainQueuedPrompts()
 		}
-		// Either there were no blocking follow-ups or the wait was woken by a
-		// queued prompt: drain whatever arrives now. A run that settles with the
-		// queue empty behaves exactly as before.
-		return h.drainQueuedPrompts()
 	}
 	run.AttachMCP(&cfg, shared.mcp)
 	return tc, cfg

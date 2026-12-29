@@ -26,6 +26,7 @@ import (
 
 	"github.com/roberChen/pigo/internal/agentcore"
 	"github.com/roberChen/pigo/internal/logging"
+	"github.com/roberChen/pigo/internal/redact"
 )
 
 // JobStatus is the lifecycle state of a background sub-agent job.
@@ -50,6 +51,11 @@ type subAgentJob struct {
 	// the run context). It is nil when the caller carried none, in which case the
 	// job is visible to every caller sharing this registry.
 	ownerScope any
+	// originSessionID/scopeKind/scopeToken record the immutable origin and scope
+	// identity of the job (subagent delivery reliability §3.4.1/§3.10).
+	originSessionID string
+	scopeKind       string
+	scopeToken      string
 
 	mu        sync.Mutex
 	status    JobStatus
@@ -118,6 +124,16 @@ type SubAgentJobs struct {
 	pendingCompactions  map[uint64]struct{}
 	spoolReads          atomic.Int64
 	spoolWrites         atomic.Int64
+
+	// Outcome-store bookkeeping for the delivery transaction API
+	// (subagent_delivery_tx.go). storeMu guards only the store map/dir; store I/O
+	// runs under the store's own lock.
+	storeMu    sync.Mutex
+	storeDir   string
+	stores     map[string]*SubAgentOutcomeStore
+	outcomes   map[string]*subAgentOutcomeState
+	toolLedger map[string]*toolOutcomeReservation
+	recovered  map[string]bool
 }
 
 // liveChild is one running child's inspector metadata.
@@ -300,7 +316,8 @@ func NewSubAgentJobs() *SubAgentJobs {
 	base, stop := context.WithCancel(context.Background())
 	return &SubAgentJobs{
 		jobs: make(map[string]*subAgentJob), live: make(map[string]*liveChild),
-		runs:    make(map[string]*SubAgentRunInfo),
+		runs:     make(map[string]*SubAgentRunInfo),
+		outcomes: make(map[string]*subAgentOutcomeState), toolLedger: make(map[string]*toolOutcomeReservation),
 		changed: make(chan struct{}), base: base, stop: stop,
 		pins: make(map[string]pinRecord), pinSeqSeen: make(map[string]pinSeen),
 		releasedAt: make(map[string]releasedMark), retired: make(map[string]*retiredChild),
@@ -444,18 +461,20 @@ func (r *SubAgentJobs) Start(agent, description, prompt string, ctx context.Cont
 	r.mu.Lock()
 	r.seq++
 	job := &subAgentJob{
-		id:          fmt.Sprintf("job-%d", r.seq),
-		agent:       agent,
-		description: strings.TrimSpace(description),
-		prompt:      prompt,
-		runCtx:      ctx,
-		marker:      subAgentRunMarkerFrom(ctx),
-		startedAt:   time.Now(),
-		ownerScope:  subAgentOwnerScopeFrom(ctx),
-		status:      JobRunning,
-		activity:    "Starting",
-		done:        make(chan struct{}),
+		id:              fmt.Sprintf("job-%d", r.seq),
+		agent:           agent,
+		description:     strings.TrimSpace(description),
+		prompt:          prompt,
+		runCtx:          ctx,
+		marker:          subAgentRunMarkerFrom(ctx),
+		startedAt:       time.Now(),
+		ownerScope:      subAgentOwnerScopeFrom(ctx),
+		originSessionID: agentcore.SessionIDFromContext(ctx),
+		status:          JobRunning,
+		activity:        "Starting",
+		done:            make(chan struct{}),
 	}
+	job.scopeKind, job.scopeToken = subAgentScopeFromContext(ctx)
 	r.jobs[job.id] = job
 	r.order = append(r.order, job.id)
 	r.broadcastLocked()
@@ -469,27 +488,25 @@ func (r *SubAgentJobs) Start(agent, description, prompt string, ctx context.Cont
 	return job
 }
 
-// finish records a job's outcome and wakes anyone waiting on the registry.
+// finish records a job's terminal outcome, durably enqueues it in the origin
+// session store, and wakes anyone waiting on the registry. Store I/O runs
+// outside job.mu and the registry mutex.
 func (r *SubAgentJobs) finish(job *subAgentJob, text, sessionID string, err error) {
+	outcome := buildJobOutcome(job, text, sessionID, err)
+	r.recordOutcome(job.runCtx, outcome)
 	job.mu.Lock()
 	job.result = text
 	job.sessionID = sessionID
 	job.err = err
-	if err != nil {
-		job.outcome = jobOutcomeFromError(job, sessionID, err)
-	}
+	job.outcome = outcome
 	if err != nil {
 		job.status = JobFailed
 	} else {
 		job.status = JobDone
 	}
 	status := string(job.status)
-	outcomeID := ""
-	if job.outcome != nil {
-		outcomeID = job.outcome.OutcomeID
-	}
 	job.mu.Unlock()
-	logging.Logger("subagent.jobs").Info("subagent job finish", "job_id", job.id, "agent", job.agent, "status", status, "child_session_id", sessionID, "outcome_id", outcomeID, "duration_ms", time.Since(job.startedAt).Milliseconds(), "error", err)
+	logging.Resolve(job.runCtx).With("component", "subagent.jobs", "job_id", job.id, "agent", job.agent, "child_session_id", sessionID, "outcome_id", outcome.OutcomeID).Info("subagent job finish", "status", status, "duration_ms", time.Since(job.startedAt).Milliseconds(), "error", err)
 	close(job.done)
 	r.mu.Lock()
 	r.broadcastLocked()
@@ -564,8 +581,7 @@ func (j *subAgentJob) setActivity(activity string) {
 	j.mu.Unlock()
 }
 
-// Outcome returns the structured terminal outcome, or nil while running or when
-// the job succeeded.
+// Outcome returns the structured terminal outcome (nil only while running).
 func (j *subAgentJob) Outcome() *SubAgentOutcome {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -813,12 +829,16 @@ func (r *SubAgentJobs) waitJobs(ctx context.Context, jobs []*subAgentJob) bool {
 // markRead marks settled jobs as delivered so their report is not injected again as
 // a follow-up turn. A job still running stays eligible: the caller only saw status.
 func (r *SubAgentJobs) markRead(jobs []*subAgentJob) {
+	// Reading a settled job marks its report as delivered only when there is no
+	// durable outcome to lease (legacy/direct callers). Normal task_output calls
+	// reserve the outcome lease and let OnMessagesPersisted commit it, so a failed
+	// parent save never loses the report.
 	for _, job := range jobs {
 		if job == nil {
 			continue
 		}
 		job.mu.Lock()
-		if job.status != JobRunning {
+		if job.status != JobRunning && job.outcome == nil {
 			job.delivered = true
 		}
 		job.mu.Unlock()
@@ -886,6 +906,10 @@ func (j *subAgentJob) describeMessageLocked() agentcore.AgentMessage {
 	if task := clipLine(j.Description(), 160); task != "" {
 		fmt.Fprintf(&b, "task: %s\n", task)
 	}
+	var outcomeIDs []string
+	if j.outcome != nil {
+		outcomeIDs = []string{j.outcome.OutcomeID}
+	}
 	if j.err != nil {
 		if j.outcome != nil {
 			b.WriteString("status: " + j.outcome.Status + "\n")
@@ -896,15 +920,19 @@ func (j *subAgentJob) describeMessageLocked() agentcore.AgentMessage {
 		}
 	} else {
 		b.WriteString("status: done\n")
-		b.WriteString("report:\n" + j.result)
+		if j.outcome != nil {
+			fmt.Fprintf(&b, "outcome_id: %s\n", j.outcome.OutcomeID)
+		}
+		b.WriteString("report:\n" + redact.Redact(j.result))
 	}
 	// Origin marks this as a harness-injected turn, not something the human typed:
 	// the model must see it as input, but a resumed session must not replay the
 	// child's report behind a "you" gutter as if the user had said it.
 	return agentcore.UserMessage{
-		RoleField: agentcore.RoleUser,
-		Content:   agentcore.ContentList{agentcore.NewTextContent(b.String())},
-		Origin:    agentcore.UserMessageOriginSubAgentReport,
+		RoleField:  agentcore.RoleUser,
+		Content:    agentcore.ContentList{agentcore.NewTextContent(b.String())},
+		Origin:     agentcore.UserMessageOriginSubAgentReport,
+		OutcomeIDs: outcomeIDs,
 	}
 }
 
@@ -942,14 +970,16 @@ func (r *SubAgentJobs) FollowUpMessages(ctx context.Context, _ *agentcore.AgentC
 		return nil
 	}
 	scope := subAgentOwnerScopeFrom(ctx)
-	if msgs := r.deliverCompleted(scope); len(msgs) > 0 {
-		return msgs
+	if batch := r.ReserveFollowUpMessagesNow(ctx, nil); batch != nil {
+		// Legacy/direct callers have no driver persistence callbacks. Append and
+		// commit the lease immediately so their report is delivered exactly once.
+		batch.Appended()
+		batch.DurableAck()
+		return batch.Messages
 	}
 	if !r.pending(subAgentRunMarkerFrom(ctx), scope) {
 		return nil
 	}
-	// Wait for the next state change (a completion), bounded by the run's ctx or
-	// woken early by the caller when it has input to deliver first.
 	r.mu.Lock()
 	changed := r.changed
 	r.mu.Unlock()
@@ -960,7 +990,12 @@ func (r *SubAgentJobs) FollowUpMessages(ctx context.Context, _ *agentcore.AgentC
 	case <-ctx.Done():
 		return nil
 	}
-	return r.deliverCompleted(scope)
+	if batch := r.ReserveFollowUpMessagesNow(ctx, nil); batch != nil {
+		batch.Appended()
+		batch.DurableAck()
+		return batch.Messages
+	}
+	return nil
 }
 
 // statusLines renders the registry as a table for task_output (no job id given).
@@ -1031,5 +1066,74 @@ func (r *SubAgentJobs) TakeDeliveries(ctx context.Context) []agentcore.AgentMess
 	if r == nil {
 		return nil
 	}
-	return r.deliverCompleted(subAgentOwnerScopeFrom(ctx))
+	batch := r.ReserveFollowUpMessagesNow(ctx, nil)
+	if batch == nil {
+		return nil
+	}
+	batch.Appended()
+	batch.DurableAck()
+	return batch.Messages
+}
+
+// jobVisibleInContext reports whether job belongs to ctx's session/owner/scope.
+func (r *SubAgentJobs) jobVisibleInContext(ctx context.Context, job *subAgentJob) bool {
+	if job == nil {
+		return false
+	}
+	scope := subAgentOwnerScopeFrom(ctx)
+	if scope != nil && job.ownerScope != nil && job.ownerScope != scope {
+		return false
+	}
+	curSession := agentcore.SessionIDFromContext(ctx)
+	explicitScope, hasExplicit := ctx.Value(subAgentScopeKey{}).(SubAgentScope)
+	if hasExplicit {
+		if job.scopeKind != "" && (job.scopeKind != explicitScope.Kind || job.scopeToken != explicitScope.Token) {
+			return false
+		}
+	} else if curSession != "" {
+		if job.originSessionID != "" && job.originSessionID != curSession {
+			return false
+		}
+		if job.originSessionID == "" && job.scopeKind == SubAgentScopeSession {
+			return false
+		}
+	}
+	// With neither a session id nor an explicit scope the caller is a direct
+	// caller/test (production hosts and /btw always carry one); owner-scope
+	// isolation still applies above.
+	return true
+}
+
+// ListForContext returns the background jobs visible to ctx's owner/session
+// scope, preserving start order.
+func (r *SubAgentJobs) ListForContext(ctx context.Context) []*subAgentJob {
+	if r == nil {
+		return nil
+	}
+	r.recoverForContext(ctx)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]*subAgentJob, 0, len(r.order))
+	for _, id := range r.order {
+		job := r.jobs[id]
+		if job != nil && r.jobVisibleInContext(ctx, job) {
+			out = append(out, job)
+		}
+	}
+	return out
+}
+
+// GetForContext resolves one background job in ctx's owner/session scope.
+func (r *SubAgentJobs) GetForContext(ctx context.Context, id string) (*subAgentJob, bool) {
+	if r == nil {
+		return nil, false
+	}
+	r.recoverForContext(ctx)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	job := r.jobs[id]
+	if job == nil || !r.jobVisibleInContext(ctx, job) {
+		return nil, false
+	}
+	return job, true
 }

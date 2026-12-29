@@ -74,6 +74,27 @@ type RunConfig struct {
 	// GetSteeringMessages is pulled after each turn's tool execution and injected
 	// before the next turn (pi per-turn semantics, FR-8).
 	GetSteeringMessages func(ctx context.Context) []agentcore.AgentMessage
+	// ReserveSteeringMessages is the durable delivery counterpart of
+	// GetSteeringMessages: the loop calls Appended after appending the batch and
+	// Release on any path that does not append it.
+	ReserveSteeringMessages func(ctx context.Context, agentCtx *agentcore.AgentContext) *DeliveryBatch
+	// ReserveFollowUpMessages is the durable delivery counterpart of
+	// GetFollowUpMessages.
+	ReserveFollowUpMessages func(ctx context.Context, agentCtx *agentcore.AgentContext) *DeliveryBatch
+	// OnToolResultsAppended runs on the loop goroutine right after tool results
+	// are appended to agentCtx.Messages (used by the out-of-band outcome ledger).
+	OnToolResultsAppended func(ctx context.Context, agentCtx *agentcore.AgentContext, results []agentcore.ToolResultMessage)
+	// OnToolResultsDiscarded runs when tool results were produced but never
+	// appended; reserved outcome leases are released.
+	OnToolResultsDiscarded func(ctx context.Context, results []agentcore.ToolResultMessage)
+	// OnMessagesPersisted / OnMessagesPersistenceFailed are driver callbacks.
+	// They are invoked on every persistence attempt for the exact persisted or
+	// attempted message slice; the runtime loop itself does not call them.
+	OnMessagesPersisted         func(ctx context.Context, msgs []agentcore.AgentMessage)
+	OnMessagesPersistenceFailed func(ctx context.Context, msgs []agentcore.AgentMessage, err error)
+	// OnLoopExit runs when the loop goroutine exits; it releases reservations
+	// that were never appended and never judges persistence.
+	OnLoopExit func(ctx context.Context)
 	// PrepareNextTurn runs after each turn_end and may swap context / model /
 	// thinkingLevel for the next turn (FR-6).
 	PrepareNextTurn func(ctx context.Context, agentCtx *agentcore.AgentContext) *TurnUpdate
@@ -189,6 +210,11 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 			cfg.Notice(warning)
 		}
 	}
+	// Carry the session id on the run context so sub-agent outcome delivery and
+	// tool calls resolve the current session scope (not just tools that inject it).
+	if cfg.SessionID != "" && agentcore.SessionIDFromContext(ctx) == "" {
+		ctx = agentcore.WithSessionID(ctx, cfg.SessionID)
+	}
 	// Background jobs remember which foreground run launched them. This lets a
 	// later run deliver old reports without waiting for unrelated running jobs.
 	ctx = withSubAgentRunMarker(ctx)
@@ -201,6 +227,9 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 	}
 	startIdx := len(agentCtx.Messages)
 	runStarted := time.Now()
+	if cfg.OnLoopExit != nil {
+		defer cfg.OnLoopExit(ctx)
+	}
 	runLog := logging.Resolve(ctx).With("component", "agent.loop", "session_id", agentcore.SessionIDFromContext(ctx), "model", cfg.Model)
 	runLog.Info("agent run start", "messages", len(agentCtx.Messages), "tools", len(agentCtx.Tools))
 	defer func() {
@@ -426,6 +455,9 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 				agentCtx.Messages = append(agentCtx.Messages, tr)
 				record(tr)
 			}
+			if cfg.OnToolResultsAppended != nil && len(toolResults) > 0 {
+				cfg.OnToolResultsAppended(ctx, agentCtx, toolResults)
+			}
 			if err := emit(agentcore.TurnEndEvent{Message: assistant, ToolResults: toolResults}); err != nil {
 				finish()
 				return
@@ -442,8 +474,18 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 			// Feed the tool results back into the next turn.
 		}
 
-		// Inner loop settled: consult follow-up messages.
-		if cfg.GetFollowUpMessages != nil {
+		// Inner loop settled: consult follow-up messages. The durable reserve seam
+		// wins when installed; legacy GetFollowUpMessages remains for tests and
+		// sessionless/ephemeral drivers.
+		if cfg.ReserveFollowUpMessages != nil {
+			if batch := cfg.ReserveFollowUpMessages(ctx, agentCtx); batch != nil {
+				appended := appendDeliveryBatch(agentCtx, batch, record)
+				if appended {
+					cfg.compactionBlocked = false
+					continue // outer loop with the follow-ups as new input
+				}
+			}
+		} else if cfg.GetFollowUpMessages != nil {
 			if follow := cfg.GetFollowUpMessages(ctx, agentCtx); len(follow) > 0 {
 				agentCtx.Messages = append(agentCtx.Messages, follow...)
 				record(follow...)
@@ -479,19 +521,46 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 	finish()
 }
 
+// appendDeliveryBatch appends a reserved delivery batch exactly once and marks
+// it appended; on any non-append path its leases are released. It returns
+// whether messages were appended.
+func appendDeliveryBatch(agentCtx *agentcore.AgentContext, batch *DeliveryBatch, record func(...agentcore.AgentMessage)) bool {
+	if batch == nil {
+		return false
+	}
+	defer batch.Release()
+	if len(batch.Messages) == 0 {
+		return false
+	}
+	agentCtx.Messages = append(agentCtx.Messages, batch.Messages...)
+	if record != nil {
+		record(batch.Messages...)
+	}
+	batch.Appended()
+	return true
+}
+
 // afterTurn runs the per-turn hooks after a turn_end. When hadToolExecution is
 // true it first pulls getSteeringMessages and injects them before the next turn
 // (pi per-turn semantics). It then applies prepareNextTurn, runs auto-compaction
 // when the context has outgrown its window, and finally consults
 // shouldStopAfterTurn, returning true when the run should end.
 func afterTurn(ctx context.Context, agentCtx *agentcore.AgentContext, cfg *RunConfig, hadToolExecution bool, emit func(agentcore.AgentEvent) error, emitFinal func(agentcore.AgentEvent), tel *telemetry, record func(...agentcore.AgentMessage)) (stop bool) {
-	if hadToolExecution && cfg.GetSteeringMessages != nil {
-		if steer := cfg.GetSteeringMessages(ctx); len(steer) > 0 {
-			agentCtx.Messages = append(agentCtx.Messages, steer...)
-			if record != nil {
-				record(steer...)
+	if hadToolExecution {
+		if cfg.ReserveSteeringMessages != nil {
+			if batch := cfg.ReserveSteeringMessages(ctx, agentCtx); batch != nil {
+				if appendDeliveryBatch(agentCtx, batch, record) {
+					cfg.compactionBlocked = false
+				}
 			}
-			cfg.compactionBlocked = false
+		} else if cfg.GetSteeringMessages != nil {
+			if steer := cfg.GetSteeringMessages(ctx); len(steer) > 0 {
+				agentCtx.Messages = append(agentCtx.Messages, steer...)
+				if record != nil {
+					record(steer...)
+				}
+				cfg.compactionBlocked = false
+			}
 		}
 	}
 	if cfg.PrepareNextTurn != nil {
@@ -618,6 +687,7 @@ func maybeAutoCompact(ctx context.Context, agentCtx *agentcore.AgentContext, cfg
 	// Name the reason in the events so the TUI/status panel can explain a
 	// compaction the user did not expect ("custom policy", "input budget guard").
 	reason := autoCompactReason(outcome)
+	logging.Resolve(ctx).With("component", "agent.compaction", "session_id", cfg.SessionID).Info("auto compaction trigger", "reason", reason, "tokens_before", before, "messages", len(agentCtx.Messages))
 	// Persist the live context before the first summarization request so a real
 	// user request folded into the checkpoint is independently recoverable. A
 	// persistence failure is permanent: report it as a closed compaction and do

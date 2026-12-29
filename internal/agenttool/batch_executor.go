@@ -16,8 +16,10 @@ package agenttool
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/roberChen/pigo/internal/agentcore"
+	"github.com/roberChen/pigo/internal/logging"
 )
 
 // ForceSequential, when true, makes the whole batch run serially regardless of
@@ -34,6 +36,12 @@ func ExecuteToolCalls(ctx context.Context, cfg BatchConfig, calls []agentcore.Ag
 	if len(calls) == 0 {
 		return nil, false
 	}
+	batchStart := time.Now()
+	batchLog := logging.Resolve(ctx).With("component", "tool.batch")
+	batchLog.Debug("tool batch start", "calls", len(calls))
+	defer func() {
+		batchLog.Info("tool batch end", "calls", len(calls), "duration_ms", time.Since(batchStart).Milliseconds())
+	}()
 
 	results := make([]agentcore.ToolResultMessage, len(calls))
 	terminates := make([]bool, len(calls))
@@ -41,6 +49,7 @@ func ExecuteToolCalls(ctx context.Context, cfg BatchConfig, calls []agentcore.Ag
 	if cfg.ForceSequential || batchRequiresSequential(cfg.Registry, calls) {
 		for i, call := range calls {
 			if ctx.Err() != nil {
+				batchLog.Info("tool batch aborted", "at_index", i, "calls", len(calls), "error", ctx.Err())
 				// Abort: fill the remaining calls with aborted error results so
 				// every tool call still gets a result message.
 				for j := i; j < len(calls); j++ {

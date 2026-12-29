@@ -290,10 +290,10 @@ func TestP2c_JobScopeIsolatesHosts(t *testing.T) {
 	}
 }
 
-// TestP2c_JobScopeSurvivesNewSession is the counterpart within one host: a /new
-// keeps the host's job scope, so a surviving background job's report still
-// reaches the next session's run on that host.
-func TestP2c_JobScopeSurvivesNewSession(t *testing.T) {
+// TestP2c_JobScopeDoesNotCrossNewSession verifies /new creates a new origin
+// session: a job launched under session A is never injected into session B,
+// while resuming A still delivers A's pending report.
+func TestP2c_JobScopeDoesNotCrossNewSession(t *testing.T) {
 	t.Setenv("PIGO_HOME", t.TempDir())
 	jobs := runtime.NewSubAgentJobs()
 	release := make(chan struct{})
@@ -322,6 +322,7 @@ func TestP2c_JobScopeSurvivesNewSession(t *testing.T) {
 		items, _ := hh.SubAgentsSnapshot()
 		return len(items) == 1
 	})
+	firstSessionID := hh.Snapshot().Session.ID
 	if !hh.Cancel() {
 		t.Fatal("Cancel() = false with a run in flight")
 	}
@@ -337,7 +338,18 @@ func TestP2c_JobScopeSurvivesNewSession(t *testing.T) {
 	if res, err := h.Submit(ctx, SubmitRequest{Raw: "next session"}); err != nil || res.State != SubmitStarted {
 		t.Fatalf("Submit after /new = (%+v, %v), want SubmitStarted", res, err)
 	}
-	waitFor(t, "the next session's run to consume the report", func() bool {
+	waitFor(t, "the next session's run to settle", func() bool { return log.count(isDoneFrame) >= 2 && hh.runIsNil() })
+	if got := parent.requestContaining("scoped child report"); got != 0 {
+		t.Fatalf("new session B received A's report %d time(s), want 0", got)
+	}
+	// Resume A: its pending report is still deliverable there.
+	if _, err := h.Resume(ctx, firstSessionID); err != nil {
+		t.Fatalf("Resume(%q): %v", firstSessionID, err)
+	}
+	if res, err := h.Submit(ctx, SubmitRequest{Raw: "back in A"}); err != nil || res.State != SubmitStarted {
+		t.Fatalf("Submit after resume = (%+v, %v), want SubmitStarted", res, err)
+	}
+	waitFor(t, "resumed A to consume its report", func() bool {
 		return parent.requestContaining("scoped child report") >= 1
 	})
 }

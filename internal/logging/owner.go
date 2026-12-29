@@ -169,6 +169,13 @@ func CleanupDead(rootDir string, minAge time.Duration) (int, error) {
 	if rootDir == "" {
 		return 0, errors.New("logging: empty log root")
 	}
+	if info, lerr := os.Lstat(rootDir); lerr == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return 0, errors.New("logging: log root is not a real directory")
+		}
+	} else if !os.IsNotExist(lerr) {
+		return 0, lerr
+	}
 	entries, err := os.ReadDir(rootDir)
 	if err != nil {
 		if os.IsNotExist(err) {

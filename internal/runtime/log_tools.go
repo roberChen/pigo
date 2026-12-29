@@ -25,6 +25,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -72,12 +73,35 @@ const (
 	sessionLogMaxMetaStringBytes = 128
 )
 
+// Snapshot enumeration bounds. A log root with an unbounded number of process
+// directories, shard files or junk entries must not be able to make one
+// log_read call enumerate and stat without limit (spec §3.9 DoS bound), so the
+// snapshot reads root and process directories in fixed batches and stops at
+// these limits, reporting snapshot_truncated/scan_truncated in meta. They are
+// variables only so tests can lower them without creating thousands of files;
+// production never changes them.
+var (
+	logSnapshotMaxDirs  = 4096 // root directory entries examined per snapshot
+	logSnapshotMaxFiles = 4096 // process-directory entries examined per snapshot
+)
+
+const logSnapshotReadBatch = 256
+
+// Errors returned when a log/session path is not a safe regular file. They are
+// sentinels so callers can map them to tool-specific error text.
+var (
+	errLogPathSymlink    = errors.New("refusing to follow a symbolic link")
+	errLogPathNotRegular = errors.New("not a regular file")
+)
+
 // LogReadTool exposes the structured runtime log directory to the model.
 //
 // LogDir overrides the log root (the run passes its configured LogDir here);
-// when empty the tool falls back to logging.RootDir() and then
-// logging.DefaultDir(). SessionDir overrides session.DefaultDir() for the
-// descendant-lineage lookup used by scope=session.
+// when empty the tool uses this process's configured logging root
+// (logging.RootDir()). It never falls back to logging.DefaultDir(): an
+// unconfigured process errors instead of reading unrelated old process
+// directories from the default home log dir. SessionDir overrides
+// session.DefaultDir() for the descendant-lineage lookup used by scope=session.
 type LogReadTool struct {
 	LogDir     string
 	SessionDir string
@@ -155,6 +179,7 @@ type logReadMeta struct {
 	Matched            int    `json:"matched"`
 	Truncated          bool   `json:"truncated"`
 	ScanTruncated      bool   `json:"scan_truncated"`
+	SnapshotTruncated  bool   `json:"snapshot_truncated,omitempty"`
 	PartialTailSkipped bool   `json:"partial_tail_skipped"`
 	RecordsSkipped     int    `json:"records_skipped"`
 	TimeMin            string `json:"time_min"`
@@ -297,7 +322,7 @@ func (t *LogReadTool) Execute(ctx context.Context, _ string, args json.RawMessag
 	if err != nil {
 		return agentcore.AgentToolResult{}, err
 	}
-	files, err := snapshotLogFiles(root)
+	files, snapshotTruncated, err := snapshotLogFiles(root)
 	if err != nil {
 		return agentcore.AgentToolResult{}, err
 	}
@@ -318,9 +343,15 @@ func (t *LogReadTool) Execute(ctx context.Context, _ string, args json.RawMessag
 	filters.hasFieldFilter = filters.component != "" || filters.sessionID != "" || filters.parentSessionID != "" ||
 		filters.jobID != "" || filters.toolCallID != "" || filters.subagent != "" || !since.IsZero() || !until.IsZero()
 
-	scan, err := scanLogFiles(ctx, files, filters, lines, int(maxBytes), maxScan)
+	scan, err := scanLogFiles(ctx, root, files, filters, lines, int(maxBytes), maxScan)
 	if err != nil {
 		return agentcore.AgentToolResult{}, err
+	}
+	if snapshotTruncated {
+		// The directory walk stopped at its enumeration bound before every
+		// shard was seen: the result is truncated even if the byte budget was
+		// not reached.
+		scan.scanTruncated = true
 	}
 
 	meta := logReadMeta{
@@ -328,6 +359,7 @@ func (t *LogReadTool) Execute(ctx context.Context, _ string, args json.RawMessag
 		Matched:            scan.matched,
 		Truncated:          scan.scanTruncated || scan.partialTailSkipped || scan.hadWrapped || scan.matched > len(scan.kept),
 		ScanTruncated:      scan.scanTruncated,
+		SnapshotTruncated:  snapshotTruncated,
 		PartialTailSkipped: scan.partialTailSkipped,
 		RecordsSkipped:     scan.recordsSkipped,
 		BytesScanned:       scan.bytesScanned,
@@ -347,8 +379,12 @@ func (t *LogReadTool) Execute(ctx context.Context, _ string, args json.RawMessag
 	}, nil
 }
 
-// resolveLogRoot picks the log root: explicit LogDir, then the configured
-// logging root, then the default (~/.pigo/logs or $PIGO_HOME/logs).
+// resolveLogRoot picks the log root: an explicit LogDir (the run wiring or a
+// test/tool pointing at a specific directory), then this process's configured
+// logging root. It deliberately does NOT fall back to logging.DefaultDir():
+// silence about the root (an unconfigured process, e.g. ACP/serve bootstrapping
+// that skipped Configure) must fail loudly instead of reading whatever old
+// process directories happen to sit in ~/.pigo/logs or $PIGO_HOME/logs.
 func (t *LogReadTool) resolveLogRoot() (string, error) {
 	if d := strings.TrimSpace(t.LogDir); d != "" {
 		return d, nil
@@ -356,10 +392,7 @@ func (t *LogReadTool) resolveLogRoot() (string, error) {
 	if d := logging.RootDir(); d != "" {
 		return d, nil
 	}
-	if d := logging.DefaultDir(); d != "" {
-		return d, nil
-	}
-	return "", errors.New("log_read: cannot resolve a log directory (no PIGO_HOME and no home directory)")
+	return "", errors.New("log_read: no log directory configured for this process and no LogDir was provided: logging is not configured (logging.Configure) and the default home log directory is not read implicitly; pass LogDir explicitly if you mean to inspect a directory")
 }
 
 func (t *LogReadTool) sessionStoreDir() string {
@@ -404,7 +437,11 @@ func (f logFilters) acceptsUnattributed() bool {
 
 // logFile is one part-N.jsonl file in the snapshot.
 type logFile struct {
-	path  string
+	path string
+	// rel is the slash-separated path relative to the log root, used to open
+	// the shard from an anchored directory descriptor so a symlinked process
+	// directory cannot redirect the read outside the validated root.
+	rel   string
 	size  int64
 	pid   int64
 	start int64
@@ -415,25 +452,32 @@ type logFile struct {
 // snapshotLogFiles snapshots the list and sizes of every part file under root,
 // in chronological order (process start, pid, reqSeq, part). A missing root is
 // an empty snapshot; a symlinked/non-directory root is refused.
-func snapshotLogFiles(root string) ([]logFile, error) {
-	info, err := os.Lstat(root)
+//
+// Enumeration is bounded (logSnapshotMaxDirs root entries, logSnapshotMaxFiles
+// process-directory entries) and reads directories in fixed batches so a log
+// root full of empty shards or junk entries cannot make one call enumerate
+// without limit. truncated reports that a bound was reached; the caller marks
+// the result scan_truncated.
+func snapshotLogFiles(rootDir string) ([]logFile, bool, error) {
+	root, err := openLogRootDir(rootDir)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, nil
+			return nil, false, nil
 		}
-		return nil, fmt.Errorf("log_read: stat log directory %s: %w", root, err)
+		return nil, false, err
 	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("log_read: log directory %s is a symbolic link", root)
-	}
-	if !info.IsDir() {
-		return nil, fmt.Errorf("log_read: log path %s is not a directory", root)
-	}
-	entries, err := os.ReadDir(root)
+	defer root.Close()
+
+	truncated := false
+	entries, rootTruncated, err := readDirBounded(root, ".", logSnapshotMaxDirs)
 	if err != nil {
-		return nil, fmt.Errorf("log_read: read log directory %s: %w", root, err)
+		return nil, false, fmt.Errorf("log_read: read log directory %s: %w", rootDir, err)
+	}
+	if rootTruncated {
+		truncated = true
 	}
 	var files []logFile
+	filesExamined := 0
 	for _, e := range entries {
 		if !strings.HasPrefix(e.Name(), "p-") {
 			continue
@@ -442,26 +486,42 @@ func snapshotLogFiles(root string) ([]logFile, error) {
 		if !ok {
 			continue
 		}
-		dirPath := filepath.Join(root, e.Name())
-		di, err := os.Lstat(dirPath)
+		dirRel := e.Name()
+		di, err := root.Lstat(dirRel)
 		if err != nil || di.Mode()&os.ModeSymlink != 0 || !di.IsDir() {
 			continue
 		}
-		parts, err := os.ReadDir(dirPath)
+		remaining := logSnapshotMaxFiles - filesExamined
+		if remaining <= 0 {
+			truncated = true
+			break
+		}
+		parts, partTruncated, err := readDirBounded(root, dirRel, remaining)
 		if err != nil {
 			continue
 		}
+		filesExamined += len(parts)
+		if partTruncated {
+			truncated = true
+		}
+		dirPath := filepath.Join(rootDir, dirRel)
 		for _, pe := range parts {
 			n, ok := parseLogPartName(pe.Name())
 			if !ok {
 				continue
 			}
-			p := filepath.Join(dirPath, pe.Name())
-			pi, err := os.Lstat(p)
+			rel := dirRel + "/" + pe.Name()
+			pi, err := root.Lstat(rel)
 			if err != nil || pi.Mode()&os.ModeSymlink != 0 || !pi.Mode().IsRegular() {
 				continue
 			}
-			files = append(files, logFile{path: p, size: pi.Size(), pid: pid, start: start, req: req, part: n})
+			p := filepath.Join(dirPath, pe.Name())
+			files = append(files, logFile{path: p, rel: rel, size: pi.Size(), pid: pid, start: start, req: req, part: n})
+		}
+		if partTruncated {
+			// The process-directory entry budget is exhausted; stop before
+			// touching further directories.
+			break
 		}
 	}
 	sort.Slice(files, func(i, j int) bool {
@@ -480,7 +540,162 @@ func snapshotLogFiles(root string) ([]logFile, error) {
 		}
 		return a.path < b.path
 	})
-	return files, nil
+	return files, truncated, nil
+}
+
+// readDirBounded lists at most limit entries of the directory rel under root,
+// reading in fixed batches so a directory with an unbounded number of entries
+// cannot be materialized in one allocation. truncated reports that more entries
+// exist beyond limit.
+func readDirBounded(root *os.Root, rel string, limit int) (entries []os.DirEntry, truncated bool, err error) {
+	if limit < 0 {
+		limit = 0
+	}
+	f, err := root.Open(rel)
+	if err != nil {
+		return nil, false, err
+	}
+	defer f.Close()
+	for {
+		remaining := limit - len(entries)
+		if remaining <= 0 {
+			// Probe once to tell "exactly at the limit" from "more remain".
+			extra, rerr := f.ReadDir(1)
+			if len(extra) > 0 {
+				truncated = true
+			}
+			if rerr != nil && rerr != io.EOF {
+				return entries, truncated, rerr
+			}
+			return entries, truncated, nil
+		}
+		n := remaining
+		if n > logSnapshotReadBatch {
+			n = logSnapshotReadBatch
+		}
+		part, rerr := f.ReadDir(n)
+		entries = append(entries, part...)
+		if rerr == io.EOF {
+			return entries, false, nil
+		}
+		if rerr != nil {
+			return entries, false, rerr
+		}
+	}
+}
+
+// openLogRootDir validates the log root (a real directory, never a symlink)
+// and opens it as an os.Root so every shard open is relative to an anchored
+// directory descriptor. The opened directory is compared with the pre-open
+// Lstat so a swap during the open is refused.
+func openLogRootDir(rootDir string) (*os.Root, error) {
+	info, err := os.Lstat(rootDir)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("log_read: log directory %s is a symbolic link", rootDir)
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("log_read: log path %s is not a directory", rootDir)
+	}
+	root, err := os.OpenRoot(rootDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("log_read: open log directory %s: %w", rootDir, err)
+	}
+	st, err := root.Stat(".")
+	if err != nil {
+		_ = root.Close()
+		return nil, fmt.Errorf("log_read: stat log directory %s: %w", rootDir, err)
+	}
+	if !st.IsDir() || !os.SameFile(info, st) {
+		_ = root.Close()
+		return nil, fmt.Errorf("log_read: log directory %s changed while opening", rootDir)
+	}
+	return root, nil
+}
+
+// openRegularInRoot opens rel under an anchored root as a regular file without
+// following a symbolic link in the final component. os.Root opens relative
+// paths component by component with openat(O_NOFOLLOW) on unix and
+// O_NOFOLLOW_ANY on Windows, so a symlink cannot escape the root; the pre-open
+// Lstat refuses a symlink final component, the fstat refuses a non-regular
+// descriptor, and the post-open Lstat + os.SameFile check refuses a path whose
+// final component was swapped for a symlink (or another file) while the open
+// was in flight.
+func openRegularInRoot(root *os.Root, rel, display string) (*os.File, error) {
+	rel = filepath.ToSlash(rel)
+	// No component of the relative path may be a symlink: the final component
+	// is checked below, intermediate directories here. os.Root itself refuses
+	// escapes outside the root, and this refuses even an in-root symlinked
+	// process directory swapped in after the snapshot.
+	if parts := strings.Split(rel, "/"); len(parts) > 1 {
+		for i := 0; i < len(parts)-1; i++ {
+			prefix := strings.Join(parts[:i+1], "/")
+			di, derr := root.Lstat(prefix)
+			if derr != nil {
+				return nil, derr
+			}
+			if di.Mode()&os.ModeSymlink != 0 {
+				return nil, fmt.Errorf("%s: %w", display, errLogPathSymlink)
+			}
+			if !di.IsDir() {
+				return nil, fmt.Errorf("%s: %w", display, errLogPathNotRegular)
+			}
+		}
+	}
+	before, err := root.Lstat(rel)
+	if err != nil {
+		return nil, err
+	}
+	if before.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%s: %w", display, errLogPathSymlink)
+	}
+	if !before.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s: %w", display, errLogPathNotRegular)
+	}
+	f, err := root.Open(rel)
+	if err != nil {
+		return nil, err
+	}
+	st, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if !st.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("%s: %w", display, errLogPathNotRegular)
+	}
+	after, err := root.Lstat(rel)
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if after.Mode()&os.ModeSymlink != 0 {
+		_ = f.Close()
+		return nil, fmt.Errorf("%s: %w", display, errLogPathSymlink)
+	}
+	if !after.Mode().IsRegular() || !os.SameFile(after, st) {
+		_ = f.Close()
+		return nil, fmt.Errorf("%s: changed while opening: %w", display, errLogPathNotRegular)
+	}
+	return f, nil
+}
+
+// openRegularNoFollow opens path as a regular file without following a symlink
+// in its final component, using the same anchored-root and identity checks as
+// openRegularInRoot.
+func openRegularNoFollow(path string) (*os.File, error) {
+	root, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return openRegularInRoot(root, filepath.Base(path), path)
 }
 
 // parseProcessDirName parses p-<pid>-<startUnixNano>-r<reqSeq>.
@@ -613,9 +828,22 @@ func readLogLine(br *bufio.Reader, allocCap int64, previewCap int) (logLine, err
 
 // scanLogFiles scans the snapshot under an aggregate byte budget, filters
 // records and keeps the newest `lines` matching records in (time,pid,seq)
-// order.
-func scanLogFiles(ctx context.Context, files []logFile, filters logFilters, lines, maxBytes int, maxScanBytes int64) (logReadScan, error) {
+// order. Files are opened relative to an anchored root descriptor for rootDir
+// so a part path cannot be redirected through a symlinked process directory.
+func scanLogFiles(ctx context.Context, rootDir string, files []logFile, filters logFilters, lines, maxBytes int, maxScanBytes int64) (logReadScan, error) {
 	var scan logReadScan
+	var root *os.Root
+	if len(files) > 0 {
+		r, err := openLogRootDir(rootDir)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return scan, nil
+			}
+			return scan, err
+		}
+		defer r.Close()
+		root = r
+	}
 	remaining := maxScanBytes
 	allocCap := int64(maxBytes)
 	if allocCap < logReadMaxDecodeBytes {
@@ -643,7 +871,7 @@ func scanLogFiles(ctx context.Context, files []logFile, filters logFilters, line
 			readLen = remaining
 			budgetLimited = true
 		}
-		f, err := openLogPartFile(file.path)
+		f, err := openLogPartFile(root, file)
 		if err != nil {
 			if os.IsNotExist(err) {
 				continue
@@ -858,10 +1086,18 @@ func matchLogRecord(m map[string]any, f logFilters) bool {
 	return true
 }
 
-// recordMatchesLineage reports whether any session-bearing field of m names the
-// current session or a descendant in lineage.
+// recordMatchesLineage reports whether m was emitted by the current session or
+// a descendant sub-agent session. A record that names its own session is
+// admitted only when that session is in lineage: a /fork or /clone top-level
+// session records its source in parent_session_id, so checking only the
+// parent/child fields would leak its records into the source session's scope.
+// Records without a session_id (events a sessionless subsystem emits about a
+// child) still match through parent_session_id/child_session_id.
 func recordMatchesLineage(m map[string]any, lineage map[string]bool) bool {
-	for _, key := range []string{"session_id", "parent_session_id", "child_session_id"} {
+	if sid := logValueString(m, "session_id"); sid != "" {
+		return lineage[sid]
+	}
+	for _, key := range []string{"parent_session_id", "child_session_id"} {
 		if id := logValueString(m, key); id != "" && lineage[id] {
 			return true
 		}
@@ -879,33 +1115,23 @@ func recordHasSessionFields(m map[string]any) bool {
 	return false
 }
 
-// openLogPartFile opens a log shard while refusing symlinks and non-regular
-// files.
-func openLogPartFile(path string) (*os.File, error) {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return nil, err
+// openLogPartFile opens one snapshot shard from the anchored log root without
+// following symlinks (openat O_NOFOLLOW / Windows O_NOFOLLOW_ANY through
+// os.Root) and refuses non-regular files. The pre-open Lstat, post-open fstat
+// and post-open Lstat + os.SameFile identity check close the symlink TOCTOU
+// window: a symlink swapped in for the shard after the snapshot is refused
+// instead of read.
+func openLogPartFile(root *os.Root, file logFile) (*os.File, error) {
+	if root == nil {
+		return nil, fmt.Errorf("%s: %w", file.path, errLogPathNotRegular)
 	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("refusing to follow symbolic link %s", path)
+	rel := file.rel
+	if rel == "" {
+		// Defensive: a logFile built without rel falls back to its base name
+		// under the root's process directory is impossible to anchor, so refuse.
+		return nil, fmt.Errorf("%s: cannot open a shard without a root-relative path", file.path)
 	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s is not a regular file", path)
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	fi, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return nil, err
-	}
-	if !fi.Mode().IsRegular() {
-		_ = f.Close()
-		return nil, fmt.Errorf("%s is not a regular file", path)
-	}
-	return f, nil
+	return openRegularInRoot(root, rel, file.path)
 }
 
 // buildLogReadEnvelope assembles {"meta":...,"records":[...]} within maxBytes,
@@ -1194,9 +1420,16 @@ func derefString(p *string) string {
 	return *p
 }
 
-// sessionDescendantSet returns current plus every session whose ParentSession
-// chain in storeDir reaches it (recursively). A missing/unreadable store simply
-// leaves the set as {current}.
+// sessionDescendantSet returns current plus every sub-agent session whose
+// ParentSession chain in storeDir reaches it (recursively). A missing or
+// unreadable store simply leaves the set as {current}.
+//
+// Only sessions whose header names a sub-agent (Header.IsSubAgent, i.e.
+// SubAgent != "") are followed. A store Fork/Clone creates a top-level session
+// that records its source in ParentSession but has no SubAgent: it is a peer
+// conversation, not a descendant the source session may read (spec §3.9,
+// session_log authorization), so the edge is rejected and any sub-agent child
+// hanging off that fork is unreachable from current as well.
 func sessionDescendantSet(current, storeDir string) map[string]bool {
 	set := map[string]bool{}
 	if current == "" {
@@ -1219,7 +1452,15 @@ func sessionDescendantSet(current, storeDir string) map[string]bool {
 	}
 	children := map[string][]string{}
 	for _, h := range headers {
-		if h.ID == "" || h.ParentSession == "" {
+		if h.ID == "" || h.ParentSession == "" || h.ID == current {
+			continue
+		}
+		if !h.IsSubAgent() {
+			// /fork and /clone top-level sessions carry ParentSession but no
+			// SubAgent; they are not sub-agent descendants.
+			continue
+		}
+		if h.ID == h.ParentSession {
 			continue
 		}
 		children[h.ParentSession] = append(children[h.ParentSession], h.ID)
@@ -1243,8 +1484,9 @@ func sessionDescendantSet(current, storeDir string) map[string]bool {
 // scanner (session.ScanEntriesBounded / ScanTailBounded).
 //
 // SessionDir overrides session.DefaultDir(). Jobs, when non-nil, lets job_id
-// resolve a background job's child session; without it job_id is rejected with
-// a clear message.
+// resolve a background job's child session (only a job launched by the current
+// session/owner scope resolves); without it job_id is rejected with a clear
+// message.
 type SessionLogTool struct {
 	SessionDir string
 	Jobs       *SubAgentJobs
@@ -1458,7 +1700,7 @@ func (t *SessionLogTool) Execute(ctx context.Context, _ string, args json.RawMes
 	targetID := current
 	switch {
 	case jobID != "":
-		childID, err := t.resolveJobChildSession(jobID)
+		childID, err := t.resolveJobChildSession(ctx, jobID)
 		if err != nil {
 			return agentcore.AgentToolResult{}, err
 		}
@@ -1469,21 +1711,21 @@ func (t *SessionLogTool) Execute(ctx context.Context, _ string, args json.RawMes
 	if err := session.ValidateID(targetID); err != nil {
 		return agentcore.AgentToolResult{}, fmt.Errorf("session_log: invalid session id: %w", err)
 	}
-	path := filepath.Join(dir, session.FileName(targetID))
-	if err := checkSessionFile(path, targetID); err != nil {
-		return agentcore.AgentToolResult{}, err
-	}
+	// Authorize the lineage before touching the target file so an unauthorized
+	// caller cannot probe session-file existence. Only the current session and
+	// recursively verified descendant sub-agent sessions pass (a /fork or
+	// /clone top-level session is a peer, not a descendant).
 	if targetID != current {
 		lineage := sessionDescendantSet(current, dir)
 		if !lineage[targetID] {
 			return agentcore.AgentToolResult{}, fmt.Errorf("session_log: session %q is not the current session or one of its descendant sub-agent sessions", targetID)
 		}
 	}
-	fi, err := os.Stat(path)
+	path := filepath.Join(dir, session.FileName(targetID))
+	fileSize, err := checkSessionFile(path, targetID)
 	if err != nil {
-		return agentcore.AgentToolResult{}, fmt.Errorf("session_log: stat session %s: %w", targetID, err)
+		return agentcore.AgentToolResult{}, err
 	}
-	fileSize := fi.Size()
 
 	var scan sessionLogScan
 	if tail > 0 {
@@ -1560,15 +1802,21 @@ func (t *SessionLogTool) sessionDir() string {
 }
 
 // resolveJobChildSession maps a background job id to its child session id. It
-// only works when a job registry was wired into the tool, and the eventual
-// lineage check still confines the read to the current session's descendants.
-func (t *SessionLogTool) resolveJobChildSession(jobID string) (string, error) {
+// only works when a job registry was wired into the tool, and the resolved job
+// must belong to the current session and owner scope: the registry is shared
+// across runs in a host, so a bare Get would resolve another session's job.
+// The eventual lineage check still confines the read to the current session's
+// true sub-agent descendants.
+func (t *SessionLogTool) resolveJobChildSession(ctx context.Context, jobID string) (string, error) {
 	if t.Jobs == nil {
 		return "", fmt.Errorf("session_log: job_id %q cannot be resolved in this run (no job registry); pass session_id instead", jobID)
 	}
 	job, ok := t.Jobs.Get(jobID)
 	if !ok {
 		return "", fmt.Errorf("session_log: unknown job %q", jobID)
+	}
+	if !sessionLogJobInScope(ctx, job) {
+		return "", fmt.Errorf("session_log: job %q is not visible in the current session scope", jobID)
 	}
 	_, _, _, sessionID, _ := job.Snapshot()
 	if sessionID == "" {
@@ -1582,23 +1830,73 @@ func (t *SessionLogTool) resolveJobChildSession(jobID string) (string, error) {
 	return sessionID, nil
 }
 
-// checkSessionFile verifies the target session file exists, is regular and is
-// not a symbolic link.
-func checkSessionFile(path, id string) error {
-	info, err := os.Lstat(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return fmt.Errorf("session_log: unknown session %q (no session file)", id)
+// sessionLogJobInScope reports whether job was launched by the session (and,
+// when the caller carries one, owner scope) of ctx. A job whose origin session
+// cannot be established is refused: the tool may only resolve jobs of the
+// current session.
+func sessionLogJobInScope(ctx context.Context, job *subAgentJob) bool {
+	if job == nil {
+		return false
+	}
+	current := agentcore.SessionIDFromContext(ctx)
+	if current == "" {
+		return false
+	}
+	if owner := subAgentOwnerScopeFrom(ctx); owner != nil {
+		if job.ownerScope == nil || !sameOwnerScope(job.ownerScope, owner) {
+			return false
 		}
-		return fmt.Errorf("session_log: stat session %q: %w", id, err)
 	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("session_log: session %q: refusing to follow a symbolic link", id)
+	if job.runCtx == nil {
+		return false
 	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("session_log: session %q: not a regular file", id)
+	return agentcore.SessionIDFromContext(job.runCtx) == current
+}
+
+// sameOwnerScope compares two opaque owner scopes without risking a panic on a
+// non-comparable dynamic type.
+func sameOwnerScope(a, b any) bool {
+	if a == nil || b == nil {
+		return false
 	}
-	return nil
+	ta := reflect.TypeOf(a)
+	if ta != reflect.TypeOf(b) {
+		return false
+	}
+	if ta.Comparable() {
+		return a == b
+	}
+	return reflect.DeepEqual(a, b)
+}
+
+// checkSessionFile verifies the target session file exists, is a regular file
+// and is not a symbolic link, and returns its size. The file is opened without
+// following a symlink in the final component (anchored open, fstat + post-open
+// Lstat os.SameFile identity check), so a symlink swapped in after an earlier
+// check is refused instead of read.
+func checkSessionFile(path, id string) (int64, error) {
+	f, err := openRegularNoFollow(path)
+	if err != nil {
+		switch {
+		case os.IsNotExist(err):
+			return 0, fmt.Errorf("session_log: unknown session %q (no session file)", id)
+		case errors.Is(err, errLogPathSymlink):
+			return 0, fmt.Errorf("session_log: session %q: refusing to follow a symbolic link", id)
+		case errors.Is(err, errLogPathNotRegular):
+			return 0, fmt.Errorf("session_log: session %q: not a regular file", id)
+		default:
+			return 0, fmt.Errorf("session_log: stat session %q: %w", id, err)
+		}
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return 0, fmt.Errorf("session_log: stat session %q: %w", id, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return 0, fmt.Errorf("session_log: session %q: not a regular file", id)
+	}
+	return fi.Size(), nil
 }
 
 // sessionHeaderViewOf builds the bounded header view.

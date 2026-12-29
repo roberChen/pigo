@@ -202,6 +202,9 @@ type agentHost struct {
 	// idleAutoRuns counts consecutive synthetic idle report runs since the last
 	// human prompt (guarded by stateMu).
 	idleAutoRuns int
+	// idleGen increments on every idle-predicate change; the watcher rechecks it
+	// after reserving delivery leases (phase-2).
+	idleGen atomic.Uint64
 	// runSeq names runs: each RunID is allocated in the critical section that
 	// registers the run, so a front-end can correlate a Done with its RunStarted.
 	runSeq uint64
@@ -538,6 +541,15 @@ type activeRun struct {
 	// the loop, so one cancellation reaches the provider request, the compaction
 	// it triggers and the question tool alike.
 	ctx context.Context
+	// autoRun marks a synthetic idle sub-agent report run (Origin=subagent_report).
+	// Owner detach cancels only such runs, never a human run or an async child.
+	autoRun bool
+	// cancelCause records why an auto-run was cancelled (ErrOwnerDetached when
+	// the owner detached). Guarded by stateMu.
+	cancelCause error
+	// deliveryBatch carries the durable reservations for a synthetic idle report
+	// run until the pump appends the messages and the driver persists them.
+	deliveryBatch *runtime.DeliveryBatch
 }
 
 // maintKind names the single maintenance operation that may be in flight. There

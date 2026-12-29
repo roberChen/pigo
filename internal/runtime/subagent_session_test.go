@@ -169,8 +169,21 @@ func TestSubAgentWithoutParentSessionIsNotPersisted(t *testing.T) {
 	if got := agentcore.ContentToText(res.Content); got != "report" {
 		t.Errorf("result = %q, want the child report", got)
 	}
-	if res.Details != nil {
-		t.Errorf("details = %#v, want none without a parent session", res.Details)
+	// v6: successful results carry the full structured outcome in Details even
+	// without a backing parent session; Durable=false and no child session id
+	// make the non-persisted state explicit.
+	details, ok := res.Details.(map[string]any)
+	if !ok {
+		t.Fatalf("details = %T, want outcome map", res.Details)
+	}
+	if durable, _ := details["durable"].(bool); durable {
+		t.Errorf("durable = true without a parent session: %#v", details)
+	}
+	if _, hasSession := details["sessionId"]; hasSession {
+		t.Errorf("sessionId should be absent without a parent session: %#v", details)
+	}
+	if outcome, _ := details["outcome"].(*SubAgentOutcome); outcome == nil || outcome.ChildSessionID != "" {
+		t.Errorf("outcome = %#v, want non-nil with empty child session", details["outcome"])
 	}
 	store, err := session.OpenDefaultStore()
 	if err != nil {

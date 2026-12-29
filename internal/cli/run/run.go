@@ -19,11 +19,13 @@ import (
 	"github.com/roberChen/pigo/internal/cli/config"
 	"github.com/roberChen/pigo/internal/diag"
 	"github.com/roberChen/pigo/internal/hooks"
+	"github.com/roberChen/pigo/internal/logging"
 	"github.com/roberChen/pigo/internal/mcp"
 	"github.com/roberChen/pigo/internal/memory"
 	"github.com/roberChen/pigo/internal/plugin"
 	"github.com/roberChen/pigo/internal/provider"
 	"github.com/roberChen/pigo/internal/runtime"
+	"github.com/roberChen/pigo/internal/session"
 	"github.com/roberChen/pigo/internal/sessionshell"
 	"github.com/roberChen/pigo/internal/trust"
 )
@@ -335,6 +337,19 @@ func setupEnv(ctx context.Context, cwd, model, baseURL, protocol, providerName, 
 			jobs = state.SubAgentJobs
 		} else {
 			jobs = runtime.NewSubAgentJobs()
+		}
+		jobs.SetSessionStoreDir(session.DefaultDir())
+		for _, tl := range tools {
+			switch v := tl.(type) {
+			case *runtime.SessionLogTool:
+				v.Jobs = jobs
+				v.SessionDir = session.DefaultDir()
+			case *runtime.LogReadTool:
+				v.SessionDir = session.DefaultDir()
+				if dir := logging.RootDir(); dir != "" {
+					v.LogDir = dir
+				}
+			}
 		}
 		// One parent-side context serves both the per-call resolver and the
 		// configured agents: a task child and a named-agent child therefore resolve
@@ -1139,7 +1154,12 @@ func NewConfig(model, providerName string, thinking agentcore.ThinkingLevel, pro
 	// job reports (waiting for the next completion while work is outstanding) and
 	// queues each due reminder as a normal user turn. With neither configured the
 	// seam stays unwired.
-	cfg.GetFollowUpMessages = FollowUps(jobs, sched)
+	if jobs != nil {
+		cfg.ReserveFollowUpMessages = ReserveFollowUps(jobs, sched)
+		AttachSubAgentOutcomes(&cfg, jobs)
+	} else {
+		cfg.GetFollowUpMessages = FollowUps(jobs, sched)
+	}
 	// Live MCP tool refresh: a server may change its tool list mid-run.
 	AttachMCP(&cfg, mcpMgr)
 	return cfg
@@ -1201,6 +1221,70 @@ func FollowUps(jobs *runtime.SubAgentJobs, sched *agenttool.Schedule) func(ctx c
 			return msgs
 		}
 		return sched.FollowUpMessages(ctx, agentCtx)
+	}
+}
+
+// ReserveFollowUps composes durable sub-agent outcome reservation with the
+// session-local reminder seam. Sub-agent reports reserve leases first; due
+// reminders become an unleased batch. It returns nil when neither is wired.
+func ReserveFollowUps(jobs *runtime.SubAgentJobs, sched *agenttool.Schedule) func(ctx context.Context, agentCtx *agentcore.AgentContext) *runtime.DeliveryBatch {
+	if jobs == nil {
+		return nil
+	}
+	return func(ctx context.Context, agentCtx *agentcore.AgentContext) *runtime.DeliveryBatch {
+		if b := jobs.ReserveFollowUpMessagesWait(ctx, agentCtx); b != nil {
+			return b
+		}
+		if sched != nil {
+			if msgs := sched.FollowUpMessages(ctx, agentCtx); len(msgs) > 0 {
+				return &runtime.DeliveryBatch{Messages: msgs}
+			}
+		}
+		return nil
+	}
+}
+
+// AttachSubAgentOutcomes installs the out-of-band outcome ledger callbacks onto
+// a RunConfig. Drivers call OnMessagesPersisted/OnMessagesPersistenceFailed at
+// each persistence attempt after installing these callbacks.
+func AttachSubAgentOutcomes(cfg *runtime.RunConfig, jobs *runtime.SubAgentJobs) {
+	if cfg == nil || jobs == nil {
+		return
+	}
+	prevAppend := cfg.OnToolResultsAppended
+	cfg.OnToolResultsAppended = func(ctx context.Context, agentCtx *agentcore.AgentContext, results []agentcore.ToolResultMessage) {
+		if prevAppend != nil {
+			prevAppend(ctx, agentCtx, results)
+		}
+		jobs.OnToolResultsAppended(ctx, results)
+	}
+	prevDiscard := cfg.OnToolResultsDiscarded
+	cfg.OnToolResultsDiscarded = func(ctx context.Context, results []agentcore.ToolResultMessage) {
+		if prevDiscard != nil {
+			prevDiscard(ctx, results)
+		}
+		jobs.OnToolResultsDiscarded(ctx, results)
+	}
+	prevExit := cfg.OnLoopExit
+	cfg.OnLoopExit = func(ctx context.Context) {
+		if prevExit != nil {
+			prevExit(ctx)
+		}
+		jobs.OnLoopExit(ctx)
+	}
+	prevPersist := cfg.OnMessagesPersisted
+	cfg.OnMessagesPersisted = func(ctx context.Context, msgs []agentcore.AgentMessage) {
+		if prevPersist != nil {
+			prevPersist(ctx, msgs)
+		}
+		jobs.OnMessagesPersisted(ctx, msgs)
+	}
+	prevFail := cfg.OnMessagesPersistenceFailed
+	cfg.OnMessagesPersistenceFailed = func(ctx context.Context, msgs []agentcore.AgentMessage, err error) {
+		if prevFail != nil {
+			prevFail(ctx, msgs, err)
+		}
+		jobs.OnMessagesPersistenceFailed(ctx, msgs, err)
 	}
 }
 

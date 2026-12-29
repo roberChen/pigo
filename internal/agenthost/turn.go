@@ -2,6 +2,7 @@ package agenthost
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -33,6 +34,14 @@ import (
 // critical section that registered the run; `run` shadows the run package inside
 // this file, which is why the package is imported as runcli here.
 func (h *agentHost) pump(run *activeRun) {
+	// Snapshot the durable delivery batch under stateMu (the watcher installs it
+	// before unlocking and starting the pump).
+	h.stateMu.Lock()
+	deliveryBatch := run.deliveryBatch
+	h.stateMu.Unlock()
+	if deliveryBatch != nil {
+		defer deliveryBatch.Release()
+	}
 	fin := sync.OnceFunc(func() {
 		// The post-Done pop side: the test-only stop sits before the lock is
 		// taken, so a test can hold the run's exit open while a Submit lands (or
@@ -90,6 +99,14 @@ func (h *agentHost) pump(run *activeRun) {
 	// Tag the run with this host's job scope so background sub-agent jobs it
 	// launches are isolated from any other host sharing the registry.
 	ctx = runtime.WithSubAgentOwnerScope(ctx, h.jobScope)
+	// A synthetic idle sub-agent report run is unattended: mark it so the
+	// permission gate fails closed instead of invoking an interactive Approver,
+	// and install no Prompter asker below so the question tool reports that no
+	// one can answer rather than hanging.
+	synthetic := run.prompt.Origin == agentcore.UserMessageOriginSubAgentReport
+	if synthetic {
+		ctx = withNonInteractiveRun(ctx)
+	}
 
 	// UserPromptSubmit runs before the prompt is committed to the context: a
 	// block aborts the turn without leaving a dangling user message, and the
@@ -127,6 +144,9 @@ func (h *agentHost) pump(run *activeRun) {
 	// starts producing frames, so a front-end that saw RunStarted can already see
 	// the prompt in the history. A hook-blocked prompt returned above and never
 	// reaches here, so it publishes nothing.
+	if deliveryBatch != nil {
+		deliveryBatch.Appended()
+	}
 	h.commitCurrentView()
 
 	tc, cfg := h.buildConfig(b)
@@ -160,7 +180,7 @@ func (h *agentHost) pump(run *activeRun) {
 	tr.onCompactionStart = func(attempt int) { h.enterAutoCompact(run, attempt) }
 	tr.onCompaction = func(ev agentcore.CompactionEvent) { h.settleCompaction(run, ev) }
 
-	if h.prompter != nil {
+	if h.prompter != nil && !synthetic {
 		ctx = agentcore.WithAskUser(ctx, h.prompter.Ask)
 	}
 	stream := runtime.StartRun(ctx, b.agentCtx, cfg)
@@ -201,6 +221,15 @@ func (h *agentHost) pump(run *activeRun) {
 	// runs before Done so a front-end reading history when it sees Done has the
 	// final conversation.
 	h.commitCurrentView()
+	// An auto-run stopped by owner detach carries its documented cause on Done
+	// so the front-end can distinguish it from a clean finish or a human cancel.
+	if cause := h.runCancelCause(run); cause != nil {
+		if err == nil {
+			err = cause
+		} else if !errors.Is(err, cause) {
+			err = errors.Join(err, cause)
+		}
+	}
 	h.emitDone(run, Done{RunID: run.runID, Err: err, SaveWarning: saveWarning})
 }
 

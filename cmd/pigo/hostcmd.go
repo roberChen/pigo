@@ -33,6 +33,7 @@ func isHostSubcommand(args []string) bool {
 // runHostSubcommand dispatches `serve`/`attach` and returns the process exit
 // code. args is os.Args.
 func runHostSubcommand(args []string, version string, out, errOut io.Writer) int {
+	defer configureCLILogging()()
 	switch args[1] {
 	case "serve":
 		return runServe(args[2:], version, out, errOut)
@@ -72,6 +73,7 @@ type serveFlags struct {
 	sessionCloseGrace     time.Duration
 	subTTL                time.Duration
 	eventTicketTTL        time.Duration
+	subAgentAutoIdle      bool
 }
 
 // splitFlagList flattens repeatable, comma-separated flag values into one list:
@@ -124,6 +126,7 @@ func runServe(args []string, version string, out, errOut io.Writer) int {
 	fs.DurationVar(&sf.sessionCloseGrace, "session-close-grace", 15*time.Second, "how long one session.close waits for the session to finalize")
 	fs.DurationVar(&sf.subTTL, "sub-ttl", 30*time.Second, "how long a subscription may wait before its SSE stream is opened")
 	fs.DurationVar(&sf.eventTicketTTL, "event-ticket-ttl", 10*time.Minute, "maximum lifetime of an SSE event ticket")
+	fs.BoolVar(&sf.subAgentAutoIdle, "subagent-auto-idle", false, "allow attached-owner remote sessions to auto-run completed background sub-agent reports while idle (opt-in; default off = deferred)")
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
 			return 0
@@ -162,6 +165,7 @@ func runServe(args []string, version string, out, errOut io.Writer) int {
 		Policy:             run.NewToolPolicy(resolved.allowedTools, resolved.disallowedTools),
 		SystemPrompt:       resolved.systemPrompt,
 		AppendSystemPrompt: resolved.appendSystemPrompt,
+		SubAgentAutoIdle:   sf.subAgentAutoIdle,
 	})
 	if err != nil {
 		fmt.Fprintf(errOut, "pigo serve: %v\n", err)

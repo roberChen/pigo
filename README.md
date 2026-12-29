@@ -399,7 +399,7 @@ pigo -P anthropic -m claude-3-5-sonnet-20241022 -p "..."
 | `memory_search` | 检索持久化记忆（`memory.enabled = false` 或 `--no-tools` 时不注册） |
 | `pigo_config` | 回显当前运行的生效配置：实际读取的配置文件（config.toml、全局/项目 config.json、pigorc、skills/plugins/memory 目录）、model/provider/endpoint、thinking 与输出格式、启用的工具及准入边界、skills、MCP 服务器（配置项 vs 实际连接）、hooks、自定义 sub-agent、memory/checkpoint/compaction。可用 `{"section": "hooks"}` 只看一节；只读，`--no-tools` 时不注册 |
 | `log_read` | 读取本进程/历史运行的结构化 `slog` JSONL 日志（默认只限当前会话及其子会话）：可按级别、组件、会话/job/tool call/subagent、时间过滤；输出固定为单个合法 JSON envelope `{"meta":...,"records":[...]}`，受 `lines`/`max_scan_bytes`/`max_bytes` 预算约束。日志不记录完整 prompt/助手正文，凭据字段会脱敏 |
-| `session_log` | 分页读取当前会话或其后代会话的 JSONL transcript（`session_id` 必填；`offset`/`limit` 或 `tail` 分页；`format=text|json`；`include_tools` 可过滤工具结果）。输出为单个合法 JSON envelope，受 `max_entry_bytes`/`max_scan_bytes`/`max_bytes` 预算约束；`/btw` 等无主会话场景无权读取 |
+| `session_log` | 分页读取当前会话或其后代会话的 JSONL transcript（`session_id` 省略时默认当前会话，`job_id` 可解析当前会话后台 job 的子会话；`offset`/`limit` 或 `tail` 分页；`format=text|json`；`include_tools` 可过滤工具结果）。输出为单个合法 JSON envelope，受 `max_entry_bytes`/`max_scan_bytes`/`max_bytes` 预算约束；`/btw` 等无主会话场景无权读取 |
 | `task` | 派发通用子 Agent，子 Agent 继承父级工具边界且不能再次派发。必填 `mode`：`"sync"` 阻塞到报告返回，`"async"` 立即返回 job id（用 `task_output` 收取）。可选 `agent` 指定以哪个自定义 agent 为模板，并用 `model` / `provider` / `system_prompt` / `tools` / `thinking_level` / `context_window` / `timeout` / `isolation` 逐次覆盖它的任意属性。TUI 里 `task` 工具卡会在报告之上完整列出本次调用实际下发的每个参数与 prompt（折叠与展开一致，不截断），报告在折叠/展开时分别按 10/40 行预算渲染 Markdown |
 
 > **查可用模型**：`/models` 会按 provider 分组列出预设目录，并在组标题上标注该 provider 的凭据是否就绪
@@ -530,7 +530,7 @@ pigo attach --tui
 pigo attach --tui 20260720-1530-abcd
 ```
 
-`serve` 与 `attach` 拥有独立的参数面（`pigo serve --help` / `pigo attach --help`）：`serve` 额外接受 `--daemon`、`--dir`、`--permission-timeout`、`--ask-timeout`，并复用普通运行的全部装配参数（`-m` / `--provider` / `--base-url` / `-n` / `--allowed-tools` / `--system-prompt` 等，语义完全一致）；`attach` 接受 `--dir`、`--list`/`-l`、`--tui`、`--cwd`/`-C`、`--model`/`-m`。
+`serve` 与 `attach` 拥有独立的参数面（`pigo serve --help` / `pigo attach --help`）：`serve` 额外接受 `--daemon`、`--dir`、`--permission-timeout`、`--ask-timeout`、`--subagent-auto-idle`，并复用普通运行的全部装配参数（`-m` / `--provider` / `--base-url` / `-n` / `--allowed-tools` / `--system-prompt` 等，语义完全一致）；`attach` 接受 `--dir`、`--list`/`-l`、`--tui`、`--cwd`/`-C`、`--model`/`-m`。
 
 `attach` 默认是行式客户端：输入提问回车即跑一轮，回答流式打印；`/sessions` 列出本连接的会话，`/exit` 或 Ctrl-D 断开（会话历史留在磁盘上，随时可以 `attach <id>` 或 `--resume` 回来），Ctrl-C 取消正在跑的那一轮（空闲时断开连接）。`--cwd`/`--model` 只作用于新建的会话。
 
@@ -686,6 +686,7 @@ curl -N "http://127.0.0.1:8787/v2/events?subscription=<subscriptionId>&ticket=<t
 - `--http-observer-token-file <path>`：使用既有的 observer token 文件；默认空 = 生成 `<dir>/http.observer.token`。
 - `--http-observer-history`：额外授予 observer `session.history`（`session.view` 仍 owner-only；默认 false）。
 - `--lease-ttl`（默认 60s）：HTTP lease 的滑动 TTL。
+- `--subagent-auto-idle`（默认 false）：服务端显式 opt-in，只对 Owner 在线的会话启用空闲子 Agent 报告自动运行（`agenthost.Spec.OwnerAttached/OwnerWake`）；未开启或 Owner 不在线时保持 Deferred。
 - `--reconnect-grace`（默认 30s）：SSE 断流后保留多久等重连。
 - `--session-idle-ttl`（默认 5m）：无主会话保留多久后回收。
 - `--session-close-grace`（默认 15s）：一次 `session.close` 等会话收口的上限。

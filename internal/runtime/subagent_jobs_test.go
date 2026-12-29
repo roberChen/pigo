@@ -333,6 +333,10 @@ func TestFollowUpDoesNotWaitForPreviousRun(t *testing.T) {
 	}
 }
 
+// TestSubAgentJobsShutdownCancelsDetachedJob verifies session shutdown cancels a
+// detached child and still delivers its detailed cancelled outcome. The v6
+// delivery contract requires every terminal outcome (including cancellation) to
+// reach the parent; only an explicit auto-run user cancel suppresses retries.
 func TestSubAgentJobsShutdownCancelsDetachedJob(t *testing.T) {
 	child := newGatedProvider("too late")
 	tool, jobs, ctx := backgroundTool(t, child)
@@ -351,12 +355,26 @@ func TestSubAgentJobsShutdownCancelsDetachedJob(t *testing.T) {
 	if status != JobFailed || err == nil {
 		t.Fatalf("shutdown job = %s, %v", status, err)
 	}
-	if msgs := jobs.FollowUpMessages(context.Background(), nil); len(msgs) != 0 {
-		t.Fatalf("shutdown job leaked into a later run: %+v", msgs)
+	msgs := jobs.FollowUpMessages(context.Background(), nil)
+	if len(msgs) != 1 {
+		t.Fatalf("cancelled shutdown outcome not delivered: %+v", msgs)
+	}
+	msg, ok := msgs[0].(agentcore.UserMessage)
+	if !ok || len(msg.OutcomeIDs) != 1 {
+		t.Fatalf("cancelled follow-up = %+v, want UserMessage with one OutcomeID", msgs[0])
+	}
+	text := agentcore.ContentToText(msg.Content)
+	for _, want := range []string{"status: cancelled", "error_class: cancelled", "outcome_id: " + msg.OutcomeIDs[0]} {
+		if !strings.Contains(text, want) {
+			t.Errorf("cancelled follow-up missing %q:\n%s", want, text)
+		}
 	}
 }
 
-func TestCancelledJobNotDeliveredToNextRun(t *testing.T) {
+// TestCancelledJobDeliveredToNextRun verifies a cancelled job's detailed outcome
+// is delivered as a follow-up (subagent dispatch reliability §3.3: every
+// terminal outcome, including cancelled/aborted, reaches the main agent).
+func TestCancelledJobDeliveredToNextRun(t *testing.T) {
 	jobs := NewSubAgentJobs()
 	ctx, cancel := context.WithCancel(context.Background())
 	started := make(chan struct{})
@@ -371,8 +389,15 @@ func TestCancelledJobNotDeliveredToNextRun(t *testing.T) {
 		t.Fatal("a cancelled job keeps the next run alive")
 	}
 	<-job.done
-	if msgs := jobs.FollowUpMessages(context.Background(), nil); len(msgs) != 0 {
-		t.Fatalf("cancelled job leaked into next run: %+v", msgs)
+	msgs := jobs.FollowUpMessages(context.Background(), nil)
+	if len(msgs) != 1 {
+		t.Fatalf("cancelled outcome delivered %d messages, want 1: %+v", len(msgs), msgs)
+	}
+	text := agentcore.ContentToText(msgs[0].(agentcore.UserMessage).Content)
+	for _, want := range []string{"status: cancelled", "error_class: cancelled", "context canceled"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("cancelled follow-up missing %q:\n%s", want, text)
+		}
 	}
 	status, _, _, _, err := job.Snapshot()
 	if status != JobFailed || err == nil {

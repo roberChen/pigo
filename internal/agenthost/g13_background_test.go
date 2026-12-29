@@ -162,121 +162,108 @@ type SubAgentJobHandles struct {
 	parent *taskScriptProvider
 }
 
-// TestG13_BackgroundJobSurvivesSessionSwitch is the locked-in current behaviour:
-// a background job started in one session keeps running across /new (and across
-// /resume), stays visible in SubAgentsSnapshot throughout, and its completion
-// report is delivered to the next session's run.
-func TestG13_BackgroundJobSurvivesSessionSwitch(t *testing.T) {
+// TestG13_BackgroundJobReportStaysInOriginSession verifies the v6 origin-isolation
+// contract: a background job survives a session switch and keeps running, but
+// its report is delivered only to the origin session (A), never to a /new
+// session (B). Resuming A makes the pending report visible on A's next prompt.
+func TestG13_BackgroundJobReportStaysInOriginSession(t *testing.T) {
 	t.Run("across /new", func(t *testing.T) {
-		runBackgroundJobAcrossSwitch(t, func(ctx context.Context, h *agentHost, firstSessionID string) {
-			if _, err := h.NewSession(ctx); err != nil {
-				t.Fatalf("NewSession: %v", err)
-			}
-			if got := h.Snapshot().Session.ID; got == firstSessionID {
-				t.Fatalf("NewSession left the host on %q", got)
-			}
-		})
-	})
-	t.Run("across /resume", func(t *testing.T) {
-		runBackgroundJobAcrossSwitch(t, func(ctx context.Context, h *agentHost, firstSessionID string) {
-			// Leave and come back: the job must survive both switches.
-			if _, err := h.NewSession(ctx); err != nil {
-				t.Fatalf("NewSession: %v", err)
-			}
-			if got := h.Snapshot().Session.ID; got == firstSessionID {
-				t.Fatalf("NewSession left the host on %q", got)
-			}
-			if _, err := h.Resume(ctx, firstSessionID); err != nil {
-				t.Fatalf("Resume(%q): %v", firstSessionID, err)
-			}
-			if got := h.Snapshot().Session.ID; got != firstSessionID {
-				t.Fatalf("Resume left the host on %q, want %q", got, firstSessionID)
-			}
-		})
-	})
-}
-
-// runBackgroundJobAcrossSwitch runs the shared G13 scenario: start a gated
-// background job, switch session through doSwitch, release the child, and check
-// that the next session's run consumes the old job's report.
-func runBackgroundJobAcrossSwitch(t *testing.T, doSwitch func(ctx context.Context, h *agentHost, firstSessionID string)) {
-	t.Helper()
-	hh, fx := newBackgroundJobHost(t)
-	log := newEventLog(hh)
-	ctx := context.Background()
-
-	// 1. Start the background job from a parent run.
-	if res, err := hh.Submit(ctx, SubmitRequest{Raw: "start a background job"}); err != nil || res.State != SubmitStarted {
-		t.Fatalf("Submit = (%+v, %v), want SubmitStarted", res, err)
-	}
-	select {
-	case <-fx.child.started:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the background child never started")
-	}
-
-	// 2. The live row is visible while the child is gated.
-	var jobID string
-	waitFor(t, "the live sub-agent row", func() bool {
-		items, _ := hh.SubAgentsSnapshot()
-		if len(items) == 0 {
-			return false
+		hh, fx := newBackgroundJobHost(t)
+		log := newEventLog(hh)
+		ctx := context.Background()
+		if res, err := hh.Submit(ctx, SubmitRequest{Raw: "start a background job"}); err != nil || res.State != SubmitStarted {
+			t.Fatalf("Submit = (%+v, %v), want SubmitStarted", res, err)
 		}
-		jobID = items[0].ID
-		return true
+		select {
+		case <-fx.child.started:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the background child never started")
+		}
+		waitFor(t, "the live sub-agent row", func() bool {
+			items, _ := hh.SubAgentsSnapshot()
+			return len(items) == 1
+		})
+		firstSessionID := hh.Snapshot().Session.ID
+		if !hh.Cancel() {
+			t.Fatal("Cancel() = false with a foreground run in flight")
+		}
+		waitFor(t, "the first run to end", func() bool {
+			return log.count(func(ev Event) bool { _, ok := ev.(Done); return ok }) == 1 && hh.runIsNil()
+		})
+		if _, err := hh.NewSession(ctx); err != nil {
+			t.Fatalf("NewSession: %v", err)
+		}
+		close(fx.child.release)
+		waitFor(t, "the child's row to retire", func() bool {
+			items, _ := hh.SubAgentsSnapshot()
+			return len(items) == 0
+		})
+		// B must not receive A's report.
+		if res, err := hh.Submit(ctx, SubmitRequest{Raw: "prompt in new session B"}); err != nil || res.State != SubmitStarted {
+			t.Fatalf("Submit in B = (%+v, %v), want SubmitStarted", res, err)
+		}
+		waitFor(t, "B's run to end", func() bool {
+			return log.count(func(ev Event) bool { _, ok := ev.(Done); return ok }) == 2 && hh.runIsNil()
+		})
+		if got := fx.parent.requestContaining("child report body"); got != 0 {
+			t.Fatalf("B received A's sub-agent report %d time(s), want 0", got)
+		}
+		if got := fx.parent.requestContaining(runtime.SubAgentReportHeader); got != 0 {
+			t.Fatalf("B received a sub-agent report header %d time(s), want 0", got)
+		}
+		// Resuming A and prompting there delivers the pending report once.
+		if _, err := hh.Resume(ctx, firstSessionID); err != nil {
+			t.Fatalf("Resume(%q): %v", firstSessionID, err)
+		}
+		if got := hh.Snapshot().Session.ID; got != firstSessionID {
+			t.Fatalf("Resume left host on %q, want %q", got, firstSessionID)
+		}
+		if res, err := hh.Submit(ctx, SubmitRequest{Raw: "prompt in resumed session A"}); err != nil || res.State != SubmitStarted {
+			t.Fatalf("Submit in A = (%+v, %v), want SubmitStarted", res, err)
+		}
+		waitFor(t, "A to receive its pending report", func() bool {
+			return fx.parent.requestContaining("child report body") >= 1
+		})
+		if got := fx.parent.requestContaining(runtime.SubAgentReportHeader); got == 0 {
+			t.Fatal("A did not receive its background report header")
+		}
 	})
-	if jobID == "" {
-		t.Fatal("the live row has an empty id")
-	}
-	firstSessionID := hh.Snapshot().Session.ID
-	if firstSessionID == "" {
-		t.Fatal("the first session has no id")
-	}
 
-	// The foreground run does not settle while its background child is running
-	// (that is the follow-up seam's contract), so the operator interrupts it —
-	// which leaves the job alone — before switching sessions. /new needs an idle
-	// host anyway.
-	if !hh.Cancel() {
-		t.Fatal("Cancel() = false with a foreground run in flight")
-	}
-	waitFor(t, "the first run to end", func() bool {
-		return log.count(func(ev Event) bool { _, ok := ev.(Done); return ok }) == 1 && hh.runIsNil()
+	t.Run("across /resume", func(t *testing.T) {
+		hh, fx := newBackgroundJobHost(t)
+		log := newEventLog(hh)
+		ctx := context.Background()
+		if res, err := hh.Submit(ctx, SubmitRequest{Raw: "start a background job"}); err != nil || res.State != SubmitStarted {
+			t.Fatalf("Submit = (%+v, %v), want SubmitStarted", res, err)
+		}
+		select {
+		case <-fx.child.started:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the background child never started")
+		}
+		firstSessionID := hh.Snapshot().Session.ID
+		if !hh.Cancel() {
+			t.Fatal("Cancel() = false")
+		}
+		waitFor(t, "the first run to end", func() bool {
+			return log.count(func(ev Event) bool { _, ok := ev.(Done); return ok }) == 1 && hh.runIsNil()
+		})
+		if _, err := hh.NewSession(ctx); err != nil {
+			t.Fatalf("NewSession: %v", err)
+		}
+		close(fx.child.release)
+		waitFor(t, "the child's row to retire", func() bool {
+			items, _ := hh.SubAgentsSnapshot()
+			return len(items) == 0
+		})
+		if _, err := hh.Resume(ctx, firstSessionID); err != nil {
+			t.Fatalf("Resume(%q): %v", firstSessionID, err)
+		}
+		if res, err := hh.Submit(ctx, SubmitRequest{Raw: "resume prompt"}); err != nil || res.State != SubmitStarted {
+			t.Fatalf("Submit after resume = (%+v, %v), want SubmitStarted", res, err)
+		}
+		waitFor(t, "resumed session to consume its report", func() bool {
+			return fx.parent.requestContaining("child report body") >= 1
+		})
 	})
-
-	// 3. Switch session while the child is still running. The live row is not
-	// lost by the switch: the job registry is a shared collaborator, not part of
-	// the swapped binding.
-	doSwitch(ctx, hh, firstSessionID)
-	items, _ := hh.SubAgentsSnapshot()
-	if len(items) != 1 || items[0].ID != jobID {
-		t.Fatalf("SubAgentsSnapshot after the switch = %+v, want the same live row %q", items, jobID)
-	}
-	// 4. Let the child finish. Its report is now pending in the registry.
-	close(fx.child.release)
-	waitFor(t, "the child's row to retire", func() bool {
-		items, _ := hh.SubAgentsSnapshot()
-		return len(items) == 0
-	})
-
-	// 5. The new session's next run consumes the report. The follow-up seam is
-	// the only delivery path — nothing pushes a report — so a prompt has to be
-	// submitted for it to be observable.
-	before := fx.parent.requestCount()
-	if res, err := hh.Submit(ctx, SubmitRequest{Raw: "next prompt in the new session"}); err != nil || res.State != SubmitStarted {
-		t.Fatalf("Submit in the new session = (%+v, %v), want SubmitStarted", res, err)
-	}
-	waitFor(t, "the new session's run to consume the report", func() bool {
-		return fx.parent.requestContaining("A background sub-agent you started has finished.") >= 1
-	})
-	if got := fx.parent.requestCount(); got <= before {
-		t.Fatalf("the new session made no request (calls = %d)", got)
-	}
-	if got := fx.parent.requestContaining("child report body"); got == 0 {
-		t.Fatal("the old job's report never reached the new session's run")
-	}
-	// 6. And the job is fully retired: nothing is left in the projection.
-	if items, _ := hh.SubAgentsSnapshot(); len(items) != 0 {
-		t.Fatalf("SubAgentsSnapshot after the report was consumed = %+v, want empty", items)
-	}
 }

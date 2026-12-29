@@ -452,6 +452,11 @@ type SessionConfig struct {
 	Trust             *trust.Manager
 	// Prompter is handed to agenthost.New. The manager owns it (§3.3 item 3).
 	Prompter agenthost.Prompter
+	// ownerWatch is the manager-owned owner-attachment broadcast the production
+	// factory wires into agenthost.Spec.OwnerAttached/OwnerWake. It is unexported
+	// because only the package's own factory reads it; a custom SpecFactory may
+	// ignore it and provide its own OwnerAttached/OwnerWake.
+	ownerWatch *ownerWatch
 	// Approver is handed to the Spec. The manager owns it (§3.3 item 3).
 	Approver agenthost.Approver
 	// OnSnapshotChanged is the hub's coalescing hint: the factory wires it into

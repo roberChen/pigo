@@ -41,6 +41,7 @@ import (
 	"hash"
 	"io"
 	"os"
+	"path/filepath"
 
 	"github.com/roberChen/pigo/internal/agentcore"
 )
@@ -682,8 +683,23 @@ func readScanLine(br *bufio.Reader, maxEntryBytes int64) (scanLine, error) {
 }
 
 // openScanFile opens path while refusing symbolic links and non-regular files.
+//
+// The session directory is opened once as an os.Root and the file is opened
+// relative to that anchored descriptor, which uses openat with O_NOFOLLOW on
+// unix and O_NOFOLLOW_ANY on Windows: a symlink planted at the session file
+// cannot redirect the read outside the session store. The pre-open Lstat
+// refuses a symlink final component, the fstat refuses a non-regular
+// descriptor, and a post-open Lstat plus os.SameFile identity check refuses a
+// path whose final component was swapped for a symlink (or another file) while
+// the open was in flight, closing the Lstat-then-Open TOCTOU window.
 func openScanFile(path string) (*os.File, int64, error) {
-	info, err := os.Lstat(path)
+	base := filepath.Base(path)
+	root, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return nil, 0, fmt.Errorf("session: scan %s: %w", path, err)
+	}
+	defer root.Close()
+	info, err := root.Lstat(base)
 	if err != nil {
 		return nil, 0, fmt.Errorf("session: scan %s: %w", path, err)
 	}
@@ -693,7 +709,7 @@ func openScanFile(path string) (*os.File, int64, error) {
 	if !info.Mode().IsRegular() {
 		return nil, 0, fmt.Errorf("session: scan %s: not a regular file", path)
 	}
-	f, err := os.Open(path)
+	f, err := root.Open(base)
 	if err != nil {
 		return nil, 0, fmt.Errorf("session: scan %s: %w", path, err)
 	}
@@ -705,6 +721,19 @@ func openScanFile(path string) (*os.File, int64, error) {
 	if !fi.Mode().IsRegular() {
 		_ = f.Close()
 		return nil, 0, fmt.Errorf("session: scan %s: not a regular file", path)
+	}
+	after, err := root.Lstat(base)
+	if err != nil {
+		_ = f.Close()
+		return nil, 0, fmt.Errorf("session: scan %s: %w", path, err)
+	}
+	if after.Mode()&os.ModeSymlink != 0 {
+		_ = f.Close()
+		return nil, 0, fmt.Errorf("session: scan %s: refusing to follow a symbolic link", path)
+	}
+	if !after.Mode().IsRegular() || !os.SameFile(after, fi) {
+		_ = f.Close()
+		return nil, 0, fmt.Errorf("session: scan %s: file changed while opening (not a stable regular file)", path)
 	}
 	return f, fi.Size(), nil
 }

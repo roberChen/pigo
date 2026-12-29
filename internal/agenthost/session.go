@@ -12,6 +12,7 @@ import (
 	"github.com/roberChen/pigo/internal/cli/run"
 	"github.com/roberChen/pigo/internal/cli/ui"
 	"github.com/roberChen/pigo/internal/compaction"
+	"github.com/roberChen/pigo/internal/logging"
 	"github.com/roberChen/pigo/internal/provider"
 	"github.com/roberChen/pigo/internal/session"
 )
@@ -253,12 +254,13 @@ func (h *agentHost) startRunLocked(changed bool, pending *QueuedPrompt, noQueue 
 	h.runSeq++
 	ctx, cancel := context.WithCancel(context.Background())
 	run := &activeRun{
-		runID:  fmt.Sprintf("run-%d", h.runSeq),
-		prompt: p,
-		cancel: cancel,
-		phase:  phasePrompt,
-		done:   make(chan struct{}),
-		ctx:    ctx,
+		runID:   fmt.Sprintf("run-%d", h.runSeq),
+		prompt:  p,
+		cancel:  cancel,
+		phase:   phasePrompt,
+		done:    make(chan struct{}),
+		ctx:     ctx,
+		autoRun: p.Origin == agentcore.UserMessageOriginSubAgentReport,
 	}
 	h.run = run
 	if popped {
@@ -276,6 +278,7 @@ func (h *agentHost) startRunLocked(changed bool, pending *QueuedPrompt, noQueue 
 // /sh: a resume that ignored one of them would collide with the op that is
 // finishing right now.
 func (h *agentHost) maybeResumeLocked(changed bool) {
+	defer h.kickIdleSubAgentWatcher()
 	if h.closing || h.reporting > 0 || h.run != nil || h.maint != nil || h.gate.Active || h.shell != nil {
 		return
 	}
@@ -748,6 +751,7 @@ func (h *agentHost) persist() error {
 		return nil
 	}
 	store := h.store
+	jobs := h.jobs
 	header := b.header
 	msgs := b.agentCtx.Messages
 	curLeaf, persisted, compacted := b.curLeaf, b.persisted, b.compacted
@@ -758,6 +762,19 @@ func (h *agentHost) persist() error {
 	changed := false
 	var newLeaf string
 	compactionPath := compacted || persisted > len(msgs)
+	var attempted []agentcore.AgentMessage
+	if compactionPath {
+		attempted = append(attempted, msgs...)
+	} else if persisted < len(msgs) {
+		attempted = append(attempted, msgs[persisted:]...)
+	}
+	if len(attempted) == 0 && !compactionPath {
+		return nil
+	}
+	persistCtx := context.Background()
+	if header.ID != "" {
+		persistCtx = agentcore.WithSessionID(persistCtx, header.ID)
+	}
 	if compactionPath {
 		if tc != nil {
 			header.Model, header.Provider = tc.Model, tc.ProviderName
@@ -765,23 +782,31 @@ func (h *agentHost) persist() error {
 		header.UpdatedAt = time.Now().UTC()
 		leaf, err := h.persistCompacted(store, header, curLeaf, msgs)
 		if err != nil {
+			logging.Logger("agenthost.persist").Error("session persist failed", "session_id", header.ID, "error", err)
+			if jobs != nil {
+				jobs.OnMessagesPersistenceFailed(persistCtx, attempted, err)
+			}
 			return err
 		}
 		newLeaf, changed = leaf, true
 	} else {
 		tail := msgs[persisted:]
-		if len(tail) == 0 {
-			return nil
-		}
 		if tc != nil {
 			header.Model, header.Provider = tc.Model, tc.ProviderName
 		}
 		header.UpdatedAt = time.Now().UTC()
 		leaf, err := store.AppendBranch(header, curLeaf, tail)
 		if err != nil {
+			logging.Logger("agenthost.persist").Error("session persist failed", "session_id", header.ID, "error", err)
+			if jobs != nil {
+				jobs.OnMessagesPersistenceFailed(persistCtx, attempted, err)
+			}
 			return err
 		}
 		newLeaf, changed = leaf, true
+	}
+	if jobs != nil && len(attempted) > 0 {
+		jobs.OnMessagesPersisted(persistCtx, attempted)
 	}
 
 	// The resume hint checks the store (os.Stat), so it is computed off-lock: a

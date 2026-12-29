@@ -135,6 +135,7 @@ var envVarDocs = []fieldDoc{
 	{"PIGO_STREAM_IDLE_TIMEOUT", "duration", "Provider stream idle timeout."},
 	{"PIGO_PIGORC_TIMEOUT", "duration", "Deadline for evaluating the pigorc scripts (default 15s). Raise it for a script that fetches a model catalogue over the network."},
 	{"PIGO_DEBUG", "bool", "Debug output."},
+	{"PIGO_LOG_LEVEL", "string", "Structured slog JSONL log level: debug, info (default), warn or error."},
 	{"PIGO_EVENT_LOG", "path", "Event log file for diagnostics."},
 	{"PIGO_PERF", "bool", "Record latency instrumentation and, at the end of each run, report the slowest stages via diag (visible with PIGO_DEBUG). Read /perf for the live report."},
 	{"PIGO_PERF_LOG", "path", "JSONL file that receives one performance report per run; read when PIGO_PERF is set (recording itself is always on, this only persists it)."},

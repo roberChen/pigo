@@ -47,6 +47,11 @@ var (
 	// agentcore.ThinkingLevel values (or an empty one). It maps to invalid-params
 	// (spec-acp-osc §3.11, §4.1).
 	ErrInvalidThinking = errors.New("agenthost: invalid thinking level")
+	// ErrOwnerDetached is the cancellation cause of an idle sub-agent report run
+	// (a synthetic auto-run) stopped because the session owner detached before
+	// it completed. It is surfaced on Done.Err and only ever cancels synthetic
+	// auto-runs: a human run and a side thread's async children are untouched.
+	ErrOwnerDetached = errors.New("agenthost: session owner detached")
 )
 
 // ErrDetached is the same value as agentcore.ErrDetached, re-exported so a

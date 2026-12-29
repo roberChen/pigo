@@ -30,9 +30,10 @@ var ErrClosed = errors.New("jsonrpc: client closed")
 
 // Client is a JSON-RPC 2.0 client bound to a subprocess over its stdio.
 type Client struct {
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	stdout io.ReadCloser
+	cmd     *exec.Cmd
+	exitErr error
+	stdin   io.WriteCloser
+	stdout  io.ReadCloser
 
 	writeMu sync.Mutex // serializes writes to the child's stdin
 	nextID  atomic.Int64
@@ -306,6 +307,24 @@ func (c *Client) closedErr() error {
 	return ErrClosed
 }
 
+// PID returns the child process id, or 0 when the client has no process.
+func (c *Client) PID() int {
+	if c == nil || c.cmd == nil || c.cmd.Process == nil {
+		return 0
+	}
+	return c.cmd.Process.Pid
+}
+
+// ExitErr returns the child's wait error after Close (nil on a clean exit).
+func (c *Client) ExitErr() error {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.exitErr
+}
+
 // Close closes the child's stdin (signalling graceful shutdown), waits briefly
 // for the process to exit, and kills it if it does not. It is idempotent.
 func (c *Client) Close() error {
@@ -334,7 +353,10 @@ func (c *Client) Close() error {
 	defer grace.Stop()
 
 	select {
-	case <-waitErr:
+	case err := <-waitErr:
+		c.mu.Lock()
+		c.exitErr = err
+		c.mu.Unlock()
 		<-c.done
 		return nil
 	case <-c.done:
@@ -344,10 +366,16 @@ func (c *Client) Close() error {
 	}
 
 	select {
-	case <-waitErr:
+	case err := <-waitErr:
+		c.mu.Lock()
+		c.exitErr = err
+		c.mu.Unlock()
 	default:
 		_ = c.cmd.Process.Kill()
-		<-waitErr
+		err := <-waitErr
+		c.mu.Lock()
+		c.exitErr = err
+		c.mu.Unlock()
 	}
 	<-c.done
 	return nil

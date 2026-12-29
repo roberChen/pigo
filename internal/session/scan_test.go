@@ -472,3 +472,65 @@ func TestScanEntriesBoundedContextCancelled(t *testing.T) {
 		t.Fatalf("cancelled scan error = %v, want context.Canceled", err)
 	}
 }
+
+// TestScanRejectsSymlinkAndNonRegular verifies the read-side no-follow rule for
+// session files: a symlink at the final path component is refused by both
+// scanners (rather than followed), a non-regular entry is refused, and a
+// symlinked parent directory (legitimate home/tmp indirection) still works.
+func TestScanRejectsSymlinkAndNonRegular(t *testing.T) {
+	ctx := context.Background()
+	path, _, _, _ := writeScanSession(t, "real-scan", agentcore.MessageList{scanUserMsg("hello")})
+
+	// Symlinked session file (final component) is refused by both scanners.
+	linkDir := t.TempDir()
+	linkPath := filepath.Join(linkDir, FileName("link-scan"))
+	if err := os.Symlink(path, linkPath); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	for name, fn := range map[string]func() (ScanResult, error){
+		"forward": func() (ScanResult, error) {
+			return ScanEntriesBounded(ctx, linkPath, 0, 10, DefaultScanEntryBytes, DefaultScanBytes)
+		},
+		"tail": func() (ScanResult, error) {
+			return ScanTailBounded(ctx, linkPath, 10, DefaultScanEntryBytes, DefaultScanBytes)
+		},
+	} {
+		res, err := fn()
+		if err == nil {
+			t.Fatalf("%s scanner followed a symlinked session file: %+v", name, res)
+		}
+		if !strings.Contains(err.Error(), "symbolic link") {
+			t.Fatalf("%s scanner symlink error = %v, want symbolic-link refusal", name, err)
+		}
+	}
+
+	// A non-regular entry (here a directory with the session file name) is
+	// refused instead of opened.
+	dirPath := filepath.Join(t.TempDir(), FileName("dir-scan"))
+	if err := os.MkdirAll(dirPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ScanEntriesBounded(ctx, dirPath, 0, 10, DefaultScanEntryBytes, DefaultScanBytes); err == nil {
+		t.Fatal("forward scanner accepted a directory as a session file")
+	} else if !strings.Contains(err.Error(), "regular") {
+		t.Fatalf("forward scanner non-regular error = %v", err)
+	}
+	if _, err := ScanTailBounded(ctx, dirPath, 10, DefaultScanEntryBytes, DefaultScanBytes); err == nil {
+		t.Fatal("tail scanner accepted a directory as a session file")
+	}
+
+	// A symlinked parent directory is still followed (only the final component
+	// is anchored no-follow), so stores reached through a path symlink work.
+	parentLink := filepath.Join(t.TempDir(), "store-link")
+	if err := os.Symlink(filepath.Dir(path), parentLink); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	viaLink := filepath.Join(parentLink, filepath.Base(path))
+	res, err := ScanEntriesBounded(ctx, viaLink, 0, 10, DefaultScanEntryBytes, DefaultScanBytes)
+	if err != nil {
+		t.Fatalf("scan via symlinked parent directory: %v", err)
+	}
+	if len(res.Entries) != 1 {
+		t.Fatalf("scan via symlinked parent entries = %d, want 1", len(res.Entries))
+	}
+}

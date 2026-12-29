@@ -19,17 +19,21 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync/atomic"
 
 	"github.com/roberChen/pigo/internal/agentcore"
 	"github.com/roberChen/pigo/internal/agenttool"
 	"github.com/roberChen/pigo/internal/cli/run"
 	"github.com/roberChen/pigo/internal/diag"
 	"github.com/roberChen/pigo/internal/jsonrpc"
+	"github.com/roberChen/pigo/internal/logging"
 	"github.com/roberChen/pigo/internal/provider"
 	"github.com/roberChen/pigo/internal/runtime"
 	"github.com/roberChen/pigo/internal/sessionshell"
 	"github.com/roberChen/pigo/internal/toolsafety"
 )
+
+var subAgentRPCReqSeq atomic.Int64
 
 // RunSubAgentRPC is the `pigo --subagent-rpc` entry point. It reads
 // newline-delimited JSON-RPC requests from in, runs each sub-agent request, and
@@ -89,6 +93,30 @@ func handleSubAgentRequest(ctx context.Context, enc *json.Encoder, req *jsonrpc.
 		writeSubAgentError(enc, req.ID, -32602, "invalid params: prompt and model are required")
 		return
 	}
+	// Each request configures its own logger from explicit RPC fields (never the
+	// default ~/.pigo/logs in a scrubbed child process). Failed or cancelled runs
+	// still return a structured JSON-RPC result so the parent can merge partial
+	// report/session/stderr metadata.
+	reqCtx := ctx
+	if params.LogDir != "" {
+		seq := int(subAgentRPCReqSeq.Add(1))
+		level, _ := logging.LevelFromString(params.LogLevel)
+		opt := logging.Options{Dir: params.LogDir, ReqSeq: seq, Component: "subagent.rpc"}
+		if params.LogLevel != "" {
+			opt.Level = level
+		}
+		if err := logging.Configure(opt); err != nil {
+			diag.Diagf("subagent-rpc logging: %v", err)
+		} else {
+			defer func() { _ = logging.Close() }()
+		}
+	}
+	reqCtx = logging.WithLogger(reqCtx, logging.Logger("subagent.rpc").With(
+		"correlation", params.Correlation, "outcome_id", params.OutcomeID,
+		"tool_call_id", params.ToolCallID, "job_id", params.JobID,
+		"parent_session_id", firstNonEmpty(params.ParentSessionID, params.ParentSession),
+	))
+	ctx = reqCtx
 	// Resolve the provider the same way the CLI does, so the subprocess targets
 	// the same gateway the parent's NewRunConfig encoded. Credentials come from
 	// the inherited environment (the parent's env vars). A bare provider name
@@ -130,16 +158,27 @@ func handleSubAgentRequest(ctx context.Context, enc *json.Encoder, req *jsonrpc.
 	} else {
 		run.InstallHooks(&runCfg, set, run.HookDeps{ProjectDir: cwd, WarnLog: diag.Writer(), Shell: sh})
 	}
+	parentSession := firstNonEmpty(params.ParentSessionID, params.ParentSession)
 	res, err := runtime.RunSubAgentOncePersisted(ctx, params.SystemPrompt, params.Prompt, tools, runCfg, runtime.SubAgentSessionRun{
-		ParentSession: params.ParentSession,
+		ParentSession: parentSession,
 		ContinueID:    params.SessionID,
 		AgentName:     params.Agent,
 		StoreDir:      params.SessionDir,
 	})
-	if err != nil {
-		// A failed child run is an RPC error so the parent's defaultProcessCall
-		// returns a Go error and executeProcess marks the tool result IsError,
-		// matching goroutine mode's "failed run -> tool error" behavior.
+	if params.LogDir != "" {
+		res.LogDir = logging.ProcessDir()
+		if res.LogDir != "" {
+			res.LogPath = res.LogDir + "/" + logging.PartFileName(1)
+		}
+	}
+	if params.TentativeDir != "" && params.OutcomeID != "" {
+		if terr := runtime.WriteTentativeOutcome(params.TentativeDir, params.OutcomeID, res); terr != nil {
+			diag.Diagf("subagent-rpc tentative outcome: %v", terr)
+		}
+	}
+	if err != nil && res.Status == "" {
+		// Setup/validation failures before the loop have no structured child
+		// result; keep them as RPC errors.
 		writeSubAgentError(enc, req.ID, -32000, err.Error())
 		return
 	}
@@ -206,4 +245,13 @@ func filterBuiltinTools(tools []agentcore.AgentTool, names []string) []agentcore
 		}
 	}
 	return out
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
 }

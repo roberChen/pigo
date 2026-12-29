@@ -180,6 +180,7 @@ func (m *Manager) sessionConfig(lease *Lease, id, cwd, model, title string, resu
 		Trust:             m.cfg.Trust,
 		Prompter:          &prompter{m: m, sessionID: id, owner: m.ownerLookup(id)},
 		Approver:          &approver{m: m, sessionID: id, owner: m.ownerLookup(id)},
+		ownerWatch:        newOwnerWatch(true),
 	}
 	return cfg
 }

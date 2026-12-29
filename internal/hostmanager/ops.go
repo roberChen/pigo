@@ -148,6 +148,7 @@ func (m *Manager) opSessionCreate(ctx context.Context, lease *Lease, params json
 	hub.setHistory(hs.History, hs.ViewRev)
 
 	s := newSession(m, id, epoch, host, hub, now)
+	s.ownerWatch = cfg.ownerWatch
 	s.setTitle(p.Title)
 	m.register(s)
 	s.becomeOwner(lease, true)
@@ -513,6 +514,7 @@ func (m *Manager) loadPersisted(ctx context.Context, lease *Lease, id, mode stri
 	hub.setHistory(hs.History, hs.ViewRev)
 
 	s := newSession(m, id, epoch, host, hub, now)
+	s.ownerWatch = cfg.ownerWatch
 	// The host was assembled for this lease just now, with its own Spec.Approve
 	// seed and no previous owner: claim fresh so the takeover does not clear the
 	// seed it was just constructed with (D1, §3.4).

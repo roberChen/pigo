@@ -601,6 +601,18 @@ func containsString(ss []string, s string) bool {
 	return false
 }
 
+// configureCLILogging installs the default per-process slog destination and
+// returns its cleanup. It is used by every agent-serving entry point (normal
+// dispatch, pigo serve/attach and pigo acp); --subagent-rpc configures per
+// request from explicit RPC parameters instead.
+func configureCLILogging() func() {
+	if err := logging.Configure(logging.Options{}); err != nil {
+		diag.Diagf("logging: %v", err)
+		return func() {}
+	}
+	return func() { _ = logging.Close() }
+}
+
 // dispatch runs the resolved command and returns a process exit code, writing
 // diagnostics to errOut. It is the run-assembly seam: every path (list, REPL,
 // headless, subagent-rpc) is reached from here, so the CLI's behavior can be
@@ -615,11 +627,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 	// Agent runs write structured slog JSONL under the per-process log directory.
 	// --subagent-rpc deliberately skips this default and configures per request
 	// from its RPC parameters instead.
-	if err := logging.Configure(logging.Options{}); err != nil {
-		diag.Diagf("logging: %v", err)
-	} else {
-		defer func() { _ = logging.Close() }()
-	}
+	defer configureCLILogging()()
 
 	// --dream is the subprocess consolidation mode (SPEC §4.1/§4.2): run one
 	// memory-consolidation pass to completion, emit a single-line Report JSON on

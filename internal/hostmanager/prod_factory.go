@@ -45,6 +45,13 @@ type ProdConfig struct {
 	ConfigPrompts     []string
 	CliPrompts        []string
 	NoPromptTemplates bool
+
+	// SubAgentAutoIdle is the server's explicit idle-delivery opt-in for remote
+	// sessions. The zero value (false) keeps agenthost.SubAgentDeliveryDeferred,
+	// so an un-opted-in host never starts unsolicited sub-agent report runs. When
+	// true, a session whose owner is attached at assembly gets AutoIdle wired with
+	// the manager-owned owner attachment signal.
+	SubAgentAutoIdle bool
 }
 
 // prodFactory is the production SpecFactory.
@@ -96,6 +103,7 @@ func (f *prodFactory) NewSession(ctx context.Context, cfg SessionConfig) (agenth
 		CliPrompts:        f.cfg.CliPrompts,
 		NoPromptTemplates: f.cfg.NoPromptTemplates,
 	}
+	applyOwnerSubAgentDelivery(&spec, f.cfg.SubAgentAutoIdle, cfg)
 	if cfg.Resume {
 		spec.ResumeID = cfg.SessionID
 	} else {
@@ -111,4 +119,19 @@ func (f *prodFactory) NewSession(ctx context.Context, cfg SessionConfig) (agenth
 		return nil, err
 	}
 	return host, nil
+}
+
+// applyOwnerSubAgentDelivery wires the manager's owner attachment signal into
+// the per-session Spec. AutoIdle is enabled only when the server explicitly
+// opted in AND the owner is attached at assembly time; otherwise the session
+// stays Deferred (the remote/ACP safe default).
+func applyOwnerSubAgentDelivery(spec *agenthost.Spec, autoIdle bool, cfg SessionConfig) {
+	if spec == nil || cfg.ownerWatch == nil {
+		return
+	}
+	spec.OwnerAttached = cfg.ownerWatch.Attached
+	spec.OwnerWake = cfg.ownerWatch.Wake
+	if autoIdle && cfg.ownerWatch.Attached() {
+		spec.SubAgentDelivery = agenthost.SubAgentDeliveryAutoIdle
+	}
 }
