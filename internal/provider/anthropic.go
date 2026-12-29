@@ -27,8 +27,10 @@ package provider
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/roberChen/pigo/internal/agentcore"
+	"github.com/roberChen/pigo/internal/diag"
 )
 
 // anthropicBlockRef remembers which accumulated block an Anthropic content-block
@@ -260,17 +262,25 @@ func (d *AnthropicDecoder) onBlockStart(ev anthropicEvent) []StreamEvent {
 			block.thinking.WriteString(ev.ContentBlock.Thinking)
 		}
 	case "redacted_thinking":
-		d.turn.redactedThinking(ev.ContentBlock.Data)
 		d.refs[ev.Index] = &anthropicBlockRef{kind: ev.ContentBlock.Type}
+		if strings.TrimSpace(ev.ContentBlock.Data) == "" {
+			diag.Diagf("anthropic: dropping empty redacted_thinking block at index %d", ev.Index)
+			d.turn.endBlock()
+			return nil
+		}
+		d.turn.redactedThinking(ev.ContentBlock.Data)
 		return []StreamEvent{StreamThinkingEvent{Partial: d.turn.message()}}
 	case "tool_use":
 		block = d.turn.beginTool(ev.ContentBlock.ID, ev.ContentBlock.Name)
 	default:
 		// Server tool results, citations, images, … are not part of pigo's
-		// assistant content model; still record the index so a later delta does
-		// not open a stray block.
+		// assistant content model. Preserve an isolated text placeholder so the
+		// turn is honest and ordered, while keeping its index ref block-less so
+		// later deltas cannot leak into another block.
+		diag.Diagf("anthropic: unsupported content block %q at index %d", ev.ContentBlock.Type, ev.Index)
+		d.turn.standaloneText(unsupportedAnthropicBlockPlaceholder(ev.ContentBlock.Type, d.turn.responseModel))
 		d.refs[ev.Index] = &anthropicBlockRef{kind: ev.ContentBlock.Type}
-		return nil
+		return []StreamEvent{StreamTextEvent{Partial: d.turn.message()}}
 	}
 	d.refs[ev.Index] = &anthropicBlockRef{block: block, kind: ev.ContentBlock.Type}
 

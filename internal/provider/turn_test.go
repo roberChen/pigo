@@ -14,6 +14,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/roberChen/pigo/internal/agentcore"
@@ -648,11 +649,23 @@ data: {"type":"message_stop"}
 `
 	_, msg := feedSSE(t, NewAnthropicDecoder(), body)
 
-	if got := agentcore.ContentToText(msg.Content); got != "answer" {
-		t.Errorf("text = %q, want %q (the unmodeled block's delta must not leak into the answer)", got, "answer")
+	// C13: the unmodeled block is preserved as an isolated placeholder text
+	// block, but its delta still must not leak into the answer.
+	var texts []string
+	for _, c := range msg.Content {
+		if tc, ok := c.(agentcore.TextContent); ok {
+			texts = append(texts, tc.Text)
+		}
 	}
-	if got := contentKinds(msg.Content); !equalStrings(got, []string{"text"}) {
-		t.Errorf("content kinds = %v, want [text] (no stray block for an unmodeled type)", got)
+	want := []string{"answer", "[unsupported anthropic block: web_search_tool_result; model=m]"}
+	if !equalStrings(texts, want) {
+		t.Errorf("text blocks = %q, want %q", texts, want)
+	}
+	if got := contentKinds(msg.Content); !equalStrings(got, []string{"text", "text"}) {
+		t.Errorf("content kinds = %v, want [text text]", got)
+	}
+	if strings.Contains(agentcore.ContentToText(msg.Content), "LEAKED") {
+		t.Error("the unmodeled block's delta leaked into the answer")
 	}
 }
 
@@ -814,5 +827,105 @@ data: [DONE]
 	}
 	if final.StopReason != agentcore.StopReasonToolUse {
 		t.Errorf("terminal stop reason = %q, want tool_use", final.StopReason)
+	}
+}
+
+// TestAnthropicUnmodeledBlocksPreserveOrderAndIsolation covers C13: multiple
+// unknown block types keep their positions, become independent placeholders and
+// never masquerade as tools or signatures.
+func TestAnthropicUnmodeledBlocksPreserveOrderAndIsolation(t *testing.T) {
+	body := `event: message_start
+data: {"type":"message_start","message":{"id":"msg_u2","model":"claude-test","usage":{"input_tokens":2,"output_tokens":1}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"first"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: content_block_start
+data: {"type":"content_block_start","index":1,"content_block":{"type":"server_tool_use","id":"srv","name":"web_search"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"LEAK"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":1}
+
+event: content_block_start
+data: {"type":"content_block_start","index":2,"content_block":{"type":"citations","data":"opaque"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":2}
+
+event: content_block_start
+data: {"type":"content_block_start","index":3,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":3,"delta":{"type":"text_delta","text":"last"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":3}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+`
+	_, msg := feedSSE(t, NewAnthropicDecoder(), body)
+	var texts []string
+	for _, c := range msg.Content {
+		switch b := c.(type) {
+		case agentcore.TextContent:
+			texts = append(texts, b.Text)
+		case agentcore.ToolCallContent, agentcore.ThinkingContent:
+			t.Fatalf("unmodeled block fabricated %T", c)
+		}
+	}
+	want := []string{
+		"first",
+		"[unsupported anthropic block: server_tool_use; model=claude-test]",
+		"[unsupported anthropic block: citations; model=claude-test]",
+		"last",
+	}
+	if !equalStrings(texts, want) {
+		t.Fatalf("text ordering = %q, want %q", texts, want)
+	}
+	if strings.Contains(agentcore.ContentToText(msg.Content), "LEAK") {
+		t.Fatal("unmodeled delta leaked into the answer")
+	}
+}
+
+func TestAnthropicRedactedThinkingEmptyDataSkipped(t *testing.T) {
+	body := `event: message_start
+data: {"type":"message_start","message":{"id":"msg_r0","model":"m","usage":{"input_tokens":2,"output_tokens":1}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":""}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: content_block_start
+data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"answer"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":1}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+`
+	_, msg := feedSSE(t, NewAnthropicDecoder(), body)
+	if got := contentKinds(msg.Content); !equalStrings(got, []string{"text"}) {
+		t.Fatalf("content kinds = %v, want only [text]", got)
+	}
+	if got := agentcore.ContentToText(msg.Content); got != "answer" {
+		t.Fatalf("text = %q, want answer", got)
 	}
 }

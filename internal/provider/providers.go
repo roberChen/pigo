@@ -31,6 +31,7 @@ import (
 	"strings"
 
 	"github.com/roberChen/pigo/internal/agentcore"
+	"github.com/roberChen/pigo/internal/diag"
 )
 
 // providerBaseURLs holds the default endpoint per built-in provider. A base URL
@@ -598,6 +599,10 @@ func encodeAnthropicMessage(m agentcore.Message) map[string]any {
 			switch b := c.(type) {
 			case agentcore.ThinkingContent:
 				if b.Redacted {
+					if strings.TrimSpace(b.ThinkingSignature) == "" {
+						diag.Diagf("anthropic: skipping redacted_thinking block with empty data")
+						continue
+					}
 					blocks = append(blocks, map[string]any{
 						"type": "redacted_thinking", "data": b.ThinkingSignature,
 					})

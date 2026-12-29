@@ -396,3 +396,12 @@ func TestResponsesThinkingBlockEcho(t *testing.T) {
 		t.Fatalf("thinking-only encoded to %#v, want one reasoning item", thinkingOnly)
 	}
 }
+
+func TestAnthropicEncodeSkipsEmptyRedactedThinking(t *testing.T) {
+	empty := agentcore.ThinkingContent{Type: agentcore.ContentTypeThinking, Redacted: true}
+	msg := agentcore.AssistantMessage{Content: agentcore.ContentList{empty, agentcore.NewTextContent("answer")}}
+	blocks := encodeAnthropicMessage(msg)["content"].([]map[string]any)
+	if len(blocks) != 1 || blocks[0]["type"] != "text" || blocks[0]["text"] != "answer" {
+		t.Fatalf("encoded blocks = %#v, want only the answer text", blocks)
+	}
+}

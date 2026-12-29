@@ -29,6 +29,7 @@ import (
 	"strings"
 
 	"github.com/roberChen/pigo/internal/agentcore"
+	"github.com/roberChen/pigo/internal/provider"
 )
 
 const (
@@ -119,7 +120,7 @@ func ExtractUserInstructions(msgs []agentcore.Message) []string {
 		if !ok || user.IsSynthetic() {
 			continue
 		}
-		text := normalizeInstruction(stripSkillExpansion(agentcore.ContentToText(user.Content)))
+		text := normalizeInstruction(provider.StripUnsupportedAnthropicBlocks(stripSkillExpansion(agentcore.ContentToText(user.Content))))
 		if text == "" {
 			continue
 		}

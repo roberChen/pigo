@@ -374,3 +374,15 @@ func TestPromptInstructionsAddendumPresent(t *testing.T) {
 		t.Fatalf("prompt must request the digest block:\n%s", prompt)
 	}
 }
+
+func TestExtractUserInstructionsFiltersUnsupportedAnthropicPlaceholder(t *testing.T) {
+	body := "keep this [unsupported anthropic block: server_tool_use; model=m] and this"
+	got := ExtractUserInstructions([]agentcore.Message{userMsg(body)})
+	if len(got) != 1 || got[0] != "keep this and this" {
+		t.Fatalf("instructions = %q, want placeholder removed", got)
+	}
+	only := "[unsupported anthropic block: citations; model=m]"
+	if got := ExtractUserInstructions([]agentcore.Message{userMsg(only)}); len(got) != 0 {
+		t.Fatalf("placeholder-only message yielded %q", got)
+	}
+}

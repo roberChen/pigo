@@ -181,6 +181,19 @@ func (t *assistantTurn) textDelta(s string) {
 	t.openBlock(turnBlockText).text.WriteString(s)
 }
 
+// standaloneText appends a complete text block without merging it into an
+// adjacent open text block. It is used for protocol placeholders that must stay
+// isolated in the emitted content order.
+func (t *assistantTurn) standaloneText(s string) {
+	if s == "" {
+		return
+	}
+	b := &turnBlock{kind: turnBlockText}
+	b.text.WriteString(s)
+	t.blocks = append(t.blocks, b)
+	t.open = nil
+}
+
 // beginTool opens a new tool-call block and returns it. id/name may be filled in
 // later by the wire (Chat Completions sends them in the first fragment only).
 func (t *assistantTurn) beginTool(id, name string) *turnBlock {
