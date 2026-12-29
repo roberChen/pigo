@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -92,6 +93,7 @@ var (
 	ErrOutcomeInboxFull  = errors.New("subagent: outcome inbox full")
 	ErrOutcomeLeaseHeld  = errors.New("subagent: outcome lease held")
 	ErrSubAgentPanic     = errors.New("subagent: panic")
+	ErrSubAgentSetup     = errors.New("subagent: setup")
 )
 
 // Outcome size bounds (approved design §3.3).
@@ -155,6 +157,8 @@ func errorClassOf(ctx context.Context, stopReason string, err error) string {
 		return "persist"
 	case errors.Is(err, ErrSubAgentPanic):
 		return "panic"
+	case errors.Is(err, ErrSubAgentSetup):
+		return "setup"
 	case stopReason == agentcore.StopReasonError:
 		return "provider"
 	case err != nil:
@@ -181,6 +185,8 @@ func classifyErrorCause(err error) string {
 		return "persist"
 	case errors.Is(err, ErrSubAgentPanic):
 		return "panic"
+	case errors.Is(err, ErrSubAgentSetup):
+		return "setup"
 	default:
 		return "runtime"
 	}
@@ -234,7 +240,26 @@ func truncateUTF8(s string, max int) (string, bool) {
 	return s[:cut], true
 }
 
+// cloneOutcome returns a deep-enough copy for read/format paths so normalizing
+// a rendered copy never races with or mutates a published outcome.
+func cloneOutcome(o *SubAgentOutcome) *SubAgentOutcome {
+	if o == nil {
+		return nil
+	}
+	cp := *o
+	if o.ErrorCauses != nil {
+		cp.ErrorCauses = append([]ErrorCause(nil), o.ErrorCauses...)
+	}
+	if o.ExitCode != nil {
+		v := *o.ExitCode
+		cp.ExitCode = &v
+	}
+	return &cp
+}
+
 // normalizeOutcome redacts and bounds every model-visible/durable outcome field.
+// Report truncation happens before redaction and ReportBytes preserves the
+// original byte count across repeated normalization.
 func normalizeOutcome(o *SubAgentOutcome) *SubAgentOutcome {
 	if o == nil {
 		return nil
@@ -244,26 +269,39 @@ func normalizeOutcome(o *SubAgentOutcome) *SubAgentOutcome {
 	}
 	// Redact before measuring; credentials must never reach the parent context,
 	// session JSONL, task_output or durable store.
-	o.Description = redact.Redact(o.Description)
+	o.Description = trimUTF8(redact.Redact(o.Description), MaxOutcomeErrorBytes)
 	o.Error = trimUTF8(redact.Redact(o.Error), MaxOutcomeErrorBytes)
 	o.ErrorMessage = trimUTF8(redact.Redact(o.ErrorMessage), MaxOutcomeErrorBytes)
 	o.PersistError = trimUTF8(redact.Redact(o.PersistError), MaxOutcomeErrorBytes)
 	o.StderrTail = trimUTF8(redact.Redact(o.StderrTail), MaxOutcomeStderrBytes)
 	o.Stack = trimUTF8(redact.Redact(o.Stack), MaxOutcomeStackBytes)
-	o.Command = redact.Redact(o.Command)
+	o.Command = trimUTF8(redact.Redact(o.Command), MaxOutcomeErrorBytes)
+	if len(o.ErrorCauses) > MaxErrorCauses {
+		o.ErrorCauses = o.ErrorCauses[:MaxErrorCauses]
+	}
 	for i := range o.ErrorCauses {
 		o.ErrorCauses[i].Message = trimUTF8(redact.Redact(o.ErrorCauses[i].Message), MaxOutcomeErrorBytes)
 		o.ErrorCauses[i].Unwrap = trimUTF8(redact.Redact(o.ErrorCauses[i].Unwrap), MaxOutcomeErrorBytes)
 	}
-	report := redact.Redact(o.Report)
-	o.ReportBytes = int64(len(report))
-	var cut bool
-	o.Report, cut = truncateUTF8(report, MaxOutcomeReportBytes)
+	rawLen := int64(len(o.Report))
+	if o.ReportBytes == 0 || rawLen >= o.ReportBytes {
+		o.ReportBytes = rawLen
+	}
+	// Bound before applying regex-based redaction so a huge report cannot cause
+	// unbounded redaction work, then trim again in case redaction expanded text.
+	report, cut := truncateUTF8(o.Report, MaxOutcomeReportBytes)
+	report = trimUTF8(redact.Redact(report), MaxOutcomeReportBytes)
+	o.Report = report
 	o.ReportTruncated = o.ReportTruncated || cut
 	if o.DurationMS == 0 && !o.StartedAt.IsZero() && !o.FinishedAt.IsZero() {
 		o.DurationMS = o.FinishedAt.Sub(o.StartedAt).Milliseconds()
 	}
 	return o
+}
+
+// normalizeOutcomeCopy normalizes and returns a private copy.
+func normalizeOutcomeCopy(o *SubAgentOutcome) *SubAgentOutcome {
+	return normalizeOutcome(cloneOutcome(o))
 }
 
 // formatSubAgentOutcome renders an outcome as the model-facing failure text.
@@ -273,7 +311,7 @@ func formatSubAgentOutcome(o *SubAgentOutcome) string {
 	if o == nil {
 		return "(sub-agent failed without an outcome)"
 	}
-	o = normalizeOutcome(o)
+	o = normalizeOutcomeCopy(o)
 	var b []byte
 	b = fmt.Appendf(b, "sub-agent %q %s", o.Agent, o.Status)
 	if o.ErrorClass != "" {
@@ -377,7 +415,7 @@ func (e *subAgentToolFailure) ToolResult() agentcore.AgentToolResult {
 
 // outcomeFailureResult builds the ToolFailure for a structured terminal outcome.
 func outcomeFailureResult(o *SubAgentOutcome, err error) error {
-	o = normalizeOutcome(o)
+	o = normalizeOutcomeCopy(o)
 	text := redact.Redact(formatSubAgentOutcome(o))
 	if len(o.Report) > MaxOutcomeReportBytes {
 		o.Report = trimUTF8(o.Report, MaxOutcomeReportBytes)
@@ -397,7 +435,7 @@ func outcomeFailureResult(o *SubAgentOutcome, err error) error {
 
 // outcomeDetails returns consistent Details keys for successful tool results.
 func outcomeDetails(o *SubAgentOutcome) map[string]any {
-	o = normalizeOutcome(o)
+	o = normalizeOutcomeCopy(o)
 	m := map[string]any{
 		"outcomeId": o.OutcomeID,
 		"status":    o.Status,
@@ -415,6 +453,144 @@ func outcomeDetails(o *SubAgentOutcome) map[string]any {
 		m["mode"] = o.Mode
 	}
 	return m
+}
+
+// parentTerminates reports whether ctx/err carries a parent-side terminal cause
+// (timeout, cancellation or shutdown) that must outrank an inner child status.
+func parentTerminates(ctx context.Context, err error) bool {
+	if ctx != nil {
+		cause := context.Cause(ctx)
+		if errors.Is(cause, ErrSubAgentTimeout) || errors.Is(cause, ErrSubAgentCancelled) || errors.Is(cause, ErrSubAgentShutdown) {
+			return true
+		}
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(ctx.Err(), context.Canceled) {
+			return true
+		}
+	}
+	return errors.Is(err, ErrSubAgentTimeout) || errors.Is(err, ErrSubAgentCancelled) || errors.Is(err, ErrSubAgentShutdown) ||
+		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
+}
+
+// mergeErrorCauses concatenates child causes before parent causes, deduplicates
+// and caps the chain so wrapping never discards the inner error details.
+func mergeErrorCauses(child, parent []ErrorCause) []ErrorCause {
+	if len(child) == 0 && len(parent) == 0 {
+		return nil
+	}
+	out := make([]ErrorCause, 0, len(child)+len(parent))
+	seen := make(map[string]bool, len(child)+len(parent))
+	add := func(c ErrorCause) {
+		if len(out) >= MaxErrorCauses {
+			return
+		}
+		key := c.Class + "|" + c.Message
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, c)
+	}
+	for _, c := range child {
+		add(c)
+	}
+	for _, c := range parent {
+		add(c)
+	}
+	return out
+}
+
+func extractPanicStack(err error) string {
+	if err == nil || !errors.Is(err, ErrSubAgentPanic) {
+		return ""
+	}
+	msg := err.Error()
+	if i := strings.IndexByte(msg, '\n'); i >= 0 {
+		return strings.TrimSpace(msg[i+1:])
+	}
+	return ""
+}
+
+func parentOwnedErrorClass(class string) bool {
+	switch class {
+	case "timeout", "cancelled", "shutdown", "process", "rpc", "panic":
+		return true
+	}
+	return false
+}
+
+// mergeInnerFields copies child-owned fields from an inner outcome while
+// preserving parent terminal status/error class when parentOwned is true.
+func mergeInnerFields(o, inner *SubAgentOutcome, parentOwned bool) {
+	if o == nil || inner == nil {
+		return
+	}
+	if !parentOwned {
+		if inner.Status != "" {
+			o.Status = inner.Status
+		}
+		if inner.ErrorClass != "" {
+			o.ErrorClass = inner.ErrorClass
+		}
+	}
+	if o.Error == "" {
+		o.Error = inner.Error
+	}
+	if o.ErrorMessage == "" {
+		o.ErrorMessage = inner.ErrorMessage
+	}
+	if inner.StopReason != "" && o.StopReason == "" {
+		o.StopReason = inner.StopReason
+	}
+	if o.ChildSessionID == "" {
+		o.ChildSessionID = inner.ChildSessionID
+	}
+	if inner.SessionPath != "" && o.SessionPath == "" {
+		o.SessionPath = inner.SessionPath
+	}
+	if o.Report == "" && inner.Report != "" {
+		o.Report = inner.Report
+	}
+	if o.ReportBytes == 0 && inner.ReportBytes > 0 {
+		o.ReportBytes = inner.ReportBytes
+	}
+	if inner.ReportTruncated {
+		o.ReportTruncated = true
+	}
+	if inner.Stack != "" && o.Stack == "" {
+		o.Stack = inner.Stack
+	}
+	if inner.StderrTail != "" && o.StderrTail == "" {
+		o.StderrTail = inner.StderrTail
+	}
+	if inner.PersistError != "" && o.PersistError == "" {
+		o.PersistError = inner.PersistError
+	}
+	if inner.LogDir != "" && o.LogDir == "" {
+		o.LogDir = inner.LogDir
+	}
+	if inner.LogPath != "" && o.LogPath == "" {
+		o.LogPath = inner.LogPath
+	}
+	if inner.Command != "" && o.Command == "" {
+		o.Command = inner.Command
+	}
+	if inner.ChildPID != 0 && o.ChildPID == 0 {
+		o.ChildPID = inner.ChildPID
+	}
+	if inner.ExitCode != nil && o.ExitCode == nil {
+		code := *inner.ExitCode
+		o.ExitCode = &code
+	}
+	if inner.Signal != "" && o.Signal == "" {
+		o.Signal = inner.Signal
+	}
+	if inner.RPCErrorCode != 0 && o.RPCErrorCode == 0 {
+		o.RPCErrorCode = inner.RPCErrorCode
+	}
+	if inner.Durable {
+		o.Durable = true
+	}
+	o.ErrorCauses = mergeErrorCauses(inner.ErrorCauses, o.ErrorCauses)
 }
 
 // newSubAgentOutcome builds a complete outcome record for a foreground dispatch.
@@ -457,19 +633,10 @@ func newSubAgentOutcome(ctx context.Context, spec SubAgentSpec, run SubAgentRunI
 		o.ErrorCauses = errorChainToCauses(err, MaxErrorCauses)
 	}
 	if inner != nil {
-		o.ErrorMessage = inner.ErrorMessage
-		if len(o.ErrorCauses) == 0 {
-			o.ErrorCauses = inner.ErrorCauses
-		}
-		if inner.ChildSessionID != "" {
-			o.ChildSessionID = inner.ChildSessionID
-		}
-		if inner.Report != "" && o.Report == "" {
-			o.Report = inner.Report
-		}
-		if inner.Stack != "" {
-			o.Stack = inner.Stack
-		}
+		mergeInnerFields(o, inner, parentTerminates(ctx, err))
+	}
+	if o.Stack == "" {
+		o.Stack = extractPanicStack(err)
 	}
 	if o.Report != "" {
 		o.Report = redact.Redact(o.Report)
@@ -542,26 +709,15 @@ func buildJobOutcome(job *subAgentJob, text, sessionID string, err error) *SubAg
 		o.ErrorCauses = errorChainToCauses(err, MaxErrorCauses)
 	}
 	if inner != nil {
-		o.ErrorClass = inner.ErrorClass
-		o.StopReason = inner.StopReason
-		o.ErrorMessage = inner.ErrorMessage
-		if len(o.ErrorCauses) == 0 {
-			o.ErrorCauses = inner.ErrorCauses
-		}
-		if inner.ChildSessionID != "" {
-			o.ChildSessionID = inner.ChildSessionID
-		}
-		if inner.Report != "" && o.Report == "" {
-			o.Report = inner.Report
-		}
-		if inner.Stack != "" {
-			o.Stack = inner.Stack
-		}
+		mergeInnerFields(o, inner, parentTerminates(job.runCtx, err))
 		if inner.OutcomeID != "" {
 			// Keep the child's outcome id stable across the ToolFailure wrapper so
 			// tool result acknowledgements and durable delivery refer to one ID.
 			o.OutcomeID = inner.OutcomeID
 		}
+	}
+	if o.Stack == "" {
+		o.Stack = extractPanicStack(err)
 	}
 	return normalizeOutcome(o)
 }

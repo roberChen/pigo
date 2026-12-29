@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 
+	"github.com/roberChen/pigo/internal/logging"
 	"github.com/roberChen/pigo/internal/redact"
 	"github.com/roberChen/pigo/internal/session"
 )
@@ -67,7 +69,8 @@ func applyProcessResult(o *SubAgentOutcome, res SubAgentRunResult, command strin
 	} else if res.PartialText != "" {
 		o.Report = res.PartialText
 	}
-	if res.Status != "" {
+	parentOwnedStatus := o.Status == OutcomeStatusTimeout || o.Status == OutcomeStatusCancelled || o.ErrorClass == "shutdown"
+	if res.Status != "" && !parentOwnedStatus {
 		o.Status = res.Status
 	}
 	if res.StopReason != "" {
@@ -76,62 +79,68 @@ func applyProcessResult(o *SubAgentOutcome, res SubAgentRunResult, command strin
 	if res.ErrorMessage != "" {
 		o.ErrorMessage = res.ErrorMessage
 	}
-	if len(res.ErrorCauses) > 0 && len(o.ErrorCauses) == 0 {
-		o.ErrorCauses = res.ErrorCauses
-	}
-	if res.ErrorClass != "" {
+	// Child causes first, then parent process/transport causes; never drop the
+	// inner chain when the parent also contributes a cause.
+	o.ErrorCauses = mergeErrorCauses(res.ErrorCauses, o.ErrorCauses)
+	if res.ErrorClass != "" && !parentOwnedErrorClass(o.ErrorClass) {
 		o.ErrorClass = res.ErrorClass
 	}
-	if res.Command != "" {
-		command = res.Command
-	}
-	if res.ChildPID != 0 {
-		childPID = res.ChildPID
-	}
-	if res.ExitCode != nil {
-		o.ExitCode = res.ExitCode
-	}
-	if res.Signal != "" {
-		o.Signal = res.Signal
-	}
-	if res.StderrTail != "" {
-		stderrTail = res.StderrTail
-	}
-	if res.RPCErrorCode != 0 {
-		rpcCode = res.RPCErrorCode
-	}
+	// Parent process metadata wins: child JSON cannot forge command, pid, exit
+	// code, signal, stderr tail, rpc error code or the parent log directory.
 	if command != "" {
 		o.Command = command
+	} else if res.Command != "" {
+		o.Command = res.Command
 	}
 	if childPID != 0 {
 		o.ChildPID = childPID
+	} else if res.ChildPID != 0 {
+		o.ChildPID = res.ChildPID
 	}
-	if exitErr != nil && o.ExitCode == nil && o.Signal == "" {
+	if exitErr != nil {
 		if code, sig := processExitInfo(exitErr); code != nil {
 			o.ExitCode = code
 		} else if sig != "" {
 			o.Signal = sig
 		}
+	} else {
+		if res.ExitCode != nil {
+			code := *res.ExitCode
+			o.ExitCode = &code
+		}
+		if res.Signal != "" {
+			o.Signal = res.Signal
+		}
 	}
 	if stderrTail != "" {
 		o.StderrTail = stderrTail
+	} else if res.StderrTail != "" {
+		o.StderrTail = res.StderrTail
 	}
 	if rpcCode != 0 {
 		o.RPCErrorCode = rpcCode
+	} else if res.RPCErrorCode != 0 {
+		o.RPCErrorCode = res.RPCErrorCode
 	}
-	if res.LogDir != "" {
+	if o.LogDir == "" && res.LogDir != "" {
 		o.LogDir = res.LogDir
 	}
-	if res.LogPath != "" {
+	if o.LogPath == "" && res.LogPath != "" {
 		o.LogPath = res.LogPath
 	}
-	if res.SessionPath != "" {
+	if res.SessionPath != "" && o.SessionPath == "" {
 		o.SessionPath = res.SessionPath
 	}
 	if res.ReportBytes > 0 {
 		o.ReportBytes = res.ReportBytes
+		o.ReportTruncated = res.ReportTruncated
+	} else if o.Report != "" {
+		o.ReportBytes = int64(len(o.Report))
+		o.ReportTruncated = res.ReportTruncated
 	}
-	o.ReportTruncated = o.ReportTruncated || res.ReportTruncated
+	if o.Report == "" && o.ReportTruncated != res.ReportTruncated {
+		o.ReportTruncated = res.ReportTruncated
+	}
 	return normalizeOutcome(o)
 }
 
@@ -150,11 +159,11 @@ func processExitInfo(err error) (*int, string) {
 // WriteTentativeOutcome writes a child-only tentative result inside the
 // request's TentativeDir, used by the parent as a crash insurance record.
 func WriteTentativeOutcome(dir, outcomeID string, res SubAgentRunResult) error {
-	if strings.TrimSpace(dir) == "" || strings.TrimSpace(outcomeID) == "" {
+	if strings.TrimSpace(dir) == "" && strings.TrimSpace(outcomeID) == "" {
 		return nil
 	}
-	if strings.ContainsAny(outcomeID, `/\`) || strings.Contains(outcomeID, "..") {
-		return fmt.Errorf("tentative outcome: invalid outcome id")
+	if strings.TrimSpace(dir) == "" || !validOutcomeID(outcomeID) {
+		return fmt.Errorf("tentative outcome: invalid dir or outcome id")
 	}
 	if err := ensureOutcomeDir(dir); err != nil {
 		return err
@@ -167,11 +176,49 @@ func WriteTentativeOutcome(dir, outcomeID string, res SubAgentRunResult) error {
 	if err != nil {
 		return err
 	}
+	if len(raw) > MaxOutcomeJSONBytes {
+		return fmt.Errorf("tentative outcome: record exceeds %d bytes", MaxOutcomeJSONBytes)
+	}
 	path := filepath.Join(dir, outcomeID+".json")
 	if err := writeFileNoReplace(path, raw, 0o600); err != nil && !os.IsExist(err) {
 		return err
 	}
 	return syncDir(dir)
+}
+
+// RemoveTentativeOutcome deletes a tentative record after the parent merged it
+// (or after a successful run). It is best-effort and refuses unsafe IDs.
+func RemoveTentativeOutcome(dir, outcomeID string) {
+	if strings.TrimSpace(dir) == "" || !validOutcomeID(outcomeID) {
+		return
+	}
+	_ = os.Remove(filepath.Join(dir, outcomeID+".json"))
+}
+
+// subAgentAllowedRoots returns the parent's controlled roots for a process
+// child: its session store root and its log root. The child rejects path
+// parameters outside this whitelist.
+func subAgentAllowedRoots() []string {
+	var roots []string
+	add := func(p string) {
+		if strings.TrimSpace(p) == "" {
+			return
+		}
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			return
+		}
+		abs = filepath.Clean(abs)
+		for _, r := range roots {
+			if r == abs {
+				return
+			}
+		}
+		roots = append(roots, abs)
+	}
+	add(subAgentSessionDir())
+	add(logging.RootDir())
+	return roots
 }
 
 // subAgentProcessDirs returns the parent-resolved tentative/inbox directories
@@ -201,16 +248,30 @@ func resolveProcessCommand(cfg SubAgentProcessConfig) string {
 
 // ReadTentativeOutcome reads a child-written tentative result as crash insurance.
 func ReadTentativeOutcome(dir, outcomeID string) (SubAgentRunResult, bool) {
-	if dir == "" || outcomeID == "" || strings.ContainsAny(outcomeID, `/\`) {
+	if dir == "" || !validOutcomeID(outcomeID) {
 		return SubAgentRunResult{}, false
 	}
-	path := filepath.Join(dir, outcomeID+".json")
-	info, err := os.Lstat(path)
-	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return SubAgentRunResult{}, false
-	}
-	raw, err := os.ReadFile(path)
+	root, err := os.OpenRoot(dir)
 	if err != nil {
+		return SubAgentRunResult{}, false
+	}
+	defer root.Close()
+	name := outcomeID + ".json"
+	info, err := root.Lstat(name)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() > MaxOutcomeJSONBytes {
+		return SubAgentRunResult{}, false
+	}
+	f, err := root.Open(name)
+	if err != nil {
+		return SubAgentRunResult{}, false
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() > MaxOutcomeJSONBytes {
+		return SubAgentRunResult{}, false
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, MaxOutcomeJSONBytes+1))
+	if err != nil || len(raw) > MaxOutcomeJSONBytes {
 		return SubAgentRunResult{}, false
 	}
 	var rec struct {

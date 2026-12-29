@@ -19,7 +19,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/roberChen/pigo/internal/agentcore"
 	"github.com/roberChen/pigo/internal/agenttool"
@@ -29,6 +32,7 @@ import (
 	"github.com/roberChen/pigo/internal/logging"
 	"github.com/roberChen/pigo/internal/provider"
 	"github.com/roberChen/pigo/internal/runtime"
+	"github.com/roberChen/pigo/internal/session"
 	"github.com/roberChen/pigo/internal/sessionshell"
 	"github.com/roberChen/pigo/internal/toolsafety"
 )
@@ -93,6 +97,18 @@ func handleSubAgentRequest(ctx context.Context, enc *json.Encoder, req *jsonrpc.
 		writeSubAgentError(enc, req.ID, -32602, "invalid params: prompt and model are required")
 		return
 	}
+	if params.RPCVersion != 0 && params.RPCVersion != 2 {
+		writeSubAgentError(enc, req.ID, -32602, fmt.Sprintf("invalid params: unsupported rpcVersion %d", params.RPCVersion))
+		return
+	}
+	if params.TimeoutMS < 0 {
+		writeSubAgentError(enc, req.ID, -32602, "invalid params: negative timeoutMs")
+		return
+	}
+	if err := validateSubAgentRPCPaths(params); err != nil {
+		writeSubAgentError(enc, req.ID, -32602, "invalid params: "+err.Error())
+		return
+	}
 	// Each request configures its own logger from explicit RPC fields (never the
 	// default ~/.pigo/logs in a scrubbed child process). Failed or cancelled runs
 	// still return a structured JSON-RPC result so the parent can merge partial
@@ -117,6 +133,17 @@ func handleSubAgentRequest(ctx context.Context, enc *json.Encoder, req *jsonrpc.
 		"parent_session_id", firstNonEmpty(params.ParentSessionID, params.ParentSession),
 	))
 	ctx = reqCtx
+	if params.TimeoutMS > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeoutCause(ctx, time.Duration(params.TimeoutMS)*time.Millisecond, runtime.ErrSubAgentTimeout)
+		defer cancel()
+	}
+	if params.ScopeKind != "" {
+		parentSID := firstNonEmpty(params.ParentSessionID, params.ParentSession)
+		ctx = runtime.WithSubAgentScope(ctx, runtime.SubAgentScope{
+			Kind: params.ScopeKind, SessionID: parentSID, OriginSessionID: parentSID, Token: params.ScopeToken,
+		})
+	}
 	// Resolve the provider the same way the CLI does, so the subprocess targets
 	// the same gateway the parent's NewRunConfig encoded. Credentials come from
 	// the inherited environment (the parent's env vars). A bare provider name
@@ -254,4 +281,112 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+// validateSubAgentRPCPaths enforces the parent's controlled-root whitelist on
+// every path-bearing v2 field and pins InboxDir/TentativeDir to the parent
+// session's state base when supplied.
+func validateSubAgentRPCPaths(params runtime.SubAgentRunParams) error {
+	roots := make([]string, 0, len(params.AllowedRoots))
+	for _, r := range params.AllowedRoots {
+		if strings.TrimSpace(r) == "" {
+			continue
+		}
+		abs, err := filepath.Abs(r)
+		if err != nil {
+			return fmt.Errorf("allowed root %q: %w", r, err)
+		}
+		abs = filepath.Clean(abs)
+		if info, err := os.Lstat(abs); err == nil {
+			if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+				return fmt.Errorf("allowed root %q is not a real directory", abs)
+			}
+		}
+		roots = append(roots, abs)
+	}
+	paths := []struct {
+		name string
+		val  string
+	}{
+		{"logDir", params.LogDir},
+		{"tentativeDir", params.TentativeDir},
+		{"sessionDir", params.SessionDir},
+		{"inboxDir", params.InboxDir},
+	}
+	for _, p := range paths {
+		if strings.TrimSpace(p.val) == "" {
+			continue
+		}
+		if len(roots) == 0 {
+			return fmt.Errorf("%s is set without allowedRoots", p.name)
+		}
+		abs, err := filepath.Abs(p.val)
+		if err != nil {
+			return fmt.Errorf("%s: %w", p.name, err)
+		}
+		abs = filepath.Clean(abs)
+		if !withinAnyAllowedRoot(abs, roots) {
+			return fmt.Errorf("%s %q is outside allowedRoots", p.name, abs)
+		}
+		if err := rejectSymlinkPath(abs); err != nil {
+			return fmt.Errorf("%s: %w", p.name, err)
+		}
+	}
+	parentSession := firstNonEmpty(params.ParentSessionID, params.ParentSession)
+	if parentSession != "" && params.InboxDir != "" {
+		expectedBase := session.SessionStateBase(params.SessionDir, parentSession)
+		if params.SessionDir == "" {
+			return fmt.Errorf("inboxDir requires sessionDir")
+		}
+		if filepath.Clean(params.InboxDir) != filepath.Clean(expectedBase) {
+			return fmt.Errorf("inboxDir %q does not match parent session state base", params.InboxDir)
+		}
+		if params.TentativeDir != "" && filepath.Clean(params.TentativeDir) != filepath.Join(expectedBase, "tentative") {
+			return fmt.Errorf("tentativeDir %q is not the parent session tentative directory", params.TentativeDir)
+		}
+	}
+	if parentSession == "" && (params.InboxDir != "" || params.TentativeDir != "") {
+		return fmt.Errorf("inboxDir/tentativeDir require a parent session")
+	}
+	return nil
+}
+
+func withinAnyAllowedRoot(abs string, roots []string) bool {
+	for _, root := range roots {
+		if abs == root {
+			return true
+		}
+		rel, err := filepath.Rel(root, abs)
+		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
+			return true
+		}
+	}
+	return false
+}
+
+func rejectSymlinkPath(abs string) error {
+	clean := filepath.Clean(abs)
+	sep := string(filepath.Separator)
+	parts := strings.Split(strings.TrimPrefix(clean, sep), sep)
+	cur := sep
+	if filepath.VolumeName(clean) != "" {
+		cur = filepath.VolumeName(clean) + sep
+	}
+	for _, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		info, err := os.Lstat(cur)
+		if os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing symlink component %s", cur)
+		}
+	}
+	return nil
 }

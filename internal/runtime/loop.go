@@ -450,13 +450,26 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 					toolResults[i].Timestamp = cfg.Clock.Next()
 				}
 			}
-			record(assistant)
-			for _, tr := range toolResults {
-				agentCtx.Messages = append(agentCtx.Messages, tr)
-				record(tr)
-			}
-			if cfg.OnToolResultsAppended != nil && len(toolResults) > 0 {
-				cfg.OnToolResultsAppended(ctx, agentCtx, toolResults)
+			if len(toolResults) == 0 {
+				record(assistant)
+			} else {
+				appended := false
+				func() {
+					defer func() {
+						if !appended && cfg.OnToolResultsDiscarded != nil {
+							cfg.OnToolResultsDiscarded(ctx, toolResults)
+						}
+					}()
+					record(assistant)
+					for _, tr := range toolResults {
+						agentCtx.Messages = append(agentCtx.Messages, tr)
+						record(tr)
+					}
+					appended = true
+				}()
+				if cfg.OnToolResultsAppended != nil {
+					cfg.OnToolResultsAppended(ctx, agentCtx, toolResults)
+				}
 			}
 			if err := emit(agentcore.TurnEndEvent{Message: assistant, ToolResults: toolResults}); err != nil {
 				finish()
@@ -696,6 +709,7 @@ func maybeAutoCompact(ctx context.Context, agentCtx *agentcore.AgentContext, cfg
 	if cfg.BeforeCompaction != nil {
 		p, err := cfg.BeforeCompaction(ctx, agentCtx.Messages)
 		if err != nil {
+			logging.Resolve(ctx).With("component", "agent.compaction", "session_id", cfg.SessionID).Error("compaction persist before summarize failed", "error", err)
 			_ = emit(agentcore.CompactionStartEvent{Reason: reason, TokensBefore: before, Attempt: 1})
 			emitFinal(attemptFailure(before, reason, len(agentCtx.Messages), 1,
 				fmt.Errorf("compaction: persist before compaction: %w", err), false))
@@ -717,7 +731,11 @@ func maybeAutoCompact(ctx context.Context, agentCtx *agentcore.AgentContext, cfg
 			_ = emit(ev)
 		})
 		att := attemptCompaction(ctx, agentCtx.Messages, cfg, prog)
+		if att.err != nil {
+			logging.Resolve(ctx).With("component", "agent.compaction", "session_id", cfg.SessionID).Warn("compaction attempt failed", "attempt", attempt, "tokens_before", before, "error", att.err)
+		}
 		if att.err == nil && att.noop {
+			logging.Resolve(ctx).With("component", "agent.compaction", "session_id", cfg.SessionID).Info("compaction attempt no-op", "attempt", attempt, "tokens_before", before)
 			// Nothing to summarize (the cut point left no prefix). Retrying cannot
 			// change that, so emit one terminal event (Retrying=false, empty summary,
 			// SummarizedCount=0) and let front-ends end their compacting state.
@@ -786,6 +804,7 @@ func maybeAutoCompact(ctx context.Context, agentCtx *agentcore.AgentContext, cfg
 		// that block reports the request before the cut, so it would report the
 		// pre-compaction size back (see compaction.EstimatePostCompactionTokens).
 		after := compaction.EstimatePostCompactionTokensForWire(rebuilt, cfg.Compaction.ReplaysThinking())
+		logging.Resolve(ctx).With("component", "agent.compaction", "session_id", cfg.SessionID).Info("compaction installed", "attempt", attempt, "tokens_before", before, "tokens_after", after, "summarized", summarized, "kept", kept)
 		_ = emit(agentcore.CompactionEvent{
 			Reason:          reason,
 			TokensBefore:    before,

@@ -106,7 +106,8 @@ func (t *TaskOutputTool) Execute(ctx context.Context, callID string, args json.R
 			return agentcore.AgentToolResult{}, fmt.Errorf("task_output: cancelled while waiting for the batch: %w", ctx.Err())
 		}
 		t.Jobs.markRead(jobs)
-		return t.finishBatch(ctx, callID, jobs), nil
+		res, rerr := t.finishBatch(ctx, callID, jobs)
+		return res, rerr
 	}
 	if len(ids) > 0 {
 		jobs := make([]*subAgentJob, 0, len(ids))
@@ -123,7 +124,8 @@ func (t *TaskOutputTool) Execute(ctx context.Context, callID string, args json.R
 			}
 		}
 		t.Jobs.markRead(jobs)
-		return t.finishBatch(ctx, callID, jobs), nil
+		res, rerr := t.finishBatch(ctx, callID, jobs)
+		return res, rerr
 	}
 	if id == "" {
 		lines := t.scopedStatusLines(ctx)
@@ -173,14 +175,18 @@ func (t *TaskOutputTool) Execute(ctx context.Context, callID string, args json.R
 		if outcome == nil {
 			outcome = buildJobOutcome(job, result, sessionID, err)
 		}
-		t.reserveOutcomeIDs(ctx, callID, []string{outcome.OutcomeID})
-		return agentcore.AgentToolResult{}, outcomeFailureResult(outcome, fmt.Errorf("job %s (agent %s) %s: %w", id, job.Agent(), outcome.Status, err))
+		_, rerr := t.reserveOutcomeIDs(ctx, callID, []string{outcome.OutcomeID})
+		f := outcomeFailureResult(outcome, fmt.Errorf("job %s (agent %s) %s: %w", id, job.Agent(), outcome.Status, err))
+		if rerr != nil {
+			f = markFailureReservation(f, rerr)
+		}
+		return agentcore.AgentToolResult{}, f
 	}
 	var outIDs []string
 	if outcome != nil {
 		outIDs = append(outIDs, outcome.OutcomeID)
 	}
-	t.reserveOutcomeIDs(ctx, callID, outIDs)
+	reservedIDs, rerr := t.reserveOutcomeIDs(ctx, callID, outIDs)
 	details := map[string]any{"jobId": id, "agent": job.Agent()}
 	if sessionID != "" {
 		details["sessionId"] = sessionID
@@ -190,22 +196,47 @@ func (t *TaskOutputTool) Execute(ctx context.Context, callID string, args json.R
 		details["outcome"] = outcome
 		details["durable"] = outcome.Durable
 	}
-	return agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent(redact.Redact(result))}, Details: details, OutcomeIDs: outIDs}, nil
+	report := result
+	if outcome != nil && outcome.Report != "" {
+		report = outcome.Report
+	}
+	if outcome != nil && outcome.ReportTruncated {
+		details["reportTruncated"] = true
+		details["reportBytes"] = outcome.ReportBytes
+	}
+	res := agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent(redact.Redact(report))}, Details: details, OutcomeIDs: reservedIDs}
+	if rerr != nil {
+		res = markReservationFailure(res, rerr)
+	}
+	return res, nil
 }
 
-func (t *TaskOutputTool) reserveOutcomeIDs(ctx context.Context, callID string, ids []string) {
+func (t *TaskOutputTool) reserveOutcomeIDs(ctx context.Context, callID string, ids []string) ([]string, error) {
 	if t == nil || t.Jobs == nil || len(ids) == 0 {
-		return
+		return nil, nil
 	}
-	if _, err := t.Jobs.ReserveOutcomes(ids, callID, callID); err != nil {
+	leases, err := t.Jobs.ReserveOutcomes(ids, callID, callID)
+	if err != nil {
 		logging.Resolve(ctx).With("component", "task_output").Warn("reserve outcome lease failed", "tool_call_id", callID, "outcome_ids", ids, "error", err)
+		return nil, err
 	}
+	var out []string
+	for _, l := range leases {
+		if l.LeaseToken != "" {
+			out = append(out, l.OutcomeID)
+		}
+	}
+	return out, nil
 }
 
-func (t *TaskOutputTool) finishBatch(ctx context.Context, callID string, jobs []*subAgentJob) agentcore.AgentToolResult {
+func (t *TaskOutputTool) finishBatch(ctx context.Context, callID string, jobs []*subAgentJob) (agentcore.AgentToolResult, error) {
 	res := batchJobResult(jobs)
-	t.reserveOutcomeIDs(ctx, callID, res.OutcomeIDs)
-	return res
+	ids, err := t.reserveOutcomeIDs(ctx, callID, res.OutcomeIDs)
+	res.OutcomeIDs = ids
+	if err != nil {
+		res = markReservationFailure(res, err)
+	}
+	return res, nil
 }
 
 func (t *TaskOutputTool) scopedStatusLines(ctx context.Context) []string {
@@ -315,13 +346,23 @@ func batchJobResult(jobs []*subAgentJob) agentcore.AgentToolResult {
 				fmt.Fprintf(&b, "\nerror: %s", e.err)
 			}
 		default:
-			if e.result == "" {
+			report := e.result
+			if outcome := e.job.Outcome(); outcome != nil {
+				if outcome.Report != "" {
+					report = outcome.Report
+					if outcome.ReportTruncated {
+						fmt.Fprintf(&b, "\n[report truncated at %d of %d bytes]", len(report), outcome.ReportBytes)
+					}
+				}
+				fmt.Fprintf(&b, "\noutcome_id: %s\ndurable: %t", outcome.OutcomeID, outcome.Durable)
+				if outcome.PersistError != "" {
+					fmt.Fprintf(&b, "\npersist_error: %s", outcome.PersistError)
+				}
+			}
+			if report == "" {
 				b.WriteString("\n(no output)")
 			} else {
-				b.WriteString("\nreport:\n" + redact.Redact(e.result))
-			}
-			if outcome := e.job.Outcome(); outcome != nil {
-				fmt.Fprintf(&b, "\noutcome_id: %s", outcome.OutcomeID)
+				b.WriteString("\nreport:\n" + redact.Redact(report))
 			}
 		}
 		entry := map[string]any{

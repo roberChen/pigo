@@ -1843,14 +1843,18 @@ func sessionLogJobInScope(ctx context.Context, job *subAgentJob) bool {
 		return false
 	}
 	if owner := subAgentOwnerScopeFrom(ctx); owner != nil {
-		if job.ownerScope == nil || !sameOwnerScope(job.ownerScope, owner) {
+		if job.ownerScope != nil && !sameOwnerScope(job.ownerScope, owner) {
 			return false
 		}
 	}
-	if job.runCtx == nil {
-		return false
+	if job.runCtx != nil {
+		return agentcore.SessionIDFromContext(job.runCtx) == current
 	}
-	return agentcore.SessionIDFromContext(job.runCtx) == current
+	origin := job.originSessionID
+	if origin == "" && job.outcome != nil {
+		origin = job.outcome.ParentSessionID
+	}
+	return origin == current
 }
 
 // sameOwnerScope compares two opaque owner scopes without risking a panic on a

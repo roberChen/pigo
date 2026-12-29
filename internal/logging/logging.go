@@ -335,9 +335,9 @@ func start(opts Options) (*process, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, cerr := CleanupDead(root, 0); cerr != nil {
+	if _, cerr := cleanupDead(root, time.Minute, true); cerr != nil {
 		// Cleanup is best-effort: a failed dead-owner sweep must not stop this
-		// process from logging.
+		// process from logging. Startup mode spares fresh peer directories.
 	}
 	reqSeq := opts.ReqSeq
 	if reqSeq < 0 {

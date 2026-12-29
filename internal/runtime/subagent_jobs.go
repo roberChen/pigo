@@ -134,6 +134,7 @@ type SubAgentJobs struct {
 	outcomes   map[string]*subAgentOutcomeState
 	toolLedger map[string]*toolOutcomeReservation
 	recovered  map[string]bool
+	recovering map[string]bool
 }
 
 // liveChild is one running child's inspector metadata.
@@ -335,6 +336,55 @@ func (r *SubAgentJobs) Shutdown() {
 	}
 }
 
+// Close releases every durable outcome store owned by this registry. It is
+// called at host/session shutdown after jobs have settled.
+func (r *SubAgentJobs) Close() {
+	if r == nil {
+		return
+	}
+	r.storeMu.Lock()
+	stores := r.stores
+	r.stores = nil
+	r.storeMu.Unlock()
+	for _, s := range stores {
+		_ = s.Close()
+	}
+}
+
+// CloseIdleStoresExcept releases durable stores for sessions other than keep
+// that have no running background jobs. /new and /resume switch sessions in the
+// same host; without this each switch would retain an owner lock until Close.
+func (r *SubAgentJobs) CloseIdleStoresExcept(keep string) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	active := make(map[string]bool)
+	for _, j := range r.jobs {
+		j.mu.Lock()
+		running := j.status == JobRunning
+		orig := j.originSessionID
+		j.mu.Unlock()
+		if running && orig != "" {
+			active[orig] = true
+		}
+	}
+	r.mu.Unlock()
+	r.storeMu.Lock()
+	var closeList []*SubAgentOutcomeStore
+	for sid, st := range r.stores {
+		if sid == keep || active[sid] {
+			continue
+		}
+		closeList = append(closeList, st)
+		delete(r.stores, sid)
+	}
+	r.storeMu.Unlock()
+	for _, st := range closeList {
+		_ = st.Close()
+	}
+}
+
 // ShutdownAndWait cancels every background job belonging to this session and
 // then waits for the children already registered to settle, or until ctx is
 // done. It is the bounded counterpart of Shutdown: a caller that is tearing the
@@ -507,6 +557,11 @@ func (r *SubAgentJobs) finish(job *subAgentJob, text, sessionID string, err erro
 	status := string(job.status)
 	job.mu.Unlock()
 	logging.Resolve(job.runCtx).With("component", "subagent.jobs", "job_id", job.id, "agent", job.agent, "child_session_id", sessionID, "outcome_id", outcome.OutcomeID).Info("subagent job finish", "status", status, "duration_ms", time.Since(job.startedAt).Milliseconds(), "error", err)
+	// Retire the live row only after the job is terminal and visible as settled,
+	// and before signalling waiters: SubAgentsSnapshot becoming empty is then a
+	// safe "report deliverable" signal and the spool freeze cannot race a
+	// completed waiter's temp-dir cleanup.
+	r.unwatchChild(job.id)
 	close(job.done)
 	r.mu.Lock()
 	r.broadcastLocked()
@@ -845,45 +900,6 @@ func (r *SubAgentJobs) markRead(jobs []*subAgentJob) {
 	}
 }
 
-// deliverCompleted returns the finished, not-yet-delivered jobs' reports as user
-// messages and marks them delivered. When scope is non-nil, a job launched under
-// a different owner scope is skipped: a registry shared between two owners must
-// never hand one owner's report to another. A job with no recorded scope (a
-// direct caller) stays visible.
-func (r *SubAgentJobs) deliverCompleted(scope any) []agentcore.AgentMessage {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	var msgs []agentcore.AgentMessage
-	for _, id := range r.order {
-		job := r.jobs[id]
-		if job == nil {
-			continue
-		}
-		if scope != nil && job.ownerScope != nil && job.ownerScope != scope {
-			continue
-		}
-		job.mu.Lock()
-		if job.runCtx != nil && job.runCtx.Err() != nil {
-			// Explicitly cancelled jobs remain queryable through task_output but
-			// are not injected into a later conversation turn.
-			if job.status != JobRunning {
-				job.delivered = true
-			}
-			job.mu.Unlock()
-			continue
-		}
-		if job.delivered || job.status == JobRunning {
-			job.mu.Unlock()
-			continue
-		}
-		job.delivered = true
-		msg := job.describeMessageLocked()
-		job.mu.Unlock()
-		msgs = append(msgs, msg)
-	}
-	return msgs
-}
-
 // SubAgentReportHeader is the first line of the follow-up user message a
 // finished background sub-agent job is delivered as.
 //
@@ -971,8 +987,13 @@ func (r *SubAgentJobs) FollowUpMessages(ctx context.Context, _ *agentcore.AgentC
 	}
 	scope := subAgentOwnerScopeFrom(ctx)
 	if batch := r.ReserveFollowUpMessagesNow(ctx, nil); batch != nil {
-		// Legacy/direct callers have no driver persistence callbacks. Append and
-		// commit the lease immediately so their report is delivered exactly once.
+		// Legacy/direct callers have no driver persistence callbacks. Only
+		// memory-only outcomes may be acknowledged immediately; durable outcomes
+		// require the Reserve*/OnMessagesPersisted driver path.
+		if r.hasDurableLease(batch.Leases) {
+			batch.Release()
+			return nil
+		}
 		batch.Appended()
 		batch.DurableAck()
 		return batch.Messages
@@ -991,6 +1012,10 @@ func (r *SubAgentJobs) FollowUpMessages(ctx context.Context, _ *agentcore.AgentC
 		return nil
 	}
 	if batch := r.ReserveFollowUpMessagesNow(ctx, nil); batch != nil {
+		if r.hasDurableLease(batch.Leases) {
+			batch.Release()
+			return nil
+		}
 		batch.Appended()
 		batch.DurableAck()
 		return batch.Messages
@@ -1068,6 +1093,10 @@ func (r *SubAgentJobs) TakeDeliveries(ctx context.Context) []agentcore.AgentMess
 	}
 	batch := r.ReserveFollowUpMessagesNow(ctx, nil)
 	if batch == nil {
+		return nil
+	}
+	if r.hasDurableLease(batch.Leases) {
+		batch.Release()
 		return nil
 	}
 	batch.Appended()

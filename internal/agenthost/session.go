@@ -575,6 +575,13 @@ func (h *agentHost) switchSession(resumeID string) (res SessionResult, err error
 		return SessionResult{}, err
 	}
 	b.telemetry = cli.NewTelemetryHolder()
+	if h.jobs != nil {
+		keep := b.header.ID
+		if resumeID != "" {
+			keep = b.header.ID
+		}
+		h.jobs.CloseIdleStoresExcept(keep)
+	}
 	// A new session starts a new reminder registry: the providers the previous
 	// session's hooks registered must not follow the operator into this one. It
 	// is built here and installed under stateMu — the registry is a host field the

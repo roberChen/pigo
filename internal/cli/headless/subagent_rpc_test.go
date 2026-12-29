@@ -75,6 +75,10 @@ func TestRunSubAgentRPCValidation(t *testing.T) {
 		{"method not found", `{"jsonrpc":"2.0","id":1,"method":"other","params":{}}`, -32601, "method not found"},
 		{"missing prompt", `{"jsonrpc":"2.0","id":2,"method":"` + runtime.SubAgentRPCMethod + `","params":{"model":"x"}}`, -32602, "prompt and model are required"},
 		{"missing model", `{"jsonrpc":"2.0","id":3,"method":"` + runtime.SubAgentRPCMethod + `","params":{"prompt":"x"}}`, -32602, "prompt and model are required"},
+		{"unsupported rpc version", `{"jsonrpc":"2.0","id":4,"method":"` + runtime.SubAgentRPCMethod + `","params":{"prompt":"x","model":"m","rpcVersion":99}}`, -32602, "unsupported rpcVersion"},
+		{"negative timeout", `{"jsonrpc":"2.0","id":5,"method":"` + runtime.SubAgentRPCMethod + `","params":{"prompt":"x","model":"m","rpcVersion":2,"timeoutMs":-1}}`, -32602, "negative timeoutMs"},
+		{"logDir outside allowed roots", `{"jsonrpc":"2.0","id":6,"method":"` + runtime.SubAgentRPCMethod + `","params":{"prompt":"x","model":"m","rpcVersion":2,"logDir":"/tmp/pigo-outside-root","allowedRoots":["` + strings.ReplaceAll(t.TempDir(), `\`, `\\`) + `"]}}`, -32602, "outside allowedRoots"},
+		{"path without allowed roots", `{"jsonrpc":"2.0","id":7,"method":"` + runtime.SubAgentRPCMethod + `","params":{"prompt":"x","model":"m","rpcVersion":2,"tentativeDir":"/tmp/tent"}}`, -32602, "without allowedRoots"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

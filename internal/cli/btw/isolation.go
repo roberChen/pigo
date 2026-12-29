@@ -76,6 +76,7 @@ func cloneEphemeralTool(tool agentcore.AgentTool, jobs *runtime.SubAgentJobs) ag
 			}
 		}
 		clone := runtime.NewSubAgentTool(spec)
+		clone.CopyAuthorizeFrom(t)
 		if cell := t.HooksTrustCell(); cell != nil {
 			clone.SetHooksTrustCell(cell)
 		}

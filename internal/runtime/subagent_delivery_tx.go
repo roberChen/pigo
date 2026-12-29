@@ -5,6 +5,7 @@ package runtime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 
@@ -197,7 +198,18 @@ func (r *SubAgentJobs) recordOutcome(ctx context.Context, o *SubAgentOutcome) {
 	o = normalizeOutcome(o)
 	store := r.storeForSession(o.ParentSessionID)
 	if _, err := store.PutPending(o); err != nil {
-		logging.Resolve(ctx).With("component", "subagent.outcomes").Warn("outcome persist failed", "outcome_id", o.OutcomeID, "session_id", o.ParentSessionID, "error", err)
+		logging.Resolve(ctx).With("component", "subagent.outcomes").Warn("outcome persist failed; using in-memory fallback", "outcome_id", o.OutcomeID, "session_id", o.ParentSessionID, "error", err)
+		// The durable write failed (quota/disk/permission). Keep the outcome in a
+		// memory-only store so follow-up/idle/task_output delivery still works;
+		// Durable=false and PersistError on the outcome make the loss of crash
+		// durability explicit.
+		mem := newMemoryOutcomeStore(o.ParentSessionID, err)
+		o.Durable = false
+		o.PersistError = err.Error()
+		mem.mu.Lock()
+		mem.memory[o.OutcomeID] = o
+		mem.mu.Unlock()
+		store = mem
 	}
 	r.mu.Lock()
 	if r.outcomes == nil {
@@ -239,13 +251,18 @@ func (r *SubAgentJobs) ReserveOutcomes(ids []string, ownerRunID, toolCallID stri
 			r.mu.Unlock()
 			return nil, errors.New("subagent outcome: unknown outcome " + id)
 		}
-		if st.State == "delivered" || st.State == "persist_failed" || (st.State == "reserved" && st.LeaseToken != "") {
+		if st.State == "delivered" || st.State == "persist_failed" {
 			r.mu.Unlock()
-			if st.State == "delivered" || st.State == "persist_failed" {
-				continue
+			continue
+		}
+		if st.Suppressed || st.State == "reserved" || st.State == "appended" || st.State == "persisting" || (st.State == "") {
+			r.mu.Unlock()
+			if st.Suppressed || st.State == "" {
+				r.releaseLeases(leases)
+				return nil, fmt.Errorf("%w: %s suppression/invalid state", ErrOutcomeLeaseHeld, id)
 			}
 			r.releaseLeases(leases)
-			return nil, ErrOutcomeLeaseHeld
+			return nil, fmt.Errorf("%w: %s", ErrOutcomeLeaseHeld, id)
 		}
 		store := st.Store
 		if store == nil {
@@ -265,12 +282,20 @@ func (r *SubAgentJobs) ReserveOutcomes(ids []string, ownerRunID, toolCallID stri
 			r.releaseLeases(leases)
 			return nil, errors.New("subagent outcome: outcome disappeared " + id)
 		}
-		if st.State == "delivered" {
+		if st.State == "delivered" || st.State == "persist_failed" || st.Suppressed {
 			r.mu.Unlock()
 			if lease.LeaseToken != "" {
 				_ = store.Release(lease)
 			}
 			continue
+		}
+		if st.State == "reserved" || st.State == "appended" || st.State == "persisting" {
+			r.mu.Unlock()
+			if lease.LeaseToken != "" {
+				_ = store.Release(lease)
+			}
+			r.releaseLeases(leases)
+			return nil, fmt.Errorf("%w: %s", ErrOutcomeLeaseHeld, id)
 		}
 		st.State = "reserved"
 		st.LeaseToken = lease.LeaseToken
@@ -417,6 +442,7 @@ func (r *SubAgentJobs) OnToolResultsAppended(ctx context.Context, results []agen
 			}
 		}
 		led.Appended = true
+		delete(r.toolLedger, res.ToolCallID)
 	}
 	r.mu.Unlock()
 	if len(appended) > 0 {
@@ -500,19 +526,38 @@ func (r *SubAgentJobs) OnMessagesPersisted(ctx context.Context, msgs []agentcore
 	for store, list := range byStore {
 		if err := store.Commit(list); err != nil {
 			logging.Resolve(ctx).With("component", "subagent.outcomes").Error("outcome commit failed", "outcome_ids", list, "error", err)
+			var releases []DeliveryLease
+			r.mu.Lock()
+			for _, id := range list {
+				if st := r.outcomes[id]; st != nil && st.State != "delivered" {
+					if st.LeaseToken != "" {
+						releases = append(releases, DeliveryLease{OutcomeID: id, LeaseToken: st.LeaseToken, OriginSessionID: st.SessionID})
+					}
+					st.State = "persist_failed"
+					st.Suppressed = true
+					st.LeaseToken = ""
+				}
+			}
+			r.mu.Unlock()
+			for _, l := range releases {
+				_ = store.Release(l)
+			}
 			continue
 		}
 		r.mu.Lock()
 		for _, id := range list {
-			if st := r.outcomes[id]; st != nil {
+			st := r.outcomes[id]
+			if st != nil {
 				st.State = "delivered"
 				st.LeaseToken = ""
 				st.Suppressed = false
 			}
-			if st := r.jobsByOutcomeLocked(id); st != nil {
-				st.mu.Lock()
-				st.delivered = true
-				st.mu.Unlock()
+			if st != nil && st.JobID != "" {
+				if job := r.jobs[st.JobID]; job != nil {
+					job.mu.Lock()
+					job.delivered = true
+					job.mu.Unlock()
+				}
 			}
 		}
 		r.mu.Unlock()
@@ -574,11 +619,30 @@ func (r *SubAgentJobs) outcomeState(id string) *subAgentOutcomeState {
 
 func (r *SubAgentJobs) jobsByOutcomeLocked(id string) *subAgentJob {
 	for _, j := range r.jobs {
-		if j.outcome != nil && j.outcome.OutcomeID == id {
+		j.mu.Lock()
+		match := j.outcome != nil && j.outcome.OutcomeID == id
+		j.mu.Unlock()
+		if match {
 			return j
 		}
 	}
 	return nil
+}
+
+// hasDurableLease reports whether any lease in the batch belongs to a durable
+// store. Legacy callers must not auto-commit those deliveries.
+func (r *SubAgentJobs) hasDurableLease(leases []DeliveryLease) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, l := range leases {
+		if st := r.outcomes[l.OutcomeID]; st != nil && st.Store != nil && st.Store.Durable() {
+			return true
+		}
+	}
+	return false
 }
 
 // ReserveFollowUpMessagesNow is the non-blocking durable follow-up reserve used
@@ -598,7 +662,47 @@ func (r *SubAgentJobs) ReserveFollowUpMessagesNow(ctx context.Context, _ *agentc
 		logging.Resolve(ctx).With("component", "subagent.delivery").Warn("reserve follow-up outcomes failed", "outcome_ids", ids, "error", err)
 		return nil
 	}
-	return &DeliveryBatch{Messages: msgs, Leases: leases, jobs: r}
+	leased := make(map[string]bool, len(leases))
+	for _, l := range leases {
+		if l.LeaseToken != "" {
+			leased[l.OutcomeID] = true
+		}
+	}
+	// Only messages whose outcome actually received a lease may enter the
+	// batch. A concurrent consumer may have delivered/persisted an outcome
+	// between reserveCompleted and ReserveOutcomes; never re-inject it.
+	var keptMsgs []agentcore.AgentMessage
+	var keptLeases []DeliveryLease
+	seen := make(map[string]bool, len(leases))
+	for i, id := range ids {
+		if !leased[id] {
+			continue
+		}
+		keptMsgs = append(keptMsgs, msgs[i])
+		if !seen[id] {
+			seen[id] = true
+			for _, l := range leases {
+				if l.OutcomeID == id && l.LeaseToken != "" {
+					keptLeases = append(keptLeases, l)
+				}
+			}
+		}
+	}
+	if len(keptMsgs) == 0 {
+		r.releaseLeases(leases)
+		return nil
+	}
+	// Release any lease that ended up without a message (should not happen).
+	var unused []DeliveryLease
+	for _, l := range leases {
+		if !seen[l.OutcomeID] {
+			unused = append(unused, l)
+		}
+	}
+	if len(unused) > 0 {
+		r.releaseLeases(unused)
+	}
+	return &DeliveryBatch{Messages: keptMsgs, Leases: keptLeases, jobs: r}
 }
 
 // ReserveFollowUpMessagesWait is the loop's durable follow-up seam: it delivers

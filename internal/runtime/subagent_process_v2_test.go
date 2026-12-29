@@ -54,8 +54,8 @@ func TestProcessRPCv2ParamsAndOutcomeMerge(t *testing.T) {
 	if got.ScopeKind != SubAgentScopeSession || got.ScopeToken == "" || got.TimeoutMS != 5000 || got.Correlation != "call-proc" {
 		t.Fatalf("scope/timeout/correlation params = %+v", got)
 	}
-	if got.TentativeDir == "" || got.InboxDir == "" || got.SessionDir == "" {
-		t.Fatalf("durable/process dirs missing: %+v", got)
+	if got.TentativeDir == "" || got.InboxDir == "" || got.SessionDir == "" || len(got.AllowedRoots) == 0 {
+		t.Fatalf("durable/process dirs or allowed roots missing: %+v", got)
 	}
 	if len(res.OutcomeIDs) != 1 {
 		t.Fatalf("OutcomeIDs = %v, want one", res.OutcomeIDs)
@@ -64,8 +64,10 @@ func TestProcessRPCv2ParamsAndOutcomeMerge(t *testing.T) {
 	if !ok || outcome == nil {
 		t.Fatalf("details outcome = %T, want *SubAgentOutcome", res.Details)
 	}
-	if outcome.ChildPID != 4242 || outcome.Command != "fake-pigo" || outcome.ExitCode == nil || *outcome.ExitCode != 0 {
-		t.Errorf("process metadata not merged: %+v", outcome)
+	// Parent-resolved command metadata wins over any child-supplied field.
+	wantCommand := resolveProcessCommand(SubAgentProcessConfig{Model: "child-model"})
+	if outcome.ChildPID != 4242 || outcome.Command != wantCommand || outcome.ExitCode == nil || *outcome.ExitCode != 0 {
+		t.Errorf("process metadata not merged (command=%q want %q): %+v", outcome.Command, wantCommand, outcome)
 	}
 	if outcome.ChildSessionID != "child-proc-1" || outcome.LogDir != "/tmp/child-logs" || outcome.LogPath != "/tmp/child-logs/part-1.jsonl" {
 		t.Errorf("child/log metadata not merged: %+v", outcome)

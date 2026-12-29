@@ -192,3 +192,32 @@ func TestProdFactoryOwnerSubAgentDeliveryOptIn(t *testing.T) {
 // Compile-time proof the manager's owner-detach path can call the optional
 // host capability.
 var _ agenthost.AutoRunCanceller = (*fakeHost)(nil)
+
+// TestObserverResumeKeepsOwnerWatchDetached verifies an observer never appears
+// owner-attached: API keys are trimmed, and the observer resume must not enable
+// the remote AutoIdle path.
+func TestObserverResumeKeepsOwnerWatchDetached(t *testing.T) {
+	f := newFixture(t)
+	owner := f.localLease()
+	created := f.create(owner)
+	f.mustCall(owner, hostapi.MethodClientDetach, hostapi.WireClientDetachParams{})
+
+	observer := f.hello(f.m.NewHTTPPrincipal("conn-observer-watch", hostapi.RoleObserver))
+	f.mustCall(observer, hostapi.MethodSessionResume, hostapi.WireSessionResumeParams{
+		SessionID: created.Session.ID,
+		Mode:      hostapi.ResumeModeObserver,
+		Subscribe: ptrBool(false),
+	})
+	cfg := f.factory.lastConfig()
+	if cfg.ownerWatch == nil {
+		t.Fatal("observer resume did not pass an owner watch")
+	}
+	if cfg.ownerWatch.Attached() {
+		t.Fatal("observer resume left the owner watch attached")
+	}
+	spec := agenthost.Spec{}
+	applyOwnerSubAgentDelivery(&spec, true, cfg)
+	if spec.SubAgentDelivery != agenthost.SubAgentDeliveryDeferred {
+		t.Fatalf("observer session delivery = %v, want Deferred", spec.SubAgentDelivery)
+	}
+}

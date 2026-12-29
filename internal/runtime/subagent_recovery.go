@@ -24,15 +24,29 @@ func (r *SubAgentJobs) recoverSession(sessionID string) {
 	if r.recovered == nil {
 		r.recovered = make(map[string]bool)
 	}
-	if r.recovered[sessionID] {
+	if r.recovering == nil {
+		r.recovering = make(map[string]bool)
+	}
+	if r.recovered[sessionID] || r.recovering[sessionID] {
 		r.storeMu.Unlock()
 		return
 	}
-	r.recovered[sessionID] = true
+	r.recovering[sessionID] = true
 	r.storeMu.Unlock()
+	done := false
+	defer func() {
+		r.storeMu.Lock()
+		delete(r.recovering, sessionID)
+		if done {
+			r.recovered[sessionID] = true
+		}
+		r.storeMu.Unlock()
+	}()
 
 	store := r.storeForSession(sessionID)
 	if store == nil || !store.Durable() {
+		// Nothing durable to recover; mark done so repeated reads do not retry.
+		done = true
 		return
 	}
 	// Full-session dedupe: if the parent session file already contains an
@@ -52,13 +66,24 @@ func (r *SubAgentJobs) recoverSession(sessionID string) {
 					}
 				}
 				if len(ids) > 0 {
-					_ = store.Commit(ids)
+					if err := store.Commit(ids); err != nil {
+						// Keep the recovery unmarked so a later read retries; no
+						// outcomes have been published yet.
+						return
+					}
 				}
 			}
 		}
 	}
-	pending := store.LoadPending()
-	delivered := store.LoadDelivered()
+	pending, perr := store.LoadPendingWithError()
+	if perr != nil {
+		// Transient store read failure: leave recovery unmarked for retry.
+		return
+	}
+	delivered, derr := store.LoadDeliveredWithError()
+	if derr != nil {
+		return
+	}
 	now := time.Now()
 	for _, o := range pending {
 		r.recoverOutcome(store, o, false, now)
@@ -66,10 +91,14 @@ func (r *SubAgentJobs) recoverSession(sessionID string) {
 	for _, o := range delivered {
 		r.recoverOutcome(store, o, true, now)
 	}
+	done = true
 }
 
 func (r *SubAgentJobs) recoverOutcome(store *SubAgentOutcomeStore, o *SubAgentOutcome, delivered bool, now time.Time) {
-	if o == nil || o.OutcomeID == "" {
+	if o == nil || !validOutcomeID(o.OutcomeID) {
+		return
+	}
+	if o.JobID != "" && !validOutcomeID(o.JobID) {
 		return
 	}
 	o = normalizeOutcome(o)

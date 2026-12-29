@@ -109,6 +109,23 @@ func (h *agentHost) assemble(ctx context.Context) error {
 		setter.SetHookTrusted(h.hooksTrusted)
 	}
 	h.jobs = runtime.SubAgentJobsFromTools(h.spec.Tools)
+	// The production outcome store and the log tools must use the same session
+	// store root the host persists to (a caller may inject a custom Store).
+	if ds, ok := store.(interface{ Dir() string }); ok {
+		if dir := ds.Dir(); dir != "" {
+			if h.jobs != nil {
+				h.jobs.SetSessionStoreDir(dir)
+			}
+			for _, tl := range h.spec.Tools {
+				switch v := tl.(type) {
+				case *runtime.SessionLogTool:
+					v.SessionDir = dir
+				case *runtime.LogReadTool:
+					v.SessionDir = dir
+				}
+			}
+		}
+	}
 	h.schedule = agenttool.ScheduleFromTools(h.spec.Tools)
 	h.memstore = run.MemoryStoreFromTools(h.spec.Tools)
 	h.shellInst = run.ShellFromTools(h.spec.Tools)

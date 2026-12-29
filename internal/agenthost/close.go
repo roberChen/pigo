@@ -206,6 +206,9 @@ func (h *agentHost) finalize() {
 		closeErr = errors.Join(closeErr, fmt.Errorf("%w: sub-agent jobs: %w", ErrCloseTimeout, jerr))
 	}
 	cancel()
+	if jobs != nil {
+		jobs.Close()
+	}
 	if h.spec.JobShutdownBarrier != nil {
 		h.spec.JobShutdownBarrier("after")
 	}

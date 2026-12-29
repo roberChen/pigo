@@ -231,22 +231,7 @@ func runGoalLoop(setCancel func(context.CancelFunc), out io.Writer, host cli.Hos
 		}}
 	}
 
-	cfg := runtime.RunConfig{
-		LoopConfig: runtime.LoopConfig{
-			Model:         host.Live().Model,
-			Provider:      host.Live().ProviderName,
-			ThinkingLevel: host.Live().ThinkingLevel,
-			Stream:        provider.StreamFnFromProvider(host.Live().Provider),
-			GetAPIKey:     host.Creds().GetAPIKey,
-		},
-		Batch: agenttool.BatchConfig{
-			ToolExecutorConfig: agenttool.ToolExecutorConfig{
-				Registry:       goalReg,
-				BeforeToolCall: trust.BeforeToolCall(host.Trust(), host.Cwd(), host.Input(), out, host.ConfirmMu()),
-			},
-		},
-		Reminders: reminders,
-	}
+	cfg := goalRunConfig(host, goalReg, reminders, out)
 
 	if jobs != nil {
 		cfg.ReserveFollowUpMessages = func(ctx context.Context, agentCtx *agentcore.AgentContext) *runtime.DeliveryBatch {
@@ -296,6 +281,29 @@ func runGoalLoop(setCancel func(context.CancelFunc), out io.Writer, host cli.Hos
 	printGoalOutcome(out, host.Goal().Snapshot())
 	if perr := goalPersistWithOutcomes(context.Background(), out, host, cfg); perr != nil {
 		fmt.Fprintf(out, "pigo: session save failed: %v\n", perr)
+	}
+}
+
+// goalRunConfig builds the RunConfig for an autonomous goal run. SessionID is
+// the host's current session so dispatched sub-agents parent child sessions and
+// durable outcomes to the goal conversation rather than an empty origin.
+func goalRunConfig(host cli.Host, goalReg *agenttool.ToolRegistry, reminders *runtime.ReminderRegistry, out io.Writer) runtime.RunConfig {
+	return runtime.RunConfig{
+		SessionID: host.Header().ID,
+		LoopConfig: runtime.LoopConfig{
+			Model:         host.Live().Model,
+			Provider:      host.Live().ProviderName,
+			ThinkingLevel: host.Live().ThinkingLevel,
+			Stream:        provider.StreamFnFromProvider(host.Live().Provider),
+			GetAPIKey:     host.Creds().GetAPIKey,
+		},
+		Batch: agenttool.BatchConfig{
+			ToolExecutorConfig: agenttool.ToolExecutorConfig{
+				Registry:       goalReg,
+				BeforeToolCall: trust.BeforeToolCall(host.Trust(), host.Cwd(), host.Input(), out, host.ConfirmMu()),
+			},
+		},
+		Reminders: reminders,
 	}
 }
 

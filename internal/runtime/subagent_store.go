@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -26,8 +27,28 @@ const (
 	outcomeInboxMaxBytes     = int64(256 << 20)
 	outcomeInboxMaxFiles     = 10000
 	outcomeDeliveredMaxFiles = 1000
+	outcomeDeliveredTTL      = 7 * 24 * time.Hour
+	outcomeTentativeTTL      = time.Hour
 	outcomeLeaseTTL          = 5 * time.Minute
+	outcomeMaxIDLen          = 128
 )
+
+// validOutcomeID accepts only the opaque IDs pigo itself writes. It is used on
+// every filesystem path construction and on recovered JSON IDs to prevent path
+// traversal and separator injection.
+func validOutcomeID(id string) bool {
+	if id == "" || len(id) > outcomeMaxIDLen {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+			continue
+		}
+		return false
+	}
+	return true
+}
 
 type outcomeFileRecord struct {
 	Version int              `json:"version"`
@@ -111,6 +132,12 @@ func openOutcomeStore(storeDir, sessionID string) *SubAgentOutcomeStore {
 		return newMemoryOutcomeStore(sessionID, fmt.Errorf("outcome store owner: %w", err))
 	}
 	s.durable = true
+	// Best effort: remove crash leftovers no parent will merge, and cap the
+	// tentative directory so a long-lived session cannot grow it without bound.
+	s.mu.Lock()
+	s.cleanupTentativeLocked()
+	s.pruneDeliveredLocked()
+	s.mu.Unlock()
 	return s
 }
 
@@ -191,6 +218,11 @@ func (s *SubAgentOutcomeStore) PutPending(o *SubAgentOutcome) (bool, error) {
 		return false, errors.New("outcome store: nil outcome")
 	}
 	o = normalizeOutcome(o)
+	if !validOutcomeID(o.OutcomeID) {
+		o.Durable = false
+		o.PersistError = "invalid outcome id"
+		return false, errors.New("outcome store: invalid outcome id")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.memory[o.OutcomeID] = o
@@ -204,15 +236,28 @@ func (s *SubAgentOutcomeStore) PutPending(o *SubAgentOutcome) (bool, error) {
 	}
 	target := filepath.Join(s.pendingDir, o.OutcomeID+".json")
 	if _, err := os.Lstat(target); err == nil {
-		if delivered, _ := s.existsLocked(s.deliveredDir, o.OutcomeID); delivered {
+		ok, perr := s.existsLocked(s.pendingDir, o.OutcomeID)
+		if perr != nil {
+			o.Durable = false
+			o.PersistError = perr.Error()
+			return false, perr
+		}
+		if ok {
+			if delivered, _ := s.existsLocked(s.deliveredDir, o.OutcomeID); delivered {
+				o.Durable = true
+				o.PersistError = ""
+				return true, nil
+			}
 			o.Durable = true
 			o.PersistError = ""
+			s.heartbeat()
 			return true, nil
 		}
-		o.Durable = true
-		o.PersistError = ""
-		s.heartbeat()
-		return true, nil
+		// A non-regular target (symlink etc.) is not a valid pending record.
+		err := fmt.Errorf("outcome store: %s is not a regular pending file", o.OutcomeID)
+		o.Durable = false
+		o.PersistError = err.Error()
+		return false, err
 	}
 	if err := s.checkQuotaLocked(); err != nil {
 		o.Durable = false
@@ -242,15 +287,53 @@ func (s *SubAgentOutcomeStore) PutPending(o *SubAgentOutcome) (bool, error) {
 }
 
 func (s *SubAgentOutcomeStore) checkQuotaLocked() error {
-	entries, err := os.ReadDir(s.pendingDir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
-	}
 	var bytes int64
 	count := 0
+	for _, dir := range []string{s.pendingDir, s.tentativeDir} {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return err
+		}
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+				continue
+			}
+			info, ierr := e.Info()
+			if ierr != nil {
+				continue
+			}
+			count++
+			bytes += info.Size()
+		}
+	}
+	if count >= outcomeInboxMaxFiles {
+		return fmt.Errorf("%w: %d inbox files (max %d)", ErrOutcomeInboxFull, count, outcomeInboxMaxFiles)
+	}
+	if bytes >= outcomeInboxMaxBytes {
+		return fmt.Errorf("%w: %d inbox bytes (max %d)", ErrOutcomeInboxFull, bytes, outcomeInboxMaxBytes)
+	}
+	return nil
+}
+
+// cleanupTentativeLocked removes stale tentative outcomes left by a crashed
+// child and enforces the file-count cap (oldest first). The caller holds s.mu.
+func (s *SubAgentOutcomeStore) cleanupTentativeLocked() {
+	if s == nil || !s.durable || s.tentativeDir == "" {
+		return
+	}
+	entries, err := os.ReadDir(s.tentativeDir)
+	if err != nil {
+		return
+	}
+	type item struct {
+		path string
+		mod  time.Time
+	}
+	var items []item
+	now := time.Now()
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
 			continue
@@ -259,19 +342,64 @@ func (s *SubAgentOutcomeStore) checkQuotaLocked() error {
 		if ierr != nil {
 			continue
 		}
-		count++
-		bytes += info.Size()
+		p := filepath.Join(s.tentativeDir, e.Name())
+		if now.Sub(info.ModTime()) > outcomeTentativeTTL {
+			_ = os.Remove(p)
+			continue
+		}
+		items = append(items, item{path: p, mod: info.ModTime()})
 	}
-	if count >= outcomeInboxMaxFiles {
-		return fmt.Errorf("%w: %d pending files (max %d)", ErrOutcomeInboxFull, count, outcomeInboxMaxFiles)
+	if len(items) > outcomeDeliveredMaxFiles {
+		sort.Slice(items, func(i, j int) bool { return items[i].mod.Before(items[j].mod) })
+		for _, it := range items[:len(items)-outcomeDeliveredMaxFiles] {
+			_ = os.Remove(it.path)
+		}
 	}
-	if bytes >= outcomeInboxMaxBytes {
-		return fmt.Errorf("%w: %d pending bytes (max %d)", ErrOutcomeInboxFull, bytes, outcomeInboxMaxBytes)
+}
+
+// pruneDeliveredLocked keeps delivered records bounded by age and count. The
+// caller holds s.mu.
+func (s *SubAgentOutcomeStore) pruneDeliveredLocked() {
+	if s == nil || !s.durable || s.deliveredDir == "" {
+		return
 	}
-	return nil
+	entries, err := os.ReadDir(s.deliveredDir)
+	if err != nil {
+		return
+	}
+	type item struct {
+		path string
+		mod  time.Time
+	}
+	var items []item
+	now := time.Now()
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		info, ierr := e.Info()
+		if ierr != nil {
+			continue
+		}
+		p := filepath.Join(s.deliveredDir, e.Name())
+		if now.Sub(info.ModTime()) > outcomeDeliveredTTL {
+			_ = os.Remove(p)
+			continue
+		}
+		items = append(items, item{path: p, mod: info.ModTime()})
+	}
+	if len(items) > outcomeDeliveredMaxFiles {
+		sort.Slice(items, func(i, j int) bool { return items[i].mod.Before(items[j].mod) })
+		for _, it := range items[:len(items)-outcomeDeliveredMaxFiles] {
+			_ = os.Remove(it.path)
+		}
+	}
 }
 
 func (s *SubAgentOutcomeStore) existsLocked(dir, id string) (bool, error) {
+	if !validOutcomeID(id) {
+		return false, errors.New("outcome store: invalid outcome id")
+	}
 	info, err := os.Lstat(filepath.Join(dir, id+".json"))
 	if err != nil {
 		return false, err
@@ -284,7 +412,7 @@ func (s *SubAgentOutcomeStore) existsLocked(dir, id string) (bool, error) {
 
 // Get returns an outcome from delivered, pending, or memory.
 func (s *SubAgentOutcomeStore) Get(id string) (*SubAgentOutcome, bool) {
-	if s == nil || id == "" {
+	if s == nil || !validOutcomeID(id) {
 		return nil, false
 	}
 	s.mu.Lock()
@@ -294,7 +422,7 @@ func (s *SubAgentOutcomeStore) Get(id string) (*SubAgentOutcome, bool) {
 	}
 	if s.durable {
 		for _, dir := range []string{s.deliveredDir, s.pendingDir} {
-			if o, err := readOutcomeFile(filepath.Join(dir, id+".json")); err == nil && o != nil {
+			if o, err := readOutcomeFileAt(dir, id); err == nil && o != nil {
 				s.memory[id] = o
 				return o, true
 			}
@@ -304,10 +432,18 @@ func (s *SubAgentOutcomeStore) Get(id string) (*SubAgentOutcome, bool) {
 }
 
 // LoadPending returns all pending outcomes for recovery, ordered by start time
-// then outcome id.
+// then outcome id. Read errors are swallowed for compatibility; callers that
+// need to retry transient failures use LoadPendingWithError.
 func (s *SubAgentOutcomeStore) LoadPending() []*SubAgentOutcome {
+	out, _ := s.LoadPendingWithError()
+	return out
+}
+
+// LoadPendingWithError is LoadPending with an error result for transient store
+// failures (so recovery is not permanently marked done on a failed scan).
+func (s *SubAgentOutcomeStore) LoadPendingWithError() ([]*SubAgentOutcome, error) {
 	if s == nil {
-		return nil
+		return nil, nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -318,19 +454,32 @@ func (s *SubAgentOutcomeStore) LoadPending() []*SubAgentOutcome {
 				out = append(out, o)
 			}
 		}
-		return out
+		return out, nil
 	}
 	entries, err := os.ReadDir(s.pendingDir)
 	if err != nil {
-		return nil
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if len(entries) > outcomeInboxMaxFiles*2 {
+		return nil, fmt.Errorf("%w: %d entries", ErrOutcomeInboxFull, len(entries))
 	}
 	var out []*SubAgentOutcome
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
 			continue
 		}
-		o, err := readOutcomeFile(filepath.Join(s.pendingDir, e.Name()))
-		if err != nil || o == nil {
+		if len(out) >= outcomeInboxMaxFiles {
+			break
+		}
+		id := strings.TrimSuffix(e.Name(), ".json")
+		if !validOutcomeID(id) {
+			continue
+		}
+		o, rerr := readOutcomeFileAt(s.pendingDir, id)
+		if rerr != nil || o == nil {
 			continue
 		}
 		s.memory[o.OutcomeID] = o
@@ -342,27 +491,57 @@ func (s *SubAgentOutcomeStore) LoadPending() []*SubAgentOutcome {
 		}
 		return out[i].OutcomeID < out[j].OutcomeID
 	})
-	return out
+	return out, nil
 }
 
-func readOutcomeFile(path string) (*SubAgentOutcome, error) {
-	info, err := os.Lstat(path)
+// readOutcomeFileAt opens dir/id.json through os.Root (confined to dir),
+// rejects symlinks and non-regular files, bounds the read to MaxOutcomeJSONBytes
+// and validates the embedded ID against the filename.
+func readOutcomeFileAt(dir, id string) (*SubAgentOutcome, error) {
+	if !validOutcomeID(id) {
+		return nil, errors.New("outcome store: invalid outcome id")
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	name := id + ".json"
+	info, err := root.Lstat(name)
 	if err != nil {
 		return nil, err
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("outcome store: refusing non-regular file")
 	}
-	raw, err := os.ReadFile(path)
+	if info.Size() > MaxOutcomeJSONBytes {
+		return nil, fmt.Errorf("outcome store: file too large (%d bytes)", info.Size())
+	}
+	f, err := root.Open(name)
 	if err != nil {
 		return nil, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() > MaxOutcomeJSONBytes {
+		return nil, fmt.Errorf("outcome store: refusing non-regular or oversized file")
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, MaxOutcomeJSONBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > MaxOutcomeJSONBytes {
+		return nil, fmt.Errorf("outcome store: file exceeds %d bytes", MaxOutcomeJSONBytes)
 	}
 	var rec outcomeFileRecord
 	if err := json.Unmarshal(raw, &rec); err != nil {
 		return nil, err
 	}
-	if rec.Outcome == nil || rec.Outcome.OutcomeID == "" {
-		return nil, errors.New("outcome store: corrupt record")
+	if rec.Outcome == nil || rec.Outcome.OutcomeID != id || !validOutcomeID(rec.Outcome.OutcomeID) {
+		return nil, errors.New("outcome store: corrupt record or id mismatch")
+	}
+	if rec.Outcome.JobID != "" && !validOutcomeID(rec.Outcome.JobID) {
+		return nil, errors.New("outcome store: invalid job id in record")
 	}
 	rec.Outcome.Durable = true
 	return rec.Outcome, nil
@@ -373,8 +552,8 @@ func readOutcomeFile(path string) (*SubAgentOutcome, error) {
 // reserved/<id>.lease published with no-replace atomicity. A lease whose owner
 // lock is dead is reclaimed; a live owner's lease is never stolen by TTL.
 func (s *SubAgentOutcomeStore) Reserve(id, ownerRunID, toolCallID string) (DeliveryLease, error) {
-	if s == nil || id == "" {
-		return DeliveryLease{}, errors.New("outcome store: empty outcome id")
+	if s == nil || !validOutcomeID(id) {
+		return DeliveryLease{}, errors.New("outcome store: invalid outcome id")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -442,7 +621,12 @@ func readLease(path string) (*outcomeLeaseRecord, error) {
 	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		return nil, errors.New("lease is not a regular file")
 	}
-	raw, err := os.ReadFile(path)
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, 64<<10))
 	if err != nil {
 		return nil, err
 	}
@@ -475,6 +659,12 @@ func (s *SubAgentOutcomeStore) Commit(ids []string) error {
 		if id == "" {
 			continue
 		}
+		if !validOutcomeID(id) {
+			if firstErr == nil {
+				firstErr = errors.New("outcome store: invalid outcome id")
+			}
+			continue
+		}
 		if s.durable {
 			src := filepath.Join(s.pendingDir, id+".json")
 			dst := filepath.Join(s.deliveredDir, id+".json")
@@ -486,6 +676,7 @@ func (s *SubAgentOutcomeStore) Commit(ids []string) error {
 				}
 			}
 			_ = os.Remove(filepath.Join(s.reservedDir, id+".lease"))
+			_ = os.Remove(filepath.Join(s.tentativeDir, id+".json"))
 			_ = syncDir(s.deliveredDir)
 			_ = syncDir(s.pendingDir)
 			_ = syncDir(s.reservedDir)
@@ -497,6 +688,7 @@ func (s *SubAgentOutcomeStore) Commit(ids []string) error {
 	if firstErr != nil {
 		return firstErr
 	}
+	s.pruneDeliveredLocked()
 	s.heartbeat()
 	return nil
 }
@@ -506,6 +698,9 @@ func (s *SubAgentOutcomeStore) Commit(ids []string) error {
 func (s *SubAgentOutcomeStore) Release(lease DeliveryLease) error {
 	if s == nil || lease.OutcomeID == "" {
 		return nil
+	}
+	if !validOutcomeID(lease.OutcomeID) {
+		return errors.New("outcome store: invalid outcome id")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -621,26 +816,44 @@ func sessionDefaultDir() string { return session.DefaultDir() }
 
 // LoadDelivered returns every delivered outcome in the session store.
 func (s *SubAgentOutcomeStore) LoadDelivered() []*SubAgentOutcome {
+	out, _ := s.LoadDeliveredWithError()
+	return out
+}
+
+// LoadDeliveredWithError is LoadDelivered with an error result for transient
+// read failures.
+func (s *SubAgentOutcomeStore) LoadDeliveredWithError() ([]*SubAgentOutcome, error) {
 	if s == nil || !s.durable {
-		return nil
+		return nil, nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	entries, err := os.ReadDir(s.deliveredDir)
 	if err != nil {
-		return nil
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
 	}
 	var out []*SubAgentOutcome
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
 			continue
 		}
-		o, err := readOutcomeFile(filepath.Join(s.deliveredDir, e.Name()))
-		if err != nil || o == nil {
+		if len(out) >= outcomeDeliveredMaxFiles {
+			break
+		}
+		id := strings.TrimSuffix(e.Name(), ".json")
+		if !validOutcomeID(id) {
+			continue
+		}
+		o, rerr := readOutcomeFileAt(s.deliveredDir, id)
+		if rerr != nil || o == nil {
 			continue
 		}
 		s.memory[o.OutcomeID] = o
 		out = append(out, o)
 	}
-	return out
+	s.pruneDeliveredLocked()
+	return out, nil
 }

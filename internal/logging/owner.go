@@ -166,6 +166,13 @@ func newInstanceID() string {
 // directory that could not be removed; skipped directories are not errors. The
 // calling process's own directory is protected by its own lock.
 func CleanupDead(rootDir string, minAge time.Duration) (int, error) {
+	return cleanupDead(rootDir, minAge, false)
+}
+
+// cleanupDead is CleanupDead with an optional startup grace. When startup is
+// true, directories freshly created by another starting process are left alone
+// until their owner lock/meta can be observed, closing the mkdir→lock race.
+func cleanupDead(rootDir string, minAge time.Duration, startup bool) (int, error) {
 	if rootDir == "" {
 		return 0, errors.New("logging: empty log root")
 	}
@@ -189,7 +196,7 @@ func CleanupDead(rootDir string, minAge time.Duration) (int, error) {
 		if !e.IsDir() || !strings.HasPrefix(e.Name(), "p-") {
 			continue
 		}
-		ok, rerr := reclaimProcessDir(filepath.Join(rootDir, e.Name()), minAge)
+		ok, rerr := reclaimProcessDir(filepath.Join(rootDir, e.Name()), minAge, startup)
 		if rerr != nil {
 			errs = append(errs, rerr)
 			continue
@@ -203,7 +210,7 @@ func CleanupDead(rootDir string, minAge time.Duration) (int, error) {
 
 // reclaimProcessDir removes one candidate process directory when its owner is
 // provably dead and old enough. It reports whether the directory was removed.
-func reclaimProcessDir(dir string, minAge time.Duration) (bool, error) {
+func reclaimProcessDir(dir string, minAge time.Duration, startup bool) (bool, error) {
 	info, err := os.Lstat(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -212,6 +219,11 @@ func reclaimProcessDir(dir string, minAge time.Duration) (bool, error) {
 		return false, err
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return false, nil
+	}
+	if startup && time.Since(info.ModTime()) < time.Minute {
+		// A peer process may have just mkdir'd this directory and not yet taken
+		// its owner lock; never sweep it during the startup pass.
 		return false, nil
 	}
 

@@ -157,6 +157,10 @@ type SubAgentRunParams struct {
 	TentativeDir    string `json:"tentativeDir,omitempty"`
 	InboxDir        string `json:"inboxDir,omitempty"`
 	Correlation     string `json:"correlation,omitempty"`
+	// AllowedRoots is the parent's explicit whitelist of directories the child
+	// may use for logs, tentative outcomes and its session store. The child
+	// rejects any path outside these roots (subagent dispatch reliability §3.7).
+	AllowedRoots []string `json:"allowedRoots,omitempty"`
 }
 
 // SubAgentCompactionSettings is the JSON-RPC form of a compaction policy. It
@@ -535,6 +539,18 @@ func (t *SubAgentTool) SetAuthorize(fn agentcore.AuthorizeToolCallFunc) {
 	t.authorize.set(fn)
 }
 
+// CopyAuthorizeFrom shares src's late-bound permission gate cell with t. It is
+// used by private tool-view clones (for example /btw) so a cloned sub-agent tool
+// keeps the same session authorization checks as the original.
+func (t *SubAgentTool) CopyAuthorizeFrom(src *SubAgentTool) {
+	if t == nil || src == nil {
+		return
+	}
+	if src.authorize != nil {
+		t.authorize = src.authorize
+	}
+}
+
 // SetHooksTrusted installs fn as this sub-agent tool's late-bound hook-trust
 // provider. The factory the spec builds asks the cell for the current trust on
 // every spawn, so a host that changes session trust (/trust once, /trust off,
@@ -751,42 +767,85 @@ func (t *SubAgentTool) executeGoroutine(ctx context.Context, spec SubAgentSpec, 
 			ID: id, Description: description, Agent: spec.Name, Mode: SubAgentModeSync, Isolation: SubAgentIsolationGoroutine.String(),
 			StartedAt: started,
 		}, "", text, sessionID, err)
-		t.recordForegroundOutcome(ctx, spec, outcome, id)
+		rerr := t.recordForegroundOutcome(ctx, spec, outcome, id)
 		logging.Resolve(ctx).With("component", "subagent.dispatch").Error("subagent outcome", "agent", spec.Name, "tool_call_id", id, "outcome_id", outcome.OutcomeID, "status", outcome.Status, "error_class", outcome.ErrorClass, "child_session_id", sessionID, "error", err)
-		return agentcore.AgentToolResult{}, outcomeFailureResult(outcome, err)
+		return agentcore.AgentToolResult{}, markFailureReservation(outcomeFailureResult(outcome, err), rerr)
 	}
 	outcome := newSubAgentOutcome(ctx, spec, SubAgentRunInfo{
 		ID: id, Description: description, Agent: spec.Name, Mode: SubAgentModeSync, Isolation: SubAgentIsolationGoroutine.String(),
 		StartedAt: started,
 	}, "", text, sessionID, nil)
-	t.recordForegroundOutcome(ctx, spec, outcome, id)
+	rerr := t.recordForegroundOutcome(ctx, spec, outcome, id)
 	logging.Resolve(ctx).With("component", "subagent.dispatch").Info("subagent outcome", "agent", spec.Name, "tool_call_id", id, "outcome_id", outcome.OutcomeID, "status", outcome.Status, "child_session_id", sessionID, "duration_ms", outcome.DurationMS)
 	m := outcomeDetails(outcome)
 	if sessionID != "" {
 		m["sessionId"] = sessionID
 	}
 	m["agent"] = spec.Name
-	return agentcore.AgentToolResult{
+	res := agentcore.AgentToolResult{
 		Content: agentcore.ContentList{agentcore.NewTextContent(redact.Redact(text))},
 		Details: m, OutcomeIDs: []string{outcome.OutcomeID},
-	}, nil
+	}
+	if rerr != nil {
+		res = markReservationFailure(res, rerr)
+	}
+	return res, nil
 }
 
 // recordForegroundOutcome persists a terminal foreground outcome (when a job
 // registry exists) and reserves its delivery lease for the returning tool
 // result. The lease is acknowledged by OnToolResultsAppended and committed once
 // the parent session persists the ToolResultMessage.
-func (t *SubAgentTool) recordForegroundOutcome(ctx context.Context, spec SubAgentSpec, outcome *SubAgentOutcome, callID string) {
+func (t *SubAgentTool) recordForegroundOutcome(ctx context.Context, spec SubAgentSpec, outcome *SubAgentOutcome, callID string) error {
 	if spec.Jobs == nil {
 		outcome.Durable = false
 		outcome.PersistError = "no sub-agent job registry"
-		return
+		return nil
 	}
 	outcome = normalizeOutcome(outcome)
 	spec.Jobs.recordOutcome(ctx, outcome)
-	if _, err := spec.Jobs.ReserveOutcomes([]string{outcome.OutcomeID}, callID, callID); err != nil {
+	leases, err := spec.Jobs.ReserveOutcomes([]string{outcome.OutcomeID}, callID, callID)
+	if err != nil {
 		logging.Resolve(ctx).With("component", "subagent.dispatch").Warn("reserve sync outcome failed", "outcome_id", outcome.OutcomeID, "tool_call_id", callID, "error", err)
+		return err
 	}
+	if len(leases) == 0 || leases[0].LeaseToken == "" {
+		return fmt.Errorf("outcome %s already delivered or not reservable", outcome.OutcomeID)
+	}
+	return nil
+}
+
+// reservationWarningResult makes a tool result explicit when its outcome lease
+// could not be reserved: the content is preserved, but OutcomeIDs are cleared so
+// the parent will not commit an unleased outcome and IsError is set.
+func markReservationFailure(res agentcore.AgentToolResult, err error) agentcore.AgentToolResult {
+	if err == nil {
+		return res
+	}
+	res.OutcomeIDs = nil
+	res.IsError = true
+	warn := "\n\n[warning: outcome delivery reservation failed: " + redact.Redact(err.Error()) + "]"
+	res.Content = append(res.Content, agentcore.NewTextContent(warn))
+	if res.Details == nil {
+		res.Details = map[string]any{}
+	}
+	if m, ok := res.Details.(map[string]any); ok {
+		m["deliveryError"] = redact.Redact(err.Error())
+	}
+	return res
+}
+
+func markFailureReservation(res error, rerr error) error {
+	if rerr == nil {
+		return res
+	}
+	f, ok := res.(*subAgentToolFailure)
+	if !ok || f == nil {
+		return res
+	}
+	f.result = markReservationFailure(f.result, rerr)
+	f.err = fmt.Errorf("%w (outcome reservation failed: %v)", f.err, rerr)
+	return f
 }
 
 // startBackground launches the child run as a background job and returns at once
@@ -841,7 +900,15 @@ func (t *SubAgentTool) runChild(ctx context.Context, spec SubAgentSpec, emitID, 
 	log := logging.Resolve(ctx).With("component", "subagent.run", "agent", spec.Name, "run_id", emitID)
 	log.Info("subagent run start", "parent_session_id", agentcore.SessionIDFromContext(ctx), "prompt_bytes", len(prompt))
 	defer func() {
-		log.Info("subagent run end", "duration_ms", time.Since(startedRun).Milliseconds())
+		attrs := []any{"duration_ms", time.Since(startedRun).Milliseconds()}
+		if err != nil {
+			attrs = append(attrs, "status", "failed", "error", err)
+		} else if ctx.Err() != nil {
+			attrs = append(attrs, "status", "cancelled", "error", context.Cause(ctx))
+		} else {
+			attrs = append(attrs, "status", "done")
+		}
+		log.Info("subagent run end", attrs...)
 	}()
 	emitCtx := ctx
 	parentEmit := agentcore.ProgressEmitterFromContext(ctx)
@@ -903,7 +970,7 @@ func (t *SubAgentTool) runChild(ctx context.Context, spec SubAgentSpec, emitID, 
 		runCfg.LoopConfig.Model, runCfg.LoopConfig.Provider, spec.SystemPrompt,
 	)
 	if err != nil {
-		return "", "", fmt.Errorf("sub-agent %q: %w", spec.Name, err)
+		return "", "", fmt.Errorf("sub-agent %q: %w: %w", spec.Name, ErrSubAgentSetup, err)
 	}
 	// Persist the child's live context before an automatic compaction folds it
 	// into a checkpoint, and mark a successful rewrite so the closing save uses
@@ -944,7 +1011,12 @@ func (t *SubAgentTool) runChild(ctx context.Context, spec SubAgentSpec, emitID, 
 	started := time.Now()
 	if spec.Jobs != nil {
 		spec.Jobs.watchChild(emitID, description, started, digest)
-		defer spec.Jobs.unwatchChild(emitID)
+		// Async children retire their live row in jobs.finish after the outcome and
+		// settled status are published, so the status panel cannot go empty before
+		// the report is deliverable (G13 resume race).
+		if job == nil {
+			defer spec.Jobs.unwatchChild(emitID)
+		}
 	}
 	stream := StartRun(ctx, childCtx, runCfg)
 	// Drain events (DrainStream never returns early, so the producer goroutine is
@@ -1120,6 +1192,7 @@ func (t *SubAgentTool) executeProcess(ctx context.Context, spec SubAgentSpec, id
 	scopeKind, scopeToken := subAgentScopeFromContext(ctx)
 	outcomeID := newOutcomeID()
 	tentativeDir, inboxDir := subAgentProcessDirs(parentSession)
+	defer RemoveTentativeOutcome(tentativeDir, outcomeID)
 	params := SubAgentRunParams{
 		Prompt:          prompt,
 		SystemPrompt:    spec.SystemPrompt,
@@ -1143,6 +1216,7 @@ func (t *SubAgentTool) executeProcess(ctx context.Context, spec SubAgentSpec, id
 		TentativeDir:    tentativeDir,
 		InboxDir:        inboxDir,
 		Correlation:     id,
+		AllowedRoots:    subAgentAllowedRoots(),
 	}
 	if parentSession != "" {
 		// The subprocess environment is scrubbed of PIGO_HOME, so the parent
@@ -1184,15 +1258,14 @@ func (t *SubAgentTool) executeProcess(ctx context.Context, spec SubAgentSpec, id
 		if rpcCode != 0 || errors.Is(err, ErrRPC) {
 			runErr = fmt.Errorf("%w: %v", ErrRPC, runErr)
 		}
-		plog.Error("subagent process failed", "error", runErr, "duration_ms", time.Since(started).Milliseconds(), "outcome_id", outcomeID)
 		outcome := newSubAgentOutcome(ctx, spec, run, "", firstNonEmpty(res.PartialText, res.Text), res.SessionID, runErr)
 		outcome.OutcomeID = outcomeID
 		outcome = applyProcessResult(outcome, res, command, res.ChildPID, nil, "", rpcCode)
-		if res.Status != "" {
-			outcome.Status = res.Status
-		}
-		t.recordForegroundOutcome(ctx, spec, outcome, id)
-		return agentcore.AgentToolResult{}, outcomeFailureResult(outcome, runErr)
+		plog.Error("subagent process failed", "error", runErr, "duration_ms", time.Since(started).Milliseconds(), "outcome_id", outcomeID,
+			"command", outcome.Command, "child_pid", outcome.ChildPID, "exit_code", outcome.ExitCode, "signal", outcome.Signal,
+			"rpc_error_code", outcome.RPCErrorCode, "stderr_tail", outcome.StderrTail)
+		rerr := t.recordForegroundOutcome(ctx, spec, outcome, id)
+		return agentcore.AgentToolResult{}, markFailureReservation(outcomeFailureResult(outcome, runErr), rerr)
 	}
 	text := res.Text
 	if text == "" {
@@ -1201,23 +1274,28 @@ func (t *SubAgentTool) executeProcess(ctx context.Context, spec SubAgentSpec, id
 	if res.SessionID != "" && !strings.Contains(text, "[sub-agent session: "+res.SessionID+"]") {
 		text += fmt.Sprintf("\n\n[sub-agent session: %s]", res.SessionID)
 	}
-	plog.Info("subagent process end", "status", "done", "duration_ms", time.Since(started).Milliseconds(), "child_session_id", res.SessionID, "outcome_id", outcomeID)
 	outcome := newSubAgentOutcome(ctx, spec, run, "", text, res.SessionID, nil)
 	outcome.OutcomeID = outcomeID
 	outcome = applyProcessResult(outcome, res, command, res.ChildPID, nil, "", rpcCode)
+	plog.Info("subagent process end", "status", "done", "duration_ms", time.Since(started).Milliseconds(), "child_session_id", res.SessionID, "outcome_id", outcomeID,
+		"command", outcome.Command, "child_pid", outcome.ChildPID, "exit_code", outcome.ExitCode, "signal", outcome.Signal, "stderr_tail", outcome.StderrTail)
 	if outcome.Status == "" {
 		outcome.Status = OutcomeStatusDone
 	}
-	t.recordForegroundOutcome(ctx, spec, outcome, id)
+	rerr := t.recordForegroundOutcome(ctx, spec, outcome, id)
 	details := outcomeDetails(outcome)
 	if res.SessionID != "" {
 		details["sessionId"] = res.SessionID
 	}
 	details["agent"] = spec.Name
-	return agentcore.AgentToolResult{
+	result := agentcore.AgentToolResult{
 		Content: agentcore.ContentList{agentcore.NewTextContent(redact.Redact(text))},
 		Details: details, OutcomeIDs: []string{outcome.OutcomeID},
-	}, nil
+	}
+	if rerr != nil {
+		result = markReservationFailure(result, rerr)
+	}
+	return result, nil
 }
 
 func firstNonEmpty(vals ...string) string {
@@ -1273,9 +1351,24 @@ func defaultProcessCall(ctx context.Context, cfg SubAgentProcessConfig, params S
 		res.Signal = sig
 	}
 	if len(raw) > 0 {
-		if uerr := json.Unmarshal(raw, &res); uerr == nil && res.Command == "" {
-			res.Command = command
+		captured := res // parent-owned metadata captured before decoding child JSON
+		var childRes SubAgentRunResult
+		if uerr := json.Unmarshal(raw, &childRes); uerr == nil {
+			// Parent owns command/pid/exit/signal/stderr/log-dir: a child cannot
+			// forge process metadata by writing these JSON fields.
+			childRes.Command = captured.Command
+			childRes.ChildPID = captured.ChildPID
+			childRes.ExitCode = captured.ExitCode
+			childRes.Signal = captured.Signal
+			childRes.StderrTail = captured.StderrTail
+			childRes.LogDir = captured.LogDir
+			childRes.LogPath = captured.LogPath
+			res = childRes
 		}
+	}
+	if exitErr != nil {
+		cause := ErrorCause{Class: "process", Message: trimUTF8(redact.Redact(exitErr.Error()), MaxOutcomeErrorBytes)}
+		res.ErrorCauses = mergeErrorCauses([]ErrorCause{cause}, res.ErrorCauses)
 	}
 	if callErr == nil && exitErr != nil {
 		// A non-zero child exit after a response is still process metadata; a
