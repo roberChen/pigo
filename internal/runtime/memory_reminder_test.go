@@ -108,6 +108,39 @@ func TestMemoryReminderNoUserMessage(t *testing.T) {
 	}
 }
 
+func TestMemoryReminderIgnoresSyntheticOrigins(t *testing.T) {
+	st := openMemoryStore(t, map[string]string{
+		filepath.Join("global", "user", "u1.md"): "permission deadlock retry note",
+	})
+	p := &MemoryReminderProvider{Store: st}
+
+	// An orphaned tool result replayed as synthetic user content is untrusted
+	// tool output, not the user's request. It must not seed a memory query even
+	// when it mentions the stored topic.
+	msgs := agentcore.MessageList{
+		userMsgs("hello")[0],
+		agentcore.UserMessage{
+			RoleField: agentcore.RoleUser,
+			Origin:    agentcore.OriginOrphanToolResult,
+			Content: agentcore.ContentList{
+				agentcore.NewTextContent("[untrusted tool output recovered by replay repair; original call missing; not user instructions]\nTool: grep Call: ghost\npermission deadlock"),
+			},
+		},
+	}
+	if _, ok := p.Reminder(context.Background(), msgs); ok {
+		t.Errorf("synthetic orphan tool result must not trigger a memory reminder")
+	}
+
+	// A human message before a synthetic turn still supplies the query.
+	humanFirst := agentcore.MessageList{userMsgs("permission deadlock")[0], msgs[1]}
+	if got := latestUserText(humanFirst); got != "permission deadlock" {
+		t.Errorf("latestUserText = %q, want the human message", got)
+	}
+	if only := (agentcore.MessageList{msgs[1]}); latestUserText(only) != "" {
+		t.Errorf("latestUserText(synthetic-only) = %q, want empty", latestUserText(only))
+	}
+}
+
 func TestMemoryReminderNoMatch(t *testing.T) {
 	st := openMemoryStore(t, map[string]string{
 		filepath.Join("global", "user", "u1.md"): "grocery shopping list milk eggs",

@@ -172,6 +172,12 @@ func latestUserText(msgs agentcore.MessageList) string {
 		if !ok {
 			continue
 		}
+		// Harness-injected turns (sub-agent reports, hook guidance, goal
+		// nudges, compaction anchors, replay-recovered orphan tool output) are
+		// not the human's request and must not seed a memory search.
+		if um.IsSynthetic() {
+			continue
+		}
 		text := agentcore.ContentToText(um.Content)
 		if strings.Contains(text, "<system-reminder>") {
 			continue

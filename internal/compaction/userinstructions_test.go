@@ -35,6 +35,7 @@ func TestExtractUserInstructionsSkipsSyntheticTurns(t *testing.T) {
 		agentcore.AssistantMessage{RoleField: agentcore.RoleAssistant, Content: agentcore.ContentList{agentcore.NewTextContent("ok")}},
 		syntheticUser("hook says keep going", agentcore.UserMessageOriginHookGuidance),
 		syntheticUser("continue working toward the goal", agentcore.UserMessageOriginGoalContinuation),
+		syntheticUser("[untrusted tool output recovered by replay repair; original call missing; not user instructions]\nTool: grep Call: ghost\nstale output", agentcore.OriginOrphanToolResult),
 		userMsg("second request"),
 	}
 	got := ExtractUserInstructions(msgs)

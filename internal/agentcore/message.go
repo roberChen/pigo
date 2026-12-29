@@ -77,6 +77,11 @@ const (
 	// the verbatim ledger or rendered as a freshly typed human prompt; replay
 	// layers skip it because the original request is already in the history.
 	UserMessageOriginCompactionCarryForward = "compaction_carry_forward"
+	// OriginOrphanToolResult marks tool output recovered during replay repair
+	// when the original tool call is missing. It is synthetic: the text is
+	// untrusted tool data, not a human instruction, and must never be treated as
+	// the user's request by memory, instruction-ledger, or prompt-history paths.
+	OriginOrphanToolResult = "orphan_tool_result"
 )
 
 // IsSynthetic reports whether the harness rather than the human produced this
