@@ -234,7 +234,7 @@ func (r *SubAgentJobs) storeForSessionWithRef(sessionID string, ref bool) *SubAg
 			return newMemoryOutcomeStore(sessionID, errors.New("subagent outcome store: registry closed"))
 		}
 		r.storeMu.Lock()
-		if r.closed {
+		if r.closed.Load() {
 			r.storeMu.Unlock()
 			return newMemoryOutcomeStore(sessionID, errors.New("subagent outcome store: registry closed"))
 		}
@@ -262,7 +262,7 @@ func (r *SubAgentJobs) storeForSessionWithRef(sessionID string, ref bool) *SubAg
 			return s
 		}
 		r.storeMu.Lock()
-		if r.closed {
+		if r.closed.Load() {
 			r.storeMu.Unlock()
 			_ = s.Close()
 			return newMemoryOutcomeStore(sessionID, errors.New("subagent outcome store: registry closed"))
@@ -292,12 +292,7 @@ func (r *SubAgentJobs) storeForSessionWithRef(sessionID string, ref bool) *SubAg
 }
 
 func (r *SubAgentJobs) isClosed() bool {
-	if r == nil {
-		return true
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.closed
+	return r == nil || r.closed.Load()
 }
 
 func (r *SubAgentJobs) acquireStoreRef(st *SubAgentOutcomeStore) {

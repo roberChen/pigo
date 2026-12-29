@@ -141,7 +141,7 @@ type SubAgentJobs struct {
 	recovered     map[string]bool
 	recovering    map[string]chan struct{}
 	recoveryGen   uint64
-	closed        bool
+	closed        atomic.Bool
 }
 
 // liveChild is one running child's inspector metadata.
@@ -367,9 +367,7 @@ func (r *SubAgentJobs) Close() {
 	if r == nil {
 		return
 	}
-	r.mu.Lock()
-	r.closed = true
-	r.mu.Unlock()
+	r.closed.Store(true)
 	r.storeMu.Lock()
 	stores := r.stores
 	retired := r.retiredStores

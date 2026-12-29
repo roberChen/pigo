@@ -782,3 +782,36 @@ func TestRecoveryGenerationRetriesCurrentRoot(t *testing.T) {
 		t.Fatalf("recovery after root generation change returned with %d outcomes (root1=%v root2=%v), want both", n, has1, has2)
 	}
 }
+
+func TestStoreForSessionRefCloseRace(t *testing.T) {
+	for round := 0; round < 20; round++ {
+		jobs := NewSubAgentJobs()
+		jobs.SetSessionStoreDir(t.TempDir())
+		const sid = "sess-close-race"
+		// Prime the cached store so the ref path and Close contend directly.
+		jobs.storeForSession(sid)
+		var wg sync.WaitGroup
+		for i := 0; i < 8; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				s := jobs.storeForSessionRef(sid)
+				if s != nil {
+					jobs.releaseStoreRef(s)
+				}
+			}()
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			jobs.Close()
+		}()
+		wg.Wait()
+		if !jobs.isClosed() {
+			t.Fatal("registry not closed")
+		}
+		if s := jobs.storeForSessionRef(sid); s == nil || s.Durable() {
+			t.Fatalf("storeForSessionRef after Close = %+v, want memory closed fallback", s)
+		}
+	}
+}
