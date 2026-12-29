@@ -1416,11 +1416,21 @@ func defaultProcessCall(ctx context.Context, cfg SubAgentProcessConfig, params S
 	}
 	trimmed := bytes.TrimSpace(raw)
 	decoded := false
+	processCauseAdded := false
+	addProcessCause := func() {
+		if exitErr == nil || processCauseAdded {
+			return
+		}
+		processCauseAdded = true
+		cause := ErrorCause{Class: "process", Message: trimUTF8(redact.Redact(exitErr.Error()), MaxOutcomeErrorBytes)}
+		res.ErrorCauses = mergeErrorCauses(res.ErrorCauses, []ErrorCause{cause})
+	}
 	if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
 		captured := res // parent-owned metadata captured before decoding child JSON
 		var childRes SubAgentRunResult
 		if uerr := json.Unmarshal(trimmed, &childRes); uerr != nil {
 			if callErr == nil {
+				addProcessCause()
 				return res, fmt.Errorf("%w: decode child result: %v", ErrRPC, uerr)
 			}
 		} else {
@@ -1436,6 +1446,7 @@ func defaultProcessCall(ctx context.Context, cfg SubAgentProcessConfig, params S
 			childRes.RPCErrorCode = captured.RPCErrorCode
 			if childRes.Status == "" && childRes.Text == "" && childRes.PartialText == "" && childRes.ErrorMessage == "" && childRes.SessionID == "" {
 				if callErr == nil {
+					addProcessCause()
 					return res, fmt.Errorf("%w: empty child result", ErrRPC)
 				}
 			} else {
@@ -1445,12 +1456,10 @@ func defaultProcessCall(ctx context.Context, cfg SubAgentProcessConfig, params S
 		}
 	}
 	if callErr == nil && !decoded {
+		addProcessCause()
 		return res, fmt.Errorf("%w: empty or null child result", ErrRPC)
 	}
-	if callErr == nil && exitErr != nil {
-		cause := ErrorCause{Class: "process", Message: trimUTF8(redact.Redact(exitErr.Error()), MaxOutcomeErrorBytes)}
-		res.ErrorCauses = mergeErrorCauses(res.ErrorCauses, []ErrorCause{cause})
-	}
+	addProcessCause()
 	if callErr == nil {
 		return res, nil
 	}

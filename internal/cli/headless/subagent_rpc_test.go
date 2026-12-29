@@ -17,6 +17,7 @@ import (
 	"github.com/roberChen/pigo/internal/agentcore"
 	"github.com/roberChen/pigo/internal/cli/run"
 	"github.com/roberChen/pigo/internal/jsonrpc"
+	"github.com/roberChen/pigo/internal/logging"
 	"github.com/roberChen/pigo/internal/runtime"
 	"github.com/roberChen/pigo/internal/sessionshell"
 )
@@ -210,5 +211,48 @@ func TestValidateSubAgentRPCPathsTrustedRoots(t *testing.T) {
 	t.Setenv(runtime.SubAgentAllowedRootsEnv, "/")
 	if err := validateSubAgentRPCPaths(runtime.SubAgentRunParams{LogDir: root, RPCVersion: 2}); err == nil || !strings.Contains(err.Error(), "too broad") {
 		t.Fatalf("filesystem root allowed root = %v, want too broad", err)
+	}
+}
+
+func TestSubAgentChildConfigWiresLogAndSessionPaths(t *testing.T) {
+	cwd := t.TempDir()
+	sh, err := sessionshell.New(sessionshell.Options{Dir: cwd})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sh.Close()
+	logRoot := t.TempDir()
+	h, _, err := logging.Open(logging.Options{Dir: logRoot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	if got := logging.RootDir(); got != "" {
+		t.Fatalf("independent Open changed global root to %q", got)
+	}
+	tools, _ := subAgentChildConfig(cwd, sh, "test-model", "test-provider", nil, nil)
+	var logTool *runtime.LogReadTool
+	for _, tl := range tools {
+		if v, ok := tl.(*runtime.LogReadTool); ok {
+			logTool = v
+		}
+	}
+	if logTool == nil || logTool.LogDir != logRoot {
+		t.Fatalf("RPC child log_read root = %+v, want %q", logTool, logRoot)
+	}
+
+	custom := t.TempDir()
+	tools2, _ := subAgentChildConfig(cwd, sh, "test-model", "test-provider", nil, nil, subAgentChildPaths{LogDir: logRoot, SessionDir: custom})
+	for _, tl := range tools2 {
+		switch v := tl.(type) {
+		case *runtime.LogReadTool:
+			if v.LogDir != logRoot || v.SessionDir != custom {
+				t.Fatalf("log_read paths = (%q,%q), want (%q,%q)", v.LogDir, v.SessionDir, logRoot, custom)
+			}
+		case *runtime.SessionLogTool:
+			if v.SessionDir != custom {
+				t.Fatalf("session_log SessionDir = %q, want %q", v.SessionDir, custom)
+			}
+		}
 	}
 }

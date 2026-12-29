@@ -374,15 +374,7 @@ func TestRecoveryRetryAndSessionLogJobID(t *testing.T) {
 	// Direct session_log(job_id) must trigger recovery itself (no prior
 	// task_output/GetForContext preload).
 	tool := &SessionLogTool{Jobs: jobs2, SessionDir: root}
-	pend, perr := store.LoadPendingWithError()
-	t.Logf("DEBUG load pending=%d err=%v jobs=%d recovered=%v", len(pend), perr, len(jobs2.jobs), jobs2.recovered)
 	child, err := tool.resolveJobChildSession(ctx, jobID)
-	jobs2.mu.Lock()
-	t.Logf("DEBUG after resolve jobs=%d recovered=%v err=%v", len(jobs2.jobs), jobs2.recovered, err)
-	for id := range jobs2.jobs {
-		t.Logf("DEBUG job %q", id)
-	}
-	jobs2.mu.Unlock()
 	if err != nil || child != "child-rec" {
 		t.Fatalf("direct resolveJobChildSession = (%q, %v), want child-rec", child, err)
 	}

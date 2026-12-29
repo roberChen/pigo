@@ -93,12 +93,13 @@ func (b *DeliveryBatch) DurableAck() {
 	// Durable leases may only be committed by the parent persistence callback.
 	// Legacy/direct callers acknowledge memory-only deliveries; durable leases
 	// are released instead of pretending they were persisted.
-	var mem []DeliveryLease
+	var mem, durable []DeliveryLease
 	r := b.jobs
 	r.mu.Lock()
 	for _, l := range b.Leases {
 		st := r.outcomes[l.OutcomeID]
 		if st != nil && st.Store != nil && st.Store.Durable() {
+			durable = append(durable, l)
 			continue
 		}
 		mem = append(mem, l)
@@ -106,6 +107,9 @@ func (b *DeliveryBatch) DurableAck() {
 	r.mu.Unlock()
 	if len(mem) > 0 {
 		r.commitOutcomeLeases(mem)
+	}
+	if len(durable) > 0 {
+		r.releaseLeases(durable)
 	}
 }
 

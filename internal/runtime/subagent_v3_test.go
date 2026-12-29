@@ -369,3 +369,80 @@ func TestProcessSuccessReportIsBounded(t *testing.T) {
 		t.Fatalf("process success result used unbounded raw report (%d bytes)", len(text))
 	}
 }
+
+func TestTentativePromotionFailureRetriesAndDoesNotBlockValid(t *testing.T) {
+	root := t.TempDir()
+	const sid = "sess-tentative-retry"
+	ctx := agentcore.WithSessionID(context.Background(), sid)
+	jobs := NewSubAgentJobs()
+	defer jobs.Close()
+	jobs.SetSessionStoreDir(root)
+	store := jobs.storeForSession(sid)
+	goodID := newOutcomeID()
+	if err := WriteTentativeOutcome(store.tentativeDir, goodID, SubAgentRunResult{Text: "good crash report", Status: OutcomeStatusDone, SessionID: "child-good"}); err != nil {
+		t.Fatal(err)
+	}
+	badID := "out-00000000000000000000000000000000"
+	badPath := filepath.Join(store.tentativeDir, badID+".json")
+	if err := os.WriteFile(badPath, []byte("not-json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	jobs.recoverForContext(ctx)
+	jobs.storeMu.Lock()
+	recovered := jobs.recovered[sid]
+	jobs.storeMu.Unlock()
+	if recovered {
+		t.Fatal("recovery marked complete after tentative promotion failure")
+	}
+	if err := os.Remove(badPath); err != nil {
+		t.Fatal(err)
+	}
+	jobs.recoverForContext(ctx)
+	if _, err := os.Stat(filepath.Join(store.pendingDir, goodID+".json")); err != nil {
+		t.Fatalf("valid tentative was not promoted after removing bad record: %v", err)
+	}
+}
+
+func TestBeginRunRejectsDuplicateActiveID(t *testing.T) {
+	jobs := NewSubAgentJobs()
+	defer jobs.Close()
+	first := jobs.BeginRun(SubAgentRunInfo{ID: "dup-run", Agent: "task"})
+	if first.Err() != nil {
+		t.Fatalf("first BeginRun err = %v", first.Err())
+	}
+	second := jobs.BeginRun(SubAgentRunInfo{ID: "dup-run", Agent: "task"})
+	if !errors.Is(second.Err(), ErrSubAgentRunConflict) {
+		t.Fatalf("duplicate BeginRun err = %v, want ErrSubAgentRunConflict", second.Err())
+	}
+	second.Finish("")
+	if got := jobs.ActiveRuns(); len(got) != 1 || got[0].ID != "dup-run" {
+		t.Fatalf("conflicting handle mutated active runs: %+v", got)
+	}
+	first.Finish("done")
+	third := jobs.BeginRun(SubAgentRunInfo{ID: "dup-run", Agent: "task"})
+	if third.Err() != nil {
+		t.Fatalf("reuse after Finish err = %v", third.Err())
+	}
+	third.Finish("done")
+}
+
+func TestDurableAckReleasesDurableLease(t *testing.T) {
+	jobs := NewSubAgentJobs()
+	defer jobs.Close()
+	jobs.SetSessionStoreDir(t.TempDir())
+	ctx := agentcore.WithSessionID(context.Background(), "sess-ack")
+	id := newOutcomeID()
+	jobs.recordOutcome(ctx, &SubAgentOutcome{OutcomeID: id, ParentSessionID: "sess-ack", Status: OutcomeStatusDone, Report: "r", FinishedAt: time.Now()})
+	leases, err := jobs.ReserveOutcomes([]string{id}, "run", "call")
+	if err != nil || len(leases) != 1 {
+		t.Fatalf("ReserveOutcomes = (%v, %v)", leases, err)
+	}
+	batch := &DeliveryBatch{Leases: leases, jobs: jobs}
+	batch.DurableAck()
+	if st := jobs.outcomeState(id); st == nil || st.State != "pending" || st.LeaseToken != "" {
+		t.Fatalf("durable lease state after DurableAck = %+v, want pending/released", st)
+	}
+	if leases2, err := jobs.ReserveOutcomes([]string{id}, "run2", "call2"); err != nil || len(leases2) != 1 {
+		t.Fatalf("reserve after DurableAck release = (%v, %v), want success", leases2, err)
+	}
+}

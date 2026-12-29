@@ -113,11 +113,11 @@ func (p *process) stop() error {
 }
 
 var (
-	// mu guards cur. It is only ever held for pointer swaps, never across I/O,
-	// so a Logger call never blocks on a log write.
-	mu sync.RWMutex
-	// cur is the configured destination; nil means discard.
-	cur *process
+	// mu guards cur and lastOpenedRoot. It is only ever held for pointer swaps,
+	// never across I/O, so a Logger call never blocks on a log write.
+	mu             sync.RWMutex
+	cur            *process
+	lastOpenedRoot string
 
 	// errSymlink reports that a log path resolved to a symbolic link or reparse
 	// point; log files are never opened through one.
@@ -236,7 +236,19 @@ func Open(opts Options) (*Handle, *slog.Logger, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	mu.Lock()
+	lastOpenedRoot = p.rootDir
+	mu.Unlock()
 	return &Handle{p: p}, slog.New(newJSONLHandler(p.writer, p.level, p.component)), nil
+}
+
+// LastOpenedRootDir returns the root of the most recently opened independent
+// Handle. It exists for config helpers that need a default log root when no
+// explicit path was supplied; the process-global RootDir remains untouched.
+func LastOpenedRootDir() string {
+	mu.RLock()
+	defer mu.RUnlock()
+	return lastOpenedRoot
 }
 
 // Close stops the independent destination. It is idempotent.

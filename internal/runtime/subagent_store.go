@@ -780,7 +780,29 @@ func writeFileNoReplace(path string, raw []byte, perm os.FileMode) error {
 		return err
 	}
 	if err := os.Link(tmpName, path); err != nil {
-		return err
+		if os.IsExist(err) {
+			return err
+		}
+		// Filesystems without hard links (or denying them) still need an
+		// exclusive publish: fall back to O_CREATE|O_EXCL + write/fsync.
+		dst, oerr := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
+		if oerr != nil {
+			return oerr
+		}
+		if _, werr := dst.Write(raw); werr != nil {
+			_ = dst.Close()
+			_ = os.Remove(path)
+			return werr
+		}
+		if serr := dst.Sync(); serr != nil {
+			_ = dst.Close()
+			_ = os.Remove(path)
+			return serr
+		}
+		if cerr := dst.Close(); cerr != nil {
+			_ = os.Remove(path)
+			return cerr
+		}
 	}
 	return nil
 }
@@ -860,6 +882,7 @@ func (s *SubAgentOutcomeStore) LoadDeliveredWithError() ([]*SubAgentOutcome, err
 	if s.closed {
 		return nil, errOutcomeStoreClosed
 	}
+	s.pruneDeliveredLocked()
 	entries, err := os.ReadDir(s.deliveredDir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -896,6 +919,5 @@ func (s *SubAgentOutcomeStore) LoadDeliveredWithError() ([]*SubAgentOutcome, err
 		s.memory[o.OutcomeID] = o
 		out = append(out, o)
 	}
-	s.pruneDeliveredLocked()
 	return out, firstErr
 }

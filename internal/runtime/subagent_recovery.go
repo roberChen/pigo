@@ -91,8 +91,12 @@ func (r *SubAgentJobs) recoverSession(sessionID string) {
 		}
 	}
 	// Promote crash-left tentative results to durable pending before reading.
+	// A failure must leave recovery unmarked so a later read retries; otherwise
+	// a corrupted or temporarily unwritable tentative could permanently strand
+	// later valid crash records.
 	if _, perr := r.promoteTentatives(store); perr != nil {
 		logging.Resolve(context.Background()).With("component", "subagent.recovery", "session_id", sessionID).Warn("tentative outcome promotion failed", "error", perr)
+		return
 	}
 	pending, perr := store.LoadPendingWithError()
 	loadErr := perr
@@ -131,17 +135,20 @@ func (r *SubAgentJobs) promoteTentatives(store *SubAgentOutcomeStore) (int, erro
 		return 0, err
 	}
 	promoted := 0
+	var errs []error
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
 			continue
 		}
 		id := strings.TrimSuffix(e.Name(), ".json")
 		if !validOutcomeID(id) {
-			return promoted, fmt.Errorf("tentative outcome has invalid id %q", e.Name())
+			errs = append(errs, fmt.Errorf("tentative outcome has invalid id %q", e.Name()))
+			continue
 		}
 		res, ok := ReadTentativeOutcome(store.tentativeDir, id)
 		if !ok {
-			return promoted, fmt.Errorf("tentative outcome %s is unreadable or invalid", id)
+			errs = append(errs, fmt.Errorf("tentative outcome %s is unreadable or invalid", id))
+			continue
 		}
 		o := outcomeFromTentative(id, store.sessionID, res)
 		durable, perr := store.PutPending(o)
@@ -149,12 +156,13 @@ func (r *SubAgentJobs) promoteTentatives(store *SubAgentOutcomeStore) (int, erro
 			if perr == nil {
 				perr = errors.New("pending outcome was not durable")
 			}
-			return promoted, fmt.Errorf("promote tentative %s: %w", id, perr)
+			errs = append(errs, fmt.Errorf("promote tentative %s: %w", id, perr))
+			continue
 		}
 		RemoveTentativeOutcome(store.tentativeDir, id)
 		promoted++
 	}
-	return promoted, nil
+	return promoted, errors.Join(errs...)
 }
 
 func outcomeFromTentative(id, sessionID string, res SubAgentRunResult) *SubAgentOutcome {

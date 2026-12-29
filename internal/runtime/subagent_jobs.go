@@ -17,6 +17,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -164,11 +165,24 @@ type SubAgentRunInfo struct {
 	StartedAt   time.Time
 }
 
+// ErrSubAgentRunConflict reports a duplicate active RunID registration.
+var ErrSubAgentRunConflict = errors.New("subagent: active run id already exists")
+
 // SubAgentRunHandle updates and removes one live run registration.
 type SubAgentRunHandle struct {
-	jobs *SubAgentJobs
-	id   string
-	once sync.Once
+	jobs     *SubAgentJobs
+	id       string
+	once     sync.Once
+	conflict error
+}
+
+// Err reports why this handle could not register (currently only a duplicate
+// active RunID). A nil result means the handle owns the registration.
+func (h *SubAgentRunHandle) Err() error {
+	if h == nil {
+		return nil
+	}
+	return h.conflict
 }
 
 // BeginRun registers an active sub-agent before it can block on a semaphore or
@@ -192,6 +206,11 @@ func (r *SubAgentJobs) BeginRun(info SubAgentRunInfo) *SubAgentRunHandle {
 	}
 	r.mu.Lock()
 	r.ensureRunMapsLocked()
+	if _, exists := r.runs[info.ID]; exists {
+		h.conflict = fmt.Errorf("%w: %s", ErrSubAgentRunConflict, info.ID)
+		r.mu.Unlock()
+		return h
+	}
 	cp := info
 	r.runs[info.ID] = &cp
 	foundRun := false
@@ -239,7 +258,7 @@ func (r *SubAgentJobs) ensureRunMapsLocked() {
 
 // SetState updates the lifecycle state shown for an active run.
 func (h *SubAgentRunHandle) SetState(state string) {
-	if h == nil || h.jobs == nil || state == "" {
+	if h == nil || h.jobs == nil || state == "" || h.conflict != nil {
 		return
 	}
 	h.jobs.mu.Lock()
@@ -254,7 +273,7 @@ func (h *SubAgentRunHandle) SetState(state string) {
 
 // SetActivity updates the activity string for an active run.
 func (h *SubAgentRunHandle) SetActivity(activity string) {
-	if h == nil || h.jobs == nil || activity == "" {
+	if h == nil || h.jobs == nil || activity == "" || h.conflict != nil {
 		return
 	}
 	activity = transcriptMeta(activity)
@@ -272,7 +291,7 @@ func (h *SubAgentRunHandle) SetActivity(activity string) {
 
 // Finish removes a live run registration exactly once.
 func (h *SubAgentRunHandle) Finish(state string) {
-	if h == nil || h.jobs == nil {
+	if h == nil || h.jobs == nil || h.conflict != nil {
 		return
 	}
 	h.once.Do(func() {

@@ -169,7 +169,9 @@ func handleSubAgentRequest(ctx context.Context, enc *json.Encoder, req *jsonrpc.
 		return
 	}
 	defer sh.Close()
-	tools, runCfg := subAgentChildConfig(cwd, sh, model, providerName, prov, params.Tools)
+	tools, runCfg := subAgentChildConfig(cwd, sh, model, providerName, prov, params.Tools, subAgentChildPaths{
+		LogDir: params.LogDir, SessionDir: params.SessionDir,
+	})
 	// Children compact like top-level runs (and like goroutine children): resolve
 	// the same plan, honoring the forwarded window and, when the parent sent one,
 	// its exact policy. Without this a long process child would never compact and
@@ -238,8 +240,31 @@ func writeSubAgentError(enc *json.Encoder, id *jsonrpc.ID, code int, msg string)
 // and session/side_effect calls are denied with an explanatory result instead of
 // bypassing the parent's gate. Forwarding to the parent's owner pending table
 // replaces this once the permission RPC exists.
-func subAgentChildConfig(cwd string, sh *sessionshell.Shell, model, providerName string, prov provider.Provider, toolNames []string) ([]agentcore.AgentTool, runtime.RunConfig) {
+type subAgentChildPaths struct {
+	LogDir     string
+	SessionDir string
+}
+
+func subAgentChildConfig(cwd string, sh *sessionshell.Shell, model, providerName string, prov provider.Provider, toolNames []string, pathOpts ...subAgentChildPaths) ([]agentcore.AgentTool, runtime.RunConfig) {
 	tools := filterBuiltinTools(run.ChildToolSetIn(cwd, run.ToolPolicy{}, sh), toolNames)
+	logDir, sessionDir := "", ""
+	if len(pathOpts) > 0 {
+		logDir = pathOpts[0].LogDir
+		sessionDir = pathOpts[0].SessionDir
+	} else {
+		// Compatibility for config-only callers/tests that opened an independent
+		// logging handle: use its root when no request paths were supplied.
+		logDir = logging.LastOpenedRootDir()
+	}
+	for _, tl := range tools {
+		switch v := tl.(type) {
+		case *runtime.LogReadTool:
+			v.LogDir = logDir
+			v.SessionDir = sessionDir
+		case *runtime.SessionLogTool:
+			v.SessionDir = sessionDir
+		}
+	}
 	reg := run.ToolRegistry(tools)
 	creds := provider.NewCredentialStore(nil) // env-resolved
 	runCfg := runtime.RunConfig{
