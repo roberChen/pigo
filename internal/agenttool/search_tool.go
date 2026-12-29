@@ -49,11 +49,11 @@ func resolveWithin(root, p string) (string, error) {
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("path %q is outside the workspace root", p)
 	}
-	realRoot, err := filepath.EvalSymlinks(absRoot)
+	realRoot, err := resolvePathWithMissing(absRoot)
 	if err != nil {
 		return "", fmt.Errorf("invalid root: %w", err)
 	}
-	realFull, err := resolveExistingSymlinks(full)
+	realFull, err := resolvePathWithMissing(full)
 	if err != nil {
 		return "", err
 	}
@@ -64,15 +64,22 @@ func resolveWithin(root, p string) (string, error) {
 	return realFull, nil
 }
 
-// resolveExistingSymlinks evaluates symlinks on the deepest existing ancestor of
-// path and re-appends the still-missing suffix. That lets write/edit target a
-// new file while still rejecting a symlinked parent that escapes the root.
-func resolveExistingSymlinks(path string) (string, error) {
+// resolvePathWithMissing evaluates symlinks on the deepest existing entry of
+// path and re-appends the genuinely absent suffix. Unlike EvalSymlinks alone,
+// Lstat distinguishes an absent component from an existing dangling symlink:
+// the latter fails closed instead of being stripped and re-appended (which would
+// let WriteTool create the symlink's outside target). A missing root is handled
+// the same way so a writable skills root can be created on first use.
+func resolvePathWithMissing(path string) (string, error) {
 	cur := path
 	var missing []string
 	for {
-		resolved, err := filepath.EvalSymlinks(cur)
+		_, err := os.Lstat(cur)
 		if err == nil {
+			resolved, rerr := filepath.EvalSymlinks(cur)
+			if rerr != nil {
+				return "", fmt.Errorf("resolve path %q: %w", path, rerr)
+			}
 			for i := len(missing) - 1; i >= 0; i-- {
 				resolved = filepath.Join(resolved, missing[i])
 			}

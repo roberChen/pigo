@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/roberChen/pigo/internal/agentcore"
 	"github.com/roberChen/pigo/internal/builtinskills"
@@ -91,6 +92,9 @@ func (t *WriteTool) Execute(ctx context.Context, id string, args json.RawMessage
 	// edit must fail as a rule, not fall through to a confusing path error.
 	if builtinskills.IsVirtual(a.Path) {
 		return errorResult("write: " + a.Path + ": " + builtinskills.ErrReadOnly.Error()), nil
+	}
+	if strings.HasPrefix(a.Path, "artifact:") {
+		return errorResult("write: artifact URIs are read-only"), nil
 	}
 	full, err := t.resolvePath(a.Path)
 	if err != nil {

@@ -140,3 +140,82 @@ func TestReadAndWriteRejectSymlinkEscape(t *testing.T) {
 		t.Fatalf("write symlink escape result = %q", resultText(res))
 	}
 }
+
+func TestWriteRejectsDanglingSymlinkTarget(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	cases := []struct {
+		name   string
+		target string
+	}{
+		{"absolute", filepath.Join(outside, "victim.txt")},
+		{"relative", filepath.Join("..", filepath.Base(outside), "victim.txt")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			link := filepath.Join(root, "escape-"+tc.name)
+			if err := os.Symlink(tc.target, link); err != nil {
+				t.Fatal(err)
+			}
+			write := &WriteTool{Root: root}
+			res, err := write.Execute(context.Background(), "c", json.RawMessage(`{"path":"escape-`+tc.name+`","content":"x"}`), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resultText(res) == "" || strings.Contains(resultText(res), "Wrote") {
+				t.Fatalf("write dangling symlink result = %q, want error", resultText(res))
+			}
+			victim := filepath.Join(outside, "victim.txt")
+			if _, err := os.Stat(victim); !os.IsNotExist(err) {
+				t.Fatalf("write followed dangling symlink outside root; victim stat err = %v", err)
+			}
+		})
+	}
+}
+
+func TestWriteCreatesFileUnderMissingExtraRoot(t *testing.T) {
+	root := t.TempDir()
+	extra := filepath.Join(t.TempDir(), "missing-skills")
+	write := &WriteTool{Root: root, ExtraRoots: []string{extra}}
+	target := filepath.Join(extra, "new", "SKILL.md")
+	res, err := write.Execute(context.Background(), "c", json.RawMessage(`{"path":`+mustJSONString(target)+`,"content":"skill"}`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(resultText(res), "outside the workspace root") || strings.Contains(resultText(res), "invalid root") {
+		t.Fatalf("missing extra root write failed: %q", resultText(res))
+	}
+	data, err := os.ReadFile(target)
+	if err != nil || string(data) != "skill" {
+		t.Fatalf("missing extra root target = %q, err=%v", data, err)
+	}
+}
+
+func mustJSONString(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
+
+func TestWriteAndEditRejectArtifactURIs(t *testing.T) {
+	uri := "artifact:" + strings.Repeat("a", 64)
+	root := t.TempDir()
+	write := &WriteTool{Root: root}
+	res, err := write.Execute(context.Background(), "c", json.RawMessage(`{"path":`+mustJSONString(uri)+`,"content":"x"}`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(resultText(res), "artifact URIs are read-only") {
+		t.Fatalf("write artifact URI result = %q", resultText(res))
+	}
+	if _, err := os.Stat(filepath.Join(root, uri)); !os.IsNotExist(err) {
+		t.Fatalf("write created a literal artifact URI file: %v", err)
+	}
+	edit := &EditTool{Root: root}
+	res, err = edit.Execute(context.Background(), "c", json.RawMessage(`{"path":`+mustJSONString(uri)+`,"old_string":"a","new_string":"b"}`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(resultText(res), "artifact URIs are read-only") {
+		t.Fatalf("edit artifact URI result = %q", resultText(res))
+	}
+}

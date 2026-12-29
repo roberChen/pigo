@@ -1,8 +1,11 @@
 package run
 
 import (
+	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/roberChen/pigo/internal/agentcore"
@@ -62,6 +65,45 @@ func TestExtraRootsSplitAndSessionArtifactAttachment(t *testing.T) {
 	if err := AttachSessionArtifacts(tools, nilArtifactResolver{}, link); err == nil {
 		t.Fatal("AttachSessionArtifacts accepted a symlinked state base")
 	}
+	if err := AttachSessionArtifacts(tools, nilArtifactResolver{}, state); err != nil {
+		t.Fatalf("idempotent second attachment failed: %v", err)
+	}
+	if got := countString(read.ExtraRoots, state); got != 1 {
+		t.Fatalf("state root attached %d times, want once", got)
+	}
+	fileBase := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(fileBase, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := AttachSessionArtifacts(tools, nilArtifactResolver{}, fileBase); err == nil {
+		t.Fatal("AttachSessionArtifacts accepted a regular file as state base")
+	}
+
+	// Execution-level boundary: read reaches the attached state root, while
+	// write/edit (which never receive that root) still reject it.
+	stateFile := filepath.Join(state, "secret.txt")
+	if err := os.WriteFile(stateFile, []byte("state"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rawPath, _ := json.Marshal(stateFile)
+	res, err := read.Execute(context.Background(), "c", json.RawMessage(`{"path":`+string(rawPath)+`}`), nil)
+	if err != nil || !strings.Contains(agentcore.ContentToText(res.Content), "state") {
+		t.Fatalf("read attached state root: res=%+v err=%v", res, err)
+	}
+	res, err = write.Execute(context.Background(), "c", json.RawMessage(`{"path":`+string(rawPath)+`,"content":"x"}`), nil)
+	if err != nil || !strings.Contains(agentcore.ContentToText(res.Content), "outside the workspace root") {
+		t.Fatalf("write reached state root: res=%+v err=%v", res, err)
+	}
+}
+
+func countString(xs []string, want string) int {
+	n := 0
+	for _, x := range xs {
+		if x == want {
+			n++
+		}
+	}
+	return n
 }
 
 func containsString(xs []string, want string) bool {

@@ -92,6 +92,9 @@ func (t *EditTool) Execute(ctx context.Context, id string, args json.RawMessage,
 	if builtinskills.IsVirtual(a.Path) {
 		return errorResult("edit: " + a.Path + ": " + builtinskills.ErrReadOnly.Error()), nil
 	}
+	if strings.HasPrefix(a.Path, "artifact:") {
+		return errorResult("edit: artifact URIs are read-only"), nil
+	}
 	if a.OldString == a.NewString {
 		return errorResult("edit: old_string and new_string are identical; nothing to change"), nil
 	}
