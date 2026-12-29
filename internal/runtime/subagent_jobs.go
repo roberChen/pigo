@@ -129,14 +129,16 @@ type SubAgentJobs struct {
 	// Outcome-store bookkeeping for the delivery transaction API
 	// (subagent_delivery_tx.go). storeMu guards only the store map/dir; store I/O
 	// runs under the store's own lock.
-	storeMu    sync.Mutex
-	storeDir   string
-	stores     map[string]*SubAgentOutcomeStore
-	outcomes   map[string]*subAgentOutcomeState
-	toolLedger map[string]*toolOutcomeReservation
-	recovered  map[string]bool
-	recovering map[string]bool
-	closed     bool
+	storeMu       sync.Mutex
+	storeDir      string
+	stores        map[string]*SubAgentOutcomeStore
+	retiredStores []*SubAgentOutcomeStore
+	activeCalls   map[string]bool
+	outcomes      map[string]*subAgentOutcomeState
+	toolLedger    map[string]*toolOutcomeReservation
+	recovered     map[string]bool
+	recovering    map[string]chan struct{}
+	closed        bool
 }
 
 // liveChild is one running child's inspector metadata.
@@ -367,13 +369,46 @@ func (r *SubAgentJobs) Close() {
 	r.mu.Unlock()
 	r.storeMu.Lock()
 	stores := r.stores
+	retired := r.retiredStores
 	r.stores = nil
+	r.retiredStores = nil
 	r.recovered = nil
 	r.recovering = nil
 	r.storeMu.Unlock()
 	for _, s := range stores {
 		_ = s.Close()
 	}
+	for _, s := range retired {
+		_ = s.Close()
+	}
+}
+
+// reserveToolCall reserves a parent tool-call ID for an async dispatch. It is
+// released when the child settles, so the same ID can be reused after finish
+// but a duplicate active call is rejected before another child/job starts.
+func (r *SubAgentJobs) reserveToolCall(id string) (func(), error) {
+	if r == nil || id == "" {
+		return func() {}, nil
+	}
+	id = agentcore.CanonicalSubAgentID(id)
+	r.mu.Lock()
+	if r.activeCalls == nil {
+		r.activeCalls = make(map[string]bool)
+	}
+	if r.activeCalls[id] {
+		r.mu.Unlock()
+		return nil, fmt.Errorf("%w: %s", ErrSubAgentRunConflict, id)
+	}
+	r.activeCalls[id] = true
+	r.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			r.mu.Lock()
+			delete(r.activeCalls, id)
+			r.mu.Unlock()
+		})
+	}, nil
 }
 
 // CloseIdleStoresExcept releases durable stores for sessions other than keep
@@ -423,11 +458,6 @@ func (r *SubAgentJobs) CloseIdleStoresExcept(keep string) {
 	for sid := range r.recovered {
 		if sid != keep {
 			delete(r.recovered, sid)
-		}
-	}
-	for sid := range r.recovering {
-		if sid != keep {
-			delete(r.recovering, sid)
 		}
 	}
 	var closeList []*SubAgentOutcomeStore

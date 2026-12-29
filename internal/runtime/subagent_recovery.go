@@ -29,21 +29,30 @@ func (r *SubAgentJobs) recoverSession(sessionID string) {
 		r.recovered = make(map[string]bool)
 	}
 	if r.recovering == nil {
-		r.recovering = make(map[string]bool)
+		r.recovering = make(map[string]chan struct{})
 	}
-	if r.recovered[sessionID] || r.recovering[sessionID] {
+	if r.recovered[sessionID] {
 		r.storeMu.Unlock()
 		return
 	}
-	r.recovering[sessionID] = true
+	if ch := r.recovering[sessionID]; ch != nil {
+		r.storeMu.Unlock()
+		<-ch
+		return
+	}
+	wait := make(chan struct{})
+	r.recovering[sessionID] = wait
 	r.storeMu.Unlock()
 	done := false
 	defer func() {
 		r.storeMu.Lock()
-		delete(r.recovering, sessionID)
+		if r.recovering[sessionID] == wait {
+			delete(r.recovering, sessionID)
+		}
 		if done {
 			r.recovered[sessionID] = true
 		}
+		close(wait)
 		r.storeMu.Unlock()
 	}()
 

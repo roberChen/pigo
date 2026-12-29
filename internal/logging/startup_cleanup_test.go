@@ -49,3 +49,27 @@ func TestHandleLastOpenedRootClearedOnClose(t *testing.T) {
 		t.Fatalf("last opened root after close = %q, want empty", got)
 	}
 }
+
+func TestLastOpenedRootSameDirOlderCloseDoesNotClear(t *testing.T) {
+	root := t.TempDir()
+	h1, _, err := Open(Options{Dir: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h2, _, err := Open(Options{Dir: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h1.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := LastOpenedRootDir(); got != root {
+		t.Fatalf("older same-root close cleared newer handle root: %q, want %q", got, root)
+	}
+	if err := h2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := LastOpenedRootDir(); got != "" {
+		t.Fatalf("last root after final close = %q, want empty", got)
+	}
+}

@@ -115,9 +115,10 @@ func (p *process) stop() error {
 var (
 	// mu guards cur and lastOpenedRoot. It is only ever held for pointer swaps,
 	// never across I/O, so a Logger call never blocks on a log write.
-	mu             sync.RWMutex
-	cur            *process
-	lastOpenedRoot string
+	mu               sync.RWMutex
+	cur              *process
+	lastOpenedHandle *Handle
+	lastOpenedRoot   string
 
 	// errSymlink reports that a log path resolved to a symbolic link or reparse
 	// point; log files are never opened through one.
@@ -225,8 +226,7 @@ func ConfigureForTest(t TestCleanup, opts Options) error {
 // process-global configuration. It is used by the sub-agent RPC server so
 // concurrent per-request log roots stay isolated.
 type Handle struct {
-	p   *process
-	dir string
+	p *process
 }
 
 // Open creates an independent logging destination from opts. The returned
@@ -237,10 +237,12 @@ func Open(opts Options) (*Handle, *slog.Logger, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	h := &Handle{p: p}
 	mu.Lock()
+	lastOpenedHandle = h
 	lastOpenedRoot = p.rootDir
 	mu.Unlock()
-	return &Handle{p: p, dir: p.rootDir}, slog.New(newJSONLHandler(p.writer, p.level, p.component)), nil
+	return h, slog.New(newJSONLHandler(p.writer, p.level, p.component)), nil
 }
 
 // LastOpenedRootDir returns the root of the most recently opened independent
@@ -258,11 +260,10 @@ func (h *Handle) Close() error {
 		return nil
 	}
 	p := h.p
-	dir := h.dir
 	h.p = nil
-	h.dir = ""
 	mu.Lock()
-	if lastOpenedRoot == dir {
+	if lastOpenedHandle == h {
+		lastOpenedHandle = nil
 		lastOpenedRoot = ""
 	}
 	mu.Unlock()

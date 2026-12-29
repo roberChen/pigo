@@ -530,3 +530,50 @@ func TestDurableAckReleasesDurableLease(t *testing.T) {
 		t.Fatalf("reserve after DurableAck release = (%v, %v), want success", leases2, err)
 	}
 }
+
+func TestRootChangeKeepsPendingOutcomeDeliverable(t *testing.T) {
+	root1, root2 := t.TempDir(), t.TempDir()
+	jobs := NewSubAgentJobs()
+	defer jobs.Close()
+	jobs.SetSessionStoreDir(root1)
+	const sid = "sess-root-pending"
+	ctx := agentcore.WithSessionID(context.Background(), sid)
+	job := jobs.Start("task", "root pending", "p", ctx, func(context.Context, string) (string, string, error) {
+		return "root pending report", "child-root-pending", nil
+	})
+	select {
+	case <-job.done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("job did not settle")
+	}
+	if batch := jobs.ReserveFollowUpMessagesNow(ctx, nil); batch == nil {
+		t.Fatal("setup: pending outcome was not initially deliverable")
+	} else {
+		batch.Release()
+	}
+	jobs.SetSessionStoreDir(root2)
+	batch := jobs.ReserveFollowUpMessagesNow(ctx, nil)
+	if batch == nil {
+		t.Fatal("pending outcome became undeliverable after SessionStoreDir root change")
+	}
+	batch.Release()
+}
+
+func TestDuplicateAsyncToolCallOnlyStartsOneChild(t *testing.T) {
+	child := newGatedProvider("async done")
+	tool, jobs, ctx := backgroundTool(t, child)
+	args := json.RawMessage(`{"prompt":"go","mode":"async"}`)
+	if _, err := tool.Execute(ctx, "same-async-call", args, nil); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-child.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first async child did not start")
+	}
+	_, err := tool.Execute(ctx, "same-async-call", args, nil)
+	close(child.release)
+	if err == nil || len(jobs.List()) > 1 {
+		t.Fatalf("duplicate async call: err=%v jobs=%d, want conflict and one job", err, len(jobs.List()))
+	}
+}

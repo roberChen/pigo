@@ -701,7 +701,7 @@ func (t *SubAgentTool) Execute(ctx context.Context, id string, args json.RawMess
 		return t.executeProcess(ctx, spec, id, a.Prompt, a.SessionID)
 	}
 	if mode == SubAgentModeAsync {
-		return t.startBackground(ctx, spec, a.Prompt, a.Description, a.SessionID)
+		return t.startBackground(ctx, spec, id, a.Prompt, a.Description, a.SessionID)
 	}
 	runHandle := t.beginRun(spec, id, a.Description, mode, SubAgentIsolationGoroutine)
 	if runHandle != nil {
@@ -878,12 +878,17 @@ func markFailureReservation(res error, rerr error) error {
 // SubAgentJobs.FollowUpMessages) and can be collected explicitly with task_output.
 // The job belongs to the session registry: interrupting the foreground answer
 // does not cancel it; session shutdown still does.
-func (t *SubAgentTool) startBackground(ctx context.Context, spec SubAgentSpec, prompt, description, continueID string) (agentcore.AgentToolResult, error) {
+func (t *SubAgentTool) startBackground(ctx context.Context, spec SubAgentSpec, parentCallID, prompt, description, continueID string) (agentcore.AgentToolResult, error) {
 	if spec.Jobs == nil {
 		return agentcore.AgentToolResult{}, fmt.Errorf("sub-agent %q: mode %q is not configured for this run (no job registry wired)", spec.Name, SubAgentModeAsync)
 	}
+	releaseCall, err := spec.Jobs.reserveToolCall(parentCallID)
+	if err != nil {
+		return agentcore.AgentToolResult{}, err
+	}
 	jobCtx, cleanup := spec.Jobs.detach(ctx)
 	job := spec.Jobs.Start(spec.Name, description, prompt, jobCtx, func(jctx context.Context, jobID string) (string, string, error) {
+		defer releaseCall()
 		defer cleanup()
 		runHandle := spec.Jobs.BeginRun(SubAgentRunInfo{
 			ID: jobID, Agent: spec.Name, Description: description, Mode: SubAgentModeAsync,

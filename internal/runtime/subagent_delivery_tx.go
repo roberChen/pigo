@@ -164,11 +164,11 @@ func (r *SubAgentJobs) SetSessionStoreDir(dir string) {
 	r.storeMu.Lock()
 	changed := r.storeDir != dir
 	r.storeDir = dir
-	var old []*SubAgentOutcomeStore
+	var candidates []*SubAgentOutcomeStore
 	if changed {
 		for sid, st := range r.stores {
 			if st != nil {
-				old = append(old, st)
+				candidates = append(candidates, st)
 				delete(r.stores, sid)
 			}
 		}
@@ -177,25 +177,36 @@ func (r *SubAgentJobs) SetSessionStoreDir(dir string) {
 		r.recovering = nil
 	}
 	r.storeMu.Unlock()
-	if changed {
-		r.mu.Lock()
-		closed := make(map[*SubAgentOutcomeStore]bool, len(old))
-		for _, st := range old {
-			closed[st] = true
+	if !changed || len(candidates) == 0 {
+		return
+	}
+	// New work uses the new root, while outcome states that are still pending/
+	// leased keep their immutable origin store open until delivered. This preserves
+	// old pending outcomes across a root switch without rebinding them to a root
+	// that does not contain their files.
+	r.mu.Lock()
+	referenced := make(map[*SubAgentOutcomeStore]bool)
+	for _, st := range r.outcomes {
+		if st != nil && st.Store != nil && st.State != "delivered" {
+			referenced[st.Store] = true
 		}
-		for _, st := range r.outcomes {
-			if st != nil && st.Store != nil && closed[st.Store] {
-				st.Store = nil
-				if st.State == "reserved" || st.State == "appended" || st.State == "persisting" {
-					st.State = "pending"
-					st.LeaseToken = ""
-				}
-			}
+	}
+	r.mu.Unlock()
+	var closeList, retire []*SubAgentOutcomeStore
+	for _, st := range candidates {
+		if referenced[st] {
+			retire = append(retire, st)
+		} else {
+			closeList = append(closeList, st)
 		}
-		r.mu.Unlock()
-		for _, st := range old {
-			_ = st.Close()
-		}
+	}
+	if len(retire) > 0 {
+		r.storeMu.Lock()
+		r.retiredStores = append(r.retiredStores, retire...)
+		r.storeMu.Unlock()
+	}
+	for _, st := range closeList {
+		_ = st.Close()
 	}
 }
 
@@ -331,10 +342,11 @@ func (r *SubAgentJobs) ReserveOutcomes(ids []string, ownerRunID, toolCallID stri
 			return nil, fmt.Errorf("%w: %s", ErrOutcomeLeaseHeld, id)
 		}
 		store := st.Store
-		if store == nil {
-			store = r.storeForSession(st.SessionID)
-		}
+		sessionID := st.SessionID
 		r.mu.Unlock()
+		if store == nil {
+			store = r.storeForSession(sessionID)
+		}
 		lease, err := store.Reserve(id, ownerRunID, toolCallID)
 		if err != nil {
 			r.releaseLeases(leases)
