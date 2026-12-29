@@ -49,7 +49,7 @@ func resolveWithin(root, p string) (string, error) {
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("path %q is outside the workspace root", p)
 	}
-	realRoot, err := resolvePathWithMissing(absRoot)
+	realRoot, err := resolveBoundaryRoot(absRoot)
 	if err != nil {
 		return "", fmt.Errorf("invalid root: %w", err)
 	}
@@ -64,12 +64,79 @@ func resolveWithin(root, p string) (string, error) {
 	return realFull, nil
 }
 
+// resolveBoundaryRoot resolves a root for boundary checks. An existing root
+// keeps the ordinary EvalSymlinks behavior. A not-yet-created root (the usual
+// skills directory on first authoring) is allowed only when its existing prefix
+// has no symlinked component: following a symlinked ancestor while creating the
+// missing suffix would let write/edit escape to the symlink's destination.
+func resolveBoundaryRoot(absRoot string) (string, error) {
+	if _, err := os.Lstat(absRoot); err == nil {
+		return resolvePathWithMissing(absRoot)
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+	cur := absRoot
+	var missing []string
+	for {
+		info, err := os.Lstat(cur)
+		if err == nil {
+			if err := rejectSymlinkPrefix(cur); err != nil {
+				return "", err
+			}
+			if len(missing) > 0 && !info.IsDir() {
+				return "", fmt.Errorf("root path %q has a non-directory ancestor", absRoot)
+			}
+			for i := len(missing) - 1; i >= 0; i-- {
+				cur = filepath.Join(cur, missing[i])
+			}
+			return cur, nil
+		}
+		if !os.IsNotExist(err) {
+			return "", err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", err
+		}
+		missing = append(missing, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+// rejectSymlinkPrefix walks the existing prefix of path from its volume root
+// and fails if any component is a symlink. It is used only while synthesizing a
+// missing root, where following an ancestor symlink would move the root itself.
+func rejectSymlinkPrefix(path string) error {
+	vol := filepath.VolumeName(path)
+	rest := strings.TrimPrefix(path, vol)
+	cur := vol
+	if cur == "" {
+		cur = string(filepath.Separator)
+	} else if !strings.HasSuffix(cur, string(filepath.Separator)) {
+		cur += string(filepath.Separator)
+	}
+	for _, part := range strings.Split(rest, string(filepath.Separator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		info, err := os.Lstat(cur)
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("root path %q contains symlink %q", path, cur)
+		}
+	}
+	return nil
+}
+
 // resolvePathWithMissing evaluates symlinks on the deepest existing entry of
 // path and re-appends the genuinely absent suffix. Unlike EvalSymlinks alone,
 // Lstat distinguishes an absent component from an existing dangling symlink:
 // the latter fails closed instead of being stripped and re-appended (which would
 // let WriteTool create the symlink's outside target). A missing root is handled
-// the same way so a writable skills root can be created on first use.
+// by resolveBoundaryRoot instead.
 func resolvePathWithMissing(path string) (string, error) {
 	cur := path
 	var missing []string

@@ -219,3 +219,64 @@ func TestWriteAndEditRejectArtifactURIs(t *testing.T) {
 		t.Fatalf("edit artifact URI result = %q", resultText(res))
 	}
 }
+
+func TestWriteRejectsMissingExtraRootWithSymlinkedAncestor(t *testing.T) {
+	cases := []struct {
+		name      string
+		makeExtra func(t *testing.T) (extra, victim string)
+	}{
+		{
+			name: "immediate-symlink",
+			makeExtra: func(t *testing.T) (string, string) {
+				base := t.TempDir()
+				outside := t.TempDir()
+				link := filepath.Join(base, "link")
+				if err := os.Symlink(outside, link); err != nil {
+					t.Fatal(err)
+				}
+				return filepath.Join(link, "missing-skills"), filepath.Join(outside, "missing-skills", "new", "SKILL.md")
+			},
+		},
+		{
+			name: "intermediate-symlink",
+			makeExtra: func(t *testing.T) (string, string) {
+				base := t.TempDir()
+				outside := t.TempDir()
+				link := filepath.Join(base, "link")
+				if err := os.Symlink(outside, link); err != nil {
+					t.Fatal(err)
+				}
+				return filepath.Join(link, "nested", "missing-skills"), filepath.Join(outside, "nested", "missing-skills", "new", "SKILL.md")
+			},
+		},
+		{
+			name: "dangling-ancestor",
+			makeExtra: func(t *testing.T) (string, string) {
+				base := t.TempDir()
+				outside := t.TempDir()
+				link := filepath.Join(base, "dangling")
+				if err := os.Symlink(filepath.Join(outside, "missing-target"), link); err != nil {
+					t.Fatal(err)
+				}
+				return filepath.Join(link, "skills"), filepath.Join(outside, "missing-target", "skills", "new", "SKILL.md")
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			extra, victim := tc.makeExtra(t)
+			write := &WriteTool{Root: t.TempDir(), ExtraRoots: []string{extra}}
+			target := filepath.Join(extra, "new", "SKILL.md")
+			res, err := write.Execute(context.Background(), "c", json.RawMessage(`{"path":`+mustJSONString(target)+`,"content":"x"}`), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(resultText(res), "invalid root") && !strings.Contains(resultText(res), "symlink") && !strings.Contains(resultText(res), "outside the workspace root") {
+				t.Fatalf("symlinked missing root result = %q, want boundary error", resultText(res))
+			}
+			if _, err := os.Stat(victim); !os.IsNotExist(err) {
+				t.Fatalf("write escaped through missing-root ancestor; victim stat err = %v", err)
+			}
+		})
+	}
+}
