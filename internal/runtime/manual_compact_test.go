@@ -233,3 +233,20 @@ func TestCompactContext_ReportsRealPostCompactionSize(t *testing.T) {
 		t.Errorf("after re-read the stale pre-compaction usage block: %d", ev.TokensAfter)
 	}
 }
+
+func TestCompactContextUnknownWindowUsesMaxInputBudget(t *testing.T) {
+	cfg := newRunCfg(nil)
+	cfg.SummaryStream = summaryStream("## Goal\nmanual summary")
+	cfg.ContextWindow = 0
+	cfg.Compaction = compaction.CompactionSettings{
+		Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100, MaxInputTokens: 32768,
+	}
+	msgs := bigUserMessages(12, 800)
+	res, err := CompactContext(context.Background(), msgs, &cfg, "manual")
+	if err != nil {
+		t.Fatalf("CompactContext with unknown window + MaxInputTokens: %v", err)
+	}
+	if res.NoOp || len(res.Messages) == 0 || res.Messages[0].Role() != agentcore.RoleCompaction {
+		t.Fatalf("manual compaction did not install a checkpoint: %+v", res)
+	}
+}

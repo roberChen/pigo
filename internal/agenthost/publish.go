@@ -165,8 +165,10 @@ func budgetInfoOf(tc *turnConfig) BudgetInfo {
 	d := tc.Plan.TriggerInfo
 	if d.Window == 0 && d.Budget == 0 && d.Reserve == 0 && d.Fraction == 0 && d.Point == 0 && d.Source == "" {
 		// A plan that was never resolved (a hand-built host in a test): explain
-		// against the plan's own numbers so the readout is still coherent.
-		d = compaction.ExplainTrigger(tc.Plan.ContextWindow, tc.Plan.Settings)
+		// through the C15 resolver so the readout still matches loop policy.
+		settings := tc.Plan.Settings
+		budget := compaction.ResolveBudget(tc.Plan.ContextWindow, settings.MaxInputTokens, 0, settings, 0)
+		d = compaction.ExplainResolvedBudget(budget, settings)
 	}
 	return BudgetInfo{
 		LoopWindow:    d.Window,

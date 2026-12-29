@@ -37,10 +37,14 @@ type TriggerInput struct {
 	ContextTokens int
 	// ContextWindow is the model's advertised combined budget (input + output).
 	ContextWindow int
-	// InputBudget is the token budget a single request may actually carry: the
-	// model's input ceiling when one is known, else ContextWindow (see
-	// InputBudget).
+	// InputBudget is the effective input budget a single request may carry
+	// (ResolvedBudget.EffectiveInputTokens, after fixed overhead). It is kept
+	// under the historical name for policy compatibility.
 	InputBudget int
+	// EffectiveInputTokens and FitInputTokens are the C15 resolved budgets the
+	// loop and policies read instead of re-deriving from ContextWindow.
+	EffectiveInputTokens int
+	FitInputTokens       int
 	// ReserveTokens is headroom kept for the summary request.
 	ReserveTokens int
 	// TriggerPoint is where the fixed policy would fire. 0 means the fixed
@@ -117,8 +121,24 @@ type TriggerOutcome struct {
 //     failure, not a stylistic preference; compaction is forced and the reason
 //     says so. (An underestimate only compacts early, which is recoverable.)
 func DecideCompact(ctx context.Context, in TriggerInput, settings CompactionSettings, policy TriggerFunc) TriggerOutcome {
-	fixed := TriggerPoint(in.ContextWindow, settings)
-	atBudget := in.InputBudget > 0 && in.ContextTokens > in.InputBudget-settings.ReserveTokens
+	fixed := in.TriggerPoint
+	effective := in.EffectiveInputTokens
+	if effective <= 0 {
+		effective = in.InputBudget
+	}
+	reserve := in.ReserveTokens
+	if reserve <= 0 {
+		reserve = settings.ReserveTokens
+	}
+	if fixed <= 0 && in.EffectiveInputTokens <= 0 && in.FitInputTokens <= 0 {
+		// Legacy callers that did not populate a resolved budget: preserve the
+		// old fixed-policy derivation.
+		fixed = TriggerPoint(in.ContextWindow, settings)
+		if effective <= 0 {
+			effective = InputBudget(in.ContextWindow, settings)
+		}
+	}
+	atBudget := effective > 0 && in.ContextTokens > effective-reserve
 
 	if policy != nil {
 		dec := policy(ctx, in)

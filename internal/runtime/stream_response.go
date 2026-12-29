@@ -50,6 +50,11 @@ type LoopConfig struct {
 	// Compaction holds the thresholds/retention knobs for auto-compaction. Its
 	// Enabled flag gates the feature independently of ContextWindow.
 	Compaction compaction.CompactionSettings
+	// Budget is the C15 resolved budget (effective/fit/trigger tokens, warnings).
+	// A driver that installed a CompactionPlan sets it through
+	// run.AttachCompaction; when zero the loop resolves one from ContextWindow
+	// and Compaction so hand-built configs use the same rules.
+	Budget compaction.ResolvedBudget
 	// Trigger, when set, is consulted before the fixed threshold policy and may
 	// override its answer for the models it recognizes (see
 	// compaction.DecideCompact). Its input carries the bounded record of the last

@@ -485,6 +485,38 @@ func estimateContextTokens(msgs agentcore.MessageList, replaysThinking bool) int
 	return tokens
 }
 
+// resolveRunBudget returns the resolved budget attached by AttachCompaction, or
+// resolves one from the hand-built RunConfig fields on first use.
+func resolveRunBudget(cfg *RunConfig) compaction.ResolvedBudget {
+	b := cfg.Budget
+	if b.EffectiveInputTokens == 0 && b.RawContextWindow == 0 && b.RawInputBudget == 0 &&
+		b.PlanningInputTokens == 0 && b.FitInputTokens == 0 && b.TriggerTokens == 0 &&
+		b.ReserveTokens == 0 && b.KeepRecentTokens == 0 && !b.Disabled && len(b.Warnings) == 0 {
+		b = compaction.ResolveBudget(cfg.ContextWindow, cfg.Compaction.MaxInputTokens, 0, cfg.Compaction, 0)
+		// Hand-built RunConfigs that predate the C15 resolved plan and explicitly
+		// request a sub-4096 window keep their legacy threshold behavior. Every
+		// production driver attaches a plan through run.AttachCompaction, so it
+		// always takes the resolved C15 path (including the documented 4096
+		// minimum).
+		if b.Disabled && cfg.ContextWindow > 0 && cfg.ContextWindow < compaction.MinSummaryInputTokens {
+			legacy := compaction.ResolvedBudget{
+				RawContextWindow:     cfg.ContextWindow,
+				RawInputBudget:       compaction.InputBudget(cfg.ContextWindow, cfg.Compaction),
+				EffectiveInputTokens: compaction.InputBudget(cfg.ContextWindow, cfg.Compaction),
+				FitInputTokens:       compaction.InputBudget(cfg.ContextWindow, cfg.Compaction),
+				ReserveTokens:        cfg.Compaction.ReserveTokens,
+				KeepRecentTokens:     cfg.Compaction.KeepRecentTokens,
+				TriggerTokens:        compaction.TriggerPoint(cfg.ContextWindow, cfg.Compaction),
+				Disabled:             false,
+			}
+			if legacy.TriggerTokens > 0 {
+				return legacy
+			}
+		}
+	}
+	return b
+}
+
 // maybeAutoCompact checks whether the context has outgrown its usable window and,
 // if so, compacts it in place and emits a CompactionEvent. Compaction is a no-op
 // when disabled, when the context window is unknown (<= 0), or when usage is
@@ -503,7 +535,11 @@ func estimateContextTokens(msgs agentcore.MessageList, replaysThinking bool) int
 // exactly as it was, so the next attempt summarizes the same history rather than
 // a half-folded one (see compaction.Compact, which is a pure function of msgs).
 func maybeAutoCompact(ctx context.Context, agentCtx *agentcore.AgentContext, cfg *RunConfig, emit func(agentcore.AgentEvent) error, emitFinal func(agentcore.AgentEvent), tel *telemetry) {
-	if !cfg.Compaction.Enabled || cfg.ContextWindow <= 0 {
+	if !cfg.Compaction.Enabled {
+		return
+	}
+	budget := resolveRunBudget(cfg)
+	if budget.Disabled || budget.TriggerTokens <= 0 {
 		return
 	}
 	before := estimateContextTokens(agentCtx.Messages, cfg.Compaction.ReplaysThinking())
@@ -511,23 +547,28 @@ func maybeAutoCompact(ctx context.Context, agentCtx *agentcore.AgentContext, cfg
 	// triggered (or nearly triggered) compaction even when the summary is read
 	// mid-run. afterTurn overwrites it with the post-settle figure.
 	if tel != nil {
-		tel.recordContext(before, cfg.ContextWindow)
+		window := budget.EffectiveInputTokens
+		if window <= 0 {
+			window = cfg.ContextWindow
+		}
+		tel.recordContext(before, window)
 	}
 	// The fixed policy and the user's policy are merged here rather than in the
 	// loop body: DecideCompact also enforces the input-budget guard, so a policy
 	// that declines can never let an over-budget request reach the provider.
-	budget := compaction.InputBudget(cfg.ContextWindow, cfg.Compaction)
 	outcome := compaction.DecideCompact(ctx, compaction.TriggerInput{
-		ContextTokens: before,
-		ContextWindow: cfg.ContextWindow,
-		InputBudget:   budget,
-		ReserveTokens: cfg.Compaction.ReserveTokens,
-		TriggerPoint:  compaction.TriggerPoint(cfg.ContextWindow, cfg.Compaction),
-		Messages:      len(agentCtx.Messages),
-		Model:         cfg.Model,
-		Provider:      cfg.Provider,
-		Usage:         lastAssistantUsage(agentCtx.Messages),
-		ResponseMeta:  cfg.ResponseMeta,
+		ContextTokens:        before,
+		ContextWindow:        cfg.ContextWindow,
+		InputBudget:          budget.EffectiveInputTokens,
+		EffectiveInputTokens: budget.EffectiveInputTokens,
+		FitInputTokens:       budget.FitInputTokens,
+		ReserveTokens:        budget.ReserveTokens,
+		TriggerPoint:         budget.TriggerTokens,
+		Messages:             len(agentCtx.Messages),
+		Model:                cfg.Model,
+		Provider:             cfg.Provider,
+		Usage:                lastAssistantUsage(agentCtx.Messages),
+		ResponseMeta:         cfg.ResponseMeta,
 	}, cfg.Compaction, cfg.Trigger)
 	if !outcome.Compact {
 		return
@@ -705,9 +746,20 @@ func runCompaction(ctx context.Context, msgs agentcore.MessageList, cfg *RunConf
 	if stream == nil {
 		stream = cfg.Stream
 	}
+	budget := resolveRunBudget(cfg)
+	settings := cfg.Compaction
+	if budget.ReserveTokens > 0 {
+		settings.ReserveTokens = budget.ReserveTokens
+	}
+	if budget.KeepRecentTokens > 0 {
+		settings.KeepRecentTokens = budget.KeepRecentTokens
+	}
 	model := cfg.SummaryModel
 	if model.ID == "" {
 		model = provider.Model{Provider: cfg.Provider, ID: cfg.Model, ContextWindow: cfg.ContextWindow}
+	}
+	if budget.EffectiveInputTokens > 0 {
+		model.ContextWindow = budget.EffectiveInputTokens
 	}
 	// Resolve the API key the same way the primary turn does (dynamic key wins,
 	// static APIKey is the fallback) so the summarization stream authenticates
@@ -728,7 +780,7 @@ func runCompaction(ctx context.Context, msgs agentcore.MessageList, cfg *RunConf
 	scfg := provider.StreamConfig{APIKey: key, ThinkingLevel: agentcore.ThinkingOff}
 
 	prior := compaction.PriorCheckpoint(msgs)
-	return compaction.CompactWithProgress(ctx, stream, model, msgs, cfg.Compaction, prior.Index, prior.Details, prior.Summary, prior.UserInstructions, scfg, onProgress)
+	return compaction.CompactWithProgress(ctx, stream, model, msgs, settings, prior.Index, prior.Details, prior.Summary, prior.UserInstructions, scfg, onProgress)
 }
 
 // stampCompactionProgress adapts the compaction package's SummaryProgress

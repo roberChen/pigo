@@ -117,6 +117,7 @@ func handleSubAgentRequest(ctx context.Context, enc *json.Encoder, req *jsonrpc.
 	plan := run.PlanCompaction(providerName, model, run.WithShell(sh), run.WithContextWindow(params.ContextWindow))
 	if params.Compaction != nil {
 		plan.Settings = params.Compaction.Settings()
+		plan = run.ResolvePlanBudget(plan)
 	}
 	run.AttachCompaction(&runCfg, plan)
 	// Wire hooks uniformly with every other driver (#425): the child sub-agent runs

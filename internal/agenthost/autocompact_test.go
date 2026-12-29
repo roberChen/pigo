@@ -10,8 +10,9 @@ package agenthost
 // merely "big enough" would silently stop triggering if a default moved, and the
 // test would pass for the wrong reason:
 //
-//  1. the estimate must exceed the trigger point (32768 − 16384 = 16384 here,
-//     the ladder's 80% − 26214 being the looser of the two);
+//  1. the estimate must exceed the resolved trigger point (32768 − 8192 = 24576
+//     here: C15 clamps the requested 16384 reserve to effective/4; the ladder's
+//     80% = 26214 is the looser line);
 //  2. FindCutPoint's FirstKeptIndex must be > 0 — otherwise compaction is a
 //     no-op and the summarizer request the test synchronises on is never sent;
 //  3. the assistant message must carry no Usage block, or the estimate would be
@@ -33,17 +34,18 @@ import (
 )
 
 // autoCompactWindow is the declared context window of the auto-compaction
-// fixture. With the default reserve (16384) the trigger point is 16384, so the
-// ~28000-token conversation below is over budget by a wide margin.
+// fixture. C15 clamps the default 16384 reserve to effective/4 (8192), making
+// the resolved trigger point 24576; the ~28000-token conversation below is over
+// budget by a wide margin.
 const autoCompactWindow = 32768
 
-// autoCompactTriggerPoint is what 32768 − 16384 resolves to for the default
-// settings, and what the fixture asserts before it relies on the trigger.
-const autoCompactTriggerPoint = 16384
+// autoCompactTriggerPoint is what C15 resolves for a 32768 window with the
+// default settings (reserve clamped to 8192, trigger at effective-reserve).
+const autoCompactTriggerPoint = 24576
 
 // The two message sizes. The user prompt is ~7000 tokens and the assistant
 // reply ~21000: together they are far past the trigger, and the reply alone is
-// past KeepRecentTokens (20000), which is what keeps a prefix to summarize.
+// past the clamped KeepRecentTokens, which is what keeps a prefix to summarize.
 const (
 	autoCompactUserChars      = 28000
 	autoCompactAssistantChars = 84000

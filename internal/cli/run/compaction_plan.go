@@ -68,9 +68,22 @@ type CompactionPlan struct {
 	// TriggerPoint is where the fixed policy will fire, in tokens. 0 means
 	// automatic compaction is off for this model.
 	TriggerPoint int
-	// InputBudget is the budget a single request may carry (the input ceiling when
-	// known, else the window). It is the number TriggerPoint is measured against.
+	// InputBudget is the effective input budget a single request may carry
+	// (after fixed overhead; the input ceiling when known, else the window).
+	// It is the number TriggerPoint is measured against.
 	InputBudget int
+	// Budget is the complete C15 resolved budget (raw window/input, effective
+	// and fit budgets, clamped reserve/keepRecent/trigger, warnings). Every
+	// compaction consumer reads these numbers instead of re-deriving from the
+	// raw window.
+	Budget compaction.ResolvedBudget
+	// EffectiveInputTokens and FitInputTokens mirror Budget's key fields for UI
+	// and plan consumers that do not reach into the struct.
+	EffectiveInputTokens int
+	FitInputTokens       int
+	// Warnings are the budget clamp/adjustment messages; the plan emitter
+	// reports them once and the UI may display them.
+	Warnings []string
 }
 
 // Enabled reports whether automatic compaction can fire for this plan.
@@ -137,7 +150,7 @@ func PlanCompactionIn(cwd, providerName, model string, opts ...Option) Compactio
 	settings.MaxInputTokens = limits.MaxInputTokens
 
 	mem := config.CurrentMemory()
-	budget := compaction.InputBudget(window, settings)
+	rawBudget := compaction.RawInputBudget(window, limits.MaxInputTokens)
 
 	// The reserve: an explicit [checkpoint] reserved wins over pi's default. A
 	// percentage form is a share of the input budget, which is the budget the
@@ -147,8 +160,8 @@ func PlanCompactionIn(cwd, providerName, model string, opts ...Option) Compactio
 		case r.IsInt && r.Int >= 0:
 			settings.ReserveTokens = r.Int
 		case !r.IsInt:
-			if f, ok := config.ParseThresholdFraction(r.Str); ok && budget > 0 {
-				settings.ReserveTokens = int(float64(budget)*f + 0.5)
+			if f, ok := config.ParseThresholdFraction(r.Str); ok && rawBudget > 0 {
+				settings.ReserveTokens = int(float64(rawBudget)*f + 0.5)
 			}
 		}
 	}
@@ -175,13 +188,13 @@ func PlanCompactionIn(cwd, providerName, model string, opts ...Option) Compactio
 	// ExplainTrigger always takes the smallest of the three.
 	caps := make([]int, 0, 2)
 	if mt := provider.ModelTriggerFor(providerName, model); !mt.IsZero() {
-		if cap := mt.Resolve(budget); cap > 0 {
+		if cap := mt.Resolve(rawBudget); cap > 0 {
 			settings.TriggerFraction = 0
 			caps = append(caps, cap)
 		}
 	}
 	if mem.MaxContext.IsSet() {
-		if cap := mem.MaxContext.Resolve(budget); cap > 0 {
+		if cap := mem.MaxContext.Resolve(rawBudget); cap > 0 {
 			caps = append(caps, cap)
 		}
 	}
@@ -191,16 +204,27 @@ func PlanCompactionIn(cwd, providerName, model string, opts ...Option) Compactio
 		}
 	}
 
+	resolved := compaction.ResolveBudget(window, limits.MaxInputTokens, 0, settings, 0)
+	settings.ReserveTokens = resolved.ReserveTokens
+	settings.KeepRecentTokens = resolved.KeepRecentTokens
+	triggerInfo := compaction.ExplainResolvedBudget(resolved, settings)
 	plan := CompactionPlan{
-		ProviderName:  providerName,
-		Model:         model,
-		ContextWindow: window,
-		Limits:        limits,
-		LimitsSource:  source,
-		Settings:      settings,
-		InputBudget:   budget,
-		TriggerInfo:   compaction.ExplainTrigger(window, settings),
-		TriggerPoint:  compaction.TriggerPoint(window, settings),
+		ProviderName:         providerName,
+		Model:                model,
+		ContextWindow:        window,
+		Limits:               limits,
+		LimitsSource:         source,
+		Settings:             settings,
+		InputBudget:          resolved.EffectiveInputTokens,
+		Budget:               resolved,
+		EffectiveInputTokens: resolved.EffectiveInputTokens,
+		FitInputTokens:       resolved.FitInputTokens,
+		TriggerInfo:          triggerInfo,
+		TriggerPoint:         triggerInfo.Point,
+		Warnings:             append([]string(nil), resolved.Warnings...),
+	}
+	for _, warning := range plan.Warnings {
+		diag.Diagf("compaction: %s", warning)
 	}
 	// A configured policy gets a capture record; without one there is nothing to
 	// read the metadata, so capture stays off and the transport pays nothing.
@@ -215,6 +239,28 @@ func PlanCompactionIn(cwd, providerName, model string, opts ...Option) Compactio
 	return plan
 }
 
+// ResolvePlanBudget re-resolves a plan's context budget from its current window
+// and settings. Callers that override the window (a sub-agent's own window) or
+// override settings (a parent forwarding a policy) must call this before
+// attaching the plan, so the loop and UI never use a budget resolved for a
+// different window.
+func ResolvePlanBudget(plan CompactionPlan) CompactionPlan {
+	settings := plan.Settings
+	resolved := compaction.ResolveBudget(plan.ContextWindow, settings.MaxInputTokens, 0, settings, 0)
+	settings.ReserveTokens = resolved.ReserveTokens
+	settings.KeepRecentTokens = resolved.KeepRecentTokens
+	info := compaction.ExplainResolvedBudget(resolved, settings)
+	plan.Settings = settings
+	plan.InputBudget = resolved.EffectiveInputTokens
+	plan.Budget = resolved
+	plan.EffectiveInputTokens = resolved.EffectiveInputTokens
+	plan.FitInputTokens = resolved.FitInputTokens
+	plan.TriggerInfo = info
+	plan.TriggerPoint = info.Point
+	plan.Warnings = append([]string(nil), resolved.Warnings...)
+	return plan
+}
+
 // AttachCompaction installs a plan onto a run config: the window, the settings,
 // the policy and its response record. It is the seam every hand-built RunConfig
 // (the REPL/TUI turn configs, /btw, /goal, sub-agent children) goes through, so a
@@ -226,6 +272,7 @@ func AttachCompaction(cfg *runtime.RunConfig, plan CompactionPlan) {
 	}
 	cfg.ContextWindow = plan.ContextWindow
 	cfg.Compaction = plan.Settings
+	cfg.Budget = plan.Budget
 	cfg.Trigger = plan.Trigger
 	cfg.ResponseMeta = plan.ResponseMeta
 }

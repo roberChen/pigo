@@ -408,7 +408,7 @@ func TestAutoCompactionPersistsQueuedFollowUpBeforeSummary(t *testing.T) {
 	hh := h.(*agentHost)
 	log := newEventLog(hh)
 
-	// Seeded context is ~14000 tokens: under the 16384 trigger after the first
+	// Seeded context is ~14000 tokens: under the 24576 trigger after the first
 	// small reply, over it once the follow-up turn's huge reply lands.
 	hh.binding.agentCtx.Messages = agentcore.MessageList{
 		agentcore.UserMessage{RoleField: agentcore.RoleUser, Content: agentcore.ContentList{agentcore.NewTextContent(strings.Repeat("u", 28000))}},

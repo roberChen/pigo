@@ -76,6 +76,11 @@ func CompactContext(ctx context.Context, msgs agentcore.MessageList, cfg *RunCon
 func CompactContextWithProgress(ctx context.Context, msgs agentcore.MessageList, cfg *RunConfig, reason string, onProgress func(agentcore.CompactionProgressEvent)) (*ManualCompaction, error) {
 	replaysThinking := cfg.Compaction.ReplaysThinking()
 	before := compaction.EstimateContextTokensForWire(msgs, replaysThinking).Tokens
+	budget := resolveRunBudget(cfg)
+	if budget.Disabled && budget.EffectiveInputTokens < compaction.MinSummaryInputTokens {
+		return nil, fmt.Errorf("%w: effective input budget %d is below %d",
+			compaction.ErrNoRoomForConversation, budget.EffectiveInputTokens, compaction.MinSummaryInputTokens)
+	}
 	// Persist the live context before summarizing, exactly as the automatic path
 	// does: the current user request must be durable before it can be folded into
 	// a checkpoint, and a persistence failure aborts before any model call.

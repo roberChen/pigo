@@ -507,7 +507,7 @@ func TestG05_AutoCompactQueuesAndResumes(t *testing.T) {
 		Model:         "compact-test",
 		ProviderName:  "compact-test",
 		Provider:      prov,
-		ContextWindow: autoCompactWindow, // 32768 → trigger 16384
+		ContextWindow: autoCompactWindow, // 32768 → resolved trigger 24576
 	}, nil)
 	if err != nil {
 		t.Fatalf("New: %v", err)

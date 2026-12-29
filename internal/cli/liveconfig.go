@@ -133,5 +133,10 @@ func (l *LiveConfig) CompactionDetail() compaction.TriggerDetail {
 	if l == nil {
 		return compaction.TriggerDetail{Source: compaction.TriggerSourceOff}
 	}
-	return compaction.ExplainTrigger(l.ContextWindow, l.CompactionSettings())
+	if p := l.Compaction; p.Model == l.Model && p.ProviderName == l.ProviderName && p.TriggerInfo.Source != "" {
+		return p.TriggerInfo
+	}
+	settings := l.CompactionSettings()
+	budget := compaction.ResolveBudget(l.ContextWindow, settings.MaxInputTokens, 0, settings, 0)
+	return compaction.ExplainResolvedBudget(budget, settings)
 }
