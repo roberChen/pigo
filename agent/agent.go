@@ -101,7 +101,7 @@ func New(opts ...Option) (*Session, error) {
 	runCfg := run.NewConfig(
 		c.model, env.ProviderName, thinking, env.Provider, creds,
 		run.ToolRegistry(env.Tools), run.TodoReminders(env.Tools), env.Schedule, env.SubAgentJobs, env.MCP,
-		run.WithShell(env.Shell),
+		run.WithShell(env.Shell), run.WithOverheadTokens(env.OverheadTokens()),
 	)
 
 	return &Session{

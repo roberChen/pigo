@@ -139,7 +139,7 @@ func (h *agentHost) assemble(ctx context.Context) error {
 		Provider:     h.spec.Provider,
 		Thinking:     h.spec.ThinkingLevel,
 		Shell:        h.shellInst,
-		Plan:         h.planCompaction(h.spec.ProviderName, h.spec.Model, h.spec.ThinkingLevel),
+		Plan:         h.planCompactionForBinding(h.spec.ProviderName, h.spec.Model, b),
 	}
 	h.desired.Store(desired)
 
@@ -259,14 +259,29 @@ func (h *agentHost) remindersSnapshot() *runtime.ReminderRegistry {
 	return h.reminders
 }
 
-// planCompaction resolves the compaction plan for a model on the session shell,
-// honouring a declared context window.
-func (h *agentHost) planCompaction(providerName, model string, _ agentcore.ThinkingLevel) run.CompactionPlan {
-	opts := []run.Option{run.WithShell(h.shellInst), run.WithOverheadTokens(run.EstimateOverheadTokens(h.spec.SysPrompt, h.spec.Tools))}
+// planCompactionWithOverhead resolves the compaction plan for a model on the
+// session shell, honouring a declared context window and the supplied fixed
+// request overhead.
+func (h *agentHost) planCompactionWithOverhead(providerName, model string, overhead int) run.CompactionPlan {
+	opts := []run.Option{run.WithShell(h.shellInst), run.WithOverheadTokens(overhead)}
 	if h.spec.ContextWindow > 0 {
 		opts = append(opts, run.WithContextWindow(h.spec.ContextWindow))
 	}
 	return run.PlanCompaction(providerName, model, opts...)
+}
+
+// planCompactionForBinding estimates overhead from the actual binding prompt
+// and tools (a resumed session can carry a different stored prompt than the
+// host Spec, and a session switch can replace both).
+func (h *agentHost) planCompactionForBinding(providerName, model string, b *binding) run.CompactionPlan {
+	prompt, tools := h.spec.SysPrompt, h.spec.Tools
+	if b != nil && b.agentCtx != nil {
+		prompt = b.agentCtx.SystemPrompt
+		if len(b.agentCtx.Tools) > 0 {
+			tools = b.agentCtx.Tools
+		}
+	}
+	return h.planCompactionWithOverhead(providerName, model, run.EstimateOverheadTokens(prompt, tools))
 }
 
 // buildBinding creates the session-scoped grouping: a fresh session, or the

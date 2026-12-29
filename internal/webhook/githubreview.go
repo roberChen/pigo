@@ -297,6 +297,14 @@ func verifySignature(header, secret string, body []byte) bool {
 	return hmac.Equal(got, mac.Sum(nil))
 }
 
+// reviewRunConfig assembles the webhook's run configuration with the fixed
+// prompt/tool overhead charged from the actual read-only context. Kept separate
+// so construction-only tests can verify the C16 budget without a provider run.
+func reviewRunConfig(s *Server, agentCtx *agentcore.AgentContext, creds *provider.CredentialStore, reg *agenttool.ToolRegistry) runtime.RunConfig {
+	return run.NewConfig(s.Model, s.ProviderName, "", s.Provider, creds, reg, nil, nil, nil, nil,
+		run.WithOverheadTokens(run.EstimateOverheadTokens(agentCtx.SystemPrompt, agentCtx.Tools)))
+}
+
 // DefaultRunner drives a real read-only agent run for one review request: the
 // session (already persisted with the prompt) is resumed into context, the run
 // streams against the server's provider with only the read-only tools, and the
@@ -347,7 +355,7 @@ func (s *Server) DefaultRunner() Runner {
 		for _, t := range agentCtx.Tools {
 			_ = reg.Register(t)
 		}
-		cfg := run.NewConfig(s.Model, s.ProviderName, "", s.Provider, creds, reg, nil, nil, nil, nil)
+		cfg := reviewRunConfig(s, agentCtx, creds, reg)
 		// Persist the live context before an automatic compaction can fold it into
 		// a checkpoint, and mark a successful rewrite so the end-of-run persist
 		// uses the checkpoint path even when an anchor keeps the length unchanged.

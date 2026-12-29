@@ -587,6 +587,14 @@ func (h *agentHost) switchSession(resumeID string) (res SessionResult, err error
 	// Sub-agent tools carried into the new session keep the host's permission gate.
 	run.AttachAuthorizeToolCall(tools, h.authorizeToolCall)
 	run.AttachHooksTrusted(tools, h.hooksTrusted)
+	// A /new or /resume can change the actual system prompt/tools; re-resolve the
+	// desired plan's fixed overhead for the new binding before any config is
+	// built, preserving the model, window and shell choices.
+	if prevDesired := h.desired.Load(); prevDesired != nil {
+		next := *prevDesired
+		next.Plan = h.planCompactionForBinding(prevDesired.ProviderName, prevDesired.Model, b)
+		h.desired.Store(&next)
+	}
 
 	tc, _ := h.buildConfig(b)
 	shared := h.sharedSnapshot()

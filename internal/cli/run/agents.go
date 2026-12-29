@@ -282,12 +282,18 @@ func (p agentPlan) spec(bc agentBuildContext) runtime.SubAgentSpec {
 	}
 	if p.Isolation == runtime.SubAgentIsolationProcess {
 		spec.Isolation = runtime.SubAgentIsolationProcess
-		// Forward the resolved window and compaction policy too: the child's
-		// environment is scrubbed and it resolves its own config layers, so
-		// without this a process child could compact against different settings
-		// or a window from a [[models]] declaration it cannot see than the
-		// in-process path.
-		processPlan := PlanCompaction(p.ProviderName, p.Model, WithContextWindow(p.ContextWindow), WithOverheadTokens(EstimateOverheadTokens(p.SystemPrompt, nil)))
+		// The RPC child rebuilds these builtins by name and resolves its budget
+		// against their full schemas. Use the same filtered child tool set here so
+		// percentage reserve/cap settings are converted against the same overhead
+		// base the child will use.
+		processTools := ChildToolSetIn(bc.cwd, bc.policy, nil)
+		if len(p.AllowTools) > 0 {
+			processTools, _ = filterAgentTools(processTools, p.AllowTools, p.Name)
+		}
+		spec.Tools = processTools
+		processPlan := PlanCompaction(p.ProviderName, p.Model,
+			WithContextWindow(p.ContextWindow),
+			WithOverheadTokens(EstimateOverheadTokens(p.SystemPrompt, processTools)))
 		spec.Process = runtime.SubAgentProcessConfig{
 			Model:         p.Model,
 			BaseURL:       bc.baseURL,
