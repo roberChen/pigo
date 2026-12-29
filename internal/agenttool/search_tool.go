@@ -49,7 +49,45 @@ func resolveWithin(root, p string) (string, error) {
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("path %q is outside the workspace root", p)
 	}
-	return full, nil
+	realRoot, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		return "", fmt.Errorf("invalid root: %w", err)
+	}
+	realFull, err := resolveExistingSymlinks(full)
+	if err != nil {
+		return "", err
+	}
+	rel, err = filepath.Rel(realRoot, realFull)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("path %q is outside the workspace root", p)
+	}
+	return realFull, nil
+}
+
+// resolveExistingSymlinks evaluates symlinks on the deepest existing ancestor of
+// path and re-appends the still-missing suffix. That lets write/edit target a
+// new file while still rejecting a symlinked parent that escapes the root.
+func resolveExistingSymlinks(path string) (string, error) {
+	cur := path
+	var missing []string
+	for {
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			for i := len(missing) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, missing[i])
+			}
+			return resolved, nil
+		}
+		if !os.IsNotExist(err) {
+			return "", fmt.Errorf("resolve path %q: %w", path, err)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", fmt.Errorf("resolve path %q: %w", path, err)
+		}
+		missing = append(missing, filepath.Base(cur))
+		cur = parent
+	}
 }
 
 // resolveWithinAny resolves p against the first root that contains it, trying

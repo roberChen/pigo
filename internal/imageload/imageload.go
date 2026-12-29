@@ -292,6 +292,25 @@ func ImageDroppedNotice(reason error) string {
 	return "[image omitted: " + reason.Error() + "]"
 }
 
+// LoadBytes validates bytes supplied by an artifact store (which has no path
+// name to sniff an extension from) and returns a base64 ImageContent. mimeHint is
+// the artifact's use metadata; an empty hint falls back to content sniffing.
+func LoadBytes(data []byte, mimeHint string) (agentcore.ImageContent, error) {
+	if len(data) > MaxImageBytes {
+		return agentcore.ImageContent{}, fmt.Errorf("image is %d bytes, over the %d-byte limit (resize or crop it first)",
+			len(data), MaxImageBytes)
+	}
+	mime := CanonicalMIME(mimeHint)
+	if mime == "" {
+		mime = DetectMIME("", data)
+	}
+	mime, err := CheckContent(mime, data)
+	if err != nil {
+		return agentcore.ImageContent{}, err
+	}
+	return agentcore.NewImageContent(base64.StdEncoding.EncodeToString(data), mime), nil
+}
+
 // Load reads path and returns it as a base64 ImageContent. It errors when the
 // file cannot be read, exceeds MaxImageBytes, is not a recognizable image, is not
 // a type the wire accepts, or does not match its own declared type — never

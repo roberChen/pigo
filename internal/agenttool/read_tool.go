@@ -54,6 +54,10 @@ type ReadTool struct {
 	// to read it, so the read tool must permit those paths (they are otherwise
 	// outside the workspace and rejected).
 	ExtraRoots []string
+	// Artifacts resolves canonical artifact: URIs for this session. Nil means
+	// artifact reads are unavailable (the model gets a clear error), preserving
+	// the workspace-only behavior of old callers.
+	Artifacts ArtifactResolver
 	// ImagesSupported reports whether the active model accepts image input. It is
 	// called per execution rather than captured at assembly, so a /model switch
 	// takes effect immediately. Nil means "assume supported": the permissive
@@ -133,6 +137,24 @@ func (t *ReadTool) Execute(ctx context.Context, id string, args json.RawMessage,
 	// tree is read-only and the address cannot escape it (see builtinskills).
 	if builtinskills.IsVirtual(a.Path) {
 		return readVirtualFile(a.Path, a.Offset, a.Limit), nil
+	}
+	if strings.HasPrefix(a.Path, "artifact:") {
+		if t.Artifacts == nil {
+			return errorResult("read: artifact resolution is unavailable for this session"), nil
+		}
+		ref, err := t.Artifacts.ResolveFor(a.Path, nil, "")
+		if err != nil {
+			return errorResult("read: " + err.Error()), nil
+		}
+		data, err := t.Artifacts.Read(ref)
+		if err != nil {
+			return errorResult("read: " + err.Error()), nil
+		}
+		text, truncated := readNumbered(bytes.NewReader(data), a.Offset, a.Limit)
+		if truncated {
+			text += fmt.Sprintf("\n... (output truncated at %d lines; use offset to read more)", readToolMaxLines)
+		}
+		return agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent(text)}}, nil
 	}
 	full, err := t.resolvePath(a.Path)
 	if err != nil {

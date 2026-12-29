@@ -598,10 +598,10 @@ func BuiltinToolsIn(cwd string, disabled bool, sh *sessionshell.Shell) []agentco
 	// tools (and to the /jobs slash command, which reads the same store).
 	jobs := agenttool.NewBashJobStore()
 	return []agentcore.AgentTool{
-		&agenttool.ReadTool{Root: cwd, ExtraRoots: ReadableExtraRoots()},
-		&agenttool.ViewImageTool{Root: cwd, ExtraRoots: ReadableExtraRoots()},
-		&agenttool.WriteTool{Root: cwd, ExtraRoots: ReadableExtraRoots(), Snap: snap},
-		&agenttool.EditTool{Root: cwd, ExtraRoots: ReadableExtraRoots(), Snap: snap},
+		&agenttool.ReadTool{Root: cwd, ExtraRoots: ReadOnlyExtraRoots()},
+		&agenttool.ViewImageTool{Root: cwd, ExtraRoots: ReadOnlyExtraRoots()},
+		&agenttool.WriteTool{Root: cwd, ExtraRoots: WritableExtraRoots(), Snap: snap},
+		&agenttool.EditTool{Root: cwd, ExtraRoots: WritableExtraRoots(), Snap: snap},
 		&agenttool.GrepTool{Root: cwd},
 		&agenttool.FindTool{Root: cwd},
 		&agenttool.BashTool{Shell: sh, Dir: cwd, Jobs: jobs},
@@ -644,17 +644,70 @@ func BuiltinToolsExceptIn(cwd string, disabled bool, sh *sessionshell.Shell, exc
 	return out
 }
 
-// ReadableExtraRoots returns trusted directories the file tools may reach beyond
-// the workspace root. The skills directory is included so the model can load the
-// absolute SKILL.md paths pigo advertises in the system prompt, and author or
-// update skills there (they otherwise resolve outside the workspace and are
-// rejected). An empty skills dir is dropped, so this stays a no-op when the home
-// directory cannot be resolved.
-func ReadableExtraRoots() []string {
+// ReadOnlyExtraRoots returns trusted directories read and view_image may reach
+// beyond the workspace root: the skills directory plus any caller-supplied
+// session read-only roots (for A1, the session state directory). write/edit
+// must use WritableExtraRoots instead so they cannot modify state/artifacts.
+func ReadOnlyExtraRoots(sessionRoots ...string) []string {
+	roots := WritableExtraRoots()
+	for _, dir := range sessionRoots {
+		if dir != "" {
+			roots = append(roots, dir)
+		}
+	}
+	return roots
+}
+
+// WritableExtraRoots returns trusted directories write/edit may modify beyond
+// the workspace root. The skills directory is included so the model can author
+// or update skills whose absolute paths pigo advertises; session state bases are
+// deliberately never included.
+func WritableExtraRoots() []string {
 	if dir := SkillsDir(); dir != "" {
 		return []string{dir}
 	}
 	return nil
+}
+
+// AttachSessionArtifacts binds one session's artifact resolver to read and
+// view_image, and adds its state base to their read-only extra roots. write and
+// edit deliberately receive neither the resolver nor the state base. A
+// non-empty stateBase must already exist as a real directory (not a symlink);
+// callers create the ArtifactStore/state directory first.
+func AttachSessionArtifacts(tools []agentcore.AgentTool, resolver agenttool.ArtifactResolver, stateBase string) error {
+	if stateBase != "" {
+		info, err := os.Lstat(stateBase)
+		if err != nil {
+			return fmt.Errorf("session state base %q: %w", stateBase, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return fmt.Errorf("session state base %q is not a real directory", stateBase)
+		}
+	}
+	for _, t := range tools {
+		switch tool := t.(type) {
+		case *agenttool.ReadTool:
+			tool.Artifacts = resolver
+			if stateBase != "" {
+				tool.ExtraRoots = appendUniqueRoot(tool.ExtraRoots, stateBase)
+			}
+		case *agenttool.ViewImageTool:
+			tool.Artifacts = resolver
+			if stateBase != "" {
+				tool.ExtraRoots = appendUniqueRoot(tool.ExtraRoots, stateBase)
+			}
+		}
+	}
+	return nil
+}
+
+func appendUniqueRoot(roots []string, root string) []string {
+	for _, existing := range roots {
+		if existing == root {
+			return roots
+		}
+	}
+	return append(roots, root)
 }
 
 // ToolRegistry builds a registry from the given tools (skipping any that fail to

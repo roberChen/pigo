@@ -15,6 +15,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/roberChen/pigo/internal/agentcore"
 	"github.com/roberChen/pigo/internal/imageload"
@@ -28,6 +29,8 @@ type ViewImageTool struct {
 	// ExtraRoots are additional trusted directories (the skills dir), matching
 	// ReadTool so the model can view images referenced from a skill.
 	ExtraRoots []string
+	// Artifacts resolves canonical artifact: image URIs for this session.
+	Artifacts ArtifactResolver
 	// ImagesSupported reports whether the active model accepts image input. It is
 	// called per execution rather than captured at assembly, so a /model switch
 	// takes effect immediately. Nil means "assume supported": the permissive
@@ -92,6 +95,27 @@ func (t *ViewImageTool) Execute(ctx context.Context, _ string, args json.RawMess
 	}
 	if a.Path == "" {
 		return errorResult("view_image: path is required"), nil
+	}
+	if strings.HasPrefix(a.Path, "artifact:") {
+		if t.Artifacts == nil {
+			return errorResult("view_image: artifact resolution is unavailable for this session"), nil
+		}
+		ref, err := t.Artifacts.ResolveFor(a.Path, nil, "image")
+		if err != nil {
+			return errorResult("view_image: " + err.Error()), nil
+		}
+		data, err := t.Artifacts.Read(ref)
+		if err != nil {
+			return errorResult("view_image: " + err.Error()), nil
+		}
+		img, err := imageload.LoadBytes(data, ref.Mime)
+		if err != nil {
+			return errorResult("view_image: " + err.Error()), nil
+		}
+		return agentcore.AgentToolResult{Content: agentcore.ContentList{
+			img,
+			agentcore.NewTextContent("viewed " + imageload.Describe(a.Path, img)),
+		}}, nil
 	}
 	full, err := resolveImagePath(t.Root, t.ExtraRoots, a.Path)
 	if err != nil {
