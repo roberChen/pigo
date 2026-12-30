@@ -505,6 +505,7 @@ func TestTaskResolveRequiresProviderAndModel(t *testing.T) {
 		{"missing model", runtime.SubAgentOverrides{Provider: validProvider}, "model is required"},
 		{"unknown provider", runtime.SubAgentOverrides{Provider: "no-such-provider", Model: validModel}, "not a registered provider"},
 		{"provider shorthand", runtime.SubAgentOverrides{Provider: "openrouter", Model: "deepseek"}, "provider shorthand"},
+		{"provider shorthand without presets", runtime.SubAgentOverrides{Provider: "minimax-cn", Model: "minimax-cn"}, "provider shorthand"},
 		{"unknown model fallback", runtime.SubAgentOverrides{Provider: "openrouter", Model: "totally-unknown-model-xyz"}, "no known context window"},
 	}
 	for _, tc := range cases {
@@ -533,6 +534,28 @@ func TestTaskResolveRequiresProviderAndModel(t *testing.T) {
 	}
 	if got.NewRunConfig().ContextWindow != 32_000 {
 		t.Errorf("ContextWindow = %d, want 32000", got.NewRunConfig().ContextWindow)
+	}
+}
+
+// TestTaskResolveTemplateWindowCoversUnknownModel verifies a configured agent
+// template's context_window protects an unlisted model from the conservative
+// 128K fallback when the call itself does not restate the window.
+func TestTaskResolveTemplateWindowCoversUnknownModel(t *testing.T) {
+	publishAgents(t, config.AgentConfig{
+		Name:          "windowed",
+		Model:         "deepseek/deepseek-chat",
+		ContextWindow: 50_000,
+	})
+	spec, err := newTaskResolver(taskTestContext(t)).resolve(runtime.SubAgentOverrides{
+		Agent:    "windowed",
+		Provider: "openrouter",
+		Model:    "totally-unknown-model-xyz",
+	})
+	if err != nil {
+		t.Fatalf("resolve with template context_window: %v", err)
+	}
+	if got := spec.NewRunConfig().ContextWindow; got != 50_000 {
+		t.Errorf("ContextWindow = %d, want the template's 50000", got)
 	}
 }
 

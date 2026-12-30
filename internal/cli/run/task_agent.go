@@ -71,7 +71,7 @@ func validateTaskTarget(rawProvider, rawModel string) error {
 	case model == "":
 		return fmt.Errorf("model is required with provider %q: call list_models to see available provider/model pairs", providerName)
 	}
-	if canon := provider.CanonicalizeModel(model); canon != model {
+	if provider.IsProviderName(model) || provider.CanonicalizeModel(model) != model {
 		return fmt.Errorf("model %q is a provider shorthand, not a full model ID; call list_models to see available provider/model pairs", model)
 	}
 	if _, ok := provider.LookupProviderSpec(providerName); !ok {
@@ -148,7 +148,13 @@ func (r *taskResolver) applyOverrides(plan *agentPlan, o runtime.SubAgentOverrid
 	if err != nil {
 		return fmt.Errorf("cannot resolve task provider/model (%s/%s): %w; call list_models to see available provider/model pairs", explicitProvider, explicitModel, err)
 	}
-	if err := requireKnownWindow(providerName, model, o.ContextWindow); err != nil {
+	// A call-level window wins; otherwise a configured agent template's window
+	// still protects an unlisted model from the conservative 128K fallback.
+	effectiveWindow := o.ContextWindow
+	if effectiveWindow <= 0 {
+		effectiveWindow = plan.ContextWindow
+	}
+	if err := requireKnownWindow(providerName, model, effectiveWindow); err != nil {
 		return err
 	}
 	plan.Model, plan.Provider, plan.ProviderName = model, prov, providerName
