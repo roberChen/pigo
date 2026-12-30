@@ -114,6 +114,13 @@ func truncateInstruction(text string) string {
 // It is the verbatim half of the instruction section, and the reason that half
 // can be trusted: no model touches it.
 func ExtractUserInstructions(msgs []agentcore.Message) []string {
+	out, _ := extractUserInstructionsDetailed(msgs)
+	return out
+}
+
+// extractUserInstructionsDetailed reports whether the verbatim budget degraded
+// or dropped any entry (recorded as CompactionDegradation.VerbatimItemsDropped).
+func extractUserInstructionsDetailed(msgs []agentcore.Message) ([]string, bool) {
 	var out []string
 	for _, m := range msgs {
 		user, ok := m.(agentcore.UserMessage)
@@ -130,7 +137,17 @@ func ExtractUserInstructions(msgs []agentcore.Message) []string {
 		}
 		out = append(out, text)
 	}
-	return applyVerbatimBudget(out)
+	budgeted := applyVerbatimBudget(append([]string(nil), out...))
+	dropped := len(budgeted) != len(out)
+	if !dropped {
+		for i := range out {
+			if out[i] != budgeted[i] {
+				dropped = true
+				break
+			}
+		}
+	}
+	return budgeted, dropped
 }
 
 // SectionChars reports the rendered cost of a verbatim list, so callers (and the

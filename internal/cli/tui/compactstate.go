@@ -230,7 +230,7 @@ func (m Model) compactingEnter() (tea.Model, tea.Cmd) {
 		} else if m.compactAttemptInFlight() {
 			m.transcript.addSystem("(compacting: a compaction attempt is in flight; Esc aborts it)")
 		} else {
-			m.transcript.addSystem("(compacting: only /status /session /memory /perf /help /exit can be run · Enter retries)")
+			m.transcript.addSystem("(compacting: between attempts /compact /reload /model /think and reports are allowed · Enter retries)")
 		}
 		m.relayout()
 		return m, nil

@@ -189,10 +189,11 @@ func RebuildFromCheckpointWithProgress(
 		}
 		persisted = p
 	}
-	res, err := runCompaction(ctx, msgs, cfg, stampCompactionProgress(1, onProgress))
-	if err != nil {
-		return nil, err
+	att := attemptCompaction(ctx, msgs, cfg, stampCompactionProgress(1, onProgress))
+	if att.err != nil {
+		return nil, att.err
 	}
+	res := att.res
 	if res == nil {
 		// Nothing to summarize (no valid cut point / empty range): leave as-is.
 		return &RebuildResult{

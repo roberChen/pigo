@@ -141,6 +141,10 @@ type CompactionEvent struct {
 	// failure/no-op carry false. A front-end keeps its waiting-for-retry state
 	// on true and only ends compaction state on false.
 	Retrying bool
+	// ProviderError is an internal marker (never wire-mapped) distinguishing a
+	// provider/transport exception from an ordinary final failure. It is set
+	// together with Retrying=true for provider-held compaction mode.
+	ProviderError bool
 }
 
 // CompactionStartEvent is emitted immediately before the loop runs compaction,

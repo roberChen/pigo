@@ -507,6 +507,9 @@ func TestAutoCompactionShrinksToFitAndInstalls(t *testing.T) {
 	if !strings.Contains(ce.Summary, "hard-truncated") {
 		t.Errorf("summary = %q, want hard-truncated marker", ce.Summary)
 	}
+	if !strings.Contains(ce.Summary, "## Goal") && !strings.Contains(ce.Summary, "Compaction Recovery") && !strings.Contains(ce.Summary, "> [compaction: summary generation unavailable") {
+		t.Errorf("hard-truncated checkpoint lost all technical summary content: %q", ce.Summary)
+	}
 	if len(agentCtx.Messages) == 0 || agentCtx.Messages[0].Role() != agentcore.RoleCompaction {
 		t.Error("shrunk compaction was not installed")
 	}

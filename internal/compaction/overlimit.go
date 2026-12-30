@@ -153,7 +153,14 @@ func firstRoundSummary(
 	}
 	if len(conversation) < len(fullTranscript) {
 		report.Trimmed = true
-		report.OmittedBytes = len(fullTranscript) - len(conversation)
+		omitted := len(fullTranscript) - len(conversation)
+		if strings.Contains(conversation, truncatedWindowMarker) {
+			omitted -= len(truncatedWindowMarker) + 2
+		}
+		if omitted < 0 {
+			omitted = 0
+		}
+		report.OmittedBytes = omitted
 		// Approximate part count deterministically from the retained tail: the
 		// exact number is diagnostic only; bytes and marker are authoritative.
 		report.OmittedParts = countOmittedParts(fullParts, conversation)
@@ -398,14 +405,9 @@ func rewriteOnce(
 	// Build transcript after optional previous sections and first summary are
 	// accounted for. The first summary is mandatory and never truncated; real
 	// user inputs are never removed.
-	otherLen := 0
-	if previousSummary != "" {
-		otherLen += prevWrapper + len(prevSummary)
-	}
-	if prevInstr != "" {
-		otherLen += prevInstrWrapper + len(prevInstr)
-	}
-	otherLen += firstWrapper + len(firstRaw)
+	// fixedBase already includes the section wrappers; only content lengths are
+	// added here so wrappers are not counted twice.
+	otherLen := len(prevSummary) + len(prevInstr) + len(firstRaw)
 	transcriptBudget := -1
 	if budgetChars >= 0 {
 		transcriptBudget = budgetChars - fixedBase - otherLen
@@ -788,7 +790,7 @@ func strictNormalizeForDegradedCandidate(raw string) (summary, instructions stri
 // bytes (and checkSummaryBudget). It preserves section priority and appends an
 // explicit marker. It never returns an over-budget summary if limit is feasible;
 // callers shrink further or fall back to minimalCheckpoint when not.
-func hardTruncateCheckpoint(summary, fileOps string, instructions *agentcore.UserInstructionBlock, limit int, start, cut int, markerReason string) (string, *agentcore.UserInstructionBlock, int) {
+func hardTruncateCheckpoint(summary, fileOps string, instructions *agentcore.UserInstructionBlock, limit int, start, cut int, markerReason string) (string, *agentcore.UserInstructionBlock, int, bool) {
 	if limit <= 0 {
 		limit = hardSummaryOutputTokens * charsPerToken
 	}
@@ -797,20 +799,22 @@ func hardTruncateCheckpoint(summary, fileOps string, instructions *agentcore.Use
 	}
 	summary = strings.TrimSpace(summary)
 	omitted := 0
-	build := func(s string) (string, *agentcore.UserInstructionBlock, string) {
-		marker := fmt.Sprintf(summaryHardTruncatedMarkerFormat, omitted, start, cut)
-		if markerReason != "" {
-			marker = markerReason
-		}
+	build := func(s string) string {
 		body := s + fileOps
 		if body != "" {
 			body += "\n\n"
 		}
-		body += marker
-		return body, instructions, marker
+		if omitted > 0 || markerReason != "" || strings.Contains(s, minimalMarker) {
+			marker := fmt.Sprintf(summaryHardTruncatedMarkerFormat, omitted, start, cut)
+			if markerReason != "" {
+				marker = markerReason
+			}
+			body += marker
+		}
+		return body
 	}
 	check := func(s string) (string, bool) {
-		body, _, _ := build(s)
+		body := build(s)
 		if err := checkSummaryBudget(agentcore.CompactionMessage{Summary: body, UserInstructions: instructions}.Text()); err != nil {
 			return body, false
 		}
@@ -820,9 +824,8 @@ func hardTruncateCheckpoint(summary, fileOps string, instructions *agentcore.Use
 		return body, true
 	}
 	if body, ok := check(summary); ok {
-		return body, instructions, 0
+		return body, instructions, 0, strings.TrimSpace(summary) != ""
 	}
-	// Priority-shrink sections. Marker is reserved after the body.
 	keepMarker := fmt.Sprintf(summaryHardTruncatedMarkerFormat, 0, start, cut)
 	if markerReason != "" {
 		keepMarker = markerReason
@@ -832,29 +835,53 @@ func hardTruncateCheckpoint(summary, fileOps string, instructions *agentcore.Use
 		overhead += len(instructions.Render()) + 2
 	}
 	budget := limit - overhead
+	// Preserve some summary content before sacrificing the instructions digest or
+	// file-list metadata: shrink those first when they crowd out the summary.
+	if budget < 128 && strings.TrimSpace(summary) != "" {
+		if instructions != nil {
+			instructions = shrinkInstructions(instructions, limit/8)
+			overhead = len(fileOps) + len(keepMarker) + 2
+			if instructions != nil {
+				overhead += len(instructions.Render()) + 2
+			}
+			budget = limit - overhead
+		}
+		if budget < 64 && fileOps != "" {
+			fileOps = clipUTF8(fileOps, limit/6)
+			overhead = len(fileOps) + len(keepMarker) + 2
+			if instructions != nil {
+				overhead += len(instructions.Render()) + 2
+			}
+			budget = limit - overhead
+		}
+	}
 	if budget < 0 {
 		budget = 0
 	}
-	// Preserve section priority from §6.2.
 	ordered := orderSummarySections(summary, budget)
+	if ordered == "" && strings.TrimSpace(summary) != "" && budget > 0 {
+		ordered = clipUTF8(summary, budget)
+	}
 	omitted = len(summary) - len(ordered)
+	if omitted < 0 {
+		omitted = 0
+	}
 	body, ok := check(ordered)
 	if ok {
-		return body, instructions, omitted
+		return body, instructions, omitted, strings.TrimSpace(ordered) != ""
 	}
-	// If still over due to file ops/instructions, shrink them deterministically
-	// and finally fall back to an empty/minimal summary+file ops.
 	compactInstr := shrinkInstructions(instructions, limit/4)
 	instructions = compactInstr
 	body, ok = check(ordered)
 	if ok {
-		return body, instructions, omitted
+		return body, instructions, omitted, strings.TrimSpace(ordered) != ""
 	}
+	// Do not accept a marker-only installed checkpoint for a non-empty candidate.
+	// Callers can continue shrinking and eventually install the minimal checkpoint.
 	body, ok = check("")
 	if ok {
-		return body, instructions, omitted
+		return body, instructions, omitted, false
 	}
-	// Last deterministic fallback: trim fileOps and instructions aggressively.
 	fileOps = clipUTF8(fileOps, limit/6)
 	if instructions != nil {
 		instructions = &agentcore.UserInstructionBlock{Summary: clipUTF8(instructions.Summary, limit/10), Verbatim: nil}
@@ -863,7 +890,7 @@ func hardTruncateCheckpoint(summary, fileOps string, instructions *agentcore.Use
 		}
 	}
 	body, _ = check("")
-	return body, instructions, len(summary)
+	return body, instructions, len(summary), false
 }
 
 func shrinkInstructions(instr *agentcore.UserInstructionBlock, maxBytes int) *agentcore.UserInstructionBlock {

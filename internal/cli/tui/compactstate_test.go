@@ -144,7 +144,7 @@ func TestCompactingStateAllowsReadOnlyCommands(t *testing.T) {
 	if host.newSession != 0 {
 		t.Error("/new must not reach the host while compacting")
 	}
-	if !strings.Contains(transcriptText(m.transcript), "only /status") {
+	if !strings.Contains(transcriptText(m.transcript), "between attempts") || !strings.Contains(transcriptText(m.transcript), "/reload") {
 		t.Errorf("the refusal should list what is allowed:\n%s", transcriptText(m.transcript))
 	}
 	if !m.compacting.active {

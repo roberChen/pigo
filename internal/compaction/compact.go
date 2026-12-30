@@ -171,13 +171,20 @@ func CompactWithProgress(
 
 	assemble := func(summary string, out *SummaryOutput, degradation *CompactionDegradation) (*CompactionResult, error) {
 		var instr *agentcore.UserInstructionBlock
+		dropped := false
 		if out != nil {
-			instr = buildUserInstructions(out, prevInstructions, toSummarize)
+			instr, dropped = buildUserInstructionsReport(out, prevInstructions, toSummarize)
 		} else if degradation != nil && degradation.MinimalCheckpoint {
-			instr = buildUserInstructions(&SummaryOutput{}, prevInstructions, toSummarize)
+			instr, dropped = buildUserInstructionsReport(&SummaryOutput{}, prevInstructions, toSummarize)
 		}
 		body := summary + fileOps
 		if degradation != nil {
+			if dropped {
+				degradation.VerbatimItemsDropped = true
+			}
+			if degradation.Notice == "" && degradationHasContent(degradation) {
+				degradation.Notice = degradationNotice(degradation, start, cut.FirstKeptIndex)
+			}
 			body = applyDegradationMarker(body, degradation, start, cut.FirstKeptIndex)
 		}
 		if err := checkSummaryBudget(agentcore.CompactionMessage{Summary: body, UserInstructions: instr}.Text()); err != nil {
@@ -199,18 +206,17 @@ func CompactWithProgress(
 		if err := CheckPostCompactionFit(fitBudget, res.RebuildContext(msgs, 0), replaysThinking); err == nil {
 			return res, nil
 		}
-		baseSummary := strings.TrimSuffix(res.Summary, fileOps)
-		marker := ""
-		if res.Details.Degradation != nil {
-			marker = res.Details.Degradation.Notice
-		}
+		baseSummary := strings.TrimSuffix(stripDegradationMarkers(res.Summary), fileOps)
 		limits := []int{hardSummaryOutputTokens * charsPerToken, 32 * 1024, 16 * 1024, 8 * 1024, 4096, 2048, 1024, 0}
 		for _, lim := range limits {
+			base := baseSummary
 			if lim == 0 {
-				baseSummary = minimalCheckpoint(msgs, start, cut.FirstKeptIndex, prevInstructions)
-				_ = marker
+				base = minimalCheckpoint(msgs, start, cut.FirstKeptIndex, prevInstructions)
 			}
-			body, instr, omitted := hardTruncateCheckpoint(baseSummary, fileOps, res.UserInstructions, lim, start, cut.FirstKeptIndex, marker)
+			body, instr, omitted, kept := hardTruncateCheckpoint(base, fileOps, res.UserInstructions, lim, start, cut.FirstKeptIndex, "")
+			if !kept && lim > 0 {
+				continue
+			}
 			if res.Details.Degradation == nil {
 				res.Details.Degradation = &CompactionDegradation{Kinds: []string{"hard_truncated"}, HardTruncated: true}
 			}
@@ -244,11 +250,12 @@ func CompactWithProgress(
 			return nil, firstErr
 		}
 		// Source B prompt no-room: no draft, install minimal checkpoint.
+		instr0, dropped0 := buildUserInstructionsReport(&SummaryOutput{}, prevInstructions, toSummarize)
 		deg := &CompactionDegradation{
 			Kinds: []string{"minimal_checkpoint"}, MinimalCheckpoint: true,
-			FirstSummaryStopReason: "no_room",
+			FirstSummaryStopReason: "no_room", VerbatimItemsDropped: dropped0,
 		}
-		body, instr, omitted := hardTruncateCheckpoint(minimalCheckpoint(msgs, start, cut.FirstKeptIndex, prevInstructions), fileOps, buildUserInstructions(&SummaryOutput{}, prevInstructions, toSummarize), hardSummaryOutputTokens*charsPerToken, start, cut.FirstKeptIndex, "")
+		body, instr, omitted, _ := hardTruncateCheckpoint(minimalCheckpoint(msgs, start, cut.FirstKeptIndex, prevInstructions), fileOps, instr0, hardSummaryOutputTokens*charsPerToken, start, cut.FirstKeptIndex, "")
 		deg.OmittedBytes = omitted
 		deg.Notice = fmt.Sprintf("compaction: summary prompt had no room; installed minimal checkpoint (omitted %d bytes)", omitted)
 		res := &CompactionResult{Summary: body, UserInstructions: instr, FirstKeptIndex: cut.FirstKeptIndex, TokensBefore: tokensBefore, Details: CompactionDetails{ReadFiles: readFiles, ModifiedFiles: modifiedFiles, Degradation: deg}, CarryForward: carry}
@@ -266,6 +273,9 @@ func CompactWithProgress(
 			return fitShrink(res)
 		}
 		// Budget failure on assembled checkpoint falls through to rewrite.
+	}
+	if firstDeg == nil {
+		firstDeg = &CompactionDegradation{}
 	}
 	// Empty/over-limit first result: one rewriteOnce.
 	if ctx.Err() != nil {
@@ -293,6 +303,9 @@ func CompactWithProgress(
 	if rw.Out != nil && !rw.ContentOverLimit && !rw.FormatFailed && !rw.Empty {
 		firstDeg.RewriteUsed = true
 		firstDeg.Kinds = appendUnique(firstDeg.Kinds, "rewrite_used")
+		if firstDeg.Notice == "" && degradationHasContent(firstDeg) {
+			firstDeg.Notice = degradationNotice(firstDeg, start, cut.FirstKeptIndex)
+		}
 		if res, err := assemble(rw.Out.Summary, rw.Out, firstDeg); err == nil {
 			if shrunk, ferr := fitShrink(res); ferr == nil {
 				return shrunk, nil
@@ -308,11 +321,7 @@ func CompactWithProgress(
 		candSummary, candInstr, candFound = strictNormalizeForDegradedCandidate(rw.Raw)
 	}
 	if strings.TrimSpace(candSummary) == "" {
-		if first.Out != nil {
-			candSummary, candInstr, candFound = first.Out.Summary, first.Out.Instructions, first.Out.InstructionsFound
-		} else {
-			candSummary, candInstr, candFound = strictNormalizeForDegradedCandidate(first.Raw)
-		}
+		candSummary, candInstr, candFound = strictNormalizeForDegradedCandidate(first.Raw)
 	}
 	minimal := false
 	if strings.TrimSpace(candSummary) == "" {
@@ -330,8 +339,18 @@ func CompactWithProgress(
 		firstDeg.Kinds = appendUnique(firstDeg.Kinds, "minimal_checkpoint")
 	}
 	out := &SummaryOutput{Summary: candSummary, Instructions: candInstr, InstructionsFound: candFound}
-	instr := buildUserInstructions(out, prevInstructions, toSummarize)
-	body, instr, omitted := hardTruncateCheckpoint(candSummary, fileOps, instr, hardSummaryOutputTokens*charsPerToken, start, cut.FirstKeptIndex, "")
+	instr, dropped := buildUserInstructionsReport(out, prevInstructions, toSummarize)
+	if dropped {
+		firstDeg.VerbatimItemsDropped = true
+	}
+	body, instr, omitted, kept := hardTruncateCheckpoint(candSummary, fileOps, instr, hardSummaryOutputTokens*charsPerToken, start, cut.FirstKeptIndex, "")
+	if !kept {
+		candSummary = minimalCheckpoint(msgs, start, cut.FirstKeptIndex, prevInstructions)
+		minimal = true
+		firstDeg.MinimalCheckpoint = true
+		firstDeg.Kinds = appendUnique(firstDeg.Kinds, "minimal_checkpoint")
+		body, instr, omitted, _ = hardTruncateCheckpoint(candSummary, fileOps, instr, hardSummaryOutputTokens*charsPerToken, start, cut.FirstKeptIndex, "")
+	}
 	firstDeg.OmittedBytes += omitted
 	firstDeg.FirstSummaryStopReason = first.StopReason
 	firstDeg.Notice = degradationNotice(firstDeg, start, cut.FirstKeptIndex)
@@ -365,7 +384,10 @@ func appendUnique(xs []string, s string) []string {
 }
 
 func degradationFromTrim(rep promptTrimReport, start, cut int, stop string) *CompactionDegradation {
-	d := &CompactionDegradation{}
+	if !rep.Trimmed && rep.PreviousSummaryTrimmed == 0 && rep.PreviousInstructionsTrimmed == 0 {
+		return nil
+	}
+	d := &CompactionDegradation{FirstSummaryStopReason: stop}
 	if rep.Trimmed {
 		d.FirstRoundTrimmed = true
 		d.FirstRoundOmittedParts = rep.OmittedParts
@@ -378,8 +400,28 @@ func degradationFromTrim(rep promptTrimReport, start, cut int, stop string) *Com
 	if rep.PreviousInstructionsTrimmed > 0 {
 		d.FirstRoundPreviousInstructionsTrimmedBytes = rep.PreviousInstructionsTrimmed
 	}
-	d.FirstSummaryStopReason = stop
+	d.Notice = degradationNotice(d, start, cut)
 	return d
+}
+
+func degradationHasContent(d *CompactionDegradation) bool {
+	if d == nil {
+		return false
+	}
+	return len(d.Kinds) > 0 || d.RewriteUsed || d.HardTruncated || d.MinimalCheckpoint ||
+		d.FirstRoundTrimmed || d.TranscriptOmittedBytes > 0 || d.OmittedBytes > 0 || d.VerbatimItemsDropped
+}
+
+func stripDegradationMarkers(text string) string {
+	lines := strings.Split(text, "\n")
+	kept := lines[:0]
+	for _, line := range lines {
+		if strings.HasPrefix(strings.TrimSpace(line), "> [compaction:") {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	return strings.TrimRight(strings.Join(kept, "\n"), "\n")
 }
 
 func applyDegradationMarker(body string, d *CompactionDegradation, start, cut int) string {
@@ -424,6 +466,9 @@ func degradationNotice(d *CompactionDegradation, start, cut int) string {
 	}
 	if len(d.TranscriptTrimmedMessages) > 0 {
 		parts = append(parts, fmt.Sprintf("transcript trimmed %d bytes", d.TranscriptOmittedBytes))
+	}
+	if d.VerbatimItemsDropped {
+		parts = append(parts, "verbatim user-instruction list degraded")
 	}
 	parts = append(parts, fmt.Sprintf("covered %d..%d", start, cut), "full history retained in session JSONL")
 	return strings.Join(parts, "; ")
@@ -484,23 +529,26 @@ func PriorCheckpoint(msgs []agentcore.Message) Prior {
 // It returns nil when both halves are empty, so an old-style summary-only
 // checkpoint keeps its exact previous shape.
 func buildUserInstructions(out *SummaryOutput, prev *agentcore.UserInstructionBlock, window []agentcore.Message) *agentcore.UserInstructionBlock {
+	block, _ := buildUserInstructionsReport(out, prev, window)
+	return block
+}
+
+// buildUserInstructionsReport is buildUserInstructions plus whether the
+// verbatim list was degraded/dropped by applyVerbatimBudget.
+func buildUserInstructionsReport(out *SummaryOutput, prev *agentcore.UserInstructionBlock, window []agentcore.Message) (*agentcore.UserInstructionBlock, bool) {
 	digest := strings.TrimSpace(out.Instructions)
-	// A missing block, or a closed-but-empty block, must not erase standing
-	// requirements accumulated earlier. Only a non-empty rewrite can replace the
-	// previous digest; an empty emission is far more likely a formatting miss by
-	// the summarizer than a deliberate retraction of every user rule.
 	if (!out.InstructionsFound || digest == "") && prev != nil {
 		digest = strings.TrimSpace(prev.Summary)
 	}
 	if utf8.RuneCountInString(digest) > maxInstructionDigestChars {
 		digest = truncateRunes(digest, maxInstructionDigestChars)
 	}
-	verbatim := ExtractUserInstructions(window)
+	verbatim, dropped := extractUserInstructionsDetailed(window)
 	block := &agentcore.UserInstructionBlock{Summary: digest, Verbatim: verbatim}
 	if block.IsEmpty() {
-		return nil
+		return nil, dropped
 	}
-	return block
+	return block, dropped
 }
 
 // Message builds the CompactionMessage to persist for this result: the summary

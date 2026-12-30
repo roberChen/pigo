@@ -622,7 +622,22 @@ func streamRun(ctx context.Context, out io.Writer, deps *replDeps, prompt string
 // synthetic idle sub-agent report. A synthetic input bypasses UserPromptSubmit
 // and the interactive question/ask seams, and records its Origin/OutcomeIDs on
 // the persisted user message.
+type lockedWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
+}
+
 func streamRunInput(ctx context.Context, out io.Writer, deps *replDeps, input replRunInput) {
+	// Notice callbacks fire on the loop goroutine while stream events are drained
+	// on this one; serialize writes so a degradation warning cannot race with the
+	// compaction stream/report on the same writer.
+	out = &lockedWriter{w: out}
 	prompt := input.Prompt
 	synthetic := input.Origin == agentcore.UserMessageOriginSubAgentReport
 	if input.Batch != nil {

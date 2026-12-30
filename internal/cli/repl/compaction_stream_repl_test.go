@@ -178,11 +178,14 @@ func TestREPLAutoCompactionDoneOnlySummaryUnchanged(t *testing.T) {
 	if n := strings.Count(got, "Compacting conversation…"); n != 1 {
 		t.Fatalf("indicator printed %d times, want 1:\n%s", n, got)
 	}
-	if !strings.Contains(got, "Compacting conversation…\ncompacted:") {
-		t.Errorf("a done-only summarizer must go straight from the indicator to the report:\n%s", got)
+	if !strings.Contains(got, "Compacting conversation…") || !strings.Contains(got, "compacted:") {
+		t.Errorf("expected indicator and compaction report:\n%s", got)
 	}
 	if !strings.Contains(got, "  ## Goal\n  done only") {
 		t.Errorf("report body missing the checkpoint preview:\n%s", got)
+	}
+	if !strings.Contains(got, "warning: compaction degraded") || !strings.Contains(got, "summary generated from a trimmed first-round transcript") {
+		t.Errorf("trimmed first-round install must surface notice and marker:\n%s", got)
 	}
 }
 

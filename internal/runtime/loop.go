@@ -774,7 +774,6 @@ func maybeAutoCompact(ctx context.Context, agentCtx *agentcore.AgentContext, cfg
 	}
 	if att.err == nil && att.noop {
 		emitFinal(agentcore.CompactionEvent{Reason: reason, TokensBefore: before, TokensAfter: before, KeptCount: len(agentCtx.Messages), Attempt: 1})
-		cfg.budgetExhausted = true
 		return nil
 	}
 	if att.err != nil {
@@ -784,8 +783,11 @@ func maybeAutoCompact(ctx context.Context, agentCtx *agentcore.AgentContext, cfg
 		}
 		if errors.Is(att.err, compaction.ErrProviderException) {
 			// Provider exception: report with Retrying=true (compat carrier for
-			// provider-held compaction mode), abort the run without installing.
-			emitFinal(attemptFailure(before, reason, len(agentCtx.Messages), 1, att.err, true))
+			// provider-held compaction mode) and the internal ProviderError marker,
+			// abort the run without installing.
+			ev := attemptFailure(before, reason, len(agentCtx.Messages), 1, att.err, true)
+			ev.ProviderError = true
+			emitFinal(ev)
 			return att.err
 		}
 		// Structural/content-unrecoverable failure: final failure, suppress loop.
@@ -814,7 +816,11 @@ func maybeAutoCompact(ctx context.Context, agentCtx *agentcore.AgentContext, cfg
 		cfg.ResponseMeta.Invalidate()
 	}
 	after := compaction.EstimatePostCompactionTokensForWire(rebuilt, cfg.Compaction.ReplaysThinking())
-	logging.Resolve(ctx).With("component", "agent.compaction", "session_id", cfg.SessionID).Info("compaction installed", "tokens_before", before, "tokens_after", after, "summarized", summarized, "kept", kept)
+	logFields := []any{"tokens_before", before, "tokens_after", after, "summarized", summarized, "kept", kept}
+	if d := att.res.Details.Degradation; d != nil {
+		logFields = append(logFields, "degraded", true, "hard_truncated", d.HardTruncated, "omitted_bytes", d.OmittedBytes, "rewrite_used", d.RewriteUsed, "transcript_trimmed_messages", len(d.TranscriptTrimmedMessages))
+	}
+	logging.Resolve(ctx).With("component", "agent.compaction", "session_id", cfg.SessionID).Info("compaction installed", logFields...)
 	if after >= budget.TriggerTokens {
 		cfg.budgetExhausted = true
 	}

@@ -43,6 +43,9 @@ import (
 // not the setter's. The picker is a local UI action with no Invoke in between, so
 // it may retarget the next run while a shell command runs; the next run starts
 // after neither is in flight anyway (a run cannot start while /sh holds its slot).
+// Between compaction attempts (gate active, no maint/run) the setter is allowed
+// so an operator can explicitly repair provider/model configuration before the
+// manual /compact retry; a manual attempt in flight (maint != nil) still refuses.
 func (h *agentHost) permitConfigWrite() error {
 	h.stateMu.Lock()
 	defer h.stateMu.Unlock()
