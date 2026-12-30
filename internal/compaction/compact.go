@@ -233,6 +233,9 @@ func CompactWithProgress(
 			}
 			res.Summary = body
 			res.UserInstructions = instr
+			if res.Details.Degradation != nil && degradationHasContent(res.Details.Degradation) {
+				res.Details.Degradation.Notice = degradationNotice(res.Details.Degradation, start, cut.FirstKeptIndex)
+			}
 			if err := CheckPostCompactionFit(fitBudget, res.RebuildContext(msgs, 0), replaysThinking); err == nil {
 				return res, nil
 			}

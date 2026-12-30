@@ -494,6 +494,8 @@ func TestAutoCompactionShrinksToFitAndInstalls(t *testing.T) {
 	cfg.Compaction = compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 409}
 	cfg.SessionID = "sess-auto-fit"
 	cfg.MemoryRoot = root
+	var notices []string
+	cfg.Notice = func(text string) { notices = append(notices, text) }
 	msgs := bigUserMessages(12, 3200)
 	agentCtx := &agentcore.AgentContext{Messages: msgs}
 	events := collectEvents(t, agentLoop(context.Background(), agentCtx, cfg))
@@ -512,5 +514,8 @@ func TestAutoCompactionShrinksToFitAndInstalls(t *testing.T) {
 	}
 	if len(agentCtx.Messages) == 0 || agentCtx.Messages[0].Role() != agentcore.RoleCompaction {
 		t.Error("shrunk compaction was not installed")
+	}
+	if len(notices) == 0 || !strings.Contains(strings.Join(notices, "\n"), "compaction degraded") {
+		t.Errorf("fit-shrink degradation did not emit a notice: %v", notices)
 	}
 }
