@@ -291,7 +291,15 @@ func cloneContentList(list agentcore.ContentList) agentcore.ContentList {
 			if v == nil {
 				continue
 			}
-			out = append(out, *v)
+			cp := *v
+			if cp.Parts != nil {
+				cp.Parts = append([]agentcore.ReasoningPart(nil), cp.Parts...)
+			}
+			if cp.SourceReplayScope != nil {
+				scope := *cp.SourceReplayScope
+				cp.SourceReplayScope = &scope
+			}
+			out = append(out, cp)
 		case *agentcore.ImageContent:
 			if v == nil {
 				continue

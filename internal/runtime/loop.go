@@ -187,6 +187,30 @@ func StartRun(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConf
 	return agentLoop(ctx, agentCtx, cfg)
 }
 
+// syncProducedAssistantTail reconciles the run journal with a terminal context
+// tail without overwriting a newer journal entry with an older retained turn.
+// Assistant messages carry a monotonic run timestamp, so a non-zero timestamp
+// identifies the journaled copy exactly; only an unstamped legacy tail falls back
+// to the positional rule.
+func syncProducedAssistantTail(produced []agentcore.AgentMessage, last agentcore.AssistantMessage) []agentcore.AgentMessage {
+	if last.Timestamp != 0 {
+		for i := len(produced) - 1; i >= 0; i-- {
+			if a, ok := produced[i].(agentcore.AssistantMessage); ok && a.Timestamp == last.Timestamp {
+				produced[i] = last
+				return produced
+			}
+		}
+		return append(produced, last)
+	}
+	if n := len(produced); n > 0 {
+		if a, ok := produced[n-1].(agentcore.AssistantMessage); ok && a.Timestamp == 0 {
+			produced[n-1] = last
+			return produced
+		}
+	}
+	return append(produced, last)
+}
+
 // runLoop is the producer: it drives the two-layer loop, emitting events onto
 // stream and setting the stream result to the messages produced during the run.
 func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfig, stream *LoopEventStream) {
@@ -329,18 +353,14 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 			recordCancelledTurn(agentCtx, cfg.LoopConfig)
 		}
 		// Keep the journal in sync with a terminal assistant turn that was
-		// appended or rewritten by the cancel path or by an emit failure.
+		// appended or rewritten by the cancel path or by an emit failure. Match
+		// the context tail by its monotonic timestamp rather than blindly
+		// replacing the last journal entry: after a request repair the tail may be
+		// an older retained failed assistant while the newest journal entry is the
+		// retried terminal error.
 		if len(agentCtx.Messages) > 0 {
 			if last, ok := agentCtx.Messages[len(agentCtx.Messages)-1].(agentcore.AssistantMessage); ok {
-				if n := len(produced); n > 0 {
-					if _, ok := produced[n-1].(agentcore.AssistantMessage); ok {
-						produced[n-1] = last
-					} else {
-						record(last)
-					}
-				} else {
-					record(last)
-				}
+				produced = syncProducedAssistantTail(produced, last)
 			}
 		}
 		_ = emit(tel.summary())

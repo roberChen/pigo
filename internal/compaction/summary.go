@@ -1405,7 +1405,16 @@ func cloneProgressContent(list agentcore.ContentList) agentcore.ContentList {
 				v.Arguments = append(json.RawMessage(nil), v.Arguments...)
 			}
 			out[i] = v
-		case agentcore.TextContent, agentcore.ThinkingContent, agentcore.ImageContent:
+		case agentcore.ThinkingContent:
+			if v.Parts != nil {
+				v.Parts = append([]agentcore.ReasoningPart(nil), v.Parts...)
+			}
+			if v.SourceReplayScope != nil {
+				scope := *v.SourceReplayScope
+				v.SourceReplayScope = &scope
+			}
+			out[i] = v
+		case agentcore.TextContent, agentcore.ImageContent:
 			out[i] = v
 		default:
 			out[i] = c

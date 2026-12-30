@@ -280,7 +280,7 @@ func (t *assistantTurn) eofError(requireClosed bool) error {
 	for _, b := range t.blocks {
 		switch b.kind {
 		case turnBlockThinking:
-			if b.thinking.Len() > 0 || b.redacted {
+			if b.thinking.Len() > 0 || strings.TrimSpace(b.signature) != "" {
 				hasContent = true
 			}
 			if requireClosed && !b.closed {

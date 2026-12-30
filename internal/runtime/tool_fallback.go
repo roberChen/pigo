@@ -249,7 +249,7 @@ func assistantHasContent(a agentcore.AssistantMessage) bool {
 				return true
 			}
 		case agentcore.ThinkingContent:
-			if b.Thinking != "" || b.Redacted || b.ThinkingSignature != "" {
+			if b.Thinking != "" || b.ThinkingSignature != "" {
 				return true
 			}
 		case agentcore.ToolCallContent:

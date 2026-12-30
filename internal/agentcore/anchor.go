@@ -104,6 +104,13 @@ func cloneContentBlock(c Content) Content {
 	case TextContent:
 		return v
 	case ThinkingContent:
+		if v.Parts != nil {
+			v.Parts = append([]ReasoningPart(nil), v.Parts...)
+		}
+		if v.SourceReplayScope != nil {
+			scope := *v.SourceReplayScope
+			v.SourceReplayScope = &scope
+		}
 		return v
 	case ImageContent:
 		return v

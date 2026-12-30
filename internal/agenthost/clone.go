@@ -40,6 +40,15 @@ func cloneContent(c agentcore.Content) agentcore.Content {
 	case agentcore.ToolCallContent:
 		v.Arguments = cloneRawMessage(v.Arguments)
 		return v
+	case agentcore.ThinkingContent:
+		if v.Parts != nil {
+			v.Parts = append([]agentcore.ReasoningPart(nil), v.Parts...)
+		}
+		if v.SourceReplayScope != nil {
+			scope := *v.SourceReplayScope
+			v.SourceReplayScope = &scope
+		}
+		return v
 	default:
 		return c
 	}

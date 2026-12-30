@@ -381,28 +381,26 @@ data: {"type":"message_stop"}
 	}
 }
 
-// TestStopReasonInferenceWithoutFinishReason covers a wire that ends a turn
-// without reporting a finish reason even though it issued a tool call. Without
-// inferring tool_use the loop would stop and the call would be dropped.
+// TestStopReasonInferenceWithoutFinishReason covers a wire that ends with
+// [DONE] without a finish_reason chunk read by the decoder. [DONE] is a real
+// terminal event for OpenAI Chat, and a streamed tool call still infers
+// tool_use so the loop runs the tool.
 func TestStopReasonInferenceWithoutFinishReason(t *testing.T) {
 	body := `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_x","function":{"name":"noop","arguments":"{}"}}]}}]}
 
 data: [DONE]
 
 `
-	dec := NewOpenAIDecoder()
-	for _, line := range strings.Split(body, "\n") {
-		if !strings.HasPrefix(line, "data:") || strings.Contains(line, "[DONE]") {
-			continue
-		}
-		if _, err := dec.Decode([]byte(strings.TrimSpace(strings.TrimPrefix(line, "data:")))); err != nil {
-			t.Fatalf("decode: %v", err)
-		}
+	_, msg := feedSSE(t, NewOpenAIDecoder(), body)
+	if msg.StopReason != agentcore.StopReasonToolUse {
+		t.Errorf("stop reason = %q, want tool_use inferred from the tool call", msg.StopReason)
 	}
-	if _, err := dec.Finish(); err == nil || !strings.Contains(err.Error(), "unpaired tool call") {
-		t.Fatalf("tool call without finish_reason Finish error = %v, want unpaired tool call", err)
+	if !msg.TerminalVerified {
+		t.Error("[DONE] stream must be terminal-verified")
 	}
-} // TestEmptyThinkingBlockIsDropped covers a decoder that opens a reasoning block
+}
+
+// TestEmptyThinkingBlockIsDropped covers a decoder that opens a reasoning block
 // which never receives text (a summary-only or aborted reasoning item). An empty
 // thinking block would render as a blank card and be replayed on the next turn.
 func TestEmptyThinkingBlockIsDropped(t *testing.T) {
@@ -812,8 +810,6 @@ func TestStreamedPartialsCarryNoTerminalStopReason(t *testing.T) {
 // the tool.
 func TestPartialToolCallDoesNotInferTerminalStopReason(t *testing.T) {
 	body := `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_x","function":{"name":"noop","arguments":"{}"}}]}}]}
-
-data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}
 
 data: [DONE]
 

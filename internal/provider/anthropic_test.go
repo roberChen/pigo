@@ -80,8 +80,12 @@ func feedSSE(t *testing.T, dec Decoder, body string) ([]StreamEvent, agentcore.A
 		if payload.Len() == 0 {
 			continue
 		}
-		// [DONE] is a transport-level terminator, not a decoder payload.
+		// [DONE] is a transport-level terminator; mirror the transport's
+		// optional terminal hook so decoder tests see the same semantics.
 		if payload.String() == "[DONE]" {
+			if td, ok := dec.(interface{ TransportTerminal() }); ok {
+				td.TransportTerminal()
+			}
 			continue
 		}
 		evs, err := dec.Decode([]byte(payload.String()))

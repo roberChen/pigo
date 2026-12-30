@@ -31,6 +31,13 @@ import (
 // reuse AssistantMessageEvent rather than a parallel event type.)
 type StreamEvent = AssistantMessageEvent
 
+// transportTerminalDecoder is an optional decoder hook for transports whose
+// protocol terminates with a sentinel payload (OpenAI Chat's [DONE]) that is not
+// itself a JSON event. The transport calls TransportTerminal before finishing.
+type transportTerminalDecoder interface {
+	TransportTerminal()
+}
+
 // Decoder is the per-provider stateful SSE payload decoder. The transport calls
 // Decode for every complete SSE data payload (one event's worth of bytes) and
 // Finish once the stream ends so the decoder can flush any buffered terminal
@@ -247,6 +254,9 @@ func pump(ctx context.Context, stream *AssistantMessageEventStream, resp *http.R
 		payload := dataBuf.String()
 		dataBuf.Reset()
 		if payload == "[DONE]" {
+			if td, ok := dec.(transportTerminalDecoder); ok {
+				td.TransportTerminal()
+			}
 			return true
 		}
 		meta.AddPayload(payload)

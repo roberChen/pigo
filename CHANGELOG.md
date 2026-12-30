@@ -531,7 +531,10 @@ interactive REPL/TUI.
   `content_block_stop`, OpenAI/Responses complete at their terminal event, and a
   clean EOF without a protocol terminal keeps the text but clears signatures and
   sets `TerminalVerified=false`; unclosed blocks, unpaired tool calls, or empty
-  EOF turns are errors. Anthropic replays signed/redacted thinking only when it
+  EOF turns are errors, while OpenAI's `[DONE]` sentinel is delivered as a real
+  terminal event. Named Anthropic/OpenAI-compatible drivers now stamp their own
+  provider identity in decoded messages so same-provider signed replay works and
+  cross-gateway signatures cannot leak. Anthropic replays signed/redacted thinking only when it
   is complete, terminal-verified, non-aborted/error, has a signature and came
   from the current provider; otherwise it falls back to `[reasoning]` assistant
   text, and thinking-only turns use the same safe text fallback on all three

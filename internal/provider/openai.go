@@ -155,6 +155,13 @@ func (d *OpenAIDecoder) Decode(payload []byte) ([]StreamEvent, error) {
 	return events, nil
 }
 
+// TransportTerminal handles the OpenAI Chat [DONE] sentinel consumed by the
+// transport. It is a real terminal event for the wire: tool calls without a
+// finish_reason still end as done+tool_use, and clean text ends terminal-verified.
+func (d *OpenAIDecoder) TransportTerminal() {
+	d.turn.markTerminal(true)
+}
+
 // Finish flushes a terminal done event if the stream ended without an explicit
 // terminator, so a partial response is still delivered rather than lost.
 func (d *OpenAIDecoder) Finish() ([]StreamEvent, error) {
