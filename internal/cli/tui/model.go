@@ -1130,12 +1130,24 @@ func (m Model) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 		// final result is shown as the compaction card.
 		m.transcript.clearCompactionStreaming()
 		if msg.ev.Retrying {
-			m.failAutomaticCompact(msg.ev.Attempt, msg.ev.ErrorMessage)
-			// An intermediate failure: the loop will retry on its own, so the
-			// compacting state stays up and nothing is filed in the transcript. A
-			// card per attempt would bury the conversation under identical failures
-			// for a compaction that has not happened yet.
-			m.spinner.pin("Compacting conversation (retrying)")
+			// Provider-held compaction suspension: there is no automatic retry.
+			// Keep the session in compaction mode as a waiting-for-retry state
+			// (automatic=false) so runEndMsg does not clear it and Enter /compact
+			// performs the explicit operator retry. Local and remote share this
+			// path through the wire retrying field.
+			m.spinner.unpin()
+			m.spinner.stop()
+			m.compacting = compactState{
+				active:    true,
+				attempt:   msg.ev.Attempt,
+				lastErr:   msg.ev.ErrorMessage,
+				automatic: false,
+			}
+			if m.compacting.attempt < 1 {
+				m.compacting.attempt = 1
+			}
+			m.transcript.addSystem("compaction paused: " + msg.ev.ErrorMessage + " (context left unchanged · Enter or /compact retries)")
+			m.addCompactionCard(msg.ev)
 			return m, m.waitHostEvent()
 		}
 		m.spinner.unpin()

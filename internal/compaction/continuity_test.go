@@ -233,16 +233,16 @@ func TestStopReasonLengthIsTruncationError(t *testing.T) {
 	}
 }
 
-func TestStrictRetryOnceAndRejectsOversized(t *testing.T) {
+func TestRewriteOnceAndHardTruncateOverLimit(t *testing.T) {
 	big := "## Goal\n" + strings.Repeat("x", 159794)
 	calls := 0
 	var prompts []string
 	stream := func(ctx context.Context, model string, llm provider.LlmContext, cfg provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {
 		calls++
-		prompts = append(prompts, textOf(llm.Messages[0].(agentcore.UserMessage).Content))
+		prompts = append(prompts, llm.SystemPrompt+"\n"+textOf(llm.Messages[0].(agentcore.UserMessage).Content))
 		text := big
 		if calls == 2 {
-			text = "## Goal\nshort retry"
+			text = "## Goal\nshort rewrite"
 		}
 		msg := assistantMsg(text, nil, agentcore.StopReasonEndTurn)
 		s := provider.NewAssistantMessageEventStream(2)
@@ -257,19 +257,28 @@ func TestStrictRetryOnceAndRejectsOversized(t *testing.T) {
 	settings := CompactionSettings{Enabled: true, ReserveTokens: 16384, KeepRecentTokens: 50}
 	res, err := Compact(context.Background(), stream, provider.Model{ID: "m", ContextWindow: 100000}, msgs, settings, -1, nil, "", nil, provider.StreamConfig{})
 	if err != nil {
-		t.Fatalf("strict retry should succeed: %v", err)
+		t.Fatalf("rewrite should succeed: %v", err)
 	}
 	if calls != 2 {
-		t.Fatalf("calls = %d, want 2 (initial + one strict retry)", calls)
+		t.Fatalf("calls = %d, want 2 (first + one rewrite)", calls)
 	}
-	if !strings.Contains(prompts[1], "STRICT LENGTH RETRY") {
-		t.Error("second attempt did not carry the strict retry instruction")
+	if !strings.Contains(prompts[0], "<conversation>") {
+		t.Fatal("first prompt missing transcript")
 	}
-	if res == nil || !strings.Contains(res.Summary, "short retry") {
-		t.Fatalf("result = %+v, want the retry summary", res)
+	if !strings.Contains(prompts[1], "<transcript>") || !strings.Contains(prompts[1], "<first_summary>") {
+		t.Fatal("rewrite prompt missing transcript/first summary")
+	}
+	if !strings.Contains(prompts[1], big) {
+		t.Error("rewrite prompt did not retain the full first-round result")
+	}
+	if !strings.Contains(prompts[1], "Rewrite") && !strings.Contains(prompts[1], "REWRITE") {
+		t.Error("rewrite system prompt missing rewrite instruction")
+	}
+	if res == nil || !strings.Contains(res.Summary, "short rewrite") {
+		t.Fatalf("result = %+v, want the rewrite summary", res)
 	}
 
-	// Both attempts oversized: fail permanently after exactly one retry.
+	// Both attempts oversized: hard truncate + install instead of permanent failure.
 	calls = 0
 	streamBig := func(ctx context.Context, model string, llm provider.LlmContext, cfg provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {
 		calls++
@@ -282,15 +291,17 @@ func TestStrictRetryOnceAndRejectsOversized(t *testing.T) {
 		}()
 		return s, nil
 	}
-	_, err = Compact(context.Background(), streamBig, provider.Model{ID: "m", ContextWindow: 100000}, msgs, settings, -1, nil, "", nil, provider.StreamConfig{})
-	if !errors.Is(err, ErrSummaryTruncated) {
-		t.Fatalf("err = %v, want ErrSummaryTruncated", err)
+	res, err = Compact(context.Background(), streamBig, provider.Model{ID: "m", ContextWindow: 100000}, msgs, settings, -1, nil, "", nil, provider.StreamConfig{})
+	if err != nil {
+		t.Fatalf("oversized rewrite must hard-truncate and install, err = %v", err)
 	}
 	if calls != 2 {
-		t.Fatalf("calls = %d, want exactly 2 (one strict retry)", calls)
+		t.Fatalf("calls = %d, want 2 (first + one rewrite)", calls)
+	}
+	if res == nil || !strings.Contains(res.Summary, "hard-truncated") || res.Details.Degradation == nil || !res.Details.Degradation.HardTruncated {
+		t.Fatalf("result = %+v degradation=%+v, want hard-truncated degradation", res, res.Details.Degradation)
 	}
 }
-
 func TestCheckSummaryBudgetGuards(t *testing.T) {
 	if err := checkSummaryBudget(strings.Repeat("a", 1000)); err != nil {
 		t.Fatalf("small summary rejected: %v", err)
@@ -453,16 +464,14 @@ func TestStrictRetryCapIsMinOfSoftTargetAndFirstCap(t *testing.T) {
 // TestStrictRetryOnSmallWindowStillHasRoom verifies the strict retry works on a
 // window where the full strict addendum would crowd out the transcript: it falls
 // back to the compact addendum instead of failing with ErrNoRoomForConversation.
-func TestStrictRetryOnSmallWindowStillHasRoom(t *testing.T) {
+func TestRewriteOnSmallWindowFallsBackToHardTruncateWhenNoRoom(t *testing.T) {
 	const window = 3450
 	calls := 0
-	prompts := make([]string, 0, 2)
 	stream := func(ctx context.Context, model string, llm provider.LlmContext, cfg provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {
 		calls++
-		prompts = append(prompts, textOf(llm.Messages[0].(agentcore.UserMessage).Content))
 		msg := assistantMsg("## Goal\n"+strings.Repeat("x", 40000), nil, agentcore.StopReasonLength)
 		if calls == 2 {
-			msg = assistantMsg("## Goal\nshort retry", nil, agentcore.StopReasonEndTurn)
+			msg = assistantMsg("## Goal\nshort rewrite", nil, agentcore.StopReasonEndTurn)
 		}
 		s := provider.NewAssistantMessageEventStream(2)
 		go func() {
@@ -477,15 +486,12 @@ func TestStrictRetryOnSmallWindowStillHasRoom(t *testing.T) {
 	res, err := Compact(context.Background(), stream, provider.Model{ID: "m", ContextWindow: window},
 		msgs, settings, -1, nil, "", nil, provider.StreamConfig{})
 	if err != nil {
-		t.Fatalf("strict retry on small window failed: %v (calls=%d)", err, calls)
+		t.Fatalf("small-window over-limit fallback failed: %v (calls=%d)", err, calls)
 	}
-	if calls != 2 {
-		t.Fatalf("calls = %d, want 2", calls)
+	if calls > 2 {
+		t.Fatalf("calls = %d, want <= 2", calls)
 	}
-	if !strings.Contains(prompts[1], "STRICT LENGTH RETRY") {
-		t.Error("second attempt missing the strict retry instruction")
-	}
-	if res == nil || !strings.Contains(res.Summary, "short retry") {
-		t.Fatalf("result = %+v, want the retry summary", res)
+	if res == nil || !strings.Contains(res.Summary, "hard-truncated") {
+		t.Fatalf("result = %+v, want hard-truncated fallback", res)
 	}
 }

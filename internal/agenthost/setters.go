@@ -49,7 +49,7 @@ func (h *agentHost) permitConfigWrite() error {
 	if h.closing {
 		return ErrClosed
 	}
-	if h.maint != nil || h.reporting > 0 || (h.gate.Active && h.run == nil) {
+	if h.maint != nil || h.reporting > 0 {
 		return ErrBusy
 	}
 	return nil

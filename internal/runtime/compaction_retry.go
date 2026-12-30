@@ -88,7 +88,7 @@ type compactionAttempt struct {
 func attemptCompaction(ctx context.Context, msgs agentcore.MessageList, cfg *RunConfig, onProgress compaction.ProgressFunc) (att compactionAttempt) {
 	defer func() {
 		if r := recover(); r != nil {
-			att = compactionAttempt{err: panicError(r)}
+			att = compactionAttempt{err: fmt.Errorf("%w: %v", compaction.ErrProviderException, panicError(r))}
 		}
 	}()
 	res, err := runCompaction(ctx, msgs, cfg, onProgress)

@@ -163,6 +163,11 @@ type RunConfig struct {
 	// response epoch (C11/C14): a failed/installed/no-op attempt blocks retries
 	// until a fresh assistant response or new user turn resets it.
 	compactionBlocked bool
+	// budgetExhausted suppresses automatic compaction for the rest of this run
+	// after a degraded/permanent failure; it is not reset by an assistant reply.
+	budgetExhausted bool
+	// compactionSeq gives per-run degradation notices a distinguishable ordinal.
+	compactionSeq int
 }
 
 // LoopEventStream is the stream returned by the loop entry points: it carries
@@ -338,6 +343,9 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 		_ = stream.Emit(c, ev)
 	}
 
+	// abortErr, when set, terminates the run with a provider/compaction error
+	// without recording a cancelled turn.
+	var abortErr error
 	// finish emits the telemetry summary then agent_end (unless suppressed by a
 	// prior emit error), records the run result, and closes the stream exactly
 	// once. Telemetry is emitted first so a consumer sees the run's structured
@@ -366,8 +374,16 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 		_ = emit(tel.summary())
 		msgs := newMessages()
 		_ = emit(agentcore.AgentEndEvent{Messages: msgs})
-		stream.SetResult(msgs)
+		if abortErr != nil {
+			stream.SetError(abortErr)
+		} else {
+			stream.SetResult(msgs)
+		}
 		stream.Close()
+	}
+	finishWithError := func(err error) {
+		abortErr = err
+		finish()
 	}
 
 	if err := emit(agentcore.AgentStartEvent{SessionID: cfg.SessionID}); err != nil {
@@ -410,7 +426,10 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 					finish()
 					return
 				}
-				if afterTurn(ctx, agentCtx, &cfg, true, emit, emitFinal, tel, record) {
+				if stop, abortErr := afterTurn(ctx, agentCtx, &cfg, true, emit, emitFinal, tel, record); abortErr != nil {
+					finishWithError(abortErr)
+					return
+				} else if stop {
 					finish()
 					return
 				}
@@ -464,7 +483,10 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 					finish()
 					return
 				}
-				if afterTurn(ctx, agentCtx, &cfg, false, emit, emitFinal, tel, record) {
+				if stop, abortErr := afterTurn(ctx, agentCtx, &cfg, false, emit, emitFinal, tel, record); abortErr != nil {
+					finishWithError(abortErr)
+					return
+				} else if stop {
 					finish()
 					return
 				}
@@ -516,7 +538,10 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 				finish()
 				return
 			}
-			if afterTurn(ctx, agentCtx, &cfg, true, emit, emitFinal, tel, record) {
+			if stop, abortErr := afterTurn(ctx, agentCtx, &cfg, true, emit, emitFinal, tel, record); abortErr != nil {
+				finishWithError(abortErr)
+				return
+			} else if stop {
 				finish()
 				return
 			}
@@ -594,7 +619,7 @@ func appendDeliveryBatch(agentCtx *agentcore.AgentContext, batch *DeliveryBatch,
 // (pi per-turn semantics). It then applies prepareNextTurn, runs auto-compaction
 // when the context has outgrown its window, and finally consults
 // shouldStopAfterTurn, returning true when the run should end.
-func afterTurn(ctx context.Context, agentCtx *agentcore.AgentContext, cfg *RunConfig, hadToolExecution bool, emit func(agentcore.AgentEvent) error, emitFinal func(agentcore.AgentEvent), tel *telemetry, record func(...agentcore.AgentMessage)) (stop bool) {
+func afterTurn(ctx context.Context, agentCtx *agentcore.AgentContext, cfg *RunConfig, hadToolExecution bool, emit func(agentcore.AgentEvent) error, emitFinal func(agentcore.AgentEvent), tel *telemetry, record func(...agentcore.AgentMessage)) (stop bool, abortErr error) {
 	if hadToolExecution {
 		if cfg.ReserveSteeringMessages != nil {
 			if batch := cfg.ReserveSteeringMessages(ctx, agentCtx); batch != nil {
@@ -617,7 +642,9 @@ func afterTurn(ctx context.Context, agentCtx *agentcore.AgentContext, cfg *RunCo
 			applyTurnUpdate(agentCtx, cfg, upd)
 		}
 	}
-	maybeAutoCompact(ctx, agentCtx, cfg, emit, emitFinal, tel)
+	if err := maybeAutoCompact(ctx, agentCtx, cfg, emit, emitFinal, tel); err != nil {
+		return true, err
+	}
 	// Record the latest context-utilization ratio once the turn has settled (after
 	// any compaction), so the telemetry summary reports the current used/window
 	// figure. This runs even when auto-compaction is disabled so utilization is
@@ -633,9 +660,9 @@ func afterTurn(ctx context.Context, agentCtx *agentcore.AgentContext, cfg *RunCo
 		}
 	}
 	if cfg.ShouldStopAfterTurn != nil {
-		return cfg.ShouldStopAfterTurn(ctx, agentCtx)
+		return cfg.ShouldStopAfterTurn(ctx, agentCtx), nil
 	}
-	return false
+	return false, nil
 }
 
 // estimateContextTokens counts the context's tokens and publishes the size of
@@ -684,21 +711,18 @@ func resolveRunBudget(cfg *RunConfig) compaction.ResolvedBudget {
 // The rebuilt list installs only on success: a failed attempt leaves the context
 // exactly as it was, so the next attempt summarizes the same history rather than
 // a half-folded one (see compaction.Compact, which is a pure function of msgs).
-func maybeAutoCompact(ctx context.Context, agentCtx *agentcore.AgentContext, cfg *RunConfig, emit func(agentcore.AgentEvent) error, emitFinal func(agentcore.AgentEvent), tel *telemetry) {
+func maybeAutoCompact(ctx context.Context, agentCtx *agentcore.AgentContext, cfg *RunConfig, emit func(agentcore.AgentEvent) error, emitFinal func(agentcore.AgentEvent), tel *telemetry) error {
 	if !cfg.Compaction.Enabled {
-		return
+		return nil
 	}
-	if cfg.compactionBlocked {
-		return
+	if cfg.compactionBlocked || cfg.budgetExhausted {
+		return nil
 	}
 	budget := resolveRunBudget(cfg)
 	if budget.Disabled || budget.TriggerTokens <= 0 {
-		return
+		return nil
 	}
 	before := estimateContextTokens(agentCtx.Messages, cfg.Compaction.ReplaysThinking())
-	// Record pre-compaction utilization so the ratio reflects the peak that
-	// triggered (or nearly triggered) compaction even when the summary is read
-	// mid-run. afterTurn overwrites it with the post-settle figure.
 	if tel != nil {
 		window := budget.EffectiveInputTokens
 		if window <= 0 {
@@ -706,9 +730,6 @@ func maybeAutoCompact(ctx context.Context, agentCtx *agentcore.AgentContext, cfg
 		}
 		tel.recordContext(before, window)
 	}
-	// The fixed policy and the user's policy are merged here rather than in the
-	// loop body: DecideCompact also enforces the input-budget guard, so a policy
-	// that declines can never let an over-budget request reach the provider.
 	outcome := compaction.DecideCompact(ctx, compaction.TriggerInput{
 		ContextTokens:        before,
 		ContextWindow:        cfg.ContextWindow,
@@ -724,23 +745,14 @@ func maybeAutoCompact(ctx context.Context, agentCtx *agentcore.AgentContext, cfg
 		ResponseMeta:         freshResponseMeta(cfg.ResponseMeta),
 	}, cfg.Compaction, cfg.Trigger)
 	if !outcome.Compact {
-		return
+		return nil
 	}
-	// Mark the attempt as the current epoch's one auto-compaction and invalidate
-	// the previous response record before touching the context. A failure, no-op
-	// or successful install all leave it stale until a fresh response resets it.
 	cfg.compactionBlocked = true
 	if cfg.ResponseMeta != nil {
 		cfg.ResponseMeta.MarkStale()
 	}
-	// Name the reason in the events so the TUI/status panel can explain a
-	// compaction the user did not expect ("custom policy", "input budget guard").
 	reason := autoCompactReason(outcome)
 	logging.Resolve(ctx).With("component", "agent.compaction", "session_id", cfg.SessionID).Info("auto compaction trigger", "reason", reason, "tokens_before", before, "messages", len(agentCtx.Messages))
-	// Persist the live context before the first summarization request so a real
-	// user request folded into the checkpoint is independently recoverable. A
-	// persistence failure is permanent: report it as a closed compaction and do
-	// not call the summarizer or touch the context.
 	persisted := -1
 	if cfg.BeforeCompaction != nil {
 		p, err := cfg.BeforeCompaction(ctx, agentCtx.Messages)
@@ -749,109 +761,80 @@ func maybeAutoCompact(ctx context.Context, agentCtx *agentcore.AgentContext, cfg
 			_ = emit(agentcore.CompactionStartEvent{Reason: reason, TokensBefore: before, Attempt: 1})
 			emitFinal(attemptFailure(before, reason, len(agentCtx.Messages), 1,
 				fmt.Errorf("compaction: persist before compaction: %w", err), false))
-			return
+			cfg.budgetExhausted = true
+			return nil
 		}
 		persisted = p
 	}
-	for attempt := 1; ; attempt++ {
-		// Signal the start of each attempt so a front-end can keep (or adopt) its
-		// in-progress indicator while the summarization request — an LLM call that
-		// blocks the loop — is in flight.
-		_ = emit(agentcore.CompactionStartEvent{Reason: reason, TokensBefore: before, Attempt: attempt})
-		// Every summarization snapshot is forwarded as a cumulative progress event
-		// stamped with this attempt, so a front-end can tell which attempt is
-		// streaming and discard the partial output of a failed one. The callback
-		// runs synchronously on the drain goroutine; emit honors cancellation.
-		attemptNum := attempt
-		prog := stampCompactionProgress(attemptNum, func(ev agentcore.CompactionProgressEvent) {
-			_ = emit(ev)
-		})
-		att := attemptCompaction(ctx, agentCtx.Messages, cfg, prog)
-		if att.err != nil {
-			logging.Resolve(ctx).With("component", "agent.compaction", "session_id", cfg.SessionID).Warn("compaction attempt failed", "attempt", attempt, "tokens_before", before, "error", att.err)
-		}
-		if att.err == nil && att.noop {
-			logging.Resolve(ctx).With("component", "agent.compaction", "session_id", cfg.SessionID).Info("compaction attempt no-op", "attempt", attempt, "tokens_before", before)
-			// Nothing to summarize (the cut point left no prefix). Retrying cannot
-			// change that, so emit one terminal event (Retrying=false, empty summary,
-			// SummarizedCount=0) and let front-ends end their compacting state.
-			emitFinal(agentcore.CompactionEvent{
-				Reason:       reason,
-				TokensBefore: before,
-				TokensAfter:  before,
-				KeptCount:    len(agentCtx.Messages),
-				Attempt:      attempt,
-				Retrying:     false,
-			})
-			return
-		}
-		if att.err != nil {
-			// A window too small for the fixed summarization prompt, or a summary
-			// truncated/oversized even after the one strict retry, cannot be fixed
-			// by retrying: close the compaction state once instead of spinning
-			// against a permanent failure.
-			if errors.Is(att.err, compaction.ErrNoRoomForConversation) || errors.Is(att.err, compaction.ErrSummaryTruncated) {
-				emitFinal(attemptFailure(before, reason, len(agentCtx.Messages), attempt, att.err, false))
-				return
-			}
-			// Report the attempt immediately (Retrying=true) so a front-end can show
-			// the failure without waiting out the backoff, then wait and go again.
-			_ = emit(attemptFailure(before, reason, len(agentCtx.Messages), attempt, att.err, true))
-			if !waitCompactionRetry(ctx, compactionRetryDelay(attempt)) {
-				// The run was cancelled while waiting. Close the compacting state with
-				// a final attempt carrying Retrying=false — otherwise a front-end that
-				// only clears its indicator on Retrying=false would stay stuck in it
-				// after the interruption it asked for.
-				emitFinal(attemptFailure(before, reason, len(agentCtx.Messages), attempt,
-					fmt.Errorf("%w (run interrupted before the retry)", att.err), false))
-				return
-			}
-			continue
-		}
-		// Refuse to install a checkpoint whose cut point reaches messages that were
-		// not persisted: that would fold the current user request into a summary
-		// with no durable copy of it on disk.
-		if persisted >= 0 && att.res.FirstKeptIndex > persisted {
-			emitFinal(attemptFailure(before, reason, len(agentCtx.Messages), attempt,
-				fmt.Errorf("%w: compaction cut %d exceeds persisted %d", session.ErrCompactionCutUnsaved, att.res.FirstKeptIndex, persisted), false))
-			return
-		}
-		preLen := len(agentCtx.Messages)
-		rebuilt := att.res.RebuildContext(agentCtx.Messages, cfg.Clock.Next())
-		if err := compaction.CheckPostCompactionFit(budget, rebuilt, cfg.Compaction.ReplaysThinking()); err != nil {
-			emitFinal(attemptFailure(before, reason, len(agentCtx.Messages), attempt, err, false))
-			return
-		}
-		// Persist a checkpoint of the collapsed prefix before rewriting the context
-		// so a later run can reload it (infinite context, #480/#481). It reuses the
-		// summary compaction just produced — no extra LLM call — and is
-		// best-effort: a write failure is logged and the run continues on the
-		// compacted context.
-		writeCompactionCheckpoint(ctx, agentCtx.Messages, att.res, cfg)
-		// A carry-forward anchor is not a retained original message: count only
-		// the raw retained tail so the accounting matches the cut point.
-		summarized := att.res.FirstKeptIndex
-		kept := preLen - att.res.FirstKeptIndex
-		agentCtx.Messages = rebuilt
-		if cfg.ResponseMeta != nil {
-			cfg.ResponseMeta.Invalidate()
-		}
-		// Measure the rebuilt list rather than preferring its retained usage block:
-		// that block reports the request before the cut, so it would report the
-		// pre-compaction size back (see compaction.EstimatePostCompactionTokens).
-		after := compaction.EstimatePostCompactionTokensForWire(rebuilt, cfg.Compaction.ReplaysThinking())
-		logging.Resolve(ctx).With("component", "agent.compaction", "session_id", cfg.SessionID).Info("compaction installed", "attempt", attempt, "tokens_before", before, "tokens_after", after, "summarized", summarized, "kept", kept)
-		_ = emit(agentcore.CompactionEvent{
-			Reason:          reason,
-			TokensBefore:    before,
-			TokensAfter:     after,
-			SummarizedCount: summarized,
-			KeptCount:       kept,
-			Summary:         att.res.Text(),
-			Attempt:         attempt,
-		})
-		return
+	_ = emit(agentcore.CompactionStartEvent{Reason: reason, TokensBefore: before, Attempt: 1})
+	prog := stampCompactionProgress(1, func(ev agentcore.CompactionProgressEvent) { _ = emit(ev) })
+	att := attemptCompaction(ctx, agentCtx.Messages, cfg, prog)
+	if att.err != nil {
+		logging.Resolve(ctx).With("component", "agent.compaction", "session_id", cfg.SessionID).Warn("compaction attempt failed", "tokens_before", before, "error", att.err)
 	}
+	if att.err == nil && att.noop {
+		emitFinal(agentcore.CompactionEvent{Reason: reason, TokensBefore: before, TokensAfter: before, KeptCount: len(agentCtx.Messages), Attempt: 1})
+		cfg.budgetExhausted = true
+		return nil
+	}
+	if att.err != nil {
+		if ctx.Err() != nil {
+			emitFinal(attemptFailure(before, reason, len(agentCtx.Messages), 1, att.err, false))
+			return nil
+		}
+		if errors.Is(att.err, compaction.ErrProviderException) {
+			// Provider exception: report with Retrying=true (compat carrier for
+			// provider-held compaction mode), abort the run without installing.
+			emitFinal(attemptFailure(before, reason, len(agentCtx.Messages), 1, att.err, true))
+			return att.err
+		}
+		// Structural/content-unrecoverable failure: final failure, suppress loop.
+		emitFinal(attemptFailure(before, reason, len(agentCtx.Messages), 1, att.err, false))
+		cfg.budgetExhausted = true
+		return nil
+	}
+	if persisted >= 0 && att.res.FirstKeptIndex > persisted {
+		emitFinal(attemptFailure(before, reason, len(agentCtx.Messages), 1,
+			fmt.Errorf("%w: compaction cut %d exceeds persisted %d", session.ErrCompactionCutUnsaved, att.res.FirstKeptIndex, persisted), false))
+		cfg.budgetExhausted = true
+		return nil
+	}
+	preLen := len(agentCtx.Messages)
+	rebuilt := att.res.RebuildContext(agentCtx.Messages, cfg.Clock.Next())
+	if err := compaction.CheckPostCompactionFit(budget, rebuilt, cfg.Compaction.ReplaysThinking()); err != nil {
+		emitFinal(attemptFailure(before, reason, len(agentCtx.Messages), 1, err, false))
+		cfg.budgetExhausted = true
+		return nil
+	}
+	writeCompactionCheckpoint(ctx, agentCtx.Messages, att.res, cfg)
+	summarized := att.res.FirstKeptIndex
+	kept := preLen - att.res.FirstKeptIndex
+	agentCtx.Messages = rebuilt
+	if cfg.ResponseMeta != nil {
+		cfg.ResponseMeta.Invalidate()
+	}
+	after := compaction.EstimatePostCompactionTokensForWire(rebuilt, cfg.Compaction.ReplaysThinking())
+	logging.Resolve(ctx).With("component", "agent.compaction", "session_id", cfg.SessionID).Info("compaction installed", "tokens_before", before, "tokens_after", after, "summarized", summarized, "kept", kept)
+	if after >= budget.TriggerTokens {
+		cfg.budgetExhausted = true
+	}
+	if att.res.Details.Degradation != nil {
+		d := att.res.Details.Degradation
+		if d.Notice != "" && cfg.Notice != nil {
+			cfg.compactionSeq++
+			cfg.Notice(fmt.Sprintf("%s (compaction #%d)", d.Notice, cfg.compactionSeq))
+		}
+	}
+	_ = emit(agentcore.CompactionEvent{
+		Reason:          reason,
+		TokensBefore:    before,
+		TokensAfter:     after,
+		SummarizedCount: summarized,
+		KeptCount:       kept,
+		Summary:         att.res.Text(),
+		Attempt:         1,
+	})
+	return nil
 }
 
 // attemptFailure builds the CompactionEvent reporting one failed compaction
@@ -952,7 +935,7 @@ func runCompaction(ctx context.Context, msgs agentcore.MessageList, cfg *RunConf
 	scfg := provider.StreamConfig{APIKey: key, ThinkingLevel: agentcore.ThinkingOff}
 
 	prior := compaction.PriorCheckpoint(msgs)
-	return compaction.CompactWithProgress(ctx, stream, model, msgs, settings, prior.Index, prior.Details, prior.Summary, prior.UserInstructions, scfg, onProgress)
+	return compaction.CompactWithProgress(ctx, stream, model, msgs, settings, prior.Index, prior.Details, prior.Summary, prior.UserInstructions, scfg, onProgress, budget)
 }
 
 // stampCompactionProgress adapts the compaction package's SummaryProgress

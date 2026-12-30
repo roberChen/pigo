@@ -11,7 +11,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -278,110 +277,75 @@ func TestCompactionRetryEnvelope(t *testing.T) {
 // attempt is still reported (so the failure stays observable), and that the
 // retried attempt is what installs the checkpoint. A transient summarizer
 // failure must not leave the run on an over-budget context.
-func TestAutoCompactionRetriesUntilItSucceeds(t *testing.T) {
+func TestAutoCompactionProviderExceptionAbortsWithoutRetry(t *testing.T) {
 	main := scriptedStream([]agentcore.AssistantMessage{
 		{RoleField: agentcore.RoleAssistant, StopReason: agentcore.StopReasonEndTurn, Content: agentcore.ContentList{agentcore.NewTextContent("ok")}},
 	})
 	cfg := newRunCfg(main)
-	// Fail the first two attempts, then behave: the retry loop must reach attempt
-	// three on its own.
 	attempts := 0
-	summary := summaryStream("## Goal\nrecovered")
 	cfg.SummaryStream = func(ctx context.Context, model string, llm provider.LlmContext, c provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {
 		attempts++
-		if attempts <= 2 {
-			return nil, errors.New("summarizer down")
-		}
-		return summary(ctx, model, llm, c)
-	}
-	cfg.ContextWindow = 4096
-	cfg.Compaction = compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100}
-
-	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 3200)}
-
-	events := collectEvents(t, agentLoop(context.Background(), agentCtx, cfg))
-
-	var failed, final []agentcore.CompactionEvent
-	for _, ev := range events {
-		ce, ok := ev.(agentcore.CompactionEvent)
-		if !ok {
-			continue
-		}
-		if ce.ErrorMessage == "" {
-			final = append(final, ce)
-			continue
-		}
-		failed = append(failed, ce)
-	}
-	if len(failed) != 2 {
-		t.Fatalf("expected both failed attempts to be reported, got %d: %+v", len(failed), failed)
-	}
-	for i, ce := range failed {
-		if !ce.Retrying {
-			t.Errorf("failed attempt %d must carry Retrying=true (another attempt follows)", i+1)
-		}
-		if ce.Attempt != i+1 {
-			t.Errorf("failed attempt %d carries Attempt=%d", i+1, ce.Attempt)
-		}
-		// A failed attempt installs nothing, so the reported size is the unchanged one.
-		if ce.TokensAfter != ce.TokensBefore {
-			t.Errorf("on failure tokens must be unchanged: before=%d after=%d", ce.TokensBefore, ce.TokensAfter)
-		}
-	}
-	if len(final) != 1 {
-		t.Fatalf("expected exactly one successful compaction, got %d: %+v", len(final), final)
-	}
-	if !strings.Contains(final[0].Summary, "recovered") {
-		t.Errorf("the installed checkpoint should be the successful attempt's, got %q", final[0].Summary)
-	}
-	if final[0].Attempt != 3 {
-		t.Errorf("success on Attempt=%d, want 3", final[0].Attempt)
-	}
-	// And it really installed: the context now starts at the checkpoint.
-	if len(agentCtx.Messages) == 0 || agentCtx.Messages[0].Role() != agentcore.RoleCompaction {
-		t.Errorf("a successful retry must insert the checkpoint, got %+v", agentCtx.Messages)
-	}
-	// The run still ends normally, after the compaction resolved.
-	if events[len(events)-1].EventType() != agentcore.EventAgentEnd {
-		t.Errorf("run must end with agent_end, got %q", events[len(events)-1].EventType())
-	}
-}
-
-// TestAutoCompactionRetryStopsOnCancel verifies the escape hatch: retrying is
-// bound to the run's context, so cancelling the run ends the retry loop instead
-// of spinning forever. The last failure must carry Retrying=false, because that
-// is the signal a front-end uses to drop its "compacting" state — without it an
-// interrupted run would leave the UI stuck on an indicator that never resolves.
-func TestAutoCompactionRetryStopsOnCancel(t *testing.T) {
-	main := scriptedStream([]agentcore.AssistantMessage{
-		{RoleField: agentcore.RoleAssistant, StopReason: agentcore.StopReasonEndTurn, Content: agentcore.ContentList{agentcore.NewTextContent("ok")}},
-	})
-	cfg := newRunCfg(main)
-	// A summarizer that always fails: only the cancellation can end the loop.
-	cfg.SummaryStream = func(ctx context.Context, model string, llm provider.LlmContext, c provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {
 		return nil, errors.New("summarizer down")
 	}
 	cfg.ContextWindow = 4096
 	cfg.Compaction = compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100}
-
+	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 3200)}
+	stream := agentLoop(context.Background(), agentCtx, cfg)
+	var events []agentcore.AgentEvent
+	for ev := range stream.Events() {
+		events = append(events, ev)
+	}
+	if _, err := stream.Result(context.Background()); !errors.Is(err, compaction.ErrProviderException) {
+		t.Fatalf("stream result err = %v, want ErrProviderException", err)
+	}
+	if attempts != 1 {
+		t.Fatalf("provider exception attempts = %d, want 1 (no retry)", attempts)
+	}
+	var ce *agentcore.CompactionEvent
+	for _, ev := range events {
+		if c, ok := ev.(agentcore.CompactionEvent); ok {
+			cp := c
+			ce = &cp
+		}
+	}
+	if ce == nil || !ce.Retrying || !strings.Contains(ce.ErrorMessage, "provider exception") {
+		t.Fatalf("provider exception event = %+v, want Retrying=true provider exception", ce)
+	}
+	if len(agentCtx.Messages) == 0 || agentCtx.Messages[0].Role() == agentcore.RoleCompaction {
+		t.Fatal("provider exception must not install a checkpoint")
+	}
+	// The run stream carries the provider error and ends with AgentEnd.
+	if events[len(events)-1].EventType() != agentcore.EventAgentEnd {
+		t.Errorf("run must end with agent_end, got %q", events[len(events)-1].EventType())
+	}
+}
+func TestAutoCompactionCancelDuringSummaryEndsCompactionMode(t *testing.T) {
+	main := scriptedStream([]agentcore.AssistantMessage{
+		{RoleField: agentcore.RoleAssistant, StopReason: agentcore.StopReasonEndTurn, Content: agentcore.ContentList{agentcore.NewTextContent("ok")}},
+	})
+	cfg := newRunCfg(main)
+	cfg.SummaryStream = func(ctx context.Context, model string, llm provider.LlmContext, c provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {
+		s := provider.NewAssistantMessageEventStream(1)
+		go func() {
+			<-ctx.Done()
+			_ = s.Emit(ctx, provider.StreamErrorEvent{Err: ctx.Err()})
+			s.Close()
+		}()
+		return s, nil
+	}
+	cfg.ContextWindow = 4096
+	cfg.Compaction = compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100}
 	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 3200)}
 	ctx, cancel := context.WithCancel(context.Background())
-	// Cancel shortly after the first failure, which happens on the first turn end.
-	go func() {
-		time.Sleep(50 * time.Millisecond)
-		cancel()
-	}()
-
+	go func() { time.Sleep(50 * time.Millisecond); cancel() }()
 	done := make(chan []agentcore.AgentEvent, 1)
 	go func() { done <- collectEvents(t, agentLoop(ctx, agentCtx, cfg)) }()
-
 	var events []agentcore.AgentEvent
 	select {
 	case events = <-done:
 	case <-time.After(10 * time.Second):
-		t.Fatal("cancelling the run must end the compaction retry loop")
+		t.Fatal("cancelling the run must end compaction")
 	}
-
 	var last agentcore.CompactionEvent
 	for _, ev := range events {
 		if ce, ok := ev.(agentcore.CompactionEvent); ok {
@@ -392,17 +356,12 @@ func TestAutoCompactionRetryStopsOnCancel(t *testing.T) {
 		t.Fatalf("expected a reported compaction failure, got %+v", last)
 	}
 	if last.Retrying {
-		t.Error("the final attempt after cancellation must carry Retrying=false")
+		t.Error("cancellation must end compaction mode (Retrying=false)")
 	}
-	// Nothing was installed, so the context is untouched.
 	if len(agentCtx.Messages) > 0 && agentCtx.Messages[0].Role() == agentcore.RoleCompaction {
 		t.Error("a cancelled compaction must not insert a checkpoint")
 	}
 }
-
-// TestCompactionRetryDelayIsCapped guards the backoff shape: it doubles so a
-// transient failure retries promptly, and stops growing so a sustained outage
-// does not become a hot request loop.
 func TestCompactionRetryDelayIsCapped(t *testing.T) {
 	prev := time.Duration(0)
 	for attempt := 1; attempt <= 12; attempt++ {
@@ -524,7 +483,7 @@ func TestAutoCompactionNoopEmitsTerminalEvent(t *testing.T) {
 	}
 }
 
-func TestAutoCompactionRejectsPostFitOverflow(t *testing.T) {
+func TestAutoCompactionShrinksToFitAndInstalls(t *testing.T) {
 	root := t.TempDir()
 	main := scriptedStream([]agentcore.AssistantMessage{
 		{RoleField: agentcore.RoleAssistant, StopReason: agentcore.StopReasonEndTurn, Content: agentcore.ContentList{agentcore.NewTextContent("ok")}},
@@ -542,13 +501,13 @@ func TestAutoCompactionRejectsPostFitOverflow(t *testing.T) {
 	if ce == nil {
 		t.Fatal("expected a CompactionEvent")
 	}
-	if !strings.Contains(ce.ErrorMessage, "fit budget") || ce.Retrying {
-		t.Fatalf("compaction event = %+v, want permanent fit-budget failure", ce)
+	if ce.ErrorMessage != "" || ce.Retrying {
+		t.Fatalf("over-fit summary should shrink and install, got %+v", ce)
 	}
-	if len(agentCtx.Messages) == 0 || agentCtx.Messages[0].Role() == agentcore.RoleCompaction {
-		t.Error("rejected compaction must leave live history intact")
+	if !strings.Contains(ce.Summary, "hard-truncated") {
+		t.Errorf("summary = %q, want hard-truncated marker", ce.Summary)
 	}
-	if _, err := os.Stat(CheckpointPath("sess-auto-fit", root)); !os.IsNotExist(err) {
-		t.Fatalf("rejected auto compaction wrote a checkpoint: stat err = %v", err)
+	if len(agentCtx.Messages) == 0 || agentCtx.Messages[0].Role() != agentcore.RoleCompaction {
+		t.Error("shrunk compaction was not installed")
 	}
 }

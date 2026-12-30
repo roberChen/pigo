@@ -272,12 +272,12 @@ func TestCompactContextRejectsPostFitOverflowWithoutCheckpoint(t *testing.T) {
 	cfg.SessionID = "sess-fit"
 	cfg.MemoryRoot = root
 	msgs := bigUserMessages(12, 800)
-	_, err := CompactContext(context.Background(), msgs, &cfg, "manual")
-	if !errors.Is(err, compaction.ErrCompactedContextStillTooLarge) {
-		t.Fatalf("err = %v, want ErrCompactedContextStillTooLarge", err)
+	res, err := CompactContext(context.Background(), msgs, &cfg, "manual")
+	if err != nil {
+		t.Fatalf("over-fit summary should shrink and install, err = %v", err)
 	}
-	if _, statErr := os.Stat(CheckpointPath("sess-fit", root)); !os.IsNotExist(statErr) {
-		t.Fatalf("rejected compaction wrote a checkpoint: stat err = %v", statErr)
+	if res == nil || res.Result == nil || !strings.Contains(res.Result.Summary, "hard-truncated") {
+		t.Fatalf("res = %+v, want hard-truncated installed checkpoint", res)
 	}
 }
 
@@ -290,17 +290,14 @@ func TestRebuildFromCheckpointRejectsOverFitFallback(t *testing.T) {
 	msgs := bigUserMessages(12, 800)
 	before := len(msgs)
 	res, err := RebuildFromCheckpoint(context.Background(), msgs, cfg.SessionID, root, &cfg, nil)
-	if !errors.Is(err, compaction.ErrCompactedContextStillTooLarge) {
-		t.Fatalf("err = %v, want ErrCompactedContextStillTooLarge", err)
+	if err != nil {
+		t.Fatalf("over-fit rebuild should shrink and succeed, err = %v", err)
 	}
-	if res != nil {
-		t.Fatalf("over-fit rebuild returned a result: %+v", res)
+	if res == nil || len(res.Messages) == 0 {
+		t.Fatalf("over-fit rebuild returned no result: %+v", res)
 	}
 	if len(msgs) != before {
-		t.Fatalf("over-fit rebuild mutated input: %d -> %d", before, len(msgs))
-	}
-	if _, statErr := os.Stat(CheckpointPath(cfg.SessionID, root)); !os.IsNotExist(statErr) {
-		t.Fatalf("rejected rebuild wrote a checkpoint: stat err = %v", statErr)
+		t.Fatalf("rebuild mutated input: %d -> %d", before, len(msgs))
 	}
 }
 

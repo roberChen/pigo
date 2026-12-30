@@ -652,9 +652,11 @@ func TestG10_Matrix(t *testing.T) {
 					g10RequireSlotFree(t, h, "FetchModels")
 				}
 
-				// SetModel / SetThinking: allowed while a run is in flight (they
-				// write only the desired generation), refused everywhere else.
-				configAdmitted := name == "idle" || name == "prompt" || name == "auto-compact"
+				// SetModel / SetThinking: allowed while a run is in flight or in the
+				// attempts-between compaction wait (operator may explicitly fix the
+				// model/config), refused while a manual compaction attempt is in flight
+				// or in maintenance.
+				configAdmitted := name == "idle" || name == "prompt" || name == "auto-compact" || name == "attempts-between"
 				_, err = h.SetModel(ctx, "g10-other-model")
 				admit("SetModel", err, configAdmitted)
 				_, err = h.SetThinking(ctx, agentcore.ThinkingHigh)
@@ -697,7 +699,7 @@ func TestG10_Matrix(t *testing.T) {
 				_, err = h.Rebuild(ctx)
 				admit("Rebuild", err, name == "idle")
 				_, err = h.Reload(ctx)
-				admit("Reload", err, name == "idle")
+				admit("Reload", err, name == "idle" || name == "attempts-between")
 				_, err = h.NewSession(ctx)
 				admit("NewSession", err, name == "idle")
 				_, err = h.Resume(ctx, "sess-missing")
@@ -714,7 +716,7 @@ func TestG10_Matrix(t *testing.T) {
 				}
 				_, err = h.Invoke(ctx, "/model g10-via-invoke")
 				switch {
-				case name == "idle" || name == "prompt" || name == "auto-compact":
+				case name == "idle" || name == "prompt" || name == "auto-compact" || name == "attempts-between":
 					if err != nil {
 						t.Errorf("Invoke(/model) in state %s = %v, want nil", name, err)
 					}
@@ -1268,10 +1270,11 @@ var g10SlashMatrix = []g10SlashRow{
 	// the matrix pins is that the gate refuses it while a run is in flight.)
 	{"/memory", slashAdmitted, slashRefused, slashRefused, slashAdmitted},
 	{"/perf", slashAdmitted, slashRefused, slashRefused, slashAdmitted},
-	// The desired-configuration writes: admitted while a run is in flight, refused
-	// in both compaction states.
-	{"/model g10-other", slashAdmitted, slashAdmitted, slashRefused, slashRefused},
-	{"/think high", slashAdmitted, slashAdmitted, slashRefused, slashRefused},
+	// The desired-configuration writes: admitted while a run is in flight and
+	// between compaction attempts (operator fix), refused while a manual attempt
+	// is in flight or in maintenance.
+	{"/model g10-other", slashAdmitted, slashAdmitted, slashRefused, slashAdmitted},
+	{"/think high", slashAdmitted, slashAdmitted, slashRefused, slashAdmitted},
 	{"/effect x", slashAdmitted, slashAdmitted, slashRefused, slashRefused},
 	// The read-only catalog: admitted while a run is in flight, refused while
 	// compacting.
@@ -1285,7 +1288,7 @@ var g10SlashMatrix = []g10SlashRow{
 	// Host method with no registry entry: admitted in idle, refused elsewhere.)
 	{"/mcp srv on", slashAdmitted, slashRefused, slashRefused, slashRefused},
 	{"/rebuild", slashAdmitted, slashRefused, slashRefused, slashRefused},
-	{"/reload", slashAdmitted, slashRefused, slashRefused, slashRefused},
+	{"/reload", slashAdmitted, slashRefused, slashRefused, slashAdmitted},
 	// /resume and /new are called directly by the front-end; the gate refuses
 	// them where the Host method would.
 	{"/resume sess-x", slashAdmitted, slashRefused, slashRefused, slashRefused},

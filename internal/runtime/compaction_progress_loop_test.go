@@ -191,84 +191,48 @@ func TestAutoCompactionStreamsProgressThroughTheLoop(t *testing.T) {
 // TestAutoCompactionRetryAttemptsStampProgress pins the attempt stamp across a
 // retry: a failed attempt 1 (no partial output) emits no progress, and attempt
 // 2 streams its snapshots stamped with 2 before succeeding.
-func TestAutoCompactionRetryAttemptsStampProgress(t *testing.T) {
+func TestAutoCompactionProviderExceptionStopsWithoutRetry(t *testing.T) {
 	main := scriptedStream([]agentcore.AssistantMessage{
 		{RoleField: agentcore.RoleAssistant, StopReason: agentcore.StopReasonEndTurn, Content: agentcore.ContentList{agentcore.NewTextContent("ok")}},
 	})
 	cfg := newRunCfg(main)
 	attempt := 0
-	okStream := cumulativeSummaryStream([]string{"second try"}, []string{"## Goal\nrecovered"}, "## Goal\nrecovered")
 	cfg.SummaryStream = func(ctx context.Context, model string, llm provider.LlmContext, sc provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {
 		attempt++
-		if attempt == 1 {
-			return nil, errors.New("summarizer down")
-		}
-		return okStream(ctx, model, llm, sc)
+		return nil, errors.New("summarizer down")
 	}
 	cfg.ContextWindow = 4096
 	cfg.Compaction = compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100}
 	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 3200)}
 
-	events := collectEvents(t, agentLoop(context.Background(), agentCtx, cfg))
-
-	var starts []int
-	var results []agentcore.CompactionEvent
+	stream := agentLoop(context.Background(), agentCtx, cfg)
+	var events []agentcore.AgentEvent
+	for ev := range stream.Events() {
+		events = append(events, ev)
+	}
+	if _, err := stream.Result(context.Background()); !errors.Is(err, compaction.ErrProviderException) {
+		t.Fatalf("stream result err = %v, want ErrProviderException", err)
+	}
+	if attempt != 1 {
+		t.Fatalf("provider exception must not retry: attempts = %d, want 1", attempt)
+	}
+	var ce *agentcore.CompactionEvent
 	for _, ev := range events {
-		switch e := ev.(type) {
-		case agentcore.CompactionStartEvent:
-			starts = append(starts, e.Attempt)
-		case agentcore.CompactionEvent:
-			results = append(results, e)
+		if c, ok := ev.(agentcore.CompactionEvent); ok {
+			cp := c
+			ce = &cp
 		}
 	}
-	if strings.Join(intsToStrings(starts), ",") != "1,2" {
-		t.Fatalf("CompactionStart attempts = %v, want [1 2]", starts)
+	if ce == nil || !ce.Retrying || ce.ErrorMessage == "" {
+		t.Fatalf("provider exception event = %+v, want ErrorMessage + Retrying=true", ce)
 	}
-	progress := progressEventsOf(events)
-	if len(progress) != 2 {
-		t.Fatalf("progress events = %d, want 2 (attempt 2's two snapshots): %+v", len(progress), progress)
+	if len(agentCtx.Messages) == 0 || agentCtx.Messages[0].Role() == agentcore.RoleCompaction {
+		t.Fatal("provider exception must not install a checkpoint")
 	}
-	for i, p := range progress {
-		if p.Attempt != 2 {
-			t.Errorf("progress[%d].Attempt = %d, want 2 (the retried attempt)", i, p.Attempt)
-		}
-		if p.Thinking != "second try" {
-			t.Errorf("progress[%d].Thinking = %q, want %q", i, p.Thinking, "second try")
-		}
-	}
-	if progress[len(progress)-1].Text != "## Goal\nrecovered" {
-		t.Errorf("final progress text = %q, want the full summary", progress[len(progress)-1].Text)
-	}
-	if len(results) != 2 {
-		t.Fatalf("CompactionEvents = %d, want 2 (one retried failure, one success): %+v", len(results), results)
-	}
-	if !results[0].Retrying || results[0].Attempt != 1 || results[0].ErrorMessage == "" {
-		t.Errorf("results[0] = %+v, want a retrying failure for attempt 1", results[0])
-	}
-	if results[1].Retrying || results[1].Attempt != 2 || results[1].ErrorMessage != "" {
-		t.Errorf("results[1] = %+v, want the successful attempt 2", results[1])
-	}
-
-	// Ordering on the wire: start(1), result(1), start(2), progress(2)...,
-	// result(2). No progress may appear before start(2) or after result(2).
-	var lifecycle []string
-	for _, ev := range events {
-		switch e := ev.(type) {
-		case agentcore.CompactionStartEvent:
-			lifecycle = append(lifecycle, "start"+intsToStrings([]int{e.Attempt})[0])
-		case agentcore.CompactionProgressEvent:
-			lifecycle = append(lifecycle, "progress"+intsToStrings([]int{e.Attempt})[0])
-		case agentcore.CompactionEvent:
-			lifecycle = append(lifecycle, "result"+intsToStrings([]int{e.Attempt})[0])
-		}
-	}
-	wantLifecycle := "start1,result1,start2,progress2,progress2,result2"
-	if got := strings.Join(lifecycle, ","); got != wantLifecycle {
-		t.Errorf("lifecycle = %s, want %s", got, wantLifecycle)
+	if len(progressEventsOf(events)) != 0 {
+		t.Fatalf("no progress expected before provider exception, got %d", len(progressEventsOf(events)))
 	}
 }
-
-// intsToStrings renders an int slice for readable failure messages.
 func intsToStrings(ns []int) []string {
 	out := make([]string, len(ns))
 	for i, n := range ns {

@@ -9,6 +9,19 @@ pigo is a Go re-implementation of the [pi](https://pi.dev) AI coding agent — a
 command-line coding assistant with both a headless script mode and an
 interactive REPL/TUI.
 
+- **Summary over-limit recovery no longer deadlocks compaction.**
+  The first summarization still streams normally; when its result is oversized,
+  empty or hits the provider output limit, compaction keeps the full transcript
+  followed by the first-round result and performs one same-model rewrite. If the
+  rewrite also fails (length, empty, invalid format), the best existing summary
+  is deterministically hard-truncated with an explicit marker and installed; a
+  minimal deterministic checkpoint is the last fallback. Real user inputs are
+  preserved during transcript trimming (only the oldest non-user groups are
+  dropped, with tool call/result pairing intact). Provider/transport errors
+  during summarization abort the run without retrying, switching models or
+  installing a checkpoint, while the host/TUI stays in provider-held compaction
+  mode (`retrying: true` on the wire, explicitly retried by the operator).
+
 ## [Unreleased]
 
 ### Added

@@ -124,8 +124,9 @@ func (h *agentHost) startMaintPrecheckLocked(kind maintKind) error {
 	if h.run != nil || h.maint != nil || h.shell != nil {
 		return ErrBusy
 	}
-	// attempts-between admits only compaction (its retry).
-	if kind != maintCompactAttempt && h.gate.Active {
+	// attempts-between admits compaction retry and /reload (fixing credentials
+	// or provider configuration without clearing the gate).
+	if kind != maintCompactAttempt && kind != maintReload && h.gate.Active {
 		return ErrBusy
 	}
 	return nil

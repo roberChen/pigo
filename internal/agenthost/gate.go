@@ -71,15 +71,20 @@ func commandWrites(line string) bool {
 // The name is lower-cased here, unlike the command matching itself: this
 // predicate asks "which command is this", and the sticky compacting state this
 // was lifted from folded case, so /HELP stays admitted while compacting.
-func compactingAllows(line string, attemptInFlight bool) bool {
+func CompactingAllows(line string, attemptInFlight bool) bool {
 	name, _ := splitSlash(line)
 	switch strings.ToLower(name) {
 	case "exit", "quit", "help":
 		return true
-	case "status", "session", "memory", "perf", "compact":
+	case "status", "session", "memory", "perf", "compact", "reload", "model", "think":
 		return !attemptInFlight
 	}
 	return false
+}
+
+// compactingAllows is retained for same-package tests and callers.
+func compactingAllows(line string, attemptInFlight bool) bool {
+	return CompactingAllows(line, attemptInFlight)
 }
 
 // idleOnlyCommands are the commands that need an idle context while a run is in

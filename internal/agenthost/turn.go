@@ -8,6 +8,7 @@ import (
 
 	"github.com/roberChen/pigo/internal/agentcore"
 	runcli "github.com/roberChen/pigo/internal/cli/run"
+	"github.com/roberChen/pigo/internal/compaction"
 	"github.com/roberChen/pigo/internal/perf"
 	"github.com/roberChen/pigo/internal/runtime"
 )
@@ -61,9 +62,12 @@ func (h *agentHost) pump(run *activeRun) {
 		}
 		// Done is the fallback for a compaction the run ended inside of: the
 		// final CompactionEvent normally cleared the gate and returned the phase
-		// to prompt, but an interrupted or crashed attempt never sent one. The
-		// gate is cleared before maybeResumeLocked so the queue's head can start.
-		h.clearAutoCompactGateLocked()
+		// to prompt, but an interrupted or crashed attempt never sent one. A
+		// provider-held compaction is the exception: keep its gate so the
+		// session stays in compaction mode for an explicit operator retry.
+		if !run.compactionProviderHeld {
+			h.clearAutoCompactGateLocked()
+		}
 		// Clearing the slot, popping the queue and registering the next run all
 		// happen in this one critical section: a window where run == nil and
 		// maint == nil would let a report in between and strand the head of the
@@ -200,6 +204,22 @@ func (h *agentHost) pump(run *activeRun) {
 			tr.OnEvent(ev)
 		},
 	})
+	if err != nil && errors.Is(err, compaction.ErrProviderException) && !run.compactionProviderHeld {
+		// The provider-held CompactionEvent may have been lost; the typed stream
+		// error still guarantees the gate survives fin and Done carries the cause.
+		h.stateMu.Lock()
+		if h.run == run {
+			run.compactionProviderHeld = true
+			run.phase = phaseAutoCompact
+			if h.gate.Attempt < 1 {
+				h.gate.Attempt = 1
+			}
+			h.gate.Active, h.gate.Automatic = true, true
+			h.gate.LastErr = err.Error()
+			h.publishSnapshotLocked()
+		}
+		h.stateMu.Unlock()
+	}
 	// One perf report per user-visible run (never per sub-agent).
 	perf.RunEnd(cfg.SessionID)
 	// The run's messages settle the context readout once, before Done, so a
@@ -284,6 +304,9 @@ func (h *agentHost) settleCompaction(run *activeRun, ev agentcore.CompactionEven
 			}
 			h.gate.LastErr = ev.ErrorMessage
 			h.gate.Active, h.gate.Automatic = true, true
+			if ev.ErrorMessage != "" {
+				run.compactionProviderHeld = true
+			}
 		} else {
 			run.phase = phasePrompt
 			h.gate = GateSnapshot{}

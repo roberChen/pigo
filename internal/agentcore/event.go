@@ -134,10 +134,12 @@ type CompactionEvent struct {
 	// repeating one identical line. Zero means the producer did not count (older
 	// producers, replayed events) and should be read as the first attempt.
 	Attempt int
-	// Retrying says the failure in ErrorMessage is not the end of it: another
-	// attempt follows automatically. A front-end uses it to keep its
-	// "compacting" state and avoid reporting each attempt as a final failure —
-	// only Retrying=false ends the compacting state. Always false on success.
+	// Retrying says the compaction state is not released: the failure is a
+	// provider-held suspension that requires an explicit operator retry. In the
+	// compaction over-limit recovery path no automatic retry occurs; true is
+	// emitted only for a provider exception, while success/cancel/structural
+	// failure/no-op carry false. A front-end keeps its waiting-for-retry state
+	// on true and only ends compaction state on false.
 	Retrying bool
 }
 

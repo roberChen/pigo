@@ -13,7 +13,6 @@ package compaction
 
 import (
 	"context"
-	"errors"
 	"strings"
 	"testing"
 
@@ -348,7 +347,7 @@ func TestCompactSmallWindowKeepsTranscript(t *testing.T) {
 // the fixed system prompt and template alone exceed the input ceiling, the
 // compaction returns an error rather than sending an empty transcript (a junk
 // checkpoint that silently destroys the history).
-func TestCompactFailsLoudlyWhenPromptCannotFit(t *testing.T) {
+func TestCompactPromptNoRoomInstallsMinimalCheckpoint(t *testing.T) {
 	msgs := []agentcore.Message{userMsg("a real request"), assistantMsg("answer", nil, ""), userMsg("follow-up")}
 	settings := DefaultCompactionSettings
 	settings.KeepRecentTokens = 1
@@ -357,16 +356,19 @@ func TestCompactFailsLoudlyWhenPromptCannotFit(t *testing.T) {
 		called = true
 		return nil, nil
 	}
-	_, err := Compact(context.Background(), stream,
+	res, err := Compact(context.Background(), stream,
 		provider.Model{ID: "tiny", ContextWindow: 1000}, msgs, settings, -1, nil, "", nil, provider.StreamConfig{})
-	if err == nil {
-		t.Fatal("expected an error when the conversation cannot fit the window")
-	}
-	if !errors.Is(err, ErrNoRoomForConversation) {
-		t.Errorf("error = %v, want ErrNoRoomForConversation", err)
+	if err != nil {
+		t.Fatalf("prompt no-room should install minimal checkpoint, err = %v", err)
 	}
 	if called {
-		t.Error("the summarizer must not be invoked without a transcript")
+		t.Error("the summarizer must not be invoked without transcript room")
+	}
+	if res == nil || !strings.Contains(res.Summary, "minimal checkpoint") {
+		t.Fatalf("result = %+v, want minimal checkpoint marker", res)
+	}
+	if res.Details.Degradation == nil || !res.Details.Degradation.MinimalCheckpoint {
+		t.Fatalf("degradation = %+v, want minimal checkpoint", res.Details.Degradation)
 	}
 }
 

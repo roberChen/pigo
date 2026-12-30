@@ -187,8 +187,8 @@ func TestCompactingStateQueuesPromptSubmission(t *testing.T) {
 // attempt keeps it) and is released the moment the run ends. Holding it past the
 // run is what made the composer look dead — startNextQueuedPrompt refuses while
 // the gate is on, so every later prompt sat in a queue nothing would drain.
-func TestAutoCompactionGateLastsExactlyAsLongAsItsRun(t *testing.T) {
-	m, host := compactingModel(t)
+func TestAutoCompactionProviderHeldGatePersistsPastRunEnd(t *testing.T) {
+	m, _ := compactingModel(t)
 	m.endCompact()
 	m.running = true
 	m.spinner.begin(time.Now(), "")
@@ -198,36 +198,23 @@ func TestAutoCompactionGateLastsExactlyAsLongAsItsRun(t *testing.T) {
 		t.Fatalf("automatic compaction did not enter the sticky state: %+v", m.compacting)
 	}
 
-	// An intermediate failure: the loop will retry on its own, so the gate stays.
+	// Provider exception: Retrying=true is the wire carrier for provider-held
+	// compaction mode; it must enter the waiting-for-retry state (automatic=false)
+	// so runEndMsg does not release it.
 	m = apply(t, m, compactionMsg{ev: agentcore.CompactionEvent{
-		Attempt: 1, ErrorMessage: context.Canceled.Error(), Retrying: true,
+		Attempt: 1, ErrorMessage: "provider down", Retrying: true,
 	}})
-	if !m.running || !m.compacting.active {
-		t.Fatalf("gate should survive while the loop is still retrying: running=%v state=%+v", m.running, m.compacting)
+	if !m.compacting.active || m.compacting.automatic {
+		t.Fatalf("provider-held state = %+v, want active waiting (automatic=false)", m.compacting)
 	}
-	// Within that window the gate still queues input rather than sending it,
-	// because a compaction attempt owns the conversation's message list.
 	m = apply(t, m, runEndMsg{err: context.Canceled})
-	if m.compacting.active {
-		t.Fatalf("a finished run must release the automatic compaction gate: %+v", m.compacting)
+	if !m.compacting.active || m.compacting.automatic {
+		t.Fatalf("provider-held gate must survive runEnd: %+v", m.compacting)
 	}
-	if m.compactingOwnsKeyboard() {
-		t.Fatal("the composer is still owned by the compacting state after the run ended")
-	}
-
-	// Input now reaches the host instead of disappearing into a queue.
-	host.submitRes = agenthost.SubmitResult{State: agenthost.SubmitStarted, RunID: "run-2"}
-	m = m.withInputValue("after compaction")
-	next, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
-	m = next.(Model)
-	if len(host.submitted) != 1 || host.submitted[0].Raw != "after compaction" {
-		t.Fatalf("input after a finished run did not reach the host: %+v", host.submitted)
+	if m.compacting.lastErr != "provider down" {
+		t.Fatalf("lastErr = %q, want provider down", m.compacting.lastErr)
 	}
 }
-
-// TestAutoCompactionFinalFailureReleasesGate covers the other terminal path: the
-// loop reports a failure it will not retry while the run is still alive. Nothing
-// is left to resolve the gate, so it must come down there and then.
 func TestAutoCompactionFinalFailureReleasesGate(t *testing.T) {
 	m := newModel(t, testOptions{})
 	m.running = true
@@ -521,7 +508,11 @@ func TestCompactingCommandAllowlist(t *testing.T) {
 		{"/new", false, false},
 		{"/resume", false, false},
 		{"/rebuild", false, false},
-		{"/model x", false, false},
+		{"/model x", false, true},
+		{"/model x", true, false},
+		{"/think high", false, true},
+		{"/reload", false, true},
+		{"/reload", true, false},
 		{"hello", false, false},
 	}
 	for _, c := range cases {

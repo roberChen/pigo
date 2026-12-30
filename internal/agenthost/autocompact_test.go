@@ -67,6 +67,7 @@ type autoCompactProvider struct {
 	summaryRelease chan struct{}
 	releaseOnce    sync.Once
 	summaryCtxErr  chan error
+	summaryErr     error
 }
 
 func newAutoCompactProvider() *autoCompactProvider {
@@ -97,6 +98,9 @@ func (p *autoCompactProvider) StreamCompletion(ctx context.Context, req provider
 		// The summarizer. It is the synchronisation point: the test acts while
 		// this request is in flight, and cancels through the run's context.
 		p.summarizerOnce.Do(func() { close(p.summarizing) })
+		if p.summaryErr != nil {
+			return nil, p.summaryErr
+		}
 		select {
 		case <-p.summaryRelease:
 			return textStream(ctx, "## Goal\nfolded into a checkpoint"), nil

@@ -308,10 +308,12 @@ func TestTUICompactionProgressDiscardedOnSettleSignals(t *testing.T) {
 	}
 	cases := []settleCase{
 		{
-			name: "compactionMsg retry",
+			name: "compactionMsg provider-held",
 			settle: func(t *testing.T, m Model) Model {
 				return apply(t, m, compactionMsg{ev: retryEv})
 			},
+			wantBlocks: 2, // paused status line + compaction card
+			wantCard:   true,
 		},
 		{
 			name: "compactionMsg final",

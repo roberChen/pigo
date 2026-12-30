@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"unicode/utf8"
 
@@ -24,6 +25,30 @@ type CompactionDetails struct {
 	ReadFiles []string `json:"readFiles"`
 	// ModifiedFiles are files written or edited in the compacted range.
 	ModifiedFiles []string `json:"modifiedFiles"`
+	// Degradation records an explicit lossy fallback for this checkpoint.
+	Degradation *CompactionDegradation `json:"degradation,omitempty"`
+}
+
+// CompactionDegradation is the machine-readable record of summary over-limit
+// fallback, rewrite trimming and hard truncation (tasks/spec-compaction-overlimit.md).
+type CompactionDegradation struct {
+	Kinds                                      []string `json:"kinds,omitempty"`
+	RewriteUsed                                bool     `json:"rewriteUsed,omitempty"`
+	HardTruncated                              bool     `json:"hardTruncated,omitempty"`
+	MinimalCheckpoint                          bool     `json:"minimalCheckpoint,omitempty"`
+	OmittedBytes                               int      `json:"omittedBytes,omitempty"`
+	TranscriptTrimmedMessages                  []int    `json:"transcriptTrimmedMessages,omitempty"`
+	TranscriptOmittedBytes                     int      `json:"transcriptOmittedBytes,omitempty"`
+	FirstRoundTrimmed                          bool     `json:"firstRoundTrimmed,omitempty"`
+	FirstRoundOmittedParts                     int      `json:"firstRoundOmittedParts,omitempty"`
+	FirstRoundOmittedBytes                     int      `json:"firstRoundOmittedBytes,omitempty"`
+	FirstRoundPreviousSummaryTrimmedBytes      int      `json:"firstRoundPreviousSummaryTrimmedBytes,omitempty"`
+	FirstRoundPreviousInstructionsTrimmedBytes int      `json:"firstRoundPreviousInstructionsTrimmedBytes,omitempty"`
+	PreviousSummaryTrimmedBytes                int      `json:"previousSummaryTrimmedBytes,omitempty"`
+	PreviousInstructionsTrimmedBytes           int      `json:"previousInstructionsTrimmedBytes,omitempty"`
+	VerbatimItemsDropped                       bool     `json:"verbatimItemsDropped,omitempty"`
+	FirstSummaryStopReason                     string   `json:"firstSummaryStopReason,omitempty"`
+	Notice                                     string   `json:"notice,omitempty"`
 }
 
 // CompactionResult is the outcome of a compaction: the summary text (with file
@@ -103,6 +128,7 @@ func CompactWithProgress(
 	prevInstructions *agentcore.UserInstructionBlock,
 	cfg provider.StreamConfig,
 	onProgress ProgressFunc,
+	budgetOpt ...ResolvedBudget,
 ) (*CompactionResult, error) {
 	replaysThinking := settings.ReplaysThinking()
 	cut := FindCutPointForWire(msgs, settings.KeepRecentTokens, replaysThinking)
@@ -112,7 +138,6 @@ func CompactWithProgress(
 		start = 0
 	}
 	if start >= cut.FirstKeptIndex {
-		// Nothing new to summarize.
 		return nil, nil
 	}
 	if moved, ok := adjustCutForAnchor(msgs, start, cut, settings.KeepRecentTokens, replaysThinking); ok {
@@ -123,7 +148,6 @@ func CompactWithProgress(
 	}
 	toSummarize := msgs[start:cut.FirstKeptIndex]
 
-	// Seed file ops from the previous compaction, then fold in this range.
 	ops := NewFileOps()
 	if prevDetails != nil {
 		for _, f := range prevDetails.ReadFiles {
@@ -137,44 +161,272 @@ func CompactWithProgress(
 		extractFileOpsFromMessage(m, ops)
 	}
 	readFiles, modifiedFiles := computeFileLists(ops)
-
 	fileOps := formatFileOperations(readFiles, modifiedFiles)
-	attempt := func(strict bool) (*CompactionResult, error) {
-		capOverride := 0
-		if strict {
-			// The strict retry never widens the reply cap: min(soft target, first cap).
-			capOverride = maxSummaryOutputTokens
+	tokensBefore := EstimateContextTokensForWire(msgs, replaysThinking).Tokens
+	carry := selectCarryForward(msgs, start, cut.FirstKeptIndex, prevInstructions)
+	var fitBudget ResolvedBudget
+	if len(budgetOpt) > 0 {
+		fitBudget = budgetOpt[0]
+	}
+
+	assemble := func(summary string, out *SummaryOutput, degradation *CompactionDegradation) (*CompactionResult, error) {
+		var instr *agentcore.UserInstructionBlock
+		if out != nil {
+			instr = buildUserInstructions(out, prevInstructions, toSummarize)
+		} else if degradation != nil && degradation.MinimalCheckpoint {
+			instr = buildUserInstructions(&SummaryOutput{}, prevInstructions, toSummarize)
 		}
-		out, err := generateSummaryOutputWithProgress(ctx, stream, model, toSummarize, settings.ReserveTokens,
-			InputBudget(model.ContextWindow, settings), previousSummary, prevInstructions, cfg, onProgress, replaysThinking, strict, capOverride)
-		if err != nil {
+		body := summary + fileOps
+		if degradation != nil {
+			body = applyDegradationMarker(body, degradation, start, cut.FirstKeptIndex)
+		}
+		if err := checkSummaryBudget(agentcore.CompactionMessage{Summary: body, UserInstructions: instr}.Text()); err != nil {
 			return nil, err
 		}
-		summary := out.Summary + fileOps
-		instructions := buildUserInstructions(out, prevInstructions, toSummarize)
-		// Check the final assembled checkpoint (summary + file lists + rendered
-		// instructions), not just the raw model reply.
-		if err := checkSummaryBudget(agentcore.CompactionMessage{Summary: summary, UserInstructions: instructions}.Text()); err != nil {
-			return nil, err
-		}
-		carry := selectCarryForward(msgs, start, cut.FirstKeptIndex, prevInstructions)
 		return &CompactionResult{
-			Summary:          summary,
-			UserInstructions: instructions,
+			Summary:          body,
+			UserInstructions: instr,
 			FirstKeptIndex:   cut.FirstKeptIndex,
-			TokensBefore:     EstimateContextTokensForWire(msgs, replaysThinking).Tokens,
-			Details:          CompactionDetails{ReadFiles: readFiles, ModifiedFiles: modifiedFiles},
+			TokensBefore:     tokensBefore,
+			Details:          CompactionDetails{ReadFiles: readFiles, ModifiedFiles: modifiedFiles, Degradation: degradation},
 			CarryForward:     carry,
 		}, nil
 	}
-	res, err := attempt(false)
-	if errors.Is(err, ErrSummaryTruncated) {
-		res, err = attempt(true)
+	fitShrink := func(res *CompactionResult) (*CompactionResult, error) {
+		if !budgetEnabled(fitBudget) {
+			return res, nil
+		}
+		if err := CheckPostCompactionFit(fitBudget, res.RebuildContext(msgs, 0), replaysThinking); err == nil {
+			return res, nil
+		}
+		baseSummary := strings.TrimSuffix(res.Summary, fileOps)
+		marker := ""
+		if res.Details.Degradation != nil {
+			marker = res.Details.Degradation.Notice
+		}
+		limits := []int{hardSummaryOutputTokens * charsPerToken, 32 * 1024, 16 * 1024, 8 * 1024, 4096, 2048, 1024, 0}
+		for _, lim := range limits {
+			if lim == 0 {
+				baseSummary = minimalCheckpoint(msgs, start, cut.FirstKeptIndex, prevInstructions)
+				_ = marker
+			}
+			body, instr, omitted := hardTruncateCheckpoint(baseSummary, fileOps, res.UserInstructions, lim, start, cut.FirstKeptIndex, marker)
+			if res.Details.Degradation == nil {
+				res.Details.Degradation = &CompactionDegradation{Kinds: []string{"hard_truncated"}, HardTruncated: true}
+			}
+			if omitted > 0 || lim == 0 {
+				if !containsString(res.Details.Degradation.Kinds, "hard_truncated") {
+					res.Details.Degradation.Kinds = append(res.Details.Degradation.Kinds, "hard_truncated")
+				}
+				res.Details.Degradation.HardTruncated = true
+				if lim == 0 && !containsString(res.Details.Degradation.Kinds, "minimal_checkpoint") {
+					res.Details.Degradation.Kinds = append(res.Details.Degradation.Kinds, "minimal_checkpoint")
+					res.Details.Degradation.MinimalCheckpoint = true
+				}
+				res.Details.Degradation.OmittedBytes += omitted
+			}
+			res.Summary = body
+			res.UserInstructions = instr
+			if err := CheckPostCompactionFit(fitBudget, res.RebuildContext(msgs, 0), replaysThinking); err == nil {
+				return res, nil
+			}
+		}
+		return nil, fmt.Errorf("%w: minimal checkpoint + retained tail still exceeds fit budget", ErrCompactedContextStillTooLarge)
 	}
-	if err != nil {
-		return nil, err
+
+	first, firstErr := firstRoundSummary(ctx, stream, model, toSummarize, settings.ReserveTokens,
+		InputBudget(model.ContextWindow, settings), previousSummary, prevInstructions, cfg, onProgress)
+	if firstErr != nil {
+		if isProviderException(firstErr) || ctx.Err() != nil {
+			return nil, firstErr
+		}
+		if !errors.Is(firstErr, ErrNoRoomForConversation) {
+			return nil, firstErr
+		}
+		// Source B prompt no-room: no draft, install minimal checkpoint.
+		deg := &CompactionDegradation{
+			Kinds: []string{"minimal_checkpoint"}, MinimalCheckpoint: true,
+			FirstSummaryStopReason: "no_room",
+		}
+		body, instr, omitted := hardTruncateCheckpoint(minimalCheckpoint(msgs, start, cut.FirstKeptIndex, prevInstructions), fileOps, buildUserInstructions(&SummaryOutput{}, prevInstructions, toSummarize), hardSummaryOutputTokens*charsPerToken, start, cut.FirstKeptIndex, "")
+		deg.OmittedBytes = omitted
+		deg.Notice = fmt.Sprintf("compaction: summary prompt had no room; installed minimal checkpoint (omitted %d bytes)", omitted)
+		res := &CompactionResult{Summary: body, UserInstructions: instr, FirstKeptIndex: cut.FirstKeptIndex, TokensBefore: tokensBefore, Details: CompactionDetails{ReadFiles: readFiles, ModifiedFiles: modifiedFiles, Degradation: deg}, CarryForward: carry}
+		if res.Details.Degradation != nil {
+			res.Summary = applyDegradationMarker(res.Summary, res.Details.Degradation, start, cut.FirstKeptIndex)
+		}
+		return fitShrink(res)
 	}
-	return res, nil
+
+	firstDeg := degradationFromTrim(first.Trim, start, cut.FirstKeptIndex, first.StopReason)
+	// Usable first result (no content over-limit/empty) installs directly.
+	if first.Out != nil && !first.ContentOverLimit && !first.Empty {
+		res, err := assemble(first.Out.Summary, first.Out, firstDeg)
+		if err == nil {
+			return fitShrink(res)
+		}
+		// Budget failure on assembled checkpoint falls through to rewrite.
+	}
+	// Empty/over-limit first result: one rewriteOnce.
+	if ctx.Err() != nil {
+		return nil, fmt.Errorf("compaction: summarization cancelled: %w", ctx.Err())
+	}
+	rw, rwErr := rewriteOnce(ctx, stream, model, toSummarize, settings.ReserveTokens,
+		InputBudget(model.ContextWindow, settings), previousSummary, prevInstructions, first.Raw, cfg)
+	if rwErr != nil {
+		if isProviderException(rwErr) || ctx.Err() != nil {
+			return nil, rwErr
+		}
+		// Rewrite prompt no-room / other content failure: hard truncate candidate.
+		rw = rewriteDraft{Trim: promptTrimReport{}, Notice: rwErr.Error()}
+	}
+	if rw.Trim.Trimmed {
+		firstDeg.Kinds = appendUnique(firstDeg.Kinds, "transcript_trimmed")
+		firstDeg.TranscriptTrimmedMessages = rw.TranscriptTrimmedMessages
+		firstDeg.TranscriptOmittedBytes = rw.TranscriptOmittedBytes
+	}
+	if rw.Trim.PreviousSummaryTrimmed > 0 || rw.Trim.PreviousInstructionsTrimmed > 0 {
+		firstDeg.PreviousSummaryTrimmedBytes += rw.Trim.PreviousSummaryTrimmed
+		firstDeg.PreviousInstructionsTrimmedBytes += rw.Trim.PreviousInstructionsTrimmed
+	}
+	// Successful rewrite within budget/fit.
+	if rw.Out != nil && !rw.ContentOverLimit && !rw.FormatFailed && !rw.Empty {
+		firstDeg.RewriteUsed = true
+		firstDeg.Kinds = appendUnique(firstDeg.Kinds, "rewrite_used")
+		if res, err := assemble(rw.Out.Summary, rw.Out, firstDeg); err == nil {
+			if shrunk, ferr := fitShrink(res); ferr == nil {
+				return shrunk, nil
+			}
+		}
+	}
+	// Hard truncate best available candidate. Prefer a format-valid/nonempty
+	// rewrite, else the first-round draft.
+	candSummary, candInstr, candFound := "", "", false
+	if rw.Out != nil && !rw.FormatFailed {
+		candSummary, candInstr, candFound = rw.Out.Summary, rw.Out.Instructions, rw.Out.InstructionsFound
+	} else if strings.TrimSpace(rw.Raw) != "" && !rw.FormatFailed {
+		candSummary, candInstr, candFound = strictNormalizeForDegradedCandidate(rw.Raw)
+	}
+	if strings.TrimSpace(candSummary) == "" {
+		if first.Out != nil {
+			candSummary, candInstr, candFound = first.Out.Summary, first.Out.Instructions, first.Out.InstructionsFound
+		} else {
+			candSummary, candInstr, candFound = strictNormalizeForDegradedCandidate(first.Raw)
+		}
+	}
+	minimal := false
+	if strings.TrimSpace(candSummary) == "" {
+		candSummary = minimalCheckpoint(msgs, start, cut.FirstKeptIndex, prevInstructions)
+		minimal = true
+	}
+	if rw.Out != nil && !rw.FormatFailed {
+		firstDeg.RewriteUsed = true
+		firstDeg.Kinds = appendUnique(firstDeg.Kinds, "rewrite_used")
+	}
+	firstDeg.HardTruncated = true
+	firstDeg.Kinds = appendUnique(firstDeg.Kinds, "hard_truncated")
+	if minimal {
+		firstDeg.MinimalCheckpoint = true
+		firstDeg.Kinds = appendUnique(firstDeg.Kinds, "minimal_checkpoint")
+	}
+	out := &SummaryOutput{Summary: candSummary, Instructions: candInstr, InstructionsFound: candFound}
+	instr := buildUserInstructions(out, prevInstructions, toSummarize)
+	body, instr, omitted := hardTruncateCheckpoint(candSummary, fileOps, instr, hardSummaryOutputTokens*charsPerToken, start, cut.FirstKeptIndex, "")
+	firstDeg.OmittedBytes += omitted
+	firstDeg.FirstSummaryStopReason = first.StopReason
+	firstDeg.Notice = degradationNotice(firstDeg, start, cut.FirstKeptIndex)
+	res := &CompactionResult{
+		Summary: body, UserInstructions: instr, FirstKeptIndex: cut.FirstKeptIndex,
+		TokensBefore: tokensBefore,
+		Details:      CompactionDetails{ReadFiles: readFiles, ModifiedFiles: modifiedFiles, Degradation: firstDeg},
+		CarryForward: carry,
+	}
+	res.Summary = applyDegradationMarker(res.Summary, res.Details.Degradation, start, cut.FirstKeptIndex)
+	return fitShrink(res)
+}
+
+func budgetEnabled(b ResolvedBudget) bool {
+	return b.FitInputTokens > 0 || b.EffectiveInputTokens > 0 || b.TriggerTokens > 0 || b.RawContextWindow > 0
+}
+
+func containsString(xs []string, s string) bool {
+	for _, x := range xs {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}
+func appendUnique(xs []string, s string) []string {
+	if containsString(xs, s) {
+		return xs
+	}
+	return append(xs, s)
+}
+
+func degradationFromTrim(rep promptTrimReport, start, cut int, stop string) *CompactionDegradation {
+	d := &CompactionDegradation{}
+	if rep.Trimmed {
+		d.FirstRoundTrimmed = true
+		d.FirstRoundOmittedParts = rep.OmittedParts
+		d.FirstRoundOmittedBytes = rep.OmittedBytes
+		d.Kinds = appendUnique(d.Kinds, "first_round_trimmed")
+	}
+	if rep.PreviousSummaryTrimmed > 0 {
+		d.FirstRoundPreviousSummaryTrimmedBytes = rep.PreviousSummaryTrimmed
+	}
+	if rep.PreviousInstructionsTrimmed > 0 {
+		d.FirstRoundPreviousInstructionsTrimmedBytes = rep.PreviousInstructionsTrimmed
+	}
+	d.FirstSummaryStopReason = stop
+	return d
+}
+
+func applyDegradationMarker(body string, d *CompactionDegradation, start, cut int) string {
+	if d == nil {
+		return body
+	}
+	for _, k := range d.Kinds {
+		var marker string
+		switch k {
+		case "first_round_trimmed":
+			marker = fmt.Sprintf(firstRoundTrimmedMarkerFormat, d.FirstRoundOmittedBytes, start, cut)
+		case "transcript_trimmed":
+			marker = fmt.Sprintf(transcriptTrimmedMarkerFormat, indicesString(d.TranscriptTrimmedMessages), d.TranscriptOmittedBytes)
+		case "hard_truncated":
+			marker = fmt.Sprintf(summaryHardTruncatedMarkerFormat, d.OmittedBytes, start, cut)
+		case "minimal_checkpoint":
+			marker = minimalMarker
+		case "rewrite_used":
+			marker = rewriteUsedMarker
+		}
+		body = appendMarker(body, marker)
+	}
+	return body
+}
+
+func degradationNotice(d *CompactionDegradation, start, cut int) string {
+	if d == nil {
+		return ""
+	}
+	parts := []string{"compaction degraded"}
+	if d.RewriteUsed {
+		parts = append(parts, "rewrite used")
+	}
+	if d.HardTruncated {
+		parts = append(parts, fmt.Sprintf("hard-truncated %d bytes", d.OmittedBytes))
+	}
+	if d.MinimalCheckpoint {
+		parts = append(parts, "minimal checkpoint")
+	}
+	if d.FirstRoundTrimmed {
+		parts = append(parts, fmt.Sprintf("first-round trimmed %d bytes", d.FirstRoundOmittedBytes))
+	}
+	if len(d.TranscriptTrimmedMessages) > 0 {
+		parts = append(parts, fmt.Sprintf("transcript trimmed %d bytes", d.TranscriptOmittedBytes))
+	}
+	parts = append(parts, fmt.Sprintf("covered %d..%d", start, cut), "full history retained in session JSONL")
+	return strings.Join(parts, "; ")
 }
 
 // Prior is the state a re-compaction continues from: the last checkpoint already

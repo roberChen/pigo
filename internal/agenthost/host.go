@@ -550,6 +550,10 @@ type activeRun struct {
 	// deliveryBatch carries the durable reservations for a synthetic idle report
 	// run until the pump appends the messages and the driver persists them.
 	deliveryBatch *runtime.DeliveryBatch
+	// compactionProviderHeld records that this run ended inside a provider-held
+	// auto compaction: the auto gate must survive fin so the session stays in
+	// compaction mode until the operator explicitly retries.
+	compactionProviderHeld bool
 }
 
 // maintKind names the single maintenance operation that may be in flight. There

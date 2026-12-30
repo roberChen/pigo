@@ -25,7 +25,7 @@
 
 | # | 维度 | 现状 | 已验证的现有实现（pigo 源码） | 主要缺口 | 优先级 | US / Issue |
 |---|------|------|------------------------------|----------|--------|------------|
-| 1 | 上下文管理 | 部分 | 系统提示三层分层；`GetSteeringMessages` / `PrepareNextTurn` / `ShouldStopAfterTurn` / `GetFollowUpMessages` 钩子；阈值自动压缩；压缩中摘要的推理与正文实时流式可见（TUI / REPL / stream-json / host v2 `compaction.progress`）；压缩检查点带**用户指令区**（`## User Instructions`：滚动摘要 + 本窗口原话，见 §自动压缩），长会话多次压缩不丢原始要求 | 无通用 `system-reminder` 动态注入机制；AGENTS.md 为静态一次性注入 | **P0**（仅剩注入机制） | US-002 → #248 |
+| 1 | 上下文管理 | 部分 | 系统提示三层分层；`GetSteeringMessages` / `PrepareNextTurn` / `ShouldStopAfterTurn` / `GetFollowUpMessages` 钩子；阈值自动压缩；压缩中摘要的推理与正文实时流式可见（TUI / REPL / stream-json / host v2 `compaction.progress`）；压缩检查点带**用户指令区**（`## User Instructions`：滚动摘要 + 本窗口原话，见 §自动压缩），长会话多次压缩不丢原始要求；摘要超限不再永久失败（第一轮流式 → 全量 transcript + 第一轮结果的一次同模型重写 → 确定性硬截断/最小检查点 + 提示/降级元数据；provider 异常中断并保持等待重试压缩态） | 无通用 `system-reminder` 动态注入机制；AGENTS.md 为静态一次性注入 | **P0**（仅剩注入机制） | US-002 → #248；`tasks/spec-compaction-overlimit.md` |
 | 2 | 工具结果裁剪 | **已完成**（US-003/004 落地） | `read` 行数上限；`search` 1000 条上限；`webfetch` 字节 + Markdown 上限；`bash` 输出字节上限（US-003/#249）；executor 层统一字节预算 `clipToolResultContent` + `MaxResultBytes`，对所有工具生效（US-004/#250，2026-09 刷新确认） | 无 | ~~P0~~ 已闭环 | US-003 → #249<br>US-004 → #250 |
 | 3 | 韧性与重试 | **已完成**（US-006 落地） | 传输层连接期重试（仅 429/503/529，尊重 Retry-After，绝不重放已消费流）；工具执行失败分类 + 有限重试（`isRetryableToolError` / `MaxToolRetries`，退避可被 ctx 取消，2026-09 刷新确认） | 无 | ~~P1~~ 已闭环 | US-006 → #252 |
 | 4 | Steering & 中断 | 部分 | `GetSteeringMessages` 每轮工具执行后注入 | steering 触发/来源较薄；无标准化运行时中断—引导 UX | P2 | 记录于本文（见 §Steering），并入 US-002 注入机制协同 |

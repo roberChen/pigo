@@ -196,7 +196,7 @@ func TestAutoCompactionRefusesCutBeyondPersisted(t *testing.T) {
 	}
 }
 
-func TestAutoCompactionStopsOnSummaryTruncated(t *testing.T) {
+func TestAutoCompactionSummaryTruncatedFallsBackToHardTruncate(t *testing.T) {
 	summaryCalls := 0
 	main := scriptedStream([]agentcore.AssistantMessage{
 		{RoleField: agentcore.RoleAssistant, StopReason: agentcore.StopReasonEndTurn, Content: agentcore.ContentList{agentcore.NewTextContent("ok")}},
@@ -213,48 +213,30 @@ func TestAutoCompactionStopsOnSummaryTruncated(t *testing.T) {
 		go func() { _ = s.Emit(ctx, provider.StreamDoneEvent{Message: msg}); s.Close() }()
 		return s, nil
 	}
-	// A comfortable window so the strict retry's larger fixed prompt still has
-	// room for the transcript; the fat history is far past the trigger.
 	cfg.ContextWindow = 8000
 	cfg.Compaction = continuitySettings()
 	cfg.SessionID = "sess-cont-trunc"
 	cfg.MemoryRoot = t.TempDir()
 	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(80, 3200)}
-	before := append(agentcore.MessageList(nil), agentCtx.Messages...)
 
 	events := collectEvents(t, agentLoop(context.Background(), agentCtx, cfg))
-	// One initial attempt plus the single strict retry inside Compact.
-	if summaryCalls != 2 {
-		t.Fatalf("summarizer calls = %d, want 2 (initial + one strict retry)", summaryCalls)
+	if summaryCalls < 1 || summaryCalls > 2 {
+		t.Fatalf("summarizer calls = %d, want 1-2 (first + optional rewrite)", summaryCalls)
 	}
-	var compactions []agentcore.CompactionEvent
-	for _, ev := range events {
-		if ce, ok := ev.(agentcore.CompactionEvent); ok {
-			compactions = append(compactions, ce)
-		}
+	ce := findCompaction(events)
+	if ce == nil {
+		t.Fatal("expected a CompactionEvent")
 	}
-	if len(compactions) != 1 {
-		t.Fatalf("compaction events = %d, want exactly one permanent failure: %+v", len(compactions), compactions)
+	if ce.ErrorMessage != "" || ce.Retrying {
+		t.Fatalf("truncated summary must install degraded success, got %+v", ce)
 	}
-	ce := compactions[0]
-	if ce.Retrying {
-		t.Error("a truncated summary after the strict retry must be permanent")
+	if !strings.Contains(ce.Summary, "hard-truncated") {
+		t.Errorf("summary = %q, want hard-truncated marker", ce.Summary)
 	}
-	if !strings.Contains(ce.ErrorMessage, "output limit") && !strings.Contains(ce.ErrorMessage, "exceeded budget") {
-		t.Errorf("error = %q, want the truncation diagnostic", ce.ErrorMessage)
-	}
-	if len(agentCtx.Messages) != len(before)+1 || hasCompactionCheckpoint(agentCtx.Messages) {
-		t.Errorf("truncated compaction installed a checkpoint: %d messages", len(agentCtx.Messages))
-	}
-	if _, ok, err := LoadCheckpoint(cfg.SessionID, cfg.MemoryRoot); err != nil || ok {
-		t.Errorf("checkpoint written after truncated summary: ok=%v err=%v", ok, err)
+	if len(agentCtx.Messages) == 0 || agentCtx.Messages[0].Role() != agentcore.RoleCompaction {
+		t.Fatalf("degraded checkpoint not installed: %+v", agentCtx.Messages)
 	}
 }
-
-// TestAutoCompactionAnchorEndToEnd drives the real loop over the faux provider
-// for 60 tool turns and asserts that once a compaction fires every later request
-// carries both the checkpoint and the durable task anchor, with at most one
-// carry-forward anchor after repeated re-compactions.
 func TestAutoCompactionAnchorEndToEnd(t *testing.T) {
 	const toolTurns = 60
 	bigTool := execTool{

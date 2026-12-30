@@ -23,6 +23,7 @@ package tui
 
 import (
 	"fmt"
+	"github.com/roberChen/pigo/internal/agenthost"
 	"strings"
 	"time"
 
@@ -144,22 +145,7 @@ func (m Model) compactAttemptInFlight() bool {
 // accepted between attempts. Commands that touch nothing but the registry or the
 // program lifecycle are always fine — refusing /exit here would be a trap.
 func compactingCommandAllows(line string, attemptInFlight bool) bool {
-	name := strings.TrimSpace(line)
-	name = strings.TrimPrefix(name, "/")
-	if i := strings.IndexAny(name, " \t"); i >= 0 {
-		name = name[:i]
-	}
-	name = strings.ToLower(name)
-	switch name {
-	case "exit", "quit", "help":
-		// Lifecycle and documentation: nothing to race with.
-		return true
-	case "status", "session", "memory", "perf":
-		// Read the message list (counts, tokens, telemetry), so only safely
-		// runnable when no attempt holds it.
-		return !attemptInFlight
-	}
-	return false
+	return agenthost.CompactingAllows(line, attemptInFlight)
 }
 
 // handleCompactingKey owns the keyboard for a manual attempt or the waiting
