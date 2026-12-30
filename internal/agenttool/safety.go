@@ -8,16 +8,17 @@ package agenttool
 import "github.com/roberChen/pigo/internal/agentcore"
 
 // Read-only tools: observe or ask, never mutate host or session state.
-func (*ReadTool) Safety() agentcore.ToolSafetyClass      { return agentcore.ToolSafetyReadOnly }
-func (*ViewImageTool) Safety() agentcore.ToolSafetyClass { return agentcore.ToolSafetyReadOnly }
-func (*GrepTool) Safety() agentcore.ToolSafetyClass      { return agentcore.ToolSafetyReadOnly }
-func (*FindTool) Safety() agentcore.ToolSafetyClass      { return agentcore.ToolSafetyReadOnly }
-func (*LsTool) Safety() agentcore.ToolSafetyClass        { return agentcore.ToolSafetyReadOnly }
-func (*WebFetchTool) Safety() agentcore.ToolSafetyClass  { return agentcore.ToolSafetyReadOnly }
-func (*WebSearchTool) Safety() agentcore.ToolSafetyClass { return agentcore.ToolSafetyReadOnly }
-func (*ConfigTool) Safety() agentcore.ToolSafetyClass    { return agentcore.ToolSafetyReadOnly }
-func (*BashJobsTool) Safety() agentcore.ToolSafetyClass  { return agentcore.ToolSafetyReadOnly }
-func (*QuestionTool) Safety() agentcore.ToolSafetyClass  { return agentcore.ToolSafetyReadOnly }
+func (*ReadTool) Safety() agentcore.ToolSafetyClass       { return agentcore.ToolSafetyReadOnly }
+func (*ViewImageTool) Safety() agentcore.ToolSafetyClass  { return agentcore.ToolSafetyReadOnly }
+func (*GrepTool) Safety() agentcore.ToolSafetyClass       { return agentcore.ToolSafetyReadOnly }
+func (*FindTool) Safety() agentcore.ToolSafetyClass       { return agentcore.ToolSafetyReadOnly }
+func (*LsTool) Safety() agentcore.ToolSafetyClass         { return agentcore.ToolSafetyReadOnly }
+func (*WebFetchTool) Safety() agentcore.ToolSafetyClass   { return agentcore.ToolSafetyReadOnly }
+func (*WebSearchTool) Safety() agentcore.ToolSafetyClass  { return agentcore.ToolSafetyReadOnly }
+func (*ConfigTool) Safety() agentcore.ToolSafetyClass     { return agentcore.ToolSafetyReadOnly }
+func (*ListModelsTool) Safety() agentcore.ToolSafetyClass { return agentcore.ToolSafetyReadOnly }
+func (*BashJobsTool) Safety() agentcore.ToolSafetyClass   { return agentcore.ToolSafetyReadOnly }
+func (*QuestionTool) Safety() agentcore.ToolSafetyClass   { return agentcore.ToolSafetyReadOnly }
 
 // Session tools: change only in-session orchestration state.
 func (*TodoTool) Safety() agentcore.ToolSafetyClass           { return agentcore.ToolSafetySession }

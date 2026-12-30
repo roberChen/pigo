@@ -22,8 +22,9 @@ import (
 )
 
 // TestTaskToolContract pins the tool identity, parallel execution mode, and the
-// {description?, prompt, mode} schema with prompt and mode required: a dispatch
-// must say whether it is synchronous or asynchronous.
+// {description?, prompt, mode, provider, model} schema with prompt, mode,
+// provider and model required: every dispatch states its target and whether it
+// is synchronous or asynchronous.
 func TestTaskToolContract(t *testing.T) {
 	tool := NewTaskTool(func() RunConfig { return RunConfig{} }, nil, nil)
 	if tool.Name() != "task" {
@@ -55,8 +56,8 @@ func TestTaskToolContract(t *testing.T) {
 	if got := strings.Join(schema.Properties.Mode.Enum, ","); got != "sync,async" {
 		t.Errorf("mode enum = %v, want [sync async]", schema.Properties.Mode.Enum)
 	}
-	if got := strings.Join(schema.Required, ","); got != "prompt,mode" {
-		t.Errorf("required = %v, want [prompt mode]", schema.Required)
+	if got := strings.Join(schema.Required, ","); got != "prompt,mode,provider,model" {
+		t.Errorf("required = %v, want [prompt mode provider model]", schema.Required)
 	}
 }
 
@@ -269,7 +270,8 @@ func TestTaskModeRequired(t *testing.T) {
 }
 
 // TestTaskSchemaRequiresMode verifies the model-facing contract: the registry
-// rejects a task call that omits mode before Execute ever runs.
+// rejects a task call that omits mode, provider or model before Execute ever
+// runs.
 func TestTaskSchemaRequiresMode(t *testing.T) {
 	reg := agenttool.NewToolRegistry()
 	if err := reg.Register(NewTaskTool(func() RunConfig { return RunConfig{} }, nil, nil)); err != nil {
@@ -286,11 +288,14 @@ func TestTaskSchemaRequiresMode(t *testing.T) {
 	if !strings.Contains(joined, "mode") {
 		t.Errorf("validation errors should name the missing mode, got:\n%s", joined)
 	}
-	if errs := reg.Validate("task", json.RawMessage(`{"description":"go","prompt":"go","mode":"sync"}`)); len(errs) != 0 {
+	if errs := reg.Validate("task", json.RawMessage(`{"description":"go","prompt":"go","mode":"sync","provider":"openrouter","model":"deepseek/deepseek-chat"}`)); len(errs) != 0 {
 		t.Errorf("mode sync must validate, got %+v", errs)
 	}
-	if errs := reg.Validate("task", json.RawMessage(`{"description":"go","prompt":"go","mode":"async"}`)); len(errs) != 0 {
+	if errs := reg.Validate("task", json.RawMessage(`{"description":"go","prompt":"go","mode":"async","provider":"openrouter","model":"deepseek/deepseek-chat"}`)); len(errs) != 0 {
 		t.Errorf("mode async must validate, got %+v", errs)
+	}
+	if errs := reg.Validate("task", json.RawMessage(`{"description":"go","prompt":"go","mode":"sync"}`)); len(errs) == 0 {
+		t.Error("a task call without provider/model must fail schema validation")
 	}
 }
 

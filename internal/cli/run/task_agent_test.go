@@ -9,7 +9,6 @@ package run
 // between the two is covered rather than assumed.
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,7 +20,6 @@ import (
 	"github.com/roberChen/pigo/internal/agentcore"
 	"github.com/roberChen/pigo/internal/agenttool"
 	"github.com/roberChen/pigo/internal/cli/config"
-	"github.com/roberChen/pigo/internal/diag"
 	"github.com/roberChen/pigo/internal/provider"
 	"github.com/roberChen/pigo/internal/runtime"
 	"github.com/roberChen/pigo/internal/session"
@@ -51,13 +49,16 @@ func publishAgents(t *testing.T, defs ...config.AgentConfig) {
 	t.Cleanup(func() { config.SetCurrentAgents(nil) })
 }
 
-// TestTaskResolveInlineDefaults verifies a call that states nothing runs the generic
-// child: the parent's model, the tool's own instructions, no tool allow list and no
-// timeout.
-func TestTaskResolveInlineDefaults(t *testing.T) {
+// TestTaskResolveInlineExplicitTarget verifies a generic inline child runs the
+// explicit provider/model pair from the call: the task tool's own instructions,
+// no tool allow list and no timeout. The parent's model is never used implicitly.
+func TestTaskResolveInlineExplicitTarget(t *testing.T) {
 	publishAgents(t)
 	bc := taskTestContext(t)
-	spec, err := newTaskResolver(bc).resolve(runtime.SubAgentOverrides{})
+	spec, err := newTaskResolver(bc).resolve(runtime.SubAgentOverrides{
+		Provider: "openrouter",
+		Model:    "deepseek/deepseek-chat",
+	})
 	if err != nil {
 		t.Fatalf("resolve: %v", err)
 	}
@@ -76,14 +77,14 @@ func TestTaskResolveInlineDefaults(t *testing.T) {
 		t.Fatal("resolve produced no run configuration")
 	}
 	runCfg := spec.NewRunConfig()
-	if runCfg.LoopConfig.Model != "openrouter/free" {
-		t.Errorf("child model = %q, want the parent's", runCfg.LoopConfig.Model)
+	if runCfg.LoopConfig.Provider != "openrouter" || runCfg.LoopConfig.Model != "deepseek/deepseek-chat" {
+		t.Errorf("child = %s/%s, want explicit openrouter/deepseek/deepseek-chat", runCfg.LoopConfig.Provider, runCfg.LoopConfig.Model)
 	}
 }
 
 // TestTaskResolveFromNamedAgent verifies a call starting from a configured agent
-// inherits that agent's complete configuration, the way dispatching the agent by
-// name does.
+// inherits that agent's prompt, tools, thinking level, timeout and window, while
+// the call's explicit provider/model names choose the child model.
 func TestTaskResolveFromNamedAgent(t *testing.T) {
 	publishAgents(t, config.AgentConfig{
 		Name:           "researcher",
@@ -96,7 +97,11 @@ func TestTaskResolveFromNamedAgent(t *testing.T) {
 		ContextWindow:  512_000,
 	})
 	bc := taskTestContext(t)
-	spec, err := newTaskResolver(bc).resolve(runtime.SubAgentOverrides{Agent: "researcher"})
+	spec, err := newTaskResolver(bc).resolve(runtime.SubAgentOverrides{
+		Agent:    "researcher",
+		Provider: "deepseek",
+		Model:    "deepseek-v4-pro",
+	})
 	if err != nil {
 		t.Fatalf("resolve: %v", err)
 	}
@@ -112,11 +117,11 @@ func TestTaskResolveFromNamedAgent(t *testing.T) {
 	if spec.Timeout != 45*time.Second {
 		t.Errorf("Timeout = %v, want 45s", spec.Timeout)
 	}
-	// The definition's model and window reach the child run: they are resolved into
-	// the plan, not just stored.
+	// The call's explicit model/provider and the definition's window reach the
+	// child run: they are resolved into the plan, not just stored.
 	runCfg := spec.NewRunConfig()
-	if runCfg.LoopConfig.Model != "deepseek/deepseek-chat" {
-		t.Errorf("child model = %q, want the definition's", runCfg.LoopConfig.Model)
+	if runCfg.LoopConfig.Provider != "deepseek" || runCfg.LoopConfig.Model != "deepseek-v4-pro" {
+		t.Errorf("child = %s/%s, want explicit deepseek/deepseek-v4-pro", runCfg.LoopConfig.Provider, runCfg.LoopConfig.Model)
 	}
 	if runCfg.ContextWindow != 512_000 {
 		t.Errorf("child context window = %d, want the definition's override", runCfg.ContextWindow)
@@ -139,7 +144,8 @@ func TestTaskResolveOverrideNamedAgent(t *testing.T) {
 	bc := taskTestContext(t)
 	spec, err := newTaskResolver(bc).resolve(runtime.SubAgentOverrides{
 		Agent:         "researcher",
-		Model:         "openrouter/free",
+		Provider:      "openrouter",
+		Model:         "deepseek/deepseek-chat",
 		SystemPrompt:  "You only search.",
 		Tools:         []string{"read"},
 		ThinkingLevel: "high",
@@ -160,8 +166,8 @@ func TestTaskResolveOverrideNamedAgent(t *testing.T) {
 		t.Errorf("Timeout = %v, want the call's override", spec.Timeout)
 	}
 	runCfg := spec.NewRunConfig()
-	if runCfg.LoopConfig.Model != "openrouter/free" {
-		t.Errorf("child model = %q, want the call's override", runCfg.LoopConfig.Model)
+	if runCfg.LoopConfig.Provider != "openrouter" || runCfg.LoopConfig.Model != "deepseek/deepseek-chat" {
+		t.Errorf("child = %s/%s, want the call's explicit override", runCfg.LoopConfig.Provider, runCfg.LoopConfig.Model)
 	}
 	if runCfg.ContextWindow != 64_000 {
 		t.Errorf("child context window = %d, want the call's override", runCfg.ContextWindow)
@@ -182,7 +188,11 @@ func TestTaskResolveEmptyFieldsKeepBase(t *testing.T) {
 		TimeoutSeconds: 20,
 		ContextWindow:  300_000,
 	})
-	spec, err := newTaskResolver(taskTestContext(t)).resolve(runtime.SubAgentOverrides{Agent: "writer"})
+	spec, err := newTaskResolver(taskTestContext(t)).resolve(runtime.SubAgentOverrides{
+		Agent:    "writer",
+		Provider: "openrouter",
+		Model:    "deepseek/deepseek-chat",
+	})
 	if err != nil {
 		t.Fatalf("resolve: %v", err)
 	}
@@ -205,9 +215,9 @@ func TestTaskResolveRejectsBadValues(t *testing.T) {
 		o    runtime.SubAgentOverrides
 		want string
 	}{
-		{"unknown agent", runtime.SubAgentOverrides{Agent: "nope"}, "unknown agent"},
-		{"unknown thinking", runtime.SubAgentOverrides{ThinkingLevel: "turbo"}, "thinking_level"},
-		{"unknown isolation", runtime.SubAgentOverrides{Isolation: "vm"}, "isolation"},
+		{"unknown agent", runtime.SubAgentOverrides{Agent: "nope", Provider: "openrouter", Model: "deepseek/deepseek-chat"}, "unknown agent"},
+		{"unknown thinking", runtime.SubAgentOverrides{Provider: "openrouter", Model: "deepseek/deepseek-chat", ThinkingLevel: "turbo"}, "thinking_level"},
+		{"unknown isolation", runtime.SubAgentOverrides{Provider: "openrouter", Model: "deepseek/deepseek-chat", Isolation: "vm"}, "isolation"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -224,7 +234,8 @@ func TestTaskResolveRejectsBadValues(t *testing.T) {
 func TestTaskResolveProcessIsolationCarriesWindow(t *testing.T) {
 	publishAgents(t)
 	spec, err := newTaskResolver(taskTestContext(t)).resolve(runtime.SubAgentOverrides{
-		Model:         "deepseek/deepseek-chat",
+		Provider:      "deepseek",
+		Model:         "deepseek-v4-pro",
 		ContextWindow: 400_000,
 		Isolation:     "process",
 	})
@@ -234,8 +245,11 @@ func TestTaskResolveProcessIsolationCarriesWindow(t *testing.T) {
 	if spec.Isolation != runtime.SubAgentIsolationProcess {
 		t.Fatalf("Isolation = %v, want process", spec.Isolation)
 	}
-	if spec.Process.Model != "deepseek/deepseek-chat" {
+	if spec.Process.Model != "deepseek-v4-pro" {
 		t.Errorf("Process.Model = %q", spec.Process.Model)
+	}
+	if spec.Process.Provider != "deepseek" {
+		t.Errorf("Process.Provider = %q, want deepseek", spec.Process.Provider)
 	}
 	if spec.Process.ContextWindow != 400_000 {
 		t.Errorf("Process.ContextWindow = %d, want the override forwarded", spec.Process.ContextWindow)
@@ -248,7 +262,8 @@ func TestTaskResolveProcessIsolationCarriesWindow(t *testing.T) {
 	// [[models]] declaration) must still be forwarded: the subprocess cannot see
 	// the parent's config layers.
 	noOverride, err := newTaskResolver(taskTestContext(t)).resolve(runtime.SubAgentOverrides{
-		Model:     "deepseek/deepseek-chat",
+		Provider:  "deepseek",
+		Model:     "deepseek-v4-pro",
 		Isolation: "process",
 	})
 	if err != nil {
@@ -271,7 +286,11 @@ func TestTaskResolveContinuationKeepsAgentName(t *testing.T) {
 	// agent, parented to a conversation.
 	childID := saveChildSession(t, "researcher", "Research.")
 
-	spec, err := newTaskResolver(taskTestContext(t)).resolve(runtime.SubAgentOverrides{SessionID: childID})
+	spec, err := newTaskResolver(taskTestContext(t)).resolve(runtime.SubAgentOverrides{
+		SessionID: childID,
+		Provider:  "openrouter",
+		Model:     "deepseek/deepseek-chat",
+	})
 	if err != nil {
 		t.Fatalf("resolve continuation: %v", err)
 	}
@@ -292,7 +311,11 @@ func TestTaskResolveContinuationOfInlineChild(t *testing.T) {
 	publishAgents(t)
 
 	childID := saveChildSession(t, taskAgentName, "")
-	spec, err := newTaskResolver(taskTestContext(t)).resolve(runtime.SubAgentOverrides{SessionID: childID})
+	spec, err := newTaskResolver(taskTestContext(t)).resolve(runtime.SubAgentOverrides{
+		SessionID: childID,
+		Provider:  "openrouter",
+		Model:     "deepseek/deepseek-chat",
+	})
 	if err != nil {
 		t.Fatalf("resolve continuation: %v", err)
 	}
@@ -342,7 +365,7 @@ func TestTaskToolResolvesPerCall(t *testing.T) {
 	}
 
 	_, err := template.Execute(context.Background(), "call-1", json.RawMessage(`{
-		"prompt":"do it","mode":"sync","model":"deepseek/deepseek-chat",
+		"prompt":"do it","mode":"sync","provider":"openrouter","model":"deepseek/deepseek-chat",
 		"thinking_level":"high","context_window":32000,"timeout":7,"tools":["read"]
 	}`), nil)
 	// The child loop fails (no provider), but resolution already ran: that is what
@@ -373,15 +396,26 @@ func TestTaskSchemaAdvertisesAgentAttributes(t *testing.T) {
 	}
 	for _, field := range []string{
 		"prompt", "mode", "description", "session_id",
-		"agent", "model", "system_prompt", "tools", "thinking_level",
+		"agent", "provider", "model", "system_prompt", "tools", "thinking_level",
 		"context_window", "timeout", "isolation",
 	} {
 		if _, ok := schema.Properties[field]; !ok {
 			t.Errorf("taskSchema does not advertise %q", field)
 		}
 	}
-	if len(schema.Required) != 2 {
-		t.Errorf("required = %v, want prompt+mode", schema.Required)
+	if len(schema.Required) != 4 {
+		t.Errorf("required = %v, want provider+model+prompt+mode", schema.Required)
+	}
+	for _, field := range []string{"provider", "model", "prompt", "mode"} {
+		found := false
+		for _, r := range schema.Required {
+			if r == field {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("required = %v, missing %q", schema.Required, field)
+		}
 	}
 }
 
@@ -433,26 +467,12 @@ func saveChildSession(t *testing.T, agentName, systemPrompt string) string {
 	return header.ID
 }
 
-// TestTaskResolveExplicitProvider pins the fix for a child whose model id does
-// not identify its provider. "kimi-k3.1-pro" is served by Moonshot (unconfigured
-// here) while the same model is "k3.1-pro" on the Kimi Coding endpoint, so
-// inference alone picks the wrong one and the child fails on a missing key.
+// TestTaskResolveExplicitProvider verifies an explicit provider name is honored
+// for a model id whose own name is ambiguous: "k3.1-pro" belongs to kimi-coding,
+// not to the parent's provider, and no inference is used.
 func TestTaskResolveExplicitProvider(t *testing.T) {
 	publishAgents(t)
-	bc := taskTestContext(t)
-
-	// Inference on its own: the id is in the preset catalog, so it resolves to its
-	// own provider rather than the parent's.
-	inferred, err := newTaskResolver(bc).resolve(runtime.SubAgentOverrides{Model: "kimi-k3.1-pro"})
-	if err != nil {
-		t.Fatalf("resolve: %v", err)
-	}
-	if got := inferred.NewRunConfig().LoopConfig.Provider; got != "moonshotai" {
-		t.Fatalf("inferred provider = %q, want moonshotai (the preset owner)", got)
-	}
-
-	// An explicit provider retargets the same id to the endpoint that serves it.
-	got, err := newTaskResolver(bc).resolve(runtime.SubAgentOverrides{
+	got, err := newTaskResolver(taskTestContext(t)).resolve(runtime.SubAgentOverrides{
 		Model:    "k3.1-pro",
 		Provider: "kimi-coding",
 	})
@@ -468,61 +488,78 @@ func TestTaskResolveExplicitProvider(t *testing.T) {
 	}
 }
 
-// TestTaskResolveProviderAloneRetargetsInheritedModel verifies provider can be
-// given without a model: it re-points the inherited model at another gateway,
-// which is how a call moves a child from a broken endpoint to a working one
-// without knowing the catalog.
-func TestTaskResolveProviderAloneRetargetsInheritedModel(t *testing.T) {
+// TestTaskResolveRequiresProviderAndModel verifies the task contract rejects a
+// call that omits either name, names an unknown provider, uses a provider
+// shorthand as the model, or would fall back to the 128K default window.
+func TestTaskResolveRequiresProviderAndModel(t *testing.T) {
 	publishAgents(t)
-	got, err := newTaskResolver(taskTestContext(t)).resolve(runtime.SubAgentOverrides{
-		Provider: "kimi-coding",
+	bc := taskTestContext(t)
+	validProvider, validModel := "openrouter", "deepseek/deepseek-chat"
+	cases := []struct {
+		name string
+		o    runtime.SubAgentOverrides
+		want string
+	}{
+		{"neither", runtime.SubAgentOverrides{}, "provider and model are required"},
+		{"missing provider", runtime.SubAgentOverrides{Model: validModel}, "provider is required"},
+		{"missing model", runtime.SubAgentOverrides{Provider: validProvider}, "model is required"},
+		{"unknown provider", runtime.SubAgentOverrides{Provider: "no-such-provider", Model: validModel}, "not a registered provider"},
+		{"provider shorthand", runtime.SubAgentOverrides{Provider: "openrouter", Model: "deepseek"}, "provider shorthand"},
+		{"unknown model fallback", runtime.SubAgentOverrides{Provider: "openrouter", Model: "totally-unknown-model-xyz"}, "no known context window"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := newTaskResolver(bc).resolve(tc.o)
+			if err == nil {
+				t.Fatalf("resolve(%+v) succeeded, want error", tc.o)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error = %v, want one containing %q", err, tc.want)
+			}
+			if tc.name != "unknown provider" && !strings.Contains(err.Error(), "list_models") {
+				t.Errorf("error = %v, want a list_models pointer", err)
+			}
+		})
+	}
+	// A caller that knows the true window can still use an unlisted model by
+	// stating context_window explicitly.
+	got, err := newTaskResolver(bc).resolve(runtime.SubAgentOverrides{
+		Provider:      "openrouter",
+		Model:         "totally-unknown-model-xyz",
+		ContextWindow: 32_000,
 	})
 	if err != nil {
-		t.Fatalf("resolve: %v", err)
+		t.Fatalf("resolve with explicit context_window: %v", err)
 	}
-	if p := got.NewRunConfig().LoopConfig.Provider; p != "kimi-coding" {
-		t.Errorf("provider = %q, want kimi-coding", p)
+	if got.NewRunConfig().ContextWindow != 32_000 {
+		t.Errorf("ContextWindow = %d, want 32000", got.NewRunConfig().ContextWindow)
 	}
 }
 
-// TestTaskResolveUnknownModelWarns verifies an id nothing identifies still runs
-// but is reported: silently routing a delegated child to OpenRouter turns a typo
-// into "openrouter: missing API key" on a request the caller never intended.
-func TestTaskResolveUnknownModelWarns(t *testing.T) {
-	publishAgents(t)
-	var buf bytes.Buffer
-	previous := diag.Writer()
-	diag.Install(&buf)
-	t.Cleanup(func() { diag.Install(previous) })
-
-	spec, err := newTaskResolver(taskTestContext(t)).resolve(runtime.SubAgentOverrides{
-		Model: "totally-unknown-model-xyz",
-	})
-	if err != nil {
-		t.Fatalf("resolve: %v", err)
-	}
-	if p := spec.NewRunConfig().LoopConfig.Provider; p != "openrouter" {
-		t.Fatalf("provider = %q, want the openrouter fallback", p)
-	}
-	if !strings.Contains(buf.String(), "no provider identified it") {
-		t.Errorf("the guess was not reported: %q", buf.String())
-	}
-}
-
-// TestAgentDefinitionProvider verifies a definition's own provider reaches the
-// child, so a configured agent can name a gateway the id alone does not imply.
-func TestAgentDefinitionProvider(t *testing.T) {
+// TestTaskResolveExplicitPairBeatsAgentDefinition verifies explicit per-call
+// provider/model names win over a configured agent's own model/provider, while
+// the definition's remaining attributes still apply.
+func TestTaskResolveExplicitPairBeatsAgentDefinition(t *testing.T) {
 	publishAgents(t, config.AgentConfig{
-		Name:     "kimi-scout",
-		Model:    "k3.1-pro",
-		Provider: "kimi-coding",
+		Name:         "kimi-scout",
+		Model:        "k3.1-pro",
+		Provider:     "kimi-coding",
+		SystemPrompt: "Scout.",
 	})
-	spec, err := newTaskResolver(taskTestContext(t)).resolve(runtime.SubAgentOverrides{Agent: "kimi-scout"})
+	spec, err := newTaskResolver(taskTestContext(t)).resolve(runtime.SubAgentOverrides{
+		Agent:    "kimi-scout",
+		Provider: "openrouter",
+		Model:    "deepseek/deepseek-chat",
+	})
 	if err != nil {
 		t.Fatalf("resolve: %v", err)
 	}
-	if p := spec.NewRunConfig().LoopConfig.Provider; p != "kimi-coding" {
-		t.Errorf("provider = %q, want the definition's", p)
+	cfg := spec.NewRunConfig()
+	if cfg.LoopConfig.Provider != "openrouter" || cfg.LoopConfig.Model != "deepseek/deepseek-chat" {
+		t.Errorf("child = %s/%s, want explicit openrouter/deepseek/deepseek-chat", cfg.LoopConfig.Provider, cfg.LoopConfig.Model)
+	}
+	if spec.SystemPrompt != "Scout." {
+		t.Errorf("SystemPrompt = %q, want the definition's", spec.SystemPrompt)
 	}
 }
 

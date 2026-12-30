@@ -151,11 +151,15 @@ func handleSubAgentRequest(ctx context.Context, enc *json.Encoder, req *jsonrpc.
 	}
 	// Resolve the provider the same way the CLI does, so the subprocess targets
 	// the same gateway the parent's NewRunConfig encoded. Credentials come from
-	// the inherited environment (the parent's env vars). A bare provider name
-	// selects that provider's default model (#564); the canonical id feeds both
-	// the driver and the run config so the wire request carries a real id.
-	model := provider.CanonicalizeModel(params.Model)
-	prov, providerName, err := provider.ResolveProvider(model, params.BaseURL, params.Protocol, "", os.Getenv)
+	// the inherited environment (the parent's env vars). An explicit Provider is
+	// forwarded from the parent's resolved task target and wins over inference;
+	// without one, a bare provider name selects that provider's default model
+	// (#564) and the canonical id feeds both driver and wire request.
+	model := params.Model
+	if strings.TrimSpace(params.Provider) == "" {
+		model = provider.CanonicalizeModel(model)
+	}
+	prov, providerName, err := provider.ResolveProvider(model, params.BaseURL, params.Protocol, strings.TrimSpace(params.Provider), os.Getenv)
 	if err != nil {
 		writeSubAgentError(enc, req.ID, -32603, "resolve provider: "+err.Error())
 		return

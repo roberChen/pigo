@@ -296,6 +296,7 @@ func (p agentPlan) spec(bc agentBuildContext) runtime.SubAgentSpec {
 			WithOverheadTokens(EstimateOverheadTokens(p.SystemPrompt, processTools)))
 		spec.Process = runtime.SubAgentProcessConfig{
 			Model:         p.Model,
+			Provider:      p.ProviderName,
 			BaseURL:       bc.baseURL,
 			Protocol:      bc.protocol,
 			ContextWindow: processPlan.ContextWindow,

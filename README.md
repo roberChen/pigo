@@ -54,7 +54,7 @@ pigo 可以读写文件、执行命令、检索代码、抓取网页，并借助
 
 - **两种模式**：无头 `-p` 一次性执行（适合脚本 / CI），或直接进入交互式 REPL。
 - **多 Provider**：OpenRouter（默认）、本地 Ollama、NVIDIA NIM、Anthropic、任意 OpenAI 兼容端点。
-- **内置工具集**：`read` / `write` / `edit` / `grep` / `find` / `bash`（支持 `run_in_background` 后台执行，配套 `bash_output` / `kill_bash` / `bash_jobs`）/ `todo` / `question`（toolcall 提问）/ `webfetch` / `pigo_config`（回显当前生效配置）。
+- **内置工具集**：`read` / `write` / `edit` / `grep` / `find` / `bash`（支持 `run_in_background` 后台执行，配套 `bash_output` / `kill_bash` / `bash_jobs`）/ `todo` / `question`（toolcall 提问）/ `webfetch` / `list_models`（列出可用 provider 与模型）/ `pigo_config`（回显当前生效配置）。
 - **会话续跑**：`--list-sessions` / `--resume` / `--continue`，无头与 REPL 均可续跑。
 - **stream-json 输出**：逐行 JSON 事件，首个事件携带 `session_id`，便于调用方关联。
 - **系统提示词分层组装**：base 指令 + 环境块 + `AGENTS.md`（general→specific）+ `--append-system-prompt`。
@@ -397,10 +397,11 @@ pigo -P anthropic -m claude-3-5-sonnet-20241022 -p "..."
 | `webfetch` | 抓取 URL 并转为精简 Markdown 正文；公网 HTTP 自动升级 HTTPS，`localhost` 与回环 IP 的开发服务器允许纯 HTTP |
 | `websearch` | 联网搜索并返回标题/URL/摘要，按凭证自动选后端（`TAVILY_API_KEY`→Tavily，`BRAVE_API_KEY`→Brave，否则回落无 key 的 DuckDuckGo），支持 `allowed_domains`/`blocked_domains` 过滤 |
 | `memory_search` | 检索持久化记忆（`memory.enabled = false` 或 `--no-tools` 时不注册） |
+| `list_models` | 列出 `task` 可用的 provider 名称与模型 ID（含预设目录、自定义 provider 与 `[[models]]` 声明模型），并给出每个模型解析到的上下文窗口及来源（declared / built-in table / identified from model id / conservative fallback）。可用 `{"provider": "deepseek"}` 只看一个 provider；只读，`--no-tools` 时不注册 |
 | `pigo_config` | 回显当前运行的生效配置：实际读取的配置文件（config.toml、全局/项目 config.json、pigorc、skills/plugins/memory 目录）、model/provider/endpoint、thinking 与输出格式、启用的工具及准入边界、skills、MCP 服务器（配置项 vs 实际连接）、hooks、自定义 sub-agent、memory/checkpoint/compaction。可用 `{"section": "hooks"}` 只看一节；只读，`--no-tools` 时不注册 |
 | `log_read` | 读取本进程/历史运行的结构化 `slog` JSONL 日志（默认只限当前会话及其子会话）：可按级别、组件、会话/job/tool call/subagent、时间过滤；输出固定为单个合法 JSON envelope `{"meta":...,"records":[...]}`，受 `lines`/`max_scan_bytes`/`max_bytes` 预算约束。日志不记录完整 prompt/助手正文，凭据字段会脱敏 |
 | `session_log` | 分页读取当前会话或其后代会话的 JSONL transcript（`session_id` 省略时默认当前会话，`job_id` 可解析当前会话后台 job 的子会话；`offset`/`limit` 或 `tail` 分页；`format=text|json`；`include_tools` 可过滤工具结果）。输出为单个合法 JSON envelope，受 `max_entry_bytes`/`max_scan_bytes`/`max_bytes` 预算约束；`/btw` 等无主会话场景无权读取 |
-| `task` | 派发通用子 Agent，子 Agent 继承父级工具边界且不能再次派发。必填 `mode`：`"sync"` 阻塞到报告返回，`"async"` 立即返回 job id（用 `task_output` 收取）。可选 `agent` 指定以哪个自定义 agent 为模板，并用 `model` / `provider` / `system_prompt` / `tools` / `thinking_level` / `context_window` / `timeout` / `isolation` 逐次覆盖它的任意属性。TUI 里 `task` 工具卡会在报告之上完整列出本次调用实际下发的每个参数与 prompt（折叠与展开一致，不截断），报告在折叠/展开时分别按 10/40 行预算渲染 Markdown |
+| `task` | 派发通用子 Agent，子 Agent 继承父级工具边界且不能再次派发。必填 `mode`（`"sync"` 阻塞到报告返回，`"async"` 立即返回 job id，用 `task_output` 收取）以及**精确的 `provider` 与 `model` 完整名字**（先用 `list_models` 查询可用配对）；provider 不再猜测，模型名不是 provider 简写，若模型窗口只能回落到保守 128K 默认值则必须显式给 `context_window` 或先声明 limits。可选 `agent` 指定以哪个自定义 agent 为模板，并用 `system_prompt` / `tools` / `thinking_level` / `context_window` / `timeout` / `isolation` 逐次覆盖其余属性。TUI 里 `task` 工具卡会在报告之上完整列出本次调用实际下发的每个参数与 prompt（折叠与展开一致，不截断），报告在折叠/展开时分别按 10/40 行预算渲染 Markdown |
 
 > **查可用模型**：`/models` 会按 provider 分组列出预设目录，并在组标题上标注该 provider 的凭据是否就绪
 > （`✓` 已配置 / `·` 未配置，末尾给出 `n/m providers` 汇总）。预设目录列的是 pigo 认识的全部网关，
@@ -1274,29 +1275,28 @@ agent list                   # 看已定义了什么：tools / model 及它实�
 每次派发都必须声明 `mode`——`"sync"` 在本 turn 内等子 agent 跑完并拿到报告，`"async"` 让它在后台跑、立即返回 job id。必填是刻意的：同步派发能拿到结果但会占住父 turn，异步派发能并行却必须显式收取；让模型自己选，比藏一个默认值更不容易走偏。
 
 ```jsonc
-// 模型侧调用（task 或自定义 agent 都一样）
+// 自定义命名 agent（如 researcher）在定义里固定 provider/model，调用时只需 prompt + mode。
 {"prompt": "把整个仓库的 API 用法整理成文档", "mode": "sync"}   // 本 turn 内拿到报告
-{"prompt": "把整个仓库的 API 用法整理成文档", "mode": "async"}  // → 立即返回：Started sub-agent "task" in the background (mode: async) as job-1.
 
-// 同一个 task 工具也能按调用指定子 agent 的全部属性：
-// 从已定义的 agent 出发（继承它的模型/提示词/工具/hooks），再覆盖本次需要的部分。
+// 通用 task 每次派发都必须显式给精确的 provider 与 model 完整名字（先调用 list_models 查询）；
+// 从已定义的 agent 出发时，其余属性仍继承模板，但模型/provider 以本次调用为准。
 {
-  "prompt": "把 internal/runtime 的调用链读一遍并给出结论", "mode": "sync",
-  "agent": "researcher",           // 以 pigorc 里的 researcher 定义为模板；不写就是通用子 agent
-  "model": "deepseek/deepseek-chat", // 便宜模型专做这次调研
-  "provider": "deepseek",           // 可选：id 推断不出或歧义时显式指定网关
+  "prompt": "把 internal/runtime 的调用链读一遍并给出结论", "mode": "async",
+  "provider": "deepseek",           // 必填：精确 provider 名，不再推断
+  "model": "deepseek-v4-pro",       // 必填：完整模型 ID，不能用 provider 简写
+  "agent": "researcher",            // 可选：以 pigorc 里的 researcher 定义为模板
   "tools": ["read", "grep", "find"],
   "thinking_level": "low",
-  "context_window": 64000,          // 网关真实预算与模型表不符时按本次调用覆盖
+  "context_window": 64000,          // 模型窗口未知/与网关实际预算不符时显式覆盖
   "timeout": 120,                   // 秒
   "isolation": "goroutine",         // 或 "process"
   "system_prompt": "只做只读调研，不要改任何文件。"
 }
 ```
 
-**子 agent 的模型解析**：`model` 的 provider 先按预设目录查、再按名字前缀推断；两条都不命中时会回落到 OpenRouter 并在 `PIGO_DEBUG=1` 下给一行诊断——这种回落对一次委派往往是错的，所以歧义或目录外的 id 应该显式写 `provider`（例如 `k3.1-pro` 属于 `kimi-coding` 而非 `moonshotai`）。`provider` 也可以单独给（不带 `model`），用于把继承来的模型改指到另一个网关。
+**子 agent 的模型解析**：`task` 不再猜测 provider，也不接受只给 `provider` 或只给 `model`——两者必须同时写完整，否则在派发前直接报错并提示调用 `list_models`。`list_models` 会列出当前进程可见的全部 provider（含自定义 provider）与模型（含预设目录和 `[[models]]` 声明），并显示每个模型解析到的上下文窗口与来源；若配对只能落到 `conservative fallback`（128K 默认值），派发会被拒绝，直到你声明模型 limits、选择有已知窗口的模型，或显式传 `context_window`。因此一个未知 model 不会悄悄以 128K 窗口运行。自定义命名 agent 工具本身仍按定义中的 provider/model 构建。
 
-未写出的字段沿用模板值，所以「什么都不写」等价于原来的通用子 agent。名字写错（`agent: "nope"`）、`thinking_level`/`isolation` 取值非法会在派发前直接报错，不会花一次 provider 请求。续跑（带 `session_id`）时如果不重复写 `agent`，会从子会话头里读回它当初的 agent 名，保证续跑不会因为名字对不上被拒。
+未写出的字段沿用模板值；但 `provider`/`model` 对通用 `task` 始终必填。名字写错（`agent: "nope"`、未知 provider/model）、`thinking_level`/`isolation` 取值非法会在派发前直接报错，不会花一次 provider 请求。续跑（带 `session_id`）时如果不重复写 `agent`，会从子会话头里读回它当初的 agent 名，保证续跑不会因为名字对不上被拒。
 
 - **`sync`**：父 turn 等子 agent 跑完再继续；同一消息里的多个 `sync` 调用会被工具执行器并发跑、一起等待（仍受 `PIGO_MAX_SUBAGENTS` 排队约束）。
 - **`async`**：工具调用马上拿到 job 句柄（`job-1`…），父 agent 继续做自己的事；同一消息里的多个 job 会并发启动。

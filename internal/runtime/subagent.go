@@ -79,10 +79,15 @@ type SubAgentProcessConfig struct {
 	// Args are appended to the command after the subagent-rpc flag. Rarely
 	// needed; reserved for test doubles or non-standard layouts.
 	Args []string
-	// Model is the model id the subprocess runs against. Required. A preset id
-	// (e.g. "openrouter/free", "anthropic/claude-...") or ollama/nvidia-prefixed
-	// id resolves its own provider; a custom gateway needs BaseURL/Protocol.
+	// Model is the model id the subprocess runs against. Required. When Provider
+	// is set, the child resolves that exact provider instead of inferring one
+	// from the model id; a custom gateway needs BaseURL/Protocol.
 	Model string
+	// Provider is the exact registered provider name the child must use. The
+	// generic task resolver requires an explicit provider, so forwarding it keeps
+	// process isolation on the same gateway (and context budget) as the parent's
+	// resolved plan.
+	Provider string
 	// BaseURL and Protocol override the provider endpoint and wire protocol for
 	// custom gateways (Protocol "anthropic"/"openai" forces that wire format).
 	// Empty falls back to the same resolution the CLI uses.
@@ -120,6 +125,7 @@ type SubAgentRunParams struct {
 	Prompt       string   `json:"prompt"`
 	SystemPrompt string   `json:"systemPrompt,omitempty"`
 	Model        string   `json:"model"`
+	Provider     string   `json:"provider,omitempty"`
 	BaseURL      string   `json:"baseUrl,omitempty"`
 	Protocol     string   `json:"protocol,omitempty"`
 	Tools        []string `json:"tools,omitempty"`
@@ -346,9 +352,9 @@ type subAgentArgs struct {
 }
 
 // SubAgentOverrides is the per-call configuration of a sub-agent, decoded from
-// the arguments by a spec that wires Resolve. Every field is optional: an empty
-// value means "use the spec's own", so a call that sets nothing runs exactly the
-// sub-agent the spec describes.
+// the arguments by a spec that wires Resolve. Empty fields keep the base spec's
+// values at the runtime seam; the generic task resolver additionally requires
+// Provider and Model on every call so no target is guessed or silently inherited.
 type SubAgentOverrides struct {
 	// Agent names a configured sub-agent to start from. Its attributes become the
 	// base the remaining fields override. Resolution of the name is the caller's
@@ -356,13 +362,12 @@ type SubAgentOverrides struct {
 	// so a typo cannot silently fall back to a generic child.
 	Agent string
 	// Model runs the child against this model instead of the spec's (and, when
-	// Agent is set, instead of that agent's). The provider is resolved with it.
+	// Agent is set, instead of that agent's). The generic task resolver requires
+	// a full model id here; named agent definitions may still resolve their own.
 	Model string
-	// Provider names the provider that serves Model. Without it the model id is
-	// inferred (preset catalog, then name prefix), which is ambiguous for an id
-	// several gateways serve — "kimi-k3.1-pro" is both a Moonshot id and, as
-	// "k3.1-pro", a Kimi Coding one — and unknown ids fall back to OpenRouter.
-	// An explicit name removes the guess.
+	// Provider names the exact registered provider that serves Model. The
+	// generic task resolver requires it; a named agent definition may omit it and
+	// let its model id infer the provider.
 	Provider string
 	// SystemPrompt replaces the child's instructions. It is the agent's prompt,
 	// not the task: the task still arrives in Prompt.
@@ -1236,6 +1241,7 @@ func (t *SubAgentTool) executeProcess(ctx context.Context, spec SubAgentSpec, id
 		Prompt:          prompt,
 		SystemPrompt:    spec.SystemPrompt,
 		Model:           cfg.Model,
+		Provider:        cfg.Provider,
 		BaseURL:         cfg.BaseURL,
 		Protocol:        cfg.Protocol,
 		Tools:           toolNames,

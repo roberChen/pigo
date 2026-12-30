@@ -32,7 +32,8 @@ const taskDescription = "Dispatch a general-purpose sub-agent to autonomously co
 	"A sub-agent cannot ask the user anything: if it needs a decision it says so in its report. Ask the user yourself " +
 	"with question, then continue that sub-agent with session_id set to the id its result reported. " +
 	"Every agent attribute is settable per call: name a configured agent to start from (agent) and override its " +
-	"model, system prompt, tools, thinking level, context window, timeout and isolation as the task needs."
+	"model, system prompt, tools, thinking level, context window, timeout and isolation as the task needs. " +
+	"Every call MUST state both provider and model with exact names from the list_models tool: the provider is never inferred."
 
 // taskSystemPrompt seeds every generic sub-agent's context. It is intentionally
 // generic (the actual work arrives as the runtime prompt) and mirrors the
@@ -75,11 +76,11 @@ var taskSchema = json.RawMessage(`{
     },
     "model": {
       "type": "string",
-      "description": "Optional: run the child against this model instead of the default (or the named agent's). The provider is inferred from the id, so a cheap model for a research task is a per-call choice."
+      "description": "Required. The exact model ID served by provider. Use list_models to see available provider/model pairs; per-call provider/model names are never inferred, so a guessed model cannot silently fall back to the 128K default context window."
     },
     "provider": {
       "type": "string",
-      "description": "Optional: the provider that serves model. Set it when the id alone is ambiguous (several gateways serve it) or is not in pigo's catalog. Without it the id is inferred, and an unrecognized id falls back to OpenRouter — which then fails on the key. Use a name like \"kimi-coding\" or \"moonshotai\"."
+      "description": "Required. The exact provider name that serves model (for example \"kimi-coding\" or \"moonshotai\"). Use list_models to see available provider/model pairs; the provider is never inferred and a bare provider shorthand in model is rejected."
     },
     "system_prompt": {
       "type": "string",
@@ -109,7 +110,7 @@ var taskSchema = json.RawMessage(`{
       "description": "Optional: \"goroutine\" (default) runs the child in-process; \"process\" runs it in a subprocess, at the cost of async mode (sync runs still persist and continue their child session)."
     }
   },
-  "required": ["prompt", "mode"],
+  "required": ["prompt", "mode", "provider", "model"],
   "additionalProperties": false
 }`)
 

@@ -397,6 +397,7 @@ func TestP2_BuiltinToolClassificationInventory(t *testing.T) {
 		"webfetch":    agentcore.ToolSafetyReadOnly,
 		"websearch":   agentcore.ToolSafetyReadOnly,
 		"pigo_config": agentcore.ToolSafetyReadOnly,
+		"list_models": agentcore.ToolSafetyReadOnly,
 		"log_read":    agentcore.ToolSafetyReadOnly,
 		"session_log": agentcore.ToolSafetyReadOnly,
 		"bash_jobs":   agentcore.ToolSafetyReadOnly,
@@ -677,7 +678,7 @@ func TestP2_SubAgentGateInheritance(t *testing.T) {
 	parentProv := &scriptedTurnProvider{
 		turns: []func(ctx context.Context) agentcore.AssistantMessage{
 			func(context.Context) agentcore.AssistantMessage {
-				return toolCallAssistant("task-1", "task", `{"prompt":"write a file","mode":"sync","description":"delegate write"}`)
+				return toolCallAssistant("task-1", "task", `{"prompt":"write a file","mode":"sync","provider":"openrouter","model":"deepseek/deepseek-chat","description":"delegate write"}`)
 			},
 			func(context.Context) agentcore.AssistantMessage {
 				return textAssistant("parent done")

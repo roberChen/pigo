@@ -122,6 +122,8 @@ func taskArguments(token, key, mode string) string {
 		"description": "longstay " + key,
 		"prompt":      prompt,
 		"mode":        mode,
+		"provider":    providerNameOpenAI,
+		"model":       baseModel,
 	})
 }
 

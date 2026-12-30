@@ -25,6 +25,16 @@ interactive REPL/TUI.
 ## [Unreleased]
 
 ### Added
+- **Task subagent dispatch now requires explicit provider and model names.**
+  The generic `task` tool requires both `provider` and `model` on every call;
+  neither is inferred or inherited silently, and a bare provider shorthand in
+  `model` is rejected. A new read-only `list_models` built-in tool lists all
+  registered providers and catalog/declared models (including custom providers),
+  their resolved context windows and limit sources, and supports an optional
+  `provider` filter. A task dispatch whose pair would fall back to the
+  conservative 128K window is rejected unless the call states `context_window`
+  or the model's limits are declared. This prevents guessed providers/models from
+  silently using the 128K default while keeping custom models workable.
 - **Subagent dispatch reliability, structured `slog` logging and log-viewing tools.**
   Subagent-triggering tool calls (`task`, `task_output`) opt out of the executor
   retry loop, so a dispatch can never leave a hidden retried child while the

@@ -16,6 +16,7 @@ import (
 
 	"github.com/roberChen/pigo/internal/agentcore"
 	"github.com/roberChen/pigo/internal/cli/config"
+	"github.com/roberChen/pigo/internal/provider"
 	"github.com/roberChen/pigo/internal/runtime"
 	"github.com/roberChen/pigo/internal/session"
 )
@@ -40,6 +41,9 @@ func newTaskResolver(bc agentBuildContext) *taskResolver {
 // override applied, already validated — so a bad call fails before a provider
 // request is spent.
 func (r *taskResolver) resolve(o runtime.SubAgentOverrides) (runtime.SubAgentSpec, error) {
+	if err := validateTaskTarget(o.Provider, o.Model); err != nil {
+		return runtime.SubAgentSpec{}, err
+	}
 	plan, err := r.basePlan(o)
 	if err != nil {
 		return runtime.SubAgentSpec{}, err
@@ -48,6 +52,49 @@ func (r *taskResolver) resolve(o runtime.SubAgentOverrides) (runtime.SubAgentSpe
 		return runtime.SubAgentSpec{}, err
 	}
 	return plan.spec(r.bc), nil
+}
+
+// validateTaskTarget enforces the task dispatch contract: every call must name
+// an exact registered provider and a full model id. A missing name, a bare
+// provider shorthand, or an unknown provider is rejected before any work starts
+// instead of letting the resolver guess a provider (which can make the child's
+// context window fall back to the 128K default). The error points at list_models
+// so the caller can discover an exact pair.
+func validateTaskTarget(rawProvider, rawModel string) error {
+	providerName := strings.TrimSpace(rawProvider)
+	model := strings.TrimSpace(rawModel)
+	switch {
+	case providerName == "" && model == "":
+		return fmt.Errorf("provider and model are required: call list_models to see available provider/model pairs")
+	case providerName == "":
+		return fmt.Errorf("provider is required with model %q: call list_models to see available provider/model pairs", model)
+	case model == "":
+		return fmt.Errorf("model is required with provider %q: call list_models to see available provider/model pairs", providerName)
+	}
+	if canon := provider.CanonicalizeModel(model); canon != model {
+		return fmt.Errorf("model %q is a provider shorthand, not a full model ID; call list_models to see available provider/model pairs", model)
+	}
+	if _, ok := provider.LookupProviderSpec(providerName); !ok {
+		return fmt.Errorf("provider %q is not a registered provider: call list_models to see available provider/model pairs", providerName)
+	}
+	return nil
+}
+
+// requireKnownWindow rejects a child whose explicit model/provider would still
+// resolve to the conservative 128K fallback unless the call states the window.
+// That is the failure mode explicit names are meant to prevent: the caller can
+// either pick a catalog/declared pair from list_models, declare limits, or pass
+// context_window when the model truly has no built-in table entry.
+func requireKnownWindow(providerName, model string, contextWindow int) error {
+	if contextWindow > 0 {
+		return nil
+	}
+	limits, source := provider.ModelContextLimits(providerName, model)
+	if source != provider.LimitsFallback || limits.ContextWindow != provider.DefaultContextWindow {
+		return nil
+	}
+	return fmt.Errorf("model %q on provider %q has no known context window (would fall back to %d tokens); call list_models to see available provider/model pairs, declare its limits, or pass context_window",
+		model, providerName, provider.DefaultContextWindow)
 }
 
 // basePlan picks the starting configuration: the named agent when the call names
@@ -92,23 +139,19 @@ func (r *taskResolver) inlinePlan() agentPlan {
 // applyOverrides folds the call's stated fields onto the plan. Only the fields the
 // call actually set are touched, so an omitted attribute keeps the base value.
 func (r *taskResolver) applyOverrides(plan *agentPlan, o runtime.SubAgentOverrides) error {
-	if m := strings.TrimSpace(o.Model); m != "" {
-		model, prov, providerName, err := resolveChildModel(m, o.Provider, r.bc)
-		if err != nil {
-			return err
-		}
-		plan.Model, plan.Provider, plan.ProviderName = model, prov, providerName
-		warnAmbiguousChildModel(model, o.Provider, providerName)
-	} else if p := strings.TrimSpace(o.Provider); p != "" {
-		// A provider without a model means "serve the base model from there",
-		// which is how a call retargets an inherited default (a gateway switch)
-		// without restating the model id.
-		model, prov, providerName, err := resolveChildModel(plan.Model, p, r.bc)
-		if err != nil {
-			return err
-		}
-		plan.Model, plan.Provider, plan.ProviderName = model, prov, providerName
+	// resolve() already required both names, so a task call always replaces the
+	// base model/provider with the explicit pair. Trim first so validation and
+	// resolution see the same exact names (a direct caller may pass padding).
+	explicitProvider := strings.TrimSpace(o.Provider)
+	explicitModel := strings.TrimSpace(o.Model)
+	model, prov, providerName, err := resolveChildModel(explicitModel, explicitProvider, r.bc)
+	if err != nil {
+		return fmt.Errorf("cannot resolve task provider/model (%s/%s): %w; call list_models to see available provider/model pairs", explicitProvider, explicitModel, err)
 	}
+	if err := requireKnownWindow(providerName, model, o.ContextWindow); err != nil {
+		return err
+	}
+	plan.Model, plan.Provider, plan.ProviderName = model, prov, providerName
 	if o.SystemPrompt != "" {
 		plan.SystemPrompt = o.SystemPrompt
 	}

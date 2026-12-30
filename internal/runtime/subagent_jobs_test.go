@@ -487,7 +487,7 @@ func TestLoopDeliversBackgroundReport(t *testing.T) {
 		name:   "faux-parent",
 		models: []provider.Model{{Provider: "faux-parent", ID: "parent"}},
 		turns: []fauxTurn{
-			toolCallTurn("call-1", "task", `{"description":"delegate this","prompt":"delegate this","mode":"async"}`),
+			toolCallTurn("call-1", "task", `{"description":"delegate this","prompt":"delegate this","mode":"async","provider":"openrouter","model":"deepseek/deepseek-chat"}`),
 			textTurn("all done"),
 		},
 	}
@@ -609,8 +609,8 @@ func TestLoopBatchBarrierNoDuplicateDelivery(t *testing.T) {
 				provider.StreamToolCallEvent{Partial: agentcore.AssistantMessage{
 					RoleField: agentcore.RoleAssistant,
 					Content: agentcore.ContentList{
-						agentcore.NewToolCallContent("call-1", "task", json.RawMessage(`{"description":"a","prompt":"a","mode":"async"}`)),
-						agentcore.NewToolCallContent("call-2", "task", json.RawMessage(`{"description":"b","prompt":"b","mode":"async"}`)),
+						agentcore.NewToolCallContent("call-1", "task", json.RawMessage(`{"description":"a","prompt":"a","mode":"async","provider":"openrouter","model":"deepseek/deepseek-chat"}`)),
+						agentcore.NewToolCallContent("call-2", "task", json.RawMessage(`{"description":"b","prompt":"b","mode":"async","provider":"openrouter","model":"deepseek/deepseek-chat"}`)),
 						agentcore.NewToolCallContent("call-3", "task_output", json.RawMessage(`{"description":"collect the batch","job_ids":["job-1","job-2"],"wait":true}`)),
 					},
 				}},
@@ -618,8 +618,8 @@ func TestLoopBatchBarrierNoDuplicateDelivery(t *testing.T) {
 					RoleField:  agentcore.RoleAssistant,
 					StopReason: agentcore.StopReasonToolUse,
 					Content: agentcore.ContentList{
-						agentcore.NewToolCallContent("call-1", "task", json.RawMessage(`{"description":"a","prompt":"a","mode":"async"}`)),
-						agentcore.NewToolCallContent("call-2", "task", json.RawMessage(`{"description":"b","prompt":"b","mode":"async"}`)),
+						agentcore.NewToolCallContent("call-1", "task", json.RawMessage(`{"description":"a","prompt":"a","mode":"async","provider":"openrouter","model":"deepseek/deepseek-chat"}`)),
+						agentcore.NewToolCallContent("call-2", "task", json.RawMessage(`{"description":"b","prompt":"b","mode":"async","provider":"openrouter","model":"deepseek/deepseek-chat"}`)),
 						agentcore.NewToolCallContent("call-3", "task_output", json.RawMessage(`{"description":"collect the batch","job_ids":["job-1","job-2"],"wait":true}`)),
 					},
 				}},

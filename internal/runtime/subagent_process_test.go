@@ -199,6 +199,7 @@ func TestSubAgentProcessModeFake(t *testing.T) {
 			Isolation: SubAgentIsolationProcess,
 			Process: SubAgentProcessConfig{
 				Model:         "faux",
+				Provider:      "deepseek",
 				ContextWindow: 4096,
 				Compaction:    &policy,
 			},
@@ -227,6 +228,9 @@ func TestSubAgentProcessModeFake(t *testing.T) {
 		}
 		if got.ContextWindow != 4096 {
 			t.Errorf("ContextWindow = %d, want 4096", got.ContextWindow)
+		}
+		if got.Provider != "deepseek" {
+			t.Errorf("Provider = %q, want the explicit parent provider deepseek", got.Provider)
 		}
 		text := agentcore.ContentToText(res.Content)
 		if !strings.Contains(text, "[sub-agent session: child-sess-1]") {

@@ -627,6 +627,7 @@ func BuiltinToolsIn(cwd string, disabled bool, sh *sessionshell.Shell) []agentco
 		&agenttool.QuestionTool{},
 		&agenttool.WebFetchTool{},
 		&agenttool.WebSearchTool{},
+		&agenttool.ListModelsTool{Report: renderModelCatalog},
 		&runtime.LogReadTool{},
 		&runtime.SessionLogTool{},
 	}
