@@ -603,7 +603,29 @@ func (h *agentHost) switchSession(resumeID string) (res SessionResult, err error
 	// built, preserving the model, window and shell choices.
 	if prevDesired := h.desired.Load(); prevDesired != nil {
 		next := *prevDesired
-		next.Plan = h.planCompactionForBinding(prevDesired.ProviderName, prevDesired.Model, b)
+		if resumeID == "" {
+			// /new is not a resume: drop any resumed-model reload override so a
+			// later reload follows the reloaded configuration's model.
+			if setter, ok := h.reloader.(interface{ SetResumedModel(string, string) }); ok {
+				setter.SetResumedModel("", "")
+			}
+		} else if changed, restored := adoptResumedModel(b.header, &next); restored {
+			// /resume adopts the stored session's model when it still resolves; an
+			// invalid or removed configuration keeps the current default (prevDesired).
+			if changed {
+				if h.spec.APIKey != "" {
+					h.creds.SetOverride(next.ProviderName, h.spec.APIKey)
+				}
+				b.header.Model, b.header.Provider = next.Model, next.ProviderName
+			}
+			if setter, ok := h.reloader.(interface{ SetResumedModel(string, string) }); ok {
+				setter.SetResumedModel(next.Model, next.ProviderName)
+			}
+		} else if setter, ok := h.reloader.(interface{ SetResumedModel(string, string) }); ok {
+			// Fallback kept the current default: drop a previous session's override.
+			setter.SetResumedModel("", "")
+		}
+		next.Plan = h.planCompactionForBinding(next.ProviderName, next.Model, b)
 		h.desired.Store(&next)
 	}
 

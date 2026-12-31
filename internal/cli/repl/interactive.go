@@ -185,6 +185,28 @@ func Run(opts Options) error {
 		Shell:          run.ShellFromTools(opts.Tools),
 		OverheadTokens: run.EstimateOverheadTokens(agentCtx.SystemPrompt, agentCtx.Tools),
 	}
+	// A resumed session continues on its recorded model when that configuration
+	// still resolves; a removed/invalid pair falls back to the launch default.
+	if opts.ResumeID != "" {
+		changed, restored := adoptResumedLiveModel(live, header)
+		if restored {
+			if changed {
+				opts.Model, opts.ProviderName, opts.Provider = live.Model, live.ProviderName, live.Provider
+				header.Model, header.Provider = live.Model, live.ProviderName
+				if opts.APIKey != "" {
+					creds.SetOverride(opts.ProviderName, opts.APIKey)
+				}
+			}
+			if opts.Reloader != nil {
+				opts.Reloader.SetResumedModel(live.Model, live.ProviderName)
+			}
+		}
+	}
+	// An explicit /model switch drops a resumed session's reload override so a
+	// later reload cannot silently revert the user's choice.
+	if opts.Reloader != nil {
+		live.OnModelChange = func() { opts.Reloader.SetResumedModel("", "") }
+	}
 	// The compaction plan (window, input ceiling, trigger ladder, reserve and any
 	// policy command) is resolved from the provider registry plus config.toml, so
 	// the loop and /memory read the same budget the session will run with.
@@ -274,6 +296,7 @@ func Run(opts Options) error {
 		mcp:          opts.MCP,
 		slash:        slash,
 		creds:        creds,
+		apiKey:       opts.APIKey,
 		trust:        mgr,
 		cwd:          cwd,
 		in:           reader,

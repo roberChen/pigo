@@ -98,6 +98,12 @@ type Reloader struct {
 	// is how a host injects its session-level grant (sessionTrusted || persisted)
 	// without the reloader reading the shared trust manager's session map.
 	hookTrusted func() bool
+	// resumedModel/resumedProvider, when set, are preferred over the reloaded
+	// config's model pair as long as they still resolve. A resumed session keeps
+	// the model it restored across a config reload instead of silently reverting
+	// to the launch default.
+	resumedModel    string
+	resumedProvider string
 }
 
 // fileStamp is the identity of a config file for change detection: its size and
@@ -144,6 +150,18 @@ func (r *Reloader) Seed(env Env) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.current = &env
+}
+
+// SetResumedModel records the model/provider pair a resumed session restored.
+// Subsequent reloads keep that pair when it still resolves; if the reloaded
+// configuration has made it invalid, the reload's own default pair is used.
+func (r *Reloader) SetResumedModel(model, providerName string) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.resumedModel, r.resumedProvider = model, providerName
+	r.mu.Unlock()
 }
 
 // SetHookTrusted installs a provider consulted for hook trust on every reload.
@@ -195,6 +213,16 @@ func (r *Reloader) Reload() (*ReloadResult, error) {
 	settings, err := r.load()
 	if err != nil {
 		return nil, err
+	}
+	// A resumed session's model survives unrelated config reloads; if the new
+	// configuration has since made that model invalid, the reload's default wins.
+	r.mu.Lock()
+	resumedModel, resumedProvider := r.resumedModel, r.resumedProvider
+	r.mu.Unlock()
+	if resumedModel != "" || resumedProvider != "" {
+		if model, providerName, restored := ResolveResumedModelPair(resumedModel, resumedProvider, settings.Model, settings.ProviderName, settings.BaseURL, settings.Protocol); restored {
+			settings.Model, settings.ProviderName = model, providerName
+		}
 	}
 	// Rebuild in the assembly's own cwd, not the process's: under the host daemon
 	// the two differ, and a reload must not move a session to another directory.

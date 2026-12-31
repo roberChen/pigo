@@ -67,6 +67,12 @@ type LiveConfig struct {
 	// successful fetch; never persisted.
 	FetchedModels []string
 	FetchedAt     time.Time
+
+	// OnModelChange, when set, is called after a successful /model switch that
+	// actually changed Model or ProviderName. Drivers use it to drop a resumed
+	// session's reload override so a later reload does not silently revert the
+	// user's explicit switch.
+	OnModelChange func()
 }
 
 // DefaultContextWindow is the fallback context-token budget used when a model's

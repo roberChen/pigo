@@ -97,6 +97,9 @@ type replDeps struct {
 	// reload refreshes it together with the registry. /status and /skill read it.
 	skills []*runtime.Skill
 	creds  *provider.CredentialStore
+	// apiKey is the explicit --api-key override from launch, re-bound to the
+	// effective provider when /resume switches models (empty when not supplied).
+	apiKey string
 
 	// notifier delivers agent lifecycle events to subscribed plugins (US-017,
 	// #133). It is nil when no plugin subscribes; DrainStream's OnEvent stays
@@ -1252,6 +1255,25 @@ func runResume(out io.Writer, deps *replDeps, editor *replLineEditor, line strin
 		return
 	}
 	deps.header = header
+	// Continue the resumed session on the model it recorded when that pair still
+	// resolves; otherwise keep the current live model (the default) rather than
+	// failing the switch. Header, reload override and compaction plan follow the
+	// effective pair only when a switch actually happened.
+	if changed, restored := adoptResumedLiveModel(deps.live, header); restored {
+		if changed {
+			deps.header.Model, deps.header.Provider = deps.live.Model, deps.live.ProviderName
+			if deps.apiKey != "" && deps.creds != nil {
+				deps.creds.SetOverride(deps.live.ProviderName, deps.apiKey)
+			}
+		}
+		if deps.reloader != nil {
+			deps.reloader.SetResumedModel(deps.live.Model, deps.live.ProviderName)
+		}
+	} else if deps.reloader != nil {
+		// Fallback: the resumed session did not change the model, so a later
+		// reload follows the reloaded configuration again.
+		deps.reloader.SetResumedModel("", "")
+	}
 	deps.agentCtx.Messages = resumed.Messages
 	deps.persisted = len(deps.agentCtx.Messages)
 	deps.curLeaf = resumed.Leaf

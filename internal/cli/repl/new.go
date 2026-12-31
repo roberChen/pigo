@@ -69,6 +69,9 @@ func resetSession(deps *replDeps) {
 	deps.compacted = false
 	deps.lastBtw = nil
 	deps.lastBtwBase = 0
+	if deps.reloader != nil {
+		deps.reloader.SetResumedModel("", "")
+	}
 	if deps.telemetry != nil {
 		deps.telemetry.Reset()
 	}

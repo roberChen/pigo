@@ -678,6 +678,11 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 		}
 		resumeID = id
 	}
+	// A resumed session continues on the model it ran with when that model still
+	// resolves; a removed/invalid model falls back to the default in opts. This
+	// must run before SetupEnv, which resolves the provider stream from the final
+	// model/provider pair.
+	restoreResumeModel(&opts, resumeID)
 
 	// No prompt + an interactive terminal → start the interactive UI. By default
 	// this is the full-screen TUI (US-001); --no-tui (or a non-terminal stdout)
@@ -820,6 +825,8 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 		APIKey:        opts.apiKey,
 		ThinkingLevel: opts.thinkingLevel,
 		ResumeID:      resumeID,
+		BaseURL:       opts.baseURL,
+		Protocol:      opts.protocol,
 	}, out, errOut)
 }
 

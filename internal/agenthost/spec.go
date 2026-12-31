@@ -234,6 +234,14 @@ func (a runReloader) Changed() bool {
 	return a.r != nil && a.r.Changed()
 }
 
+// SetResumedModel forwards the resumed-session model override to the wrapped
+// reloader so a config reload keeps the restored model while it still resolves.
+func (a runReloader) SetResumedModel(model, providerName string) {
+	if a.r != nil {
+		a.r.SetResumedModel(model, providerName)
+	}
+}
+
 // SetHookTrusted installs fn as the wrapped reloader's hook-trust provider, so
 // a reload resolves project hooks with the host's live session trust instead
 // of falling back to the legacy shared trust-manager lookup. A nil fn clears

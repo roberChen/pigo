@@ -24,6 +24,7 @@ import (
 
 	"github.com/roberChen/pigo/internal/agentcore"
 	"github.com/roberChen/pigo/internal/cli"
+	"github.com/roberChen/pigo/internal/cli/run"
 	"github.com/roberChen/pigo/internal/session"
 )
 
@@ -108,6 +109,13 @@ type headlessSession struct {
 // messages to seed into the context ahead of the new prompt, plus the session
 // state used to persist the run afterward.
 func openHeadlessSession(resumeID, model, providerName, sysPrompt string) (agentcore.MessageList, headlessSession, error) {
+	return openHeadlessSessionAt(resumeID, model, providerName, sysPrompt, "", "")
+}
+
+// openHeadlessSessionAt is openHeadlessSession with the launch baseURL/protocol
+// used to validate a resumed session's recorded model before preferring it over
+// the supplied defaults.
+func openHeadlessSessionAt(resumeID, model, providerName, sysPrompt, baseURL, protocol string) (agentcore.MessageList, headlessSession, error) {
 	store, err := SessionStore()
 	if err != nil {
 		return nil, headlessSession{}, err
@@ -135,6 +143,11 @@ func openHeadlessSession(resumeID, model, providerName, sysPrompt string) (agent
 		// faithful to the original session.
 		if h.SystemPrompt == "" {
 			h.SystemPrompt = sysPrompt
+		}
+		// Continue on the model the session ran with when it still resolves;
+		// otherwise keep the supplied default pair.
+		if rm, rp, restored := run.ResolveResumedModel(h, model, providerName, baseURL, protocol); restored {
+			model, providerName = rm, rp
 		}
 		return msgs, headlessSession{store: store, header: h, curLeaf: curLeaf, persisted: len(msgs), model: model, provider: providerName}, nil
 	}

@@ -65,14 +65,22 @@ func NewProdFactory(cfg ProdConfig) SpecFactory { return &prodFactory{cfg: cfg} 
 // NewSession assembles one session's environment and its agenthost.Host.
 func (f *prodFactory) NewSession(ctx context.Context, cfg SessionConfig) (agenthost.Host, error) {
 	model := f.cfg.Model
-	if cfg.Model != "" {
+	providerName := f.cfg.Provider
+	if cfg.Resume {
+		// A resumed session continues on its recorded model/provider pair when it
+		// still resolves; an invalid/removed configuration falls back to the
+		// server's default pair.
+		if m, p, restored := run.ResolveResumedModelPair(cfg.Model, cfg.ProviderName, f.cfg.Model, f.cfg.Provider, f.cfg.BaseURL, f.cfg.Protocol); restored {
+			model, providerName = m, p
+		}
+	} else if cfg.Model != "" {
 		model = cfg.Model
 	}
 	cwd := cfg.Cwd
 	if cwd == "" {
 		cwd, _ = os.Getwd()
 	}
-	env, err := run.SetupEnvIn(cwd, model, f.cfg.BaseURL, f.cfg.Protocol, f.cfg.Provider, f.cfg.APIKey,
+	env, err := run.SetupEnvIn(cwd, model, f.cfg.BaseURL, f.cfg.Protocol, providerName, f.cfg.APIKey,
 		f.cfg.NoTools, f.cfg.NoSkills, f.cfg.SystemPrompt, f.cfg.AppendSystemPrompt, f.cfg.Memory, f.cfg.Policy)
 	if err != nil {
 		return nil, err

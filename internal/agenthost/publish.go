@@ -325,6 +325,9 @@ func (h *agentHost) commandLive() (live, baseline *cli.LiveConfig) {
 	baseline = liveFromTurn(tc)
 	// The two must not share the fetched slice's backing array.
 	live.FetchedModels = append([]string(nil), baseline.FetchedModels...)
+	// A user-initiated /model switch drops a resumed session's reload override
+	// so a later reload cannot silently revert the explicit choice.
+	live.OnModelChange = h.dropResumedModelReload
 	return live, baseline
 }
 
@@ -413,4 +416,12 @@ func liveChoices(live *cli.LiveConfig) []ModelChoice {
 		out = append(out, ModelChoice{Provider: live.ProviderName, ID: id, Label: id + "  (fetched)"})
 	}
 	return out
+}
+
+// dropResumedModelReload clears the reloader's resumed-model override when the
+// user explicitly switches models.
+func (h *agentHost) dropResumedModelReload() {
+	if setter, ok := h.reloader.(interface{ SetResumedModel(string, string) }); ok {
+		setter.SetResumedModel("", "")
+	}
 }

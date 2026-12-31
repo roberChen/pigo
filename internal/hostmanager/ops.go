@@ -505,6 +505,7 @@ func (m *Manager) loadPersisted(ctx context.Context, lease *Lease, id, mode stri
 	epoch := m.newEpoch()
 	hub := newHub(m, id, epoch, nil, 0)
 	cfg := m.sessionConfig(lease, id, resolved, header.Model, "", true)
+	cfg.ProviderName = header.Provider
 	cfg.OnSnapshotChanged = hub.markDirty
 	host, err := m.factory.NewSession(ctx, cfg)
 	if err != nil {

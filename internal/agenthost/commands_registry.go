@@ -260,6 +260,7 @@ func applyModelSwitch(live *cli.LiveConfig, args string) (string, error) {
 		return fmt.Sprintf("model: %s (provider: %s)\nimage input: %s\nrun /models to see presets, or /model <id> to switch",
 			live.Model, live.ProviderName, imageSupportSummary(live.ProviderName, live.Model)), ErrModelUnresolvable
 	}
+	prevModel, prevProvider := live.Model, live.ProviderName
 	// A bare provider name ("zai") selects that provider's default model
 	// (issue #564): carry the canonical id into live.Model so the wire request
 	// and status bar show a real model id.
@@ -277,6 +278,7 @@ func applyModelSwitch(live *cli.LiveConfig, args string) (string, error) {
 		// The window, ladder and input ceiling belong to the model, so they are
 		// re-resolved here rather than left at the previous model's values.
 		live.RefreshCompaction()
+		notifyHostModelChange(live, prevModel, prevProvider)
 		return fmt.Sprintf("model switched to %s (provider: %s, from fetched catalog)\nimage input: %s",
 			id, name, imageSupportSummary(name, id)), nil
 	}
@@ -300,8 +302,20 @@ func applyModelSwitch(live *cli.LiveConfig, args string) (string, error) {
 	live.ProviderName = providerName
 	live.Provider = prov
 	live.RefreshCompaction()
+	notifyHostModelChange(live, prevModel, prevProvider)
 	return fmt.Sprintf("model switched to %s (provider: %s)\nimage input: %s",
 		model, providerName, imageSupportSummary(providerName, model)), nil
+}
+
+// notifyHostModelChange invokes live.OnModelChange only when the switch actually
+// changed the active model or provider.
+func notifyHostModelChange(live *cli.LiveConfig, prevModel, prevProvider string) {
+	if live == nil || live.OnModelChange == nil {
+		return
+	}
+	if live.Model != prevModel || !strings.EqualFold(live.ProviderName, prevProvider) {
+		live.OnModelChange()
+	}
 }
 
 // imageSupportSummary renders the active model's image capability for /model.

@@ -158,6 +158,22 @@ func (h *agentHost) assemble(ctx context.Context) error {
 		Shell:        h.shellInst,
 		Plan:         h.planCompactionForBinding(h.spec.ProviderName, h.spec.Model, b),
 	}
+	// A resumed session continues on its recorded model when that configuration
+	// still resolves; otherwise it stays on the launch default above.
+	if h.spec.ResumeID != "" {
+		if changed, restored := adoptResumedModel(b.header, desired); restored {
+			if changed {
+				desired.Plan = h.planCompactionForBinding(desired.ProviderName, desired.Model, b)
+				if h.spec.APIKey != "" {
+					h.creds.SetOverride(desired.ProviderName, h.spec.APIKey)
+				}
+				b.header.Model, b.header.Provider = desired.Model, desired.ProviderName
+			}
+			if setter, ok := h.reloader.(interface{ SetResumedModel(string, string) }); ok {
+				setter.SetResumedModel(desired.Model, desired.ProviderName)
+			}
+		}
+	}
 	h.desired.Store(desired)
 
 	// wire hooks (spec §4.8): resolve the trust-gated hook set, build the

@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 
 	"github.com/roberChen/pigo/internal/agentcore"
@@ -34,6 +35,10 @@ type RunParams struct {
 	APIKey        string
 	ThinkingLevel string
 	ResumeID      string
+	// BaseURL and Protocol are the launch flags used to validate a resumed
+	// session's recorded model; empty means the provider defaults.
+	BaseURL  string
+	Protocol string
 }
 
 // Run executes one headless run over p.Prompt, writing agent output to out and
@@ -60,11 +65,34 @@ func Run(ctx context.Context, p RunParams, out, errOut io.Writer) int {
 	// stream-json event and the run can be resumed with --resume/--continue,
 	// matching the interactive REPL and pi/Claude Code. A resumed session seeds
 	// its prior messages ahead of the new prompt.
-	priorMsgs, hs, err := openHeadlessSession(p.ResumeID, p.Model, env.ProviderName, env.SysPrompt)
+	priorMsgs, hs, err := openHeadlessSessionAt(p.ResumeID, p.Model, env.ProviderName, env.SysPrompt, p.BaseURL, p.Protocol)
 	if err != nil {
 		fmt.Fprintf(errOut, "pigo: %v\n", err)
 		return 1
 	}
+	// A resumed session may have adopted its own recorded model/provider; use the
+	// effective pair for the run when the assembled env matches it (the CLI path
+	// already assembled env for the restored pair).
+	model, providerName := p.Model, env.ProviderName
+	prov := env.Provider
+	if p.ResumeID != "" && hs.model != "" {
+		model, providerName = hs.model, hs.provider
+	}
+	// A direct caller may have assembled env for the launch default while the
+	// resumed session restored a different provider; rebuild the stream driver
+	// for the restored pair (the CLI path already assembled env for it).
+	if providerName != env.ProviderName || model != p.Model {
+		if rp, rname, rerr := provider.ResolveProvider(model, p.BaseURL, p.Protocol, providerName, os.Getenv); rerr == nil && rp != nil {
+			prov, providerName = rp, rname
+		} else {
+			// Could not build the restored pair here: keep the env's stream and
+			// default pair rather than issuing a request on a mismatched wire.
+			model, providerName, prov = p.Model, env.ProviderName, env.Provider
+		}
+	}
+	// Record the resolved pair back onto the session state so a later persist
+	// writes the real provider name (never the empty heuristic selector).
+	hs.model, hs.provider = model, providerName
 	messages := append(priorMsgs, agentcore.UserMessage{RoleField: agentcore.RoleUser, Content: promptContent})
 	agentCtx := &agentcore.AgentContext{
 		SystemPrompt: hs.header.SystemPrompt,
@@ -83,18 +111,18 @@ func Run(ctx context.Context, p RunParams, out, errOut io.Writer) int {
 	// Resolve the API key by provider name from the environment (never logged).
 	// An explicit --api-key overrides env/config for the resolved provider.
 	creds := provider.NewCredentialStore(nil)
-	creds.SetOverride(env.ProviderName, p.APIKey)
+	creds.SetOverride(providerName, p.APIKey)
 	// A headless run has one fixed model, so a snapshot is enough (unlike the
 	// interactive drivers, where /model can switch mid-session). It keeps
 	// read/view_image from returning an image block a text-only model's wire
 	// would reject, and tells the model what the file was instead.
 	run.AttachImageCapability(env.Tools, func() bool {
-		return provider.ModelSupportsImages(env.ProviderName, p.Model)
+		return provider.ModelSupportsImages(providerName, model)
 	})
 	if env.SubAgentJobs != nil {
 		defer env.SubAgentJobs.Shutdown()
 	}
-	runCfg := run.NewConfig(p.Model, env.ProviderName, thinking, env.Provider, creds, run.ToolRegistry(env.Tools), run.TodoReminders(env.Tools), env.Schedule, env.SubAgentJobs, env.MCP, run.WithShell(env.Shell), run.WithOverheadTokens(run.EstimateOverheadTokens(agentCtx.SystemPrompt, env.Tools)))
+	runCfg := run.NewConfig(model, providerName, thinking, prov, creds, run.ToolRegistry(env.Tools), run.TodoReminders(env.Tools), env.Schedule, env.SubAgentJobs, env.MCP, run.WithShell(env.Shell), run.WithOverheadTokens(run.EstimateOverheadTokens(agentCtx.SystemPrompt, env.Tools)))
 	runCfg.Notice = func(text string) { fmt.Fprintf(errOut, "pigo: warning: %s\n", text) }
 	runCfg.SessionID = hs.header.ID
 	// Route auto-compaction checkpoints to the shared memory root so a rebuild can
