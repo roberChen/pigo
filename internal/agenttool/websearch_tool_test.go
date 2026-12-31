@@ -1,7 +1,8 @@
 // Tests for the websearch tool: backend auto-selection by credential, per-backend
-// response parsing (Tavily JSON, Brave JSON with HTML highlights, DuckDuckGo HTML
-// with redirect-wrapped URLs), domain filtering, count clamping, and structured
-// errors. A fake RoundTripper serves canned responses so no network is touched.
+// response parsing (Tavily JSON, Brave JSON with HTML highlights, DeepSeek JSON
+// with summary/snippet mapping, DuckDuckGo HTML with redirect-wrapped URLs),
+// domain filtering, count normalization, and structured errors. A fake
+// RoundTripper serves canned responses so no network is touched.
 package agenttool
 
 import (
@@ -37,7 +38,12 @@ func TestSelectSearchBackend(t *testing.T) {
 	}{
 		{map[string]string{"TAVILY_API_KEY": "t"}, "tavily"},
 		{map[string]string{"BRAVE_API_KEY": "b"}, "brave"},
+		{map[string]string{"DEEPSEEK_API_KEY": "d"}, "deepseek"},
+		{map[string]string{"DEEPSEEK_API_KEY": "   "}, "duckduckgo"},
 		{map[string]string{"TAVILY_API_KEY": "t", "BRAVE_API_KEY": "b"}, "tavily"},
+		{map[string]string{"TAVILY_API_KEY": "t", "DEEPSEEK_API_KEY": "d"}, "tavily"},
+		{map[string]string{"BRAVE_API_KEY": "b", "DEEPSEEK_API_KEY": "d"}, "brave"},
+		{map[string]string{"TAVILY_API_KEY": "t", "BRAVE_API_KEY": "b", "DEEPSEEK_API_KEY": "d"}, "tavily"},
 		{map[string]string{}, "duckduckgo"},
 	}
 	for _, c := range cases {
@@ -156,5 +162,141 @@ func TestWebSearchBackendError(t *testing.T) {
 		}, `{"query":"q"}`)
 	if !strings.Contains(resultText(res), "tavily backend failed") {
 		t.Errorf("want backend-failed error, got:\n%s", resultText(res))
+	}
+}
+
+func TestWebSearchDeepSeek(t *testing.T) {
+	body := `{"type":"text","results":[
+		{"title":"DeepSeek V4","url":"https://example.com/v4","snippet":"short ui snippet","summary":"long model summary"},
+		{"title":"Second","url":"https://example.org/second","snippet":"fallback snippet","summary":""},
+		{"title":"Third","url":"https://example.net/third","snippet":"","summary":""}
+	]}`
+	var calls int
+	res := execWebSearch(t, map[string]string{"DEEPSEEK_API_KEY": "ds-key"},
+		func(r *http.Request) (*http.Response, error) {
+			calls++
+			if r.Method != http.MethodPost {
+				t.Errorf("method = %q, want POST", r.Method)
+			}
+			if r.URL.Scheme != "https" || r.URL.Host != "api.deepseek.com" || r.URL.Path != "/v1/tools/search" {
+				t.Errorf("request URL = %s, want https://api.deepseek.com/v1/tools/search", r.URL)
+			}
+			if got := r.Header.Get("Authorization"); got != "Bearer ds-key" {
+				t.Errorf("Authorization = %q, want Bearer ds-key", got)
+			}
+			if got := r.Header.Get("Content-Type"); got != "application/json" {
+				t.Errorf("Content-Type = %q, want application/json", got)
+			}
+			var req map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Fatalf("decode request body: %v", err)
+			}
+			if req["query"] != "deepseek v4" {
+				t.Errorf("request query = %v, want deepseek v4", req["query"])
+			}
+			if req["count"] != float64(3) {
+				t.Errorf("request count = %v, want 3", req["count"])
+			}
+			if _, ok := req["need_content"]; ok {
+				t.Errorf("request must omit need_content, got %v", req["need_content"])
+			}
+			return makeResp(200, "application/json", body), nil
+		}, `{"query":"deepseek v4","count":3}`)
+
+	txt := resultText(res)
+	if calls != 1 {
+		t.Fatalf("backend calls = %d, want 1", calls)
+	}
+	for _, want := range []string{
+		"via deepseek",
+		"https://example.com/v4",
+		"long model summary",
+		"https://example.org/second",
+		"fallback snippet",
+		"https://example.net/third",
+	} {
+		if !strings.Contains(txt, want) {
+			t.Errorf("result missing %q:\n%s", want, txt)
+		}
+	}
+	if strings.Contains(txt, "short ui snippet") {
+		t.Errorf("summary was not preferred over snippet:\n%s", txt)
+	}
+	details, _ := res.Details.(map[string]any)
+	if details["backend"] != "deepseek" || details["count"] != 3 {
+		t.Errorf("details = %#v, want backend deepseek count 3", res.Details)
+	}
+}
+
+func TestWebSearchDeepSeekEmptyAndErrors(t *testing.T) {
+	tests := []struct {
+		name       string
+		status     int
+		body       string
+		wantSubstr []string
+	}{
+		{
+			name:       "empty results",
+			status:     200,
+			body:       `{"type":"text","results":[]}`,
+			wantSubstr: []string{"via deepseek", "(no results)"},
+		},
+		{
+			name:       "invalid json",
+			status:     200,
+			body:       `{not-json`,
+			wantSubstr: []string{"deepseek backend failed", "decoding response"},
+		},
+		{
+			name:       "payment required",
+			status:     402,
+			body:       `{"error":{"message":"Insufficient Balance","type":"invalid_request_error","param":null,"code":"invalid_request_error"}}`,
+			wantSubstr: []string{"deepseek backend failed", "HTTP 402", "Insufficient Balance"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			res := execWebSearch(t, map[string]string{"DEEPSEEK_API_KEY": "ds-key"},
+				func(r *http.Request) (*http.Response, error) {
+					return makeResp(tc.status, "application/json", tc.body), nil
+				}, `{"query":"q"}`)
+			txt := resultText(res)
+			for _, want := range tc.wantSubstr {
+				if !strings.Contains(txt, want) {
+					t.Errorf("result missing %q:\n%s", want, txt)
+				}
+			}
+		})
+	}
+}
+
+func TestWebSearchCountNormalization(t *testing.T) {
+	tests := []struct {
+		name      string
+		args      string
+		wantCount int
+	}{
+		{"default", `{"query":"q"}`, 5},
+		{"clamped", `{"query":"q","count":11}`, 10},
+		{"domain over-fetch", `{"query":"q","count":2,"allowed_domains":["example.com"]}`, 6},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotCount int
+			res := execWebSearch(t, map[string]string{"DEEPSEEK_API_KEY": "ds-key"},
+				func(r *http.Request) (*http.Response, error) {
+					var req struct {
+						Count int `json:"count"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+						t.Fatalf("decode request body: %v", err)
+					}
+					gotCount = req.Count
+					return makeResp(200, "application/json", `{"type":"text","results":[]}`), nil
+				}, tc.args)
+			if gotCount != tc.wantCount {
+				t.Errorf("requested count = %d, want %d (result: %s)", gotCount, tc.wantCount, resultText(res))
+			}
+		})
 	}
 }

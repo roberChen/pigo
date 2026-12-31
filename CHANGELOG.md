@@ -25,6 +25,15 @@ interactive REPL/TUI.
 ## [Unreleased]
 
 ### Added
+- **DeepSeek Search API backend for `websearch`.**
+  When `DEEPSEEK_API_KEY` is set (and neither `TAVILY_API_KEY` nor
+  `BRAVE_API_KEY` is), the websearch tool queries DeepSeek's official
+  `POST https://api.deepseek.com/v1/tools/search` endpoint with bearer auth and
+  maps the model-facing `summary` (falling back to `snippet`) into the existing
+  title/URL/summary result format; the keyless DuckDuckGo fallback remains last.
+  DeepSeek search is triggered only by the environment variable, is billed per
+  successful request, and failures (including 401/402) return an error instead of
+  falling back to DuckDuckGo.
 - **Task subagent dispatch now requires explicit provider and model names.**
   The generic `task` tool requires both `provider` and `model` on every call;
   neither is inferred or inherited silently, and a bare provider shorthand in

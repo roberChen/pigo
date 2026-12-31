@@ -1,6 +1,7 @@
-// This file implements the websearch backends: Tavily and Brave (credentialed
-// JSON APIs) plus a keyless DuckDuckGo HTML fallback. selectSearchBackend picks
-// the first backend whose credential is present, defaulting to DuckDuckGo.
+// This file implements the websearch backends (US-013, FR-13): Tavily, Brave
+// and DeepSeek (credentialed JSON APIs) plus a keyless DuckDuckGo HTML fallback.
+// selectSearchBackend picks the first backend whose credential is present,
+// defaulting to DuckDuckGo.
 package agenttool
 
 import (
@@ -26,13 +27,18 @@ type searchBackend interface {
 
 // selectSearchBackend returns the first backend whose credential env var is set,
 // falling back to the keyless DuckDuckGo backend. The order encodes preference:
-// LLM-optimized Tavily first, then Brave, then the keyless fallback.
+// dedicated search APIs (Tavily, then Brave), then DeepSeek Search when only the
+// DeepSeek API key is configured, then the keyless fallback. A blank credential
+// is treated as absent.
 func selectSearchBackend(getenv func(string) string) searchBackend {
 	if k := strings.TrimSpace(getenv("TAVILY_API_KEY")); k != "" {
 		return tavilyBackend{apiKey: k}
 	}
 	if k := strings.TrimSpace(getenv("BRAVE_API_KEY")); k != "" {
 		return braveBackend{apiKey: k}
+	}
+	if k := strings.TrimSpace(getenv("DEEPSEEK_API_KEY")); k != "" {
+		return deepSeekBackend{apiKey: k}
 	}
 	return duckDuckGoBackend{}
 }
@@ -128,6 +134,69 @@ func (b braveBackend) search(ctx context.Context, client *http.Client, query str
 	out := make([]searchResult, 0, len(decoded.Web.Results))
 	for _, r := range decoded.Web.Results {
 		out = append(out, searchResult{Title: stripHTMLTags(r.Title), URL: r.URL, Snippet: stripHTMLTags(r.Description)})
+	}
+	return out, nil
+}
+
+// --- DeepSeek Search API --------------------------------------------------
+//
+// POST https://api.deepseek.com/v1/tools/search with the same bearer key as the
+// DeepSeek model provider. Text search only: need_content stays omitted so the
+// tool gets the model-facing summary without pulling whole pages into context.
+
+type deepSeekBackend struct{ apiKey string }
+
+func (b deepSeekBackend) name() string { return "deepseek" }
+
+func (b deepSeekBackend) search(ctx context.Context, client *http.Client, query string, count int) ([]searchResult, error) {
+	reqBody, err := json.Marshal(map[string]any{"query": query, "count": count})
+	if err != nil {
+		return nil, fmt.Errorf("encoding request: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.deepseek.com/v1/tools/search", bytes.NewReader(reqBody))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+b.apiKey)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, searchBodyLimit))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+
+	var decoded struct {
+		Type    string `json:"type"`
+		Results []struct {
+			Title   string `json:"title"`
+			URL     string `json:"url"`
+			Snippet string `json:"snippet"`
+			Summary string `json:"summary"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		return nil, fmt.Errorf("decoding response: %w", err)
+	}
+	out := make([]searchResult, 0, len(decoded.Results))
+	for _, r := range decoded.Results {
+		// summary is the model-facing long summary; fall back to the shorter UI
+		// snippet when the API leaves summary empty.
+		snippet := r.Summary
+		if strings.TrimSpace(snippet) == "" {
+			snippet = r.Snippet
+		}
+		out = append(out, searchResult{Title: r.Title, URL: r.URL, Snippet: snippet})
+	}
+	if len(out) > count {
+		out = out[:count]
 	}
 	return out, nil
 }

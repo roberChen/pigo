@@ -1,10 +1,12 @@
 // This file implements the websearch tool: run a web search and return the top
 // results (title, URL, snippet) as Markdown. pi has no such tool; this mirrors
-// Claude Code's WebSearch. It is provider-agnostic and auto-detects a backend by
-// available credentials so it works out of the box:
+// Claude Code's WebSearch (US-013, FR-13). It is provider-agnostic and
+// auto-detects a backend by available credentials so it works out of the box:
 //
 //   - Tavily      when TAVILY_API_KEY is set (LLM-optimized results).
 //   - Brave       when BRAVE_API_KEY is set (independent index).
+//   - DeepSeek    when DEEPSEEK_API_KEY is set (official Search API; paid per
+//     successful request, no fallback on 401/402).
 //   - DuckDuckGo   as a keyless fallback (HTML endpoint, no API key needed).
 //
 // The first backend whose credential is present wins; DuckDuckGo is always the
@@ -73,9 +75,9 @@ func (t *WebSearchTool) Name() string { return "websearch" }
 // Description implements AgentTool.
 func (t *WebSearchTool) Description() string {
 	return "Search the web and return the top results (title, URL, snippet). " +
-		"Auto-selects a backend by available credentials (Tavily, Brave, or a " +
-		"keyless DuckDuckGo fallback). Use allowed_domains/blocked_domains to " +
-		"restrict results by host. Follow up with the webfetch tool to read a result."
+		"Auto-selects a backend by available credentials (Tavily, Brave, DeepSeek " +
+		"Search, or a keyless DuckDuckGo fallback). Use allowed_domains/blocked_domains " +
+		"to restrict results by host. Follow up with the webfetch tool to read a result."
 }
 
 // Schema implements AgentTool.
