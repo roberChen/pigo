@@ -158,6 +158,9 @@ func PlanCompactionIn(cwd, providerName, model string, opts ...Option) Compactio
 	settings.MaxInputTokens = limits.MaxInputTokens
 
 	mem := config.CurrentMemory()
+	if mem.CompactionPruneToolResults != nil {
+		settings.PruneToolResults = *mem.CompactionPruneToolResults
+	}
 	rawBudget := compaction.RawInputBudget(window, limits.MaxInputTokens)
 	overhead := o.overheadTokens
 	effectiveBase := rawBudget - overhead

@@ -20,8 +20,13 @@ import (
 )
 
 // searchMaxResults caps the number of matches/entries any single search returns
-// so a broad query cannot flood the model's context.
-const searchMaxResults = 1000
+// so a broad query cannot flood the model's context. 200 matches is still far
+// more than a model can use in one turn while keeping the result under a few KB.
+const searchMaxResults = 200
+
+// grepMaxLineLen caps how much of a matching line is included; minified files
+// can otherwise make a single match tens of KB.
+const grepMaxLineLen = 500
 
 // resolveWithin resolves p against root and verifies it stays within it. It is
 // the single workspace-boundary policy shared by every file tool: the search
@@ -362,6 +367,7 @@ func (t *GrepTool) Execute(ctx context.Context, id string, args json.RawMessage,
 
 	var matches []string
 	count := 0
+	truncated := false
 	walkErr := filepath.WalkDir(start, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return nil // skip unreadable entries
@@ -402,11 +408,15 @@ func (t *GrepTool) Execute(ctx context.Context, id string, args json.RawMessage,
 			lineNo++
 			line := sc.Text()
 			if re.MatchString(line) {
-				matches = append(matches, fmt.Sprintf("%s:%d:%s", rel, lineNo, line))
-				count++
 				if count >= searchMaxResults {
+					truncated = true
 					return filepath.SkipAll
 				}
+				if len(line) > grepMaxLineLen {
+					line = truncateUTF8Bytes(line, grepMaxLineLen) + "…"
+				}
+				matches = append(matches, fmt.Sprintf("%s:%d:%s", rel, lineNo, line))
+				count++
 			}
 		}
 		return nil
@@ -419,12 +429,12 @@ func (t *GrepTool) Execute(ctx context.Context, id string, args json.RawMessage,
 	if len(matches) > 0 {
 		msg += "\n" + strings.Join(matches, "\n")
 	}
-	if count >= searchMaxResults {
-		msg += fmt.Sprintf("\n[truncated at %d matches]", searchMaxResults)
+	if truncated {
+		msg += fmt.Sprintf("\n[truncated at %d matches; narrow with glob/path or a more specific pattern]", searchMaxResults)
 	}
 	return agentcore.AgentToolResult{
 		Content: agentcore.ContentList{agentcore.NewTextContent(msg)},
-		Details: map[string]any{"matches": len(matches)},
+		Details: map[string]any{"matches": len(matches), "truncated": truncated},
 	}, nil
 }
 
@@ -481,6 +491,7 @@ func (t *FindTool) Execute(ctx context.Context, id string, args json.RawMessage,
 	gi := loadGitignore(root)
 
 	var found []string
+	truncated := false
 	walkErr := filepath.WalkDir(start, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return nil
@@ -505,10 +516,11 @@ func (t *FindTool) Execute(ctx context.Context, id string, args json.RawMessage,
 			return nil
 		}
 		if ok, _ := filepath.Match(a.Glob, d.Name()); ok {
-			found = append(found, rel)
 			if len(found) >= searchMaxResults {
+				truncated = true
 				return filepath.SkipAll
 			}
+			found = append(found, rel)
 		}
 		return nil
 	})
@@ -521,9 +533,12 @@ func (t *FindTool) Execute(ctx context.Context, id string, args json.RawMessage,
 	if len(found) > 0 {
 		msg += "\n" + strings.Join(found, "\n")
 	}
+	if truncated {
+		msg += fmt.Sprintf("\n[truncated at %d entries; narrow with a path or glob]", searchMaxResults)
+	}
 	return agentcore.AgentToolResult{
 		Content: agentcore.ContentList{agentcore.NewTextContent(msg)},
-		Details: map[string]any{"count": len(found)},
+		Details: map[string]any{"count": len(found), "truncated": truncated},
 	}, nil
 }
 
@@ -588,6 +603,11 @@ func (t *LsTool) Execute(ctx context.Context, id string, args json.RawMessage, o
 	sort.Strings(dirs)
 	sort.Strings(files)
 	lines := append(dirs, files...)
+	truncated := false
+	if len(lines) > searchMaxResults {
+		lines = lines[:searchMaxResults]
+		truncated = true
+	}
 
 	label := a.Path
 	if label == "" {
@@ -597,8 +617,11 @@ func (t *LsTool) Execute(ctx context.Context, id string, args json.RawMessage, o
 	if len(lines) > 0 {
 		msg += "\n" + strings.Join(lines, "\n")
 	}
+	if truncated {
+		msg += fmt.Sprintf("\n[truncated at %d entries; list a subdirectory]", searchMaxResults)
+	}
 	return agentcore.AgentToolResult{
 		Content: agentcore.ContentList{agentcore.NewTextContent(msg)},
-		Details: map[string]any{"dirs": len(dirs), "files": len(files)},
+		Details: map[string]any{"dirs": len(dirs), "files": len(files), "truncated": truncated},
 	}, nil
 }

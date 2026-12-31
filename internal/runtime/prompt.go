@@ -62,53 +62,30 @@ type PromptConfig struct {
 	// Skills are advertised only when it is true, since the model needs the read
 	// tool to load a skill's body; otherwise the block is omitted entirely.
 	ReadToolAvailable bool
+	// SkillIndex controls how the skills block is rendered. The zero value is the
+	// compact one-line-per-skill index; SkillIndexFull restores the original
+	// <available_skills> XML with complete descriptions.
+	SkillIndex SkillIndexOptions
 }
 
 // DefaultBaseInstruction is the leading system-prompt text used when
 // PromptConfig.BaseInstruction is empty.
-const DefaultBaseInstruction = "You are pigo, a helpful coding agent. " +
-	"Use the available tools to inspect files and accomplish the user's request precisely and concisely.\n\n" +
-	todoGuide + "\n\n" +
-	taskGuide + "\n\n" +
-	questionGuide
-
-// todoGuide instructs the model on how to drive the todo tool. It is appended to
-// the default base instruction so multi-step work is planned and its progress is
-// made visible to the user (US-011).
-const todoGuide = "When a task has multiple steps or is non-trivial, use the todo tool to plan " +
-	"and track your work. Submit the entire task list each call (it replaces the previous " +
-	"list); each item has a content string and a status of pending, in_progress, or completed. " +
-	"Keep exactly one item in_progress at a time, and mark an item completed as soon as it is " +
-	"done before starting the next. Skip the todo tool for trivial single-step requests."
-
-// taskGuide instructs the model on how to use the generic `task` tool (US-008,
-// #458). The task tool dispatches an independent sub-agent that runs its own
-// agent loop with a fresh context and returns its final report, so it is the
-// mechanism for delegation and fan-out. The key affordance advertised here is
-// that emitting MULTIPLE task calls in a single assistant message runs those
-// sub-agents in parallel, letting skills like /graph achieve real concurrency.
-const taskGuide = "When work splits into independent subtasks, delegate them with the task tool (or a " +
-	"named agent from the user's configuration): each call dispatches an independent sub-agent that " +
-	"completes its subtask on a fresh context and returns its final report. Every dispatch must name its " +
-	"mode: \"sync\" blocks the call until the report comes back (emit MULTIPLE sync calls in a single message " +
-	"to fan out - they run in parallel and are awaited together), while \"async\" returns a job id at once and " +
-	"delivers the report as a follow-up message, which you collect with task_output (job_ids + wait for a batch, " +
-	"or wait_all). Give each a complete, self-contained prompt, since a sub-agent shares none of this " +
-	"conversation's context. A sub-agent cannot question the user: if it reports that a decision is blocked, " +
-	"ask the user with the question tool and then continue the same sub-agent by passing the session id its " +
-	"result reported, rather than starting over. Do the work directly for a single, sequential, or trivial task."
-
-// questionGuide instructs the model on the question tool: the one way to ask the
-// operator something mid-run. It is deliberately narrow — an agent that stops to
-// ask trivia is worse than one that states a reasonable assumption — while making
-// clear that the answer arrives as a tool result, so the run continues.
-const questionGuide = "When you genuinely need a decision only the user can make " +
-	"(an ambiguous requirement, a destructive or irreversible choice, information you cannot " +
-	"find), ask them with the question tool and continue once the answer arrives. Ask several " +
-	"related things in one call rather than one call per question, offer a few concise options " +
-	"when the answer is a choice, and set multi_select when several options can apply at once. " +
-	"Do not ask about permissions (the tool layer handles trust) or things you can settle " +
-	"yourself; state an assumption instead."
+//
+// It is deliberately compact: tool mechanics live in each tool's own
+// description (sent once per request, not repeated here), and the context
+// discipline block is the one cross-tool policy that belongs at system level —
+// it teaches the model to keep its own context small rather than relying on
+// truncation and compaction alone.
+const DefaultBaseInstruction = "You are pigo, a coding agent. Use the available tools to inspect the workspace and finish the user's request precisely and concisely.\n\n" +
+	"Context discipline — tool results consume the context window and may be folded or compacted later in a long session:\n" +
+	"- Locate before reading: use grep/find first, then read only the ranges you need with offset/limit.\n" +
+	"- Do not re-read a file or re-run a command whose result is already in context and unchanged.\n" +
+	"- Keep tool output small: filter or bound it (grep, head, -n) instead of dumping whole files or logs.\n" +
+	"- Avoid pasting large file contents, diffs or command output into a reply unless the user explicitly asks for them; cite path:line and summarize.\n" +
+	"- Keep replies short: result first, no preamble, no narration, no closing summary unless asked.\n" +
+	"- Batch independent tool calls in one message; stop as soon as the task is done.\n" +
+	"- Delegate broad exploration (many files, unclear scope) to an independent sub-agent with the task tool; several task calls in one message run in parallel. Do the work directly for a single, sequential, or trivial task.\n\n" +
+	"Plan multi-step work with todo and submit the full list each call. Ask with question only when a decision is genuinely the user's. Skip todo for trivial single-step requests."
 
 // BuildSystemPrompt assembles the full system prompt from cfg: base instruction,
 // environment block, then AGENTS.md files ordered general-to-specific from Root
@@ -177,7 +154,7 @@ func BuildSystemPrompt(cfg PromptConfig) (string, error) {
 	// body. FormatSkillsForPrompt returns "" when no visible skill remains, so
 	// this leaves a skill-free prompt byte-for-byte unchanged.
 	if cfg.ReadToolAvailable {
-		b.WriteString(FormatSkillsForPrompt(cfg.Skills))
+		b.WriteString(FormatSkillsIndex(cfg.Skills, cfg.SkillIndex))
 	}
 
 	return b.String(), nil

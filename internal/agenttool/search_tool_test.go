@@ -3,6 +3,7 @@ package agenttool
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -221,5 +222,72 @@ func TestGitignoreMatchModes(t *testing.T) {
 		if got := gi.ignored(c.path, c.dir); got != c.want {
 			t.Errorf("ignored(%q, dir=%v) = %v, want %v", c.path, c.dir, got, c.want)
 		}
+	}
+}
+
+// TestGrepExactCapIsNotReportedTruncated verifies 200 matches are not falsely
+// flagged as truncated; only an actual 201st match triggers the notice.
+func TestGrepExactCapIsNotReportedTruncated(t *testing.T) {
+	for _, tc := range []struct {
+		lines     int
+		truncated bool
+	}{
+		{searchMaxResults, false},
+		{searchMaxResults + 1, true},
+	} {
+		dir := t.TempDir()
+		content := strings.Repeat("match here\n", tc.lines)
+		if err := os.WriteFile(filepath.Join(dir, "m.txt"), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		res := runSearch(t, &GrepTool{Root: dir}, map[string]any{"pattern": "match"})
+		txt := resultText(res)
+		hasMarker := strings.Contains(txt, "truncated at 200 matches")
+		if hasMarker != tc.truncated {
+			t.Errorf("%d matches: truncated marker = %v, want %v\n%s", tc.lines, hasMarker, tc.truncated, txt)
+		}
+		if got, _ := res.Details.(map[string]any)["truncated"].(bool); got != tc.truncated {
+			t.Errorf("%d matches: Details.truncated = %v, want %v", tc.lines, got, tc.truncated)
+		}
+	}
+}
+
+// TestGrepLongLineIsTruncated verifies a single minified line cannot blow the
+// result size.
+func TestGrepLongLineIsTruncated(t *testing.T) {
+	dir := t.TempDir()
+	line := "match " + strings.Repeat("x", 5000)
+	if err := os.WriteFile(filepath.Join(dir, "min.js"), []byte(line+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res := runSearch(t, &GrepTool{Root: dir}, map[string]any{"pattern": "match"})
+	txt := resultText(res)
+	if !strings.Contains(txt, "…") {
+		t.Errorf("expected a truncated-line marker, got %q", txt)
+	}
+	if len(txt) > grepMaxLineLen+256 {
+		t.Errorf("result too long for one match: %d bytes", len(txt))
+	}
+}
+
+// TestLsCapsLargeDirectory verifies ls caps its listing and says so.
+func TestLsCapsLargeDirectory(t *testing.T) {
+	dir := t.TempDir()
+	for i := 0; i < searchMaxResults+5; i++ {
+		name := filepath.Join(dir, fmt.Sprintf("f%04d", i))
+		if err := os.WriteFile(name, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res := runSearch(t, &LsTool{Root: dir}, map[string]any{})
+	txt := resultText(res)
+	if !strings.Contains(txt, "truncated at 200 entries") {
+		t.Errorf("expected ls truncation marker, got %q", txt[:min(len(txt), 300)])
+	}
+	if got, _ := res.Details.(map[string]any)["truncated"].(bool); !got {
+		t.Errorf("Details.truncated = %v, want true", res.Details)
+	}
+	if got := strings.Count(txt, "\n"); got > searchMaxResults+2 {
+		t.Errorf("ls returned %d lines, want ~%d", got, searchMaxResults+2)
 	}
 }

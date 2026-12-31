@@ -1296,16 +1296,42 @@ func CurrentMCP() []mcp.ServerConfig { return currentMCP }
 
 // currentSkillOverrides holds the [skills] override_builtin allow-list resolved at
 // startup, so run.LoadSkills can apply it without threading the file config through
-// every driver.
-var currentSkillOverrides []string
+// every driver. It is published atomically because a live config reload can
+// replace it while a run reads it.
+var currentSkillOverrides atomic.Pointer[[]string]
 
 // SetCurrentSkillOverrides records the names of disk skills allowed to shadow a
 // built-in skill of the same name.
-func SetCurrentSkillOverrides(names []string) { currentSkillOverrides = names }
+func SetCurrentSkillOverrides(names []string) {
+	cp := append([]string(nil), names...)
+	currentSkillOverrides.Store(&cp)
+}
 
 // CurrentSkillOverrides returns the allow-list (nil when nothing was configured,
 // which means no disk skill may shadow a built-in one).
-func CurrentSkillOverrides() []string { return currentSkillOverrides }
+func CurrentSkillOverrides() []string {
+	if p := currentSkillOverrides.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+// currentSkillIndex holds the [skills] index mode resolved at startup. Atomic
+// for the same reason as currentSkillOverrides: live reload publishes it while
+// run assembly reads it.
+var currentSkillIndex atomic.Pointer[string]
+
+// SetCurrentSkillIndex records how the system prompt advertises skills.
+func SetCurrentSkillIndex(mode string) { currentSkillIndex.Store(&mode) }
+
+// CurrentSkillIndex returns the configured skills index mode ("" means the
+// compact default).
+func CurrentSkillIndex() string {
+	if p := currentSkillIndex.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
 
 // currentMemory holds the resolved [memory]/[checkpoint]/[compaction] tables for
 // this process. It is published once per config read (startup and every reload)

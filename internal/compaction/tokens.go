@@ -48,6 +48,13 @@ type CompactionSettings struct {
 	// counted, and serialized in compaction. The field remains so callers that
 	// still populate it keep compiling; ReplaysThinking always returns true.
 	DropsThinking bool
+	// PruneToolResults enables request-view tool-result folding (microcompact):
+	// once the context approaches the compaction trigger, stale large tool
+	// results are replaced in the next request by a short placeholder while the
+	// persisted history stays untouched. This frees space cheaply before a full
+	// summarization compaction runs. Defaults to true; the zero value (hand-built
+	// test configs) keeps it off.
+	PruneToolResults bool
 }
 
 // DefaultCompactionSettings matches pi's DEFAULT_COMPACTION_SETTINGS, plus the
@@ -58,6 +65,7 @@ var DefaultCompactionSettings = CompactionSettings{
 	ReserveTokens:    16384,
 	KeepRecentTokens: 20000,
 	TriggerFraction:  0.80,
+	PruneToolResults: true,
 }
 
 // ReplaysThinking reports whether historical assistant thinking blocks are

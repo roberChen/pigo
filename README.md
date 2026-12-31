@@ -903,6 +903,23 @@ fmt.Println(reply)
 
 `--append-system-prompt` 的内容追加在最后，按参数顺序排列；每个值若为存在的普通文件则读取文件内容，否则作为字面文本，空条目跳过。
 
+### 提示词与固定开销的管控
+
+每次请求都会重发系统提示词和全部工具声明，所以 pigo 把“每次请求都要付的固定开销”压到尽量小：
+
+- **base 指令**只保留跨工具的行为准则（先 grep/find 再按 range 读、不重复读已读内容、不主动贴大段文件内容/diff/命令输出（用户明确要求除外）、回复简短、批量调用、把大范围探索交给 `task` 子 Agent、琐碎任务直接做），并集中写了一段 **Context discipline**，教模型自己节省上下文；工具机制细节留在各自工具描述里，不再在 base 里重复。
+- **技能索引**默认是紧凑模式（每个技能一行：`name: 一句话摘要 (SKILL.md 路径)`，优先按首句、否则按词边界截到 ≤160 字节），而不是把完整 description 全部铺开；`[skills] index = "compact" | "names" | "full"` 可切换，`full` 逐字节恢复旧版 `<available_skills>` XML。模型匹配到技能后仍用 `read` 读取完整描述与正文（渐进式披露）。
+- **工具结果**有分层的上限：`read` 2000 行 / 50 KiB（页脚给出实际停止位置与下一个 offset）、`grep`/`find`/`ls` 200 条（grep 单行最多 500 字节、长行截断标记）、`webfetch` 40 KiB、`bash` 30 KB，executor 层 100 KB 是最后兜底（各工具内层上限更严）。
+- **提醒注入**把同一轮所有 provider（todo / goal / memory / hook）合并进**一条** `<system-reminder>`，共享一次前导，不再每个 provider 各带一份。
+
+### 旧工具结果的请求视图折叠（microcompact）
+
+接近压缩触发线（默认触发点的 75%，目标降到 50%）时，pigo 会先在**每次请求的拷贝里**把陈旧的大工具结果替换成一段占位符（工具名、原大小、tool call id、头部预览与找回方式；不含逐轮变化的年龄，避免破坏前缀缓存），而不是立刻做一次有损的全量摘要压缩：
+
+- 只改写 `TransformContext` 产出的请求视图，持久化历史、会话 JSONL、压缩摘要输入都不变；原始 entry 可能仍在持久化 transcript 中：模型可尝试用 `session_log` 按占位符里的 tool call id 查找（best-effort，受 entry 大小与输出上限影响），否则重跑工具即可。
+- 保护最近 6 条工具结果、错误结果、`question`/`task`/`task_output`/`todo` 的结果、读取 `SKILL.md`/`pigo://skills/` 的结果、小结果（< 8 KiB）、含图像/非文本块的结果，以及与子 Agent 交付账本关联的结果。
+- 压缩触发估算使用同一份折叠后的视图，因此折叠能真正推迟/减少全量压缩；`[compaction] prune_tool_results = false` 可关闭。
+
 ---
 
 ## 上下文压缩与检查点
@@ -1159,10 +1176,12 @@ option model mycorp               # 裸 Provider 名 = 它第一个注册的 id
 | 预留 token | `[checkpoint] reserved` | `option checkpoint.reserved 8192` 或 `option checkpoint.reserved 10%` |
 | 注入片段预算 | `[checkpoint.push_caps]` | `option checkpoint.push-caps.memory 800`、`option checkpoint.push-caps.recall 1200` |
 | 压缩阈值 | `[compaction] max_context` | `option compaction.max-context 300K`（或 `50%`，百分比按输入预算计） |
+| 旧工具结果请求视图折叠 | `[compaction] prune_tool_results` | `option compaction.prune-tool-results false` |
 | dream 开关 | `[dream] enabled` | `option dream.enabled false` |
 | dream 间隔 | `[dream] interval_days` | `option dream.interval-days 7` |
 | dream 会话数 | `[dream] recent_sessions` | `option dream.recent-sessions 20` |
 | 允许覆盖的内置技能 | `[skills] override_builtin` | `option skills.override-builtin pigorc`（可重复） |
+| 技能提示词索引形态 | `[skills] index` | `option skills.index compact`（`compact`/`names`/`full`） |
 
 **Hook（9 个事件）**
 
@@ -1504,7 +1523,7 @@ override_builtin = ["pigorc"]
 
 ### 模型自动调用（渐进式披露）
 
-除了手动的 `/skill` 调用，技能还可被模型**自动调用**。pigo 采用渐进式披露：仅将每个技能的 `name`、`description` 和文件路径（location）注入系统提示的 `<available_skills>` 块，模型在任务匹配某技能的描述时，用 `read` 工具按需加载 `SKILL.md` 正文，而非把所有技能正文常驻上下文。内置技能的 location 是 `pigo://skills/<name>/SKILL.md`，其余是磁盘绝对路径。
+除了手动的 `/skill` 调用，技能还可被模型**自动调用**。pigo 采用渐进式披露：默认只把每个技能压成 `<available_skills>` 里的一行——`name: 一句话摘要 (location)`（摘要按首句截到约 160 字节，可用 `[skills] index` 调成 `names` 或旧的 `full` XML）——模型在任务匹配某技能的描述时，用 `read` 工具按需加载 `SKILL.md` 完整描述与正文，而非把所有技能正文常驻上下文。内置技能的 location 是 `pigo://skills/<name>/SKILL.md`，其余是磁盘绝对路径。
 
 - **仅当 `read` 工具可用时**自动调用才生效（`--no-tools` 或屏蔽 `read` 时不注入 `<available_skills>`），因为模型需要 `read` 才能加载技能正文。
 - 在 frontmatter 中设置 `disable-model-invocation: true` 可将某技能排除出 `<available_skills>`（模型不会自动调用它），但仍可显式调用：REPL 用 `/skill <name>`，TUI 从 `/skill` 弹层选中它并填参数。

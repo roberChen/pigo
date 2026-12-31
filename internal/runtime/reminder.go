@@ -146,27 +146,32 @@ func (r *ReminderRegistry) providerSnapshot() []ReminderProvider {
 }
 
 // Messages consults every provider in registration order and returns the
-// ephemeral reminder messages to inject this turn (one UserMessage per provider
-// that fires). Reminders are modeled as user-role messages carrying
-// <system-reminder>-wrapped text — matching the pi / Claude Code convention
+// ephemeral reminder messages to inject this turn. All firing providers are
+// combined into ONE user-role message carrying a single <system-reminder>
+// wrapper: the preamble is ~55 tokens, so repeating it per provider would be
+// pure overhead when todo, goal and memory reminders fire together. Reminders
+// are modeled as a user message — matching the pi / Claude Code convention
 // where dynamic context enters through a user turn but is explicitly labeled as
 // background context, not a user instruction.
 func (r *ReminderRegistry) Messages(ctx context.Context, msgs agentcore.MessageList) []agentcore.AgentMessage {
 	if r.Empty() {
 		return nil
 	}
-	var out []agentcore.AgentMessage
+	var bodies []string
 	for _, p := range r.providerSnapshot() {
 		body, ok := p.Reminder(ctx, msgs)
 		if !ok || body == "" {
 			continue
 		}
-		out = append(out, agentcore.UserMessage{
-			RoleField: agentcore.RoleUser,
-			Content:   agentcore.ContentList{agentcore.NewTextContent(WrapSystemReminder(body))},
-		})
+		bodies = append(bodies, body)
 	}
-	return out
+	if len(bodies) == 0 {
+		return nil
+	}
+	return []agentcore.AgentMessage{agentcore.UserMessage{
+		RoleField: agentcore.RoleUser,
+		Content:   agentcore.ContentList{agentcore.NewTextContent(WrapSystemReminder(strings.Join(bodies, "\n\n")))},
+	}}
 }
 
 // wrapTransform composes the registry into a TransformContext hook: it runs the

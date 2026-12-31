@@ -17,9 +17,11 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/roberChen/pigo/internal/agentcore"
 	"github.com/roberChen/pigo/internal/builtinskills"
+	"github.com/roberChen/pigo/internal/diag"
 	"gopkg.in/yaml.v3"
 )
 
@@ -445,6 +447,170 @@ func skillLocation(path string) string {
 		return abs
 	}
 	return path
+}
+
+// SkillIndexMode selects how model-invocable skills are advertised in the
+// system prompt. The default ("compact") keeps the per-request fixed cost low
+// while still giving the model enough signal to decide which skill to read;
+// "full" preserves the original XML block, and "names" lists names only.
+type SkillIndexMode string
+
+const (
+	// SkillIndexCompact lists each skill as one line: name, a short one-sentence
+	// summary of its description, and its file location.
+	SkillIndexCompact SkillIndexMode = "compact"
+	// SkillIndexNames lists each skill by name and location only.
+	SkillIndexNames SkillIndexMode = "names"
+	// SkillIndexFull renders the original <available_skills> XML block with the
+	// complete description of every skill.
+	SkillIndexFull SkillIndexMode = "full"
+)
+
+// SkillIndexOptions configures FormatSkillsIndex. The zero value means compact
+// with DefaultSkillSummaryBytes.
+type SkillIndexOptions struct {
+	Mode SkillIndexMode
+}
+
+// DefaultSkillSummaryBytes bounds the one-sentence summary printed per skill in
+// the compact index. 160 bytes is roughly one line (~40 tokens); descriptions
+// are truncated on a sentence or word boundary with an ellipsis.
+const DefaultSkillSummaryBytes = 160
+
+// ParseSkillIndexMode normalizes a configured mode name. Empty and unknown
+// values fall back to compact so a typo cannot silently disable the saving.
+func ParseSkillIndexMode(s string) SkillIndexMode {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case string(SkillIndexNames):
+		return SkillIndexNames
+	case string(SkillIndexFull):
+		return SkillIndexFull
+	default:
+		if strings.ToLower(strings.TrimSpace(s)) != string(SkillIndexCompact) {
+			diag.Diagf("skills.index: unknown mode %q; using compact", s)
+		}
+		return SkillIndexCompact
+	}
+}
+
+// visibleSkills returns the model-invocable skills in their existing order.
+func visibleSkills(skills []*Skill) []*Skill {
+	visible := make([]*Skill, 0, len(skills))
+	for _, s := range skills {
+		if s != nil && !s.Frontmatter.DisableModelInvocation {
+			visible = append(visible, s)
+		}
+	}
+	return visible
+}
+
+// SummarizeSkillDescription shortens a skill description to at most maxBytes
+// UTF-8 bytes (including the ellipsis). It prefers the first complete sentence
+// (keeping its punctuation), extends to a second sentence when the first is very
+// short, and otherwise cuts on a word boundary with an ellipsis. The result is
+// always valid UTF-8 and never exceeds maxBytes.
+func SummarizeSkillDescription(desc string, maxBytes int) string {
+	desc = strings.Join(strings.Fields(desc), " ")
+	if maxBytes <= 0 {
+		maxBytes = DefaultSkillSummaryBytes
+	}
+	if len(desc) <= maxBytes {
+		return desc
+	}
+	// Try sentence boundaries first: a complete first sentence is the most
+	// readable summary, and most skill descriptions start with one.
+	if sentence, rest, ok := firstSentence(desc); ok && len(sentence) <= maxBytes {
+		if len(sentence) < maxBytes/4 && rest != "" {
+			// A very short first sentence ("Use it.") says little on its own.
+			// Prefer two sentences; if they do not fit, fall through to a plain
+			// truncation of the full description rather than returning the stub.
+			if next, _, ok2 := firstSentence(rest); ok2 && len(sentence)+1+len(next) <= maxBytes {
+				return sentence + " " + next
+			}
+		} else {
+			return sentence
+		}
+	}
+	return truncateWithEllipsis(desc, maxBytes)
+}
+
+// firstSentence splits s at the first sentence-ending punctuation that is
+// followed by whitespace or end of string. The returned sentence includes its
+// terminator; rest is the trimmed remainder.
+func firstSentence(s string) (string, string, bool) {
+	for i, r := range s {
+		switch r {
+		case '.', '!', '?', '。', '！', '？':
+			next := i + utf8.RuneLen(r)
+			if next >= len(s) {
+				return strings.TrimSpace(s[:next]), "", true
+			}
+			if r == '。' || r == '！' || r == '？' || isSpaceByte(s[next]) {
+				return strings.TrimSpace(s[:next]), strings.TrimSpace(s[next:]), true
+			}
+		}
+	}
+	return "", "", false
+}
+
+// truncateWithEllipsis cuts s so the result is at most maxBytes, reserving room
+// for the ellipsis and preferring a word boundary.
+func truncateWithEllipsis(s string, maxBytes int) string {
+	const ellipsis = "…" // 3 bytes
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= len(ellipsis) {
+		return truncateRuneBytes(s, maxBytes)
+	}
+	prefix := truncateRuneBytes(s, maxBytes-len(ellipsis))
+	prefix = strings.TrimRight(prefix, " \t\n")
+	if i := strings.LastIndexByte(prefix, ' '); i > len(prefix)/2 {
+		prefix = prefix[:i]
+	}
+	prefix = strings.TrimRight(prefix, ".,;:!?。，；：！？")
+	return prefix + ellipsis
+}
+
+func isSpaceByte(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+// FormatSkillsIndex advertises model-invocable skills using the configured
+// index mode. Empty or disabled skill sets return "".
+func FormatSkillsIndex(skills []*Skill, opts SkillIndexOptions) string {
+	mode := opts.Mode
+	if mode == "" {
+		mode = SkillIndexCompact
+	}
+	if mode == SkillIndexFull {
+		return FormatSkillsForPrompt(skills)
+	}
+	visible := visibleSkills(skills)
+	if len(visible) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\n\n<available_skills>\n")
+	b.WriteString("Skills provide specialized instructions for specific tasks. When a skill matches the task, read its file with the read tool before acting; resolve relative paths in a skill against the skill directory (parent of SKILL.md).\n")
+	for _, s := range visible {
+		b.WriteString("- ")
+		b.WriteString(escapeXML(s.Frontmatter.Name))
+		if mode != SkillIndexNames {
+			if summary := SummarizeSkillDescription(s.Frontmatter.Description, DefaultSkillSummaryBytes); summary != "" {
+				b.WriteString(": ")
+				b.WriteString(escapeXML(summary))
+			}
+		}
+		b.WriteString(" (")
+		b.WriteString(escapeXML(skillLocation(s.Path)))
+		b.WriteString(")\n")
+	}
+	b.WriteString("</available_skills>")
+	return b.String()
 }
 
 // escapeXML escapes the five XML special characters so a skill's name or

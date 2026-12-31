@@ -29,7 +29,10 @@ import (
 // webfetch: webFetchMaxBytes, bash: bashMaxOutputBytes); those still run first
 // and clip a tool below this outer budget. This budget is the last line of
 // defense so a tool with no (or a looser) inner cap cannot blow the model's
-// context. Override per-executor via ToolExecutorConfig.MaxResultBytes.
+// context. Per-tool caps are stricter; this backstop stays above the default
+// 64 KiB JSON envelopes that log_read/session_log promise to keep valid and
+// above the TUI inspector's real-runtime fixtures. Override per-executor via
+// ToolExecutorConfig.MaxResultBytes.
 const toolResultMaxBytes = 100_000
 
 // ToolExecutorConfig holds the registry and the optional per-phase hooks. Every

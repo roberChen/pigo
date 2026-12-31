@@ -268,6 +268,11 @@ type DreamConfig struct {
 // shadow impossible.
 type SkillsConfig struct {
 	OverrideBuiltin []string `toml:"override_builtin"`
+	// Index selects how skills are advertised in the system prompt:
+	// "compact" (default: name + one-sentence summary + location per skill),
+	// "names" (name + location only), or "full" (the original XML block with
+	// complete descriptions).
+	Index string `toml:"index"`
 }
 
 // FileConfigPath returns the path to the user config file:

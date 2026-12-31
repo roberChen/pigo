@@ -654,7 +654,7 @@ walkErr := filepath.WalkDir(start, func(path string, d os.DirEntry, err error) e
 })
 ```
 
-`.git` 目录整棵跳过，被 gitignore 命中的目录用 `filepath.SkipDir` 整棵剪掉（而不是进去再逐个丢弃，省了大量遍历）。命中结果攒到 `searchMaxResults = 1000` 就用 `filepath.SkipAll` 停手，防止一个太宽的正则把模型上下文淹没。`FindTool` 与之几乎同构，只是把"逐行正则匹配"换成"对文件名做 glob 匹配"，结果排序后返回。`LsTool` 最简单：列一个目录，把目录名加尾斜杠、和文件名分开排序后返回，并统计各自数量。
+`.git` 目录整棵跳过，被 gitignore 命中的目录用 `filepath.SkipDir` 整棵剪掉（而不是进去再逐个丢弃，省了大量遍历）。命中结果攒到 `searchMaxResults = 200` 就用 `filepath.SkipAll` 停手，防止一个太宽的正则把模型上下文淹没。`FindTool` 与之几乎同构，只是把"逐行正则匹配"换成"对文件名做 glob 匹配"，结果排序后返回。`LsTool` 最简单：列一个目录，把目录名加尾斜杠、和文件名分开排序后返回，并统计各自数量。
 
 ## Bash 工具：流式输出、超时与取消
 
@@ -692,11 +692,11 @@ func (w streamWriter) Write(p []byte) (int, error) {
 const (
 	webFetchTimeout     = 30 * time.Second
 	webFetchMaxBytes    = 5 * 1024 * 1024
-	webFetchMaxMarkdown = 100 * 1024
+	webFetchMaxMarkdown = 40 * 1024
 )
 ```
 
-三道量的闸门：请求超时、响应体读取上限（5MB）、渲染后的 Markdown 上限（100KB）。此外还有两条策略性约束。
+三道量的闸门：请求超时、响应体读取上限（5MB）、渲染后的 Markdown 上限（40KB）。此外还有两条策略性约束。
 
 先看 URL 规范化。`normalizeFetchURL` 解析 URL，把 `http` 方案改写成 `https`，并拒绝任何不是绝对 http(s)、或没有 host 的 URL。
 

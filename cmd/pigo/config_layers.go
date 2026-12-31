@@ -127,6 +127,7 @@ func publishLayers(file config.FileConfig, pigorc *config.Pigorc) []string {
 	config.SetCurrentAgents(pigorc.Agents)
 	config.SetCurrentMCP(file.MCP)
 	config.SetCurrentSkillOverrides(file.Skills.OverrideBuiltin)
+	config.SetCurrentSkillIndex(file.Skills.Index)
 	// The [memory]/[checkpoint]/[compaction] tables have no CLI flags, so they are
 	// resolved from the file and published once per read. The run assembly reads
 	// them back through config.CurrentMemory when it resolves a model's

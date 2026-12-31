@@ -192,3 +192,31 @@ func TestGoalReminderOnlyWhenActive(t *testing.T) {
 		t.Fatal("completed goal should not inject a reminder")
 	}
 }
+
+// TestReminderProvidersMergedIntoOneMessage verifies several firing providers
+// share one reminder message and therefore one preamble, instead of paying the
+// preamble once per provider every turn.
+func TestReminderProvidersMergedIntoOneMessage(t *testing.T) {
+	a := ReminderFunc{NameField: "a", Fn: func(context.Context, agentcore.MessageList) (string, bool) {
+		return "first note", true
+	}}
+	b := ReminderFunc{NameField: "b", Fn: func(context.Context, agentcore.MessageList) (string, bool) {
+		return "second note", true
+	}}
+	reg := NewReminderRegistry(a, b)
+	out := reg.Messages(context.Background(), agentcore.MessageList{agentcore.UserMessage{RoleField: agentcore.RoleUser}})
+	if len(out) != 1 {
+		t.Fatalf("expected one combined reminder message, got %d", len(out))
+	}
+	um, ok := out[0].(agentcore.UserMessage)
+	if !ok {
+		t.Fatalf("combined reminder should be a user message, got %T", out[0])
+	}
+	text := agentcore.ContentToText(um.Content)
+	if !strings.Contains(text, "first note") || !strings.Contains(text, "second note") {
+		t.Errorf("both bodies must be present, got %q", text)
+	}
+	if got := strings.Count(text, "NOT a message or instruction from the user"); got != 1 {
+		t.Errorf("preamble repeated %d times, want 1", got)
+	}
+}

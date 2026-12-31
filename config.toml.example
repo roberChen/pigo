@@ -186,6 +186,12 @@ no_skills = false
 # failing, or timing out means "no opinion": the fixed threshold still decides,
 # so a broken policy can never stop an over-budget context from compacting.
 # trigger = "./.pigo/compaction-policy.sh"
+#
+# prune_tool_results folds stale large tool results out of requests once the
+# context approaches the compaction trigger (default true). The persisted
+# session keeps the full text; only the per-request copy shows a short
+# placeholder pointing at the transcript.
+# prune_tool_results = true
 
 # --- Skills ---
 
@@ -198,3 +204,9 @@ no_skills = false
 #   versions COPIED their built-ins into the skills dir: those stale copies must
 #   not pin an upgraded install to an old skill. List a name here to use YOUR
 #   on-disk copy instead. Ignored copies are listed by the pigo_config tool.
+#
+# index selects how skills are advertised in the system prompt:
+#   compact (default) = one line per skill: name + one-sentence summary + path
+#   names             = name + path only
+#   full              = the original XML block with complete descriptions
+# index = "compact"

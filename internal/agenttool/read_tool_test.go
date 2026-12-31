@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/roberChen/pigo/internal/agentcore"
 )
@@ -200,5 +201,75 @@ func TestReadToolSchemaAndMode(t *testing.T) {
 	var schema map[string]any
 	if err := json.Unmarshal(tool.Schema(), &schema); err != nil {
 		t.Errorf("schema not valid JSON: %v", err)
+	}
+}
+
+// TestReadToolExplicitLimitFooter verifies the truncation footer reports the
+// limit that actually applied and the next offset, instead of always claiming
+// the global line maximum.
+func TestReadToolExplicitLimitFooter(t *testing.T) {
+	dir := t.TempDir()
+	var sb strings.Builder
+	for i := 0; i < 10; i++ {
+		sb.WriteString("line\n")
+	}
+	path := filepath.Join(dir, "ten.txt")
+	if err := os.WriteFile(path, []byte(sb.String()), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	tool := &ReadTool{Root: dir}
+	res, _ := runRead(t, tool, map[string]any{"path": "ten.txt", "limit": 5})
+	text := resultText(res)
+	if !strings.Contains(text, "output truncated at 5 lines") {
+		t.Errorf("footer should report the applied line limit, got %q", text)
+	}
+	if !strings.Contains(text, "continue with offset 6") {
+		t.Errorf("footer should give the next offset, got %q", text)
+	}
+}
+
+// TestReadToolByteCap verifies a file below the line cap but above the byte cap
+// stops on bytes and still points at the next line.
+func TestReadToolByteCap(t *testing.T) {
+	dir := t.TempDir()
+	var sb strings.Builder
+	line := strings.Repeat("a", 300) + "\n"
+	for i := 0; i < 400; i++ {
+		sb.WriteString(line)
+	}
+	path := filepath.Join(dir, "dense.txt")
+	if err := os.WriteFile(path, []byte(sb.String()), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	tool := &ReadTool{Root: dir}
+	res, _ := runRead(t, tool, map[string]any{"path": "dense.txt"})
+	text := resultText(res)
+	if len(text) > readToolMaxBytes+256 {
+		t.Errorf("output exceeded byte cap: %d bytes (cap %d)", len(text), readToolMaxBytes)
+	}
+	if !strings.Contains(text, "output truncated at 51200 bytes") {
+		t.Errorf("expected byte-cap footer, got tail %q", text[len(text)-200:])
+	}
+	if !strings.Contains(text, "continue with offset") {
+		t.Errorf("expected next offset in footer, got tail %q", text[len(text)-200:])
+	}
+}
+
+// TestReadToolRuneSafeLongLine verifies cutting an over-long line does not split
+// a multi-byte rune.
+func TestReadToolRuneSafeLongLine(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "unicode.txt")
+	if err := os.WriteFile(path, []byte(strings.Repeat("你好", 1500)+"\n"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	tool := &ReadTool{Root: dir}
+	res, _ := runRead(t, tool, map[string]any{"path": "unicode.txt"})
+	text := resultText(res)
+	if !utf8.ValidString(text) {
+		t.Fatalf("truncated output is not valid UTF-8")
+	}
+	if !strings.Contains(text, "line truncated") {
+		t.Errorf("expected a line-truncation marker, got %q", text[:min(len(text), 200)])
 	}
 }

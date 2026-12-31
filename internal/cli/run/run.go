@@ -531,6 +531,7 @@ func setupEnv(ctx context.Context, cwd, model, baseURL, protocol, providerName, 
 		AppendInstructions: appends,
 		Skills:             skills,
 		ReadToolAvailable:  hasReadTool(tools),
+		SkillIndex:         runtime.SkillIndexOptions{Mode: runtime.ParseSkillIndexMode(config.CurrentSkillIndex())},
 	})
 	if err != nil {
 		return Env{}, err

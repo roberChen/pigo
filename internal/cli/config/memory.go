@@ -171,6 +171,10 @@ func ParseThresholdFraction(s string) (float64, bool) {
 type CompactionConfig struct {
 	MaxContext string `toml:"max_context"`
 	Trigger    string `toml:"trigger"`
+	// PruneToolResults folds stale large tool results out of requests once the
+	// context approaches the trigger (the persisted session keeps everything).
+	// nil means the default (true); false disables it.
+	PruneToolResults *bool `toml:"prune_tool_results"`
 }
 
 // TriggerCommand returns the configured policy command, trimmed. Empty means no
@@ -284,7 +288,8 @@ type MemorySettings struct {
 	// CompactionTrigger is the user-defined policy command from
 	// [compaction] trigger, empty when none is configured. It is a shell command
 	// run by internal/compaction's CommandTrigger.
-	CompactionTrigger string
+	CompactionTrigger          string
+	CompactionPruneToolResults *bool
 }
 
 // ResolveMemorySettings resolves the three nested tables into MemorySettings,
@@ -293,11 +298,12 @@ type MemorySettings struct {
 func (c FileConfig) ResolveMemorySettings() MemorySettings {
 	mc, _ := c.Compaction.ResolveMaxContext()
 	return MemorySettings{
-		Memory:               c.Memory.Resolve(),
-		CheckpointThresholds: c.Checkpoint.ResolveThresholds(),
-		CheckpointReserved:   c.Checkpoint.Reserved,
-		CheckpointPushCaps:   c.Checkpoint.PushCaps,
-		MaxContext:           mc,
-		CompactionTrigger:    c.Compaction.TriggerCommand(),
+		Memory:                     c.Memory.Resolve(),
+		CheckpointThresholds:       c.Checkpoint.ResolveThresholds(),
+		CheckpointReserved:         c.Checkpoint.Reserved,
+		CheckpointPushCaps:         c.Checkpoint.PushCaps,
+		MaxContext:                 mc,
+		CompactionTrigger:          c.Compaction.TriggerCommand(),
+		CompactionPruneToolResults: c.Compaction.PruneToolResults,
 	}
 }

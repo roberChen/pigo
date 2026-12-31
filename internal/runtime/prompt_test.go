@@ -244,11 +244,14 @@ func TestBuildSystemPromptInjectsSkills(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildSystemPrompt: %v", err)
 	}
-	if !strings.Contains(got, "<available_skills>") || !strings.Contains(got, "<name>weather</name>") {
-		t.Errorf("skills block must be injected, got:\n%s", got)
+	if !strings.Contains(got, "<available_skills>") || !strings.Contains(got, "- weather: get weather") {
+		t.Errorf("skills block must be injected in compact form, got:\n%s", got)
 	}
 	if strings.Contains(got, "secret") {
 		t.Errorf("disable-model-invocation skill must not appear, got:\n%s", got)
+	}
+	if !strings.Contains(got, "/skills/weather.md") {
+		t.Errorf("compact skill index must keep the skill location, got:\n%s", got)
 	}
 	iEnv := strings.Index(got, "Working directory")
 	iSkills := strings.Index(got, "<available_skills>")

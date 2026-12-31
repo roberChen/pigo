@@ -247,6 +247,18 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 	// Background jobs remember which foreground run launched them. This lets a
 	// later run deliver old reports without waiting for unrelated running jobs.
 	ctx = withSubAgentRunMarker(ctx)
+	// Wire request-view tool-result folding before reminders: stale large tool
+	// results are replaced only in the per-request copy when the context nears
+	// the compaction trigger, so the durable history stays complete.
+	if cfg.Compaction.Enabled && cfg.Compaction.PruneToolResults {
+		cfg.TransformContext = wrapToolResultPrune(cfg.TransformContext, func() int {
+			b := resolveRunBudget(&cfg)
+			if b.Disabled {
+				return 0
+			}
+			return b.TriggerTokens
+		})
+	}
 	// Wire per-turn system-reminder injection (US-002) onto the TransformContext
 	// seam. Reminders are appended to the request-shaped copy only, so they stay
 	// ephemeral: never written back to agentCtx.Messages, never persisted, never
@@ -655,7 +667,7 @@ func afterTurn(ctx context.Context, agentCtx *agentcore.AgentContext, cfg *RunCo
 			window = cfg.ContextWindow
 		}
 		if window > 0 {
-			tokens := estimateContextTokens(agentCtx.Messages, cfg.Compaction.ReplaysThinking())
+			tokens := estimateRequestTokens(agentCtx.Messages, cfg, resolveRunBudget(cfg))
 			tel.recordContext(tokens, window)
 		}
 	}
@@ -680,6 +692,21 @@ func estimateContextTokens(msgs agentcore.MessageList, replaysThinking bool) int
 	perf.SetGauge("context.messages", int64(len(msgs)))
 	perf.SetGauge("context.tokens", int64(tokens))
 	return tokens
+}
+
+// estimateRequestTokens returns the token size of the request the next turn
+// would carry: when tool-result folding is active and actually folded something,
+// that is the pure estimate of the folded request view; otherwise it preserves
+// the usage-preferring estimate the loop has always used. It is the single
+// source both the compaction trigger and telemetry read, so the UI and the
+// decision cannot disagree about whether folding happened.
+func estimateRequestTokens(msgs agentcore.MessageList, cfg *RunConfig, budget compaction.ResolvedBudget) int {
+	if cfg.Compaction.PruneToolResults && budget.TriggerTokens > 0 {
+		if pr := pruneToolResults(msgs, budget.TriggerTokens); pr.PrunedCount > 0 {
+			return pr.FoldedTokens
+		}
+	}
+	return estimateContextTokens(msgs, cfg.Compaction.ReplaysThinking())
 }
 
 // resolveRunBudget returns the resolved budget attached by AttachCompaction, or
@@ -722,7 +749,11 @@ func maybeAutoCompact(ctx context.Context, agentCtx *agentcore.AgentContext, cfg
 	if budget.Disabled || budget.TriggerTokens <= 0 {
 		return nil
 	}
-	before := estimateContextTokens(agentCtx.Messages, cfg.Compaction.ReplaysThinking())
+	// Measure the same request view the next turn will send: when tool-result
+	// folding is active, that is the folded view (pure estimate), never a mix of
+	// provider usage and estimated savings. The durable history is still what
+	// compaction summarizes, so a compaction at the adjusted point loses nothing.
+	before := estimateRequestTokens(agentCtx.Messages, cfg, budget)
 	if tel != nil {
 		window := budget.EffectiveInputTokens
 		if window <= 0 {

@@ -35,7 +35,7 @@ import (
 const (
 	webFetchTimeout     = 30 * time.Second
 	webFetchMaxBytes    = 5 * 1024 * 1024
-	webFetchMaxMarkdown = 100 * 1024
+	webFetchMaxMarkdown = 40 * 1024
 )
 
 // WebFetchTool fetches a URL and returns its text as simplified Markdown. The
@@ -181,7 +181,7 @@ func (t *WebFetchTool) Execute(ctx context.Context, id string, args json.RawMess
 	text = strings.TrimSpace(text)
 	truncated := false
 	if len(text) > webFetchMaxMarkdown {
-		text = text[:webFetchMaxMarkdown]
+		text = truncateUTF8Bytes(text, webFetchMaxMarkdown)
 		truncated = true
 	}
 

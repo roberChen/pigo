@@ -25,8 +25,8 @@
 
 | # | 维度 | 现状 | 已验证的现有实现（pigo 源码） | 主要缺口 | 优先级 | US / Issue |
 |---|------|------|------------------------------|----------|--------|------------|
-| 1 | 上下文管理 | 部分 | 系统提示三层分层；`GetSteeringMessages` / `PrepareNextTurn` / `ShouldStopAfterTurn` / `GetFollowUpMessages` 钩子；阈值自动压缩；压缩中摘要的推理与正文实时流式可见（TUI / REPL / stream-json / host v2 `compaction.progress`）；压缩检查点带**用户指令区**（`## User Instructions`：滚动摘要 + 本窗口原话，见 §自动压缩），长会话多次压缩不丢原始要求；摘要超限不再永久失败（第一轮流式 → 全量 transcript + 第一轮结果的一次同模型重写 → 确定性硬截断/最小检查点 + 提示/降级元数据；provider 异常中断并保持等待重试压缩态） | 无通用 `system-reminder` 动态注入机制；AGENTS.md 为静态一次性注入 | **P0**（仅剩注入机制） | US-002 → #248；`tasks/spec-compaction-overlimit.md` |
-| 2 | 工具结果裁剪 | **已完成**（US-003/004 落地） | `read` 行数上限；`search` 1000 条上限；`webfetch` 字节 + Markdown 上限；`bash` 输出字节上限（US-003/#249）；executor 层统一字节预算 `clipToolResultContent` + `MaxResultBytes`，对所有工具生效（US-004/#250，2026-09 刷新确认） | 无 | ~~P0~~ 已闭环 | US-003 → #249<br>US-004 → #250 |
+| 1 | 上下文管理 | 部分 | 系统提示三层分层；**base 指令含 Context discipline（先检索再分段读、不重复读、输出不进回复等）且不再复述工具指南**；**技能默认紧凑索引（name + 一句话摘要 ≤160B + location，`[skills] index` 可切 names/full）**；`GetSteeringMessages` / `PrepareNextTurn` / `ShouldStopAfterTurn` / `GetFollowUpMessages` 钩子；阈值自动压缩；**请求视图旧工具结果折叠（microcompact：触发点 75% 处按确定性消息估算把陈旧大结果换成稳定占位符，保护最近 6 条/错误/question/task/task_output/todo/技能正文读取/小结果/图像，持久历史与压缩输入不变，压缩触发与遥测按折叠后的视图计）**；**多提醒合并为一条 `<system-reminder>` 共享前导**；压缩中摘要的推理与正文实时流式可见（TUI / REPL / stream-json / host v2 `compaction.progress`）；压缩检查点带**用户指令区**（`## User Instructions`：滚动摘要 + 本窗口原话，见 §自动压缩），长会话多次压缩不丢原始要求；摘要超限不再永久失败（第一轮流式 → 全量 transcript + 第一轮结果的一次同模型重写 → 确定性硬截断/最小检查点 + 提示/降级元数据；provider 异常中断并保持等待重试压缩态） | **MCP 工具声明仍全量常驻每次请求**（延迟加载/`tool_search` 未实现）；AGENTS.md 为静态一次性注入 | **P0**（MCP 延迟加载） | US-002 → #248；`tasks/spec-compaction-overlimit.md`；`tasks/research-context-management.md` |
+| 2 | 工具结果裁剪 | **已完成**（US-003/004 落地 + 上下文管控刷新） | `read` 2000 行 / **50 KiB 双上限**（页脚报实际停止位置与下一个 offset，长行 rune 安全）；**`grep`/`find`/`ls` 200 条 + grep 单行 500 字节**；`webfetch` 字节 + **40 KiB** Markdown 上限（rune 安全）；`bash` 输出 30 KB 字节上限（US-003/#249）；executor 层统一字节预算 `clipToolResultContent` + `MaxResultBytes`（100 KB 兜底，US-004/#250）；**请求视图过期结果折叠**在压缩前回收大结果 | 无 artifact spool / 单个结果"超限落盘 + 指针"；子 Agent 报告 inline 上限未收紧 | ~~P0~~ 已闭环 | US-003 → #249<br>US-004 → #250<br>`tasks/research-context-management.md` |
 | 3 | 韧性与重试 | **已完成**（US-006 落地） | 传输层连接期重试（仅 429/503/529，尊重 Retry-After，绝不重放已消费流）；工具执行失败分类 + 有限重试（`isRetryableToolError` / `MaxToolRetries`，退避可被 ctx 取消，2026-09 刷新确认） | 无 | ~~P1~~ 已闭环 | US-006 → #252 |
 | 4 | Steering & 中断 | 部分 | `GetSteeringMessages` 每轮工具执行后注入 | steering 触发/来源较薄；无标准化运行时中断—引导 UX | P2 | 记录于本文（见 §Steering），并入 US-002 注入机制协同 |
 | 5 | 子 Agent 编排 | 较完整 | `SubAgentTool`、goroutine/process 两种隔离、`RunSubAgentOnce`；`task` 派发必须显式给定精确 provider/model（`list_models` 工具列出可用配对、窗口与来源，未知/默认 128K 窗口被拒）；子 Agent 可观测性（规格 `tasks/spec-tui-subagent-display.md`）：常驻底部状态栏新增可点击的 `◈ N` 子 Agent 项，点击后在状态栏上方展开可切换的状态抽屉、`task` 卡完整下发参数、预览/全屏查看器按需拉取完整转录（`session.subagentTranscript`，可选能力 `SubAgentTranscriptHost`，不扩 `Host` 36 方法）、runtime `subAgentDigest` + 实例 spool 溢出（`min(32 MiB, 128 MiB/n)`，每会话 256 MiB 配额含 64 MiB 保留）、TUI `viewStore`（8 MiB RAM + 32 MiB 临时文件，`viewsMaxDisk` 160 MiB）+ 有界 `blockRowSource`/`lineWindow`、retired 最终快照与按 `watchId` 的 pin/Release | 基本满足，本轮不作为重点（可观测性细节已落地；ACP 不投影子会话、process 隔离子 Agent 不建状态行/不可查看） | — | 不在本轮范围（PRD Non-Goal） |
@@ -98,9 +98,9 @@
 
 | 工具 | 上限常量（源码） | 值 |
 |------|------------------|----|
-| `read` | `readToolMaxLines`（`read_tool.go`） | 2000 行；单行 `readToolMaxLineLen` = 2000 字节 |
-| `grep`/`find`/`ls` | `searchMaxResults`（`search_tool.go`） | 1000 条匹配/条目 |
-| `webfetch` | `webFetchMaxBytes` / `webFetchMaxMarkdown`（`webfetch_tool.go`） | 响应体 5 MiB / 渲染 Markdown 100 KiB |
+| `read` | `readToolMaxLines` / `readToolMaxBytes`（`read_tool.go`） | 2000 行 / 50 KiB；单行 `readToolMaxLineLen` = 2000 字节；页脚给下一个 offset |
+| `grep`/`find`/`ls` | `searchMaxResults`（`search_tool.go`） | 200 条匹配/条目；grep 单行 500 字节 |
+| `webfetch` | `webFetchMaxBytes` / `webFetchMaxMarkdown`（`webfetch_tool.go`） | 响应体 5 MiB / 渲染 Markdown 40 KiB |
 
 ### 缺口
 

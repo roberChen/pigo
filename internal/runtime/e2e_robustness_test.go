@@ -126,7 +126,7 @@ func TestE2E_LargeOutput_TriggersTruncation(t *testing.T) {
 		t.Errorf("large tool output must carry the \"[truncated\" annotation, got %d bytes without it", len(got))
 	}
 	// The clipped result must be far smaller than the raw payload — the context
-	// protection actually reduced the size (it must not blow the 100_000 budget
+	// protection actually reduced the size (it must not blow the 100 KB budget
 	// wildly; allow generous headroom for head+tail+marker).
 	if len(got) >= rawSize {
 		t.Errorf("truncation must shrink the result: got %d bytes, raw was %d", len(got), rawSize)

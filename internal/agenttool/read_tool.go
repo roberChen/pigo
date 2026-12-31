@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/roberChen/pigo/internal/agentcore"
 	"github.com/roberChen/pigo/internal/builtinskills"
@@ -22,6 +23,11 @@ import (
 // readToolMaxLines caps how many lines a single read returns before truncating
 // (protects the model's context from huge files). Callers page with offset.
 const readToolMaxLines = 2000
+
+// readToolMaxBytes is the companion byte cap: a file with 2000 long lines can
+// otherwise reach the executor's much larger backstop (~25k tokens). Whichever
+// of the two limits is hit first stops the read.
+const readToolMaxBytes = 50 * 1024
 
 // readToolMaxLineLen caps how many bytes of a single line are returned; longer
 // lines are truncated with a marker.
@@ -150,9 +156,9 @@ func (t *ReadTool) Execute(ctx context.Context, id string, args json.RawMessage,
 		if err != nil {
 			return errorResult("read: " + err.Error()), nil
 		}
-		text, truncated := readNumbered(bytes.NewReader(data), a.Offset, a.Limit)
-		if truncated {
-			text += fmt.Sprintf("\n... (output truncated at %d lines; use offset to read more)", readToolMaxLines)
+		text, tr := readNumbered(bytes.NewReader(data), a.Offset, a.Limit)
+		if tr.Truncated {
+			text += readTruncationNotice(tr)
 		}
 		return agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent(text)}}, nil
 	}
@@ -205,9 +211,9 @@ func (t *ReadTool) Execute(ctx context.Context, id string, args json.RawMessage,
 	}
 	defer f.Close()
 
-	text, truncated := readNumbered(f, a.Offset, a.Limit)
-	if truncated {
-		text += fmt.Sprintf("\n... (output truncated at %d lines; use offset to read more)", readToolMaxLines)
+	text, tr := readNumbered(f, a.Offset, a.Limit)
+	if tr.Truncated {
+		text += readTruncationNotice(tr)
 	}
 	return agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent(text)}}, nil
 }
@@ -220,17 +226,47 @@ func readVirtualFile(p string, offset, limit int) agentcore.AgentToolResult {
 	if err != nil {
 		return errorResult(fmt.Sprintf("read: %v", err))
 	}
-	text, truncated := readNumbered(bytes.NewReader(data), offset, limit)
-	if truncated {
-		text += fmt.Sprintf("\n... (output truncated at %d lines; use offset to read more)", readToolMaxLines)
+	text, tr := readNumbered(bytes.NewReader(data), offset, limit)
+	if tr.Truncated {
+		text += readTruncationNotice(tr)
 	}
 	return agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent(text)}}
 }
 
+// readTruncation is the measured outcome of one readNumbered call: enough for
+// the footer to tell the model exactly what stopped the read and which offset
+// continues it, instead of always claiming the maximum line count.
+type readTruncation struct {
+	Truncated  bool
+	By         string // "lines", "bytes", or "scan"
+	NextOffset int
+	Cap        int // lines cap or byte cap that stopped the read
+	Err        string
+}
+
+// readTruncationNotice renders the footer appended to a truncated read.
+func readTruncationNotice(tr readTruncation) string {
+	if !tr.Truncated {
+		return ""
+	}
+	if tr.By == "scan" {
+		return fmt.Sprintf("\n... (read stopped after line %d: %s; the line is too long for the scanner)", tr.NextOffset-1, tr.Err)
+	}
+	unit := "lines"
+	if tr.By == "bytes" {
+		unit = "bytes"
+	}
+	if tr.NextOffset > 0 {
+		return fmt.Sprintf("\n... (output truncated at %d %s; continue with offset %d)", tr.Cap, unit, tr.NextOffset)
+	}
+	return fmt.Sprintf("\n... (output truncated at %d %s)", tr.Cap, unit)
+}
+
 // readNumbered reads lines from r starting at 1-based offset, returning at most
-// limit lines (capped at readToolMaxLines), each prefixed with its line number.
-// The bool reports whether the output was truncated by the cap.
-func readNumbered(r io.Reader, offset, limit int) (string, bool) {
+// limit lines (capped at readToolMaxLines) and readToolMaxBytes of output, each
+// line prefixed with its line number. The returned readTruncation reports
+// whether a limit was hit and where the next page starts.
+func readNumbered(r io.Reader, offset, limit int) (string, readTruncation) {
 	if offset < 1 {
 		offset = 1
 	}
@@ -244,22 +280,42 @@ func readNumbered(r io.Reader, offset, limit int) (string, bool) {
 	var b strings.Builder
 	lineNo := 0
 	emitted := 0
-	truncated := false
+	tr := readTruncation{}
 	for sc.Scan() {
 		lineNo++
 		if lineNo < offset {
 			continue
 		}
 		if emitted >= max {
-			truncated = true
+			tr = readTruncation{Truncated: true, By: "lines", NextOffset: lineNo, Cap: max}
 			break
 		}
 		line := sc.Text()
 		if len(line) > readToolMaxLineLen {
-			line = line[:readToolMaxLineLen] + "… (line truncated)"
+			line = truncateUTF8Bytes(line, readToolMaxLineLen) + "… (line truncated)"
 		}
-		fmt.Fprintf(&b, "%6d\t%s\n", lineNo, line)
+		row := fmt.Sprintf("%6d\t%s\n", lineNo, line)
+		if b.Len()+len(row) > readToolMaxBytes {
+			tr = readTruncation{Truncated: true, By: "bytes", NextOffset: lineNo, Cap: readToolMaxBytes}
+			break
+		}
+		b.WriteString(row)
 		emitted++
 	}
-	return b.String(), truncated
+	if err := sc.Err(); err != nil {
+		tr = readTruncation{Truncated: true, By: "scan", NextOffset: lineNo + 1, Err: err.Error()}
+	}
+	return b.String(), tr
+}
+
+// truncateUTF8Bytes cuts s to at most max bytes without splitting a rune.
+func truncateUTF8Bytes(s string, max int) string {
+	if max <= 0 || len(s) <= max {
+		return s
+	}
+	cut := max
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
