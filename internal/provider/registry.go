@@ -254,18 +254,25 @@ var providerRegistry = []ProviderSpec{
 		AuthScheme:     AuthBearer,
 	},
 	{
+		// OpenCode Zen. The chat route is /zen/v1/chat/completions (the bare
+		// /zen/chat/completions answers 405) and every request must carry the
+		// x-opencode-session header; both are wire requirements, see opencode.go.
 		Name:           "opencode",
 		EnvVars:        []string{"OPENCODE_API_KEY"},
-		DefaultBaseURL: "https://opencode.ai/zen",
+		DefaultBaseURL: "https://opencode.ai/zen/v1",
 		Protocol:       ProtocolOpenAI,
 		AuthScheme:     AuthBearer,
+		ExtraHeaders:   openCodeExtraHeaders(),
 	},
 	{
+		// OpenCode Go — the subscription plan. Same key as Zen, same wire shape,
+		// but its own endpoint: the two are separate routes on the same host.
 		Name:           "opencode-go",
 		EnvVars:        []string{"OPENCODE_API_KEY"},
-		DefaultBaseURL: "https://opencode.ai/zen/go",
+		DefaultBaseURL: "https://opencode.ai/zen/go/v1",
 		Protocol:       ProtocolOpenAI,
 		AuthScheme:     AuthBearer,
+		ExtraHeaders:   openCodeExtraHeaders(),
 	},
 	{
 		// Kimi's coding plan serves both wire formats under /v1: OpenAI-compatible

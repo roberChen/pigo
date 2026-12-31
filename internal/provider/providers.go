@@ -27,6 +27,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"strings"
 
@@ -971,17 +972,23 @@ type openAICompatPreset struct {
 }
 
 // newOpenAICompat builds an OpenAI-compatible driver from a preset, falling back
-// to the preset's default endpoint when baseURL is empty.
+// to the preset's default endpoint when baseURL is empty. The preset's header map
+// is cloned: registry specs hand the same map to every driver built from them, so
+// a driver must own its copy rather than alias the registry's.
 func newOpenAICompat(p openAICompatPreset, baseURL string, models []Model) Provider {
 	if baseURL == "" {
 		baseURL = p.defaultURL
+	}
+	var headers map[string]string
+	if len(p.extraHeaders) > 0 {
+		headers = maps.Clone(p.extraHeaders)
 	}
 	return &openAICompatDriver{
 		name:         p.name,
 		baseURL:      baseURL,
 		models:       models,
 		requiresAuth: p.requiresAuth,
-		extraHeaders: p.extraHeaders,
+		extraHeaders: headers,
 	}
 }
 
@@ -1039,12 +1046,15 @@ func NewOpenAICompatibleProvider(baseURL string, models []Model) Provider {
 // newNamedOpenAICompatProvider builds the OpenAI-compatible driver under a
 // specific provider name. A user-defined (or otherwise named) provider uses it so
 // its error messages, including the "missing API key" hint, name its own
-// credential variable instead of a generic OPENAI_API_KEY.
-func newNamedOpenAICompatProvider(name, baseURL string, models []Model) Provider {
+// credential variable instead of a generic OPENAI_API_KEY. extraHeaders carries
+// the spec's registry-declared headers (nil for most providers; the OpenCode
+// gateways need one, see opencode.go).
+func newNamedOpenAICompatProvider(name, baseURL string, extraHeaders map[string]string, models []Model) Provider {
 	return newOpenAICompat(openAICompatPreset{
 		name:         name,
 		defaultURL:   "", // caller must supply the endpoint
 		requiresAuth: true,
+		extraHeaders: extraHeaders,
 	}, baseURL, models)
 }
 

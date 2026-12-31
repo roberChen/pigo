@@ -1808,8 +1808,8 @@ git push origin v0.2.0
 | `fireworks` | `FIREWORKS_API_KEY` | `https://api.fireworks.ai/inference` | openai |
 | `together` | `TOGETHER_API_KEY` | `https://api.together.ai/v1` | openai |
 | `novita` | `NOVITA_API_KEY` | `https://api.novita.ai/openai/v1` | openai |
-| `opencode` | `OPENCODE_API_KEY` | `https://opencode.ai/zen` | openai |
-| `opencode-go` | `OPENCODE_API_KEY` | `https://opencode.ai/zen/go` | openai |
+| `opencode` | `OPENCODE_API_KEY` | `https://opencode.ai/zen/v1` | openai |
+| `opencode-go` | `OPENCODE_API_KEY` | `https://opencode.ai/zen/go/v1` | openai |
 | `kimi-coding` | `KIMI_API_KEY` | `https://api.kimi.com/coding/v1` | openai |
 | `xiaomi` | `XIAOMI_API_KEY` | `https://api.xiaomimimo.com/v1` | openai |
 | `xiaomi-token-plan-cn` | `XIAOMI_TOKEN_PLAN_CN_API_KEY` | `https://token-plan-cn.xiaomimimo.com/v1` | openai |
@@ -1828,6 +1828,8 @@ git push origin v0.2.0
 > base_url 覆盖优先级：`--base-url` > provider 专有 `*_BASE_URL` 环境变量 > 泛化 `<PROVIDER>_BASE_URL`（provider 名大写、`-` 转 `_`）> 注册表默认值。任意 Provider 也支持泛化的 `<PROVIDER>_API_KEY` 约定作为 Key 回退。
 
 > 火山方舟（`volcengine`）部分模型需以「推理接入点 ID（endpoint id）」而非模型名调用，此时用 `-m <endpoint-id>` 指定即可；本仓库预置的 `doubao-seed-1-6` 走模型名方式。
+
+> OpenCode（`opencode` / `opencode-go`）：聊天路由在 `/v1` 下，且每个推理请求必须带 `x-opencode-session` 头 —— 两条都是网关的线路要求，已内置在注册表里，所以只导出 `OPENCODE_API_KEY` 就能用（`opencode-go` 是订阅方案，`opencode` 是 Zen；两者共用同一个 Key）。注意它的模型 id 与第一方家族同名（`glm-*`、`kimi-*`、`deepseek-*`、`qwen-*`、`minimax-*`、`mimo-*`、`claude-*`、`gpt-*`、`grok-*`、`gemini-*`），裸 `-m` 会解析到第一方 Provider，所以要显式指定网关：`pigo --provider opencode-go -m glm-5.4 -p "..."`。`--protocol openai --base-url ...` 这类自定义端点写法不走注册表，不带这个头。
 
 ---
 

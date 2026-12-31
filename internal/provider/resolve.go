@@ -226,9 +226,6 @@ func ResolveNamedProvider(name, model, baseURL, protocol string, env func(string
 	// an undeclared text-only gateway fails with a clear message instead of a wire
 	// error.
 	models := []Model{{Provider: spec.Name, ID: model, SupportsImages: ModelSupportsImages(spec.Name, model)}}
-	// Note: spec.ExtraHeaders would be attached here, but the exported generic
-	// constructors do not yet accept custom headers; all built-in specs currently
-	// carry no ExtraHeaders, so this is a no-op today (refined alongside #188).
 	switch spec.Protocol {
 	case ProtocolAnthropic:
 		// Auth header follows the spec's AuthScheme (x-api-key + anthropic-version
@@ -239,8 +236,9 @@ func ResolveNamedProvider(name, model, baseURL, protocol string, env func(string
 	case ProtocolOpenAI:
 		// Name the driver after the selected provider so a missing-key error and
 		// image-support rejection reference its own env var (custom providers
-		// included), not a generic OPENAI_API_KEY.
-		return newNamedOpenAICompatProvider(spec.Name, url, models), spec.Name, nil
+		// included), not a generic OPENAI_API_KEY. spec.ExtraHeaders carries the
+		// headers the gateway itself requires (e.g. the OpenCode session header).
+		return newNamedOpenAICompatProvider(spec.Name, url, spec.ExtraHeaders, models), spec.Name, nil
 	case ProtocolOpenAIResponses:
 		return NewOpenAIResponsesProvider(spec.Name, url, models), spec.Name, nil
 	default:
