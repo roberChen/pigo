@@ -695,18 +695,51 @@ func estimateContextTokens(msgs agentcore.MessageList, replaysThinking bool) int
 }
 
 // estimateRequestTokens returns the token size of the request the next turn
-// would carry: when tool-result folding is active and actually folded something,
-// that is the pure estimate of the folded request view; otherwise it preserves
-// the usage-preferring estimate the loop has always used. It is the single
-// source both the compaction trigger and telemetry read, so the UI and the
-// decision cannot disagree about whether folding happened.
+// would carry. With tool-result folding active it normally uses the pure
+// estimate of the folded view (deterministic, so the fold decision cannot
+// oscillate with provider usage); once the provider has measured a folded
+// request, the larger of that measurement and the pure estimate wins so an
+// undercounting chars/4 estimate cannot delay full compaction. With folding
+// inactive it preserves the usage-preferring estimate the loop has always used.
+// It is the single source both the compaction trigger and telemetry read, so the
+// UI and the decision cannot disagree about whether folding happened.
 func estimateRequestTokens(msgs agentcore.MessageList, cfg *RunConfig, budget compaction.ResolvedBudget) int {
+	replays := cfg.Compaction.ReplaysThinking()
 	if cfg.Compaction.PruneToolResults && budget.TriggerTokens > 0 {
 		if pr := pruneToolResults(msgs, budget.TriggerTokens); pr.PrunedCount > 0 {
+			// The folded pure estimate is deterministic and avoids the usage
+			// feedback loop (a folded request reports a smaller usage, which
+			// must not stop the next request from folding). But chars/4 can
+			// undercount the real tokenizer by 10-20% on code/CJK, and when the
+			// provider already measured a folded request, its usage is the
+			// actual size of that view. Taking the larger of the two preserves
+			// the latency win when folding is enough while still letting full
+			// compaction fire once the measured folded view crosses the trigger.
+			if previousRequestWasFolded(msgs, budget.TriggerTokens) {
+				if measured := estimateContextTokens(msgs, replays); measured > pr.FoldedTokens {
+					return measured
+				}
+			}
 			return pr.FoldedTokens
 		}
 	}
-	return estimateContextTokens(msgs, cfg.Compaction.ReplaysThinking())
+	return estimateContextTokens(msgs, replays)
+}
+
+// previousRequestWasFolded reports whether the request that produced the latest
+// assistant usage block would itself have been folded by the current trigger.
+// If so, the provider's reported input tokens describe the folded view and can
+// be trusted as its measured size; before the first folded response there is no
+// such measurement, and the pure folded estimate stays authoritative.
+func previousRequestWasFolded(msgs agentcore.MessageList, triggerTokens int) bool {
+	if triggerTokens <= 0 {
+		return false
+	}
+	_, lastIdx := compaction.FreshAssistantUsage(msgs)
+	if lastIdx <= 0 {
+		return false
+	}
+	return pruneToolResults(msgs[:lastIdx], triggerTokens).PrunedCount > 0
 }
 
 // resolveRunBudget returns the resolved budget attached by AttachCompaction, or
@@ -750,9 +783,11 @@ func maybeAutoCompact(ctx context.Context, agentCtx *agentcore.AgentContext, cfg
 		return nil
 	}
 	// Measure the same request view the next turn will send: when tool-result
-	// folding is active, that is the folded view (pure estimate), never a mix of
-	// provider usage and estimated savings. The durable history is still what
-	// compaction summarizes, so a compaction at the adjusted point loses nothing.
+	// folding is active that is normally the folded view's pure estimate, but
+	// once a folded request has been measured by the provider, its larger
+	// measured size also counts (see estimateRequestTokens). The durable history
+	// is still what compaction summarizes, so a compaction at the adjusted point
+	// loses nothing.
 	before := estimateRequestTokens(agentCtx.Messages, cfg, budget)
 	if tel != nil {
 		window := budget.EffectiveInputTokens

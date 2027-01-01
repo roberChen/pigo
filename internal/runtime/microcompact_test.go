@@ -349,3 +349,133 @@ func TestPruneRequestViewStaysFoldedAcrossTurnsWithUsage(t *testing.T) {
 		}
 	}
 }
+
+// TestEstimateRequestTokensPrefersMeasuredFoldedSize pins the fix for the
+// undercount that let a session grow far past its trigger without compacting:
+// once the provider has measured a folded request, its actual usage must win
+// over the chars/4 folded estimate when that estimate is lower.
+func TestEstimateRequestTokensPrefersMeasuredFoldedSize(t *testing.T) {
+	msgs := pruneFixture(10, 10*1024)
+	// Simulate the provider having measured the folded request at 40k tokens.
+	msgs = append(msgs, agentcore.AssistantMessage{
+		RoleField:  agentcore.RoleAssistant,
+		StopReason: agentcore.StopReasonEndTurn,
+		Content:    agentcore.ContentList{agentcore.NewTextContent("ack")},
+		Usage:      &agentcore.Usage{InputTokens: 39990, OutputTokens: 10},
+	})
+	cfg := newRunCfg(scriptedStream(nil))
+	cfg.Compaction = compaction.CompactionSettings{
+		Enabled:          true,
+		ReserveTokens:    500,
+		KeepRecentTokens: 100,
+		TriggerFraction:  0.8,
+		PruneToolResults: true,
+	}
+	budget := compaction.ResolvedBudget{EffectiveInputTokens: 30000, TriggerTokens: 23600}
+	pr := pruneToolResults(msgs, budget.TriggerTokens)
+	if pr.PrunedCount == 0 || pr.FoldedTokens >= 23600 {
+		t.Fatalf("fixture must fold below trigger: pruned=%d folded=%d", pr.PrunedCount, pr.FoldedTokens)
+	}
+	if got := estimateRequestTokens(msgs, &cfg, budget); got < 40000 {
+		t.Fatalf("estimateRequestTokens = %d, want the provider-measured folded size (>=40000), not the pure estimate %d", got, pr.FoldedTokens)
+	}
+}
+
+// TestAutoCompactionUsesMeasuredFoldedSize verifies the loop actually compacts
+// when provider usage says the folded request is over the trigger even though
+// the pure folded estimate is below it (the real DeepSeek session regression).
+func TestAutoCompactionUsesMeasuredFoldedSize(t *testing.T) {
+	main := scriptedStream([]agentcore.AssistantMessage{{
+		RoleField:  agentcore.RoleAssistant,
+		StopReason: agentcore.StopReasonEndTurn,
+		Content:    agentcore.ContentList{agentcore.NewTextContent("ack")},
+		Usage:      &agentcore.Usage{InputTokens: 29000, OutputTokens: 10},
+	}})
+	cfg := newRunCfg(main)
+	cfg.SummaryStream = summaryStream("## Goal\ncompacted")
+	cfg.ContextWindow = 30000
+	cfg.Compaction = compaction.CompactionSettings{
+		Enabled:          true,
+		ReserveTokens:    500,
+		KeepRecentTokens: 100,
+		TriggerFraction:  0.8,
+		PruneToolResults: true,
+	}
+	agentCtx := &agentcore.AgentContext{Messages: pruneFixture(10, 10*1024)}
+	events := collectEvents(t, agentLoop(context.Background(), agentCtx, cfg))
+	compactions := 0
+	for _, ev := range events {
+		if ev.EventType() == agentcore.EventCompaction {
+			compactions++
+		}
+	}
+	if compactions == 0 {
+		t.Fatal("pure folded estimate was below trigger, but provider measured the folded request above it; auto-compaction did not fire")
+	}
+}
+
+// TestEstimateRequestTokensStaleUsageBeforeFoldDoesNotForceCompaction pins the
+// other side of the heuristic: usage from a request that was NOT folded must
+// not be treated as the folded view's measured size on the turn folding first
+// activates. The pure folded estimate stays authoritative until a folded
+// request has actually been answered.
+func TestEstimateRequestTokensStaleUsageBeforeFoldDoesNotForceCompaction(t *testing.T) {
+	msgs := pruneFixture(10, 10*1024)
+	lastAssistant := len(msgs) - 2
+	msgs[lastAssistant] = agentcore.AssistantMessage{
+		RoleField:  agentcore.RoleAssistant,
+		StopReason: agentcore.StopReasonToolUse,
+		Usage:      &agentcore.Usage{InputTokens: 39000, OutputTokens: 10},
+	}
+	// Trailing output pushes the current full view over the folding threshold,
+	// while the previous request (msgs[:lastAssistant]) stayed below it.
+	msgs = append(msgs, bigToolResult("late", "bash", 30*1024, false))
+	cfg := newRunCfg(scriptedStream(nil))
+	cfg.Compaction = compaction.CompactionSettings{
+		Enabled:          true,
+		ReserveTokens:    500,
+		KeepRecentTokens: 100,
+		TriggerFraction:  0.8,
+		PruneToolResults: true,
+	}
+	budget := compaction.ResolvedBudget{EffectiveInputTokens: 50000, TriggerTokens: 40000}
+	if previousRequestWasFolded(msgs, budget.TriggerTokens) {
+		t.Fatal("fixture: previous request should not have been folded")
+	}
+	pr := pruneToolResults(msgs, budget.TriggerTokens)
+	if pr.PrunedCount == 0 {
+		t.Fatal("fixture: current view should activate folding")
+	}
+	if got := estimateRequestTokens(msgs, &cfg, budget); got >= 39000 {
+		t.Fatalf("estimateRequestTokens = %d, stale unfolded usage forced the compaction decision (folded=%d)", got, pr.FoldedTokens)
+	}
+}
+
+// TestEstimateRequestTokensUsesLargerOfMeasuredAndFolded pins the max guard:
+// when the measured usage is lower than the pure folded estimate, the estimate
+// must not shrink below the conservative pure reading.
+func TestEstimateRequestTokensUsesLargerOfMeasuredAndFolded(t *testing.T) {
+	msgs := pruneFixture(10, 10*1024)
+	msgs = append(msgs, agentcore.AssistantMessage{
+		RoleField:  agentcore.RoleAssistant,
+		StopReason: agentcore.StopReasonEndTurn,
+		Content:    agentcore.ContentList{agentcore.NewTextContent("ack")},
+		Usage:      &agentcore.Usage{InputTokens: 1000, OutputTokens: 10},
+	})
+	cfg := newRunCfg(scriptedStream(nil))
+	cfg.Compaction = compaction.CompactionSettings{
+		Enabled:          true,
+		ReserveTokens:    500,
+		KeepRecentTokens: 100,
+		TriggerFraction:  0.8,
+		PruneToolResults: true,
+	}
+	budget := compaction.ResolvedBudget{EffectiveInputTokens: 30000, TriggerTokens: 23600}
+	pr := pruneToolResults(msgs, budget.TriggerTokens)
+	if pr.PrunedCount == 0 {
+		t.Fatal("fixture should fold")
+	}
+	if got := estimateRequestTokens(msgs, &cfg, budget); got != pr.FoldedTokens {
+		t.Fatalf("estimateRequestTokens = %d, want pure folded estimate %d when measured usage is lower", got, pr.FoldedTokens)
+	}
+}
