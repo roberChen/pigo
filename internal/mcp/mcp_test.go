@@ -7,6 +7,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -438,4 +439,47 @@ func toolNames(tools []agentcore.AgentTool) []string {
 		out[i] = t.Name()
 	}
 	return out
+}
+
+// TestMCPContentOmitsInvalidImages checks that an MCP server returning a
+// malformed image gets a text note instead of an ImageContent that would make
+// every later provider request fail with a 400.
+func TestMCPContentOmitsInvalidImages(t *testing.T) {
+	truncatedPNG := base64.StdEncoding.EncodeToString([]byte{
+		0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+		0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+		0x89,
+	})
+	content, text := mcpContent([]Content{
+		{Type: "text", Text: "before"},
+		{Type: "image", Data: "not-base64!!", MIMEType: "image/png"},
+		{Type: "image", Data: truncatedPNG, MIMEType: "image/png"},
+		{Type: "image", Data: "aGk=", MIMEType: "image/png"},
+	})
+	var images int
+	for _, c := range content {
+		if _, ok := c.(agentcore.ImageContent); ok {
+			images++
+		}
+	}
+	if images != 1 {
+		t.Fatalf("kept %d images, want 1 (only the opaque placeholder that is valid base64)", images)
+	}
+	var keptPayload string
+	for _, c := range content {
+		if img, ok := c.(agentcore.ImageContent); ok {
+			keptPayload = img.Data
+		}
+	}
+	if keptPayload != "aGk=" {
+		t.Errorf("kept image payload = %q, want the opaque placeholder aGk=", keptPayload)
+	}
+	if !strings.Contains(text, "image omitted") || !strings.Contains(text, "not valid base64") {
+		t.Errorf("text = %q, want the omitted image reason", text)
+	}
+	if strings.Contains(agentcore.ContentToText(content), "iVBORw0KGgo") {
+		t.Error("truncated PNG leaked into text content")
+	}
 }

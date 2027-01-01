@@ -20,6 +20,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/roberChen/pigo/internal/agentcore"
+	"github.com/roberChen/pigo/internal/imageload"
 )
 
 // Tool-result and summary caps. The session transcript keeps the full result;
@@ -118,7 +119,12 @@ func imageContentFromBlock(b ContentBlock) (agentcore.ImageContent, error) {
 	if _, err := base64.StdEncoding.DecodeString(data); err != nil {
 		return agentcore.ImageContent{}, fmt.Errorf("image data is not valid base64: %v", err)
 	}
-	return agentcore.NewImageContent(data, mime), nil
+	img := agentcore.NewImageContent(data, mime)
+	if err := imageload.CheckWire(img); err != nil {
+		return agentcore.ImageContent{}, err
+	}
+	img.MimeType = imageload.CanonicalMIME(mime)
+	return img, nil
 }
 
 // resourceContent converts one embedded resource: inline text becomes a text
@@ -147,7 +153,12 @@ func resourceContent(b ContentBlock, res EmbeddedResource) (agentcore.Content, s
 		lower := strings.ToLower(mime)
 		switch {
 		case strings.HasPrefix(lower, "image/"):
-			return agentcore.NewImageContent(blob, mime), "", nil
+			img := agentcore.NewImageContent(blob, mime)
+			if err := imageload.CheckWire(img); err != nil {
+				return nil, "", err
+			}
+			img.MimeType = imageload.CanonicalMIME(mime)
+			return img, "", nil
 		case strings.HasPrefix(lower, "text/") || lower == "application/json" || lower == "application/xml":
 			if !utf8.Valid(raw) {
 				return nil, "", fmt.Errorf("text resource blob is not valid UTF-8")

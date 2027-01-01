@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/roberChen/pigo/internal/agentcore"
+	"github.com/roberChen/pigo/internal/imageload"
 )
 
 // ToolNamePrefix marks tools that come from an MCP server, so they are easy to
@@ -169,11 +170,25 @@ func mcpContent(blocks []Content) (agentcore.ContentList, string) {
 			if mime == "" {
 				mime = "image/png"
 			}
-			out = append(out, agentcore.NewImageContent(b.Data, mime))
+			img := agentcore.NewImageContent(b.Data, mime)
+			if err := imageload.CheckWire(img); err != nil {
+				// An MCP server can return any base64 blob; dropping an
+				// unsendable image here keeps the tool result usable instead
+				// of poisoning every later model request with an upstream 400.
+				note := fmt.Sprintf("[image omitted: %v]", err)
+				out = append(out, agentcore.NewTextContent(note))
+				if strings.TrimSpace(text.String()) != "" {
+					text.WriteByte('\n')
+				}
+				text.WriteString(note)
+				continue
+			}
+			img.MimeType = imageload.CanonicalMIME(mime)
+			out = append(out, img)
 			if strings.TrimSpace(text.String()) != "" {
 				text.WriteByte('\n')
 			}
-			fmt.Fprintf(&text, "[image: %s]", mime)
+			fmt.Fprintf(&text, "[image: %s]", img.MimeType)
 		case "resource":
 			if b.Resource == nil {
 				continue

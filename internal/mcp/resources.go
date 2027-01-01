@@ -17,6 +17,7 @@ import (
 	"strings"
 
 	"github.com/roberChen/pigo/internal/agentcore"
+	"github.com/roberChen/pigo/internal/imageload"
 )
 
 // Resource is one MCP resource description.
@@ -285,7 +286,13 @@ func (t *mcpResourceTool) Execute(ctx context.Context, _ string, args json.RawMe
 		case c.Text != "":
 			out = append(out, agentcore.NewTextContent(c.Text))
 		case strings.HasPrefix(c.MIMEType, "image/") && c.Blob != "":
-			out = append(out, agentcore.NewImageContent(c.Blob, c.MIMEType))
+			img := agentcore.NewImageContent(c.Blob, c.MIMEType)
+			if err := imageload.CheckWire(img); err != nil {
+				out = append(out, agentcore.NewTextContent(fmt.Sprintf("[image omitted from resource %s: %v]", c.URI, err)))
+				continue
+			}
+			img.MimeType = imageload.CanonicalMIME(c.MIMEType)
+			out = append(out, img)
 		default:
 			out = append(out, agentcore.NewTextContent(fmt.Sprintf("[binary resource %s (%s), %d bytes of base64 data]", c.URI, c.MIMEType, len(c.Blob))))
 		}

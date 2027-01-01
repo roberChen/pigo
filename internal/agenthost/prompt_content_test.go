@@ -30,15 +30,15 @@ import (
 	"github.com/roberChen/pigo/internal/runtime"
 )
 
-// tinyPNG is a minimal 1x1 PNG (valid signature + IHDR) so the image survives
-// the wire sanitizer in a queued turn's model request.
-var tinyPNG = []byte{
-	0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
-	0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
-	0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
-	0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
-	0x89,
-}
+// tinyPNG is a real 1x1 PNG (IHDR + IDAT + IEND) so the image survives the
+// wire sanitizer in a queued turn's model request.
+var tinyPNG = func() []byte {
+	b, err := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAAEUlEQVR4nAAEAPv/Av///wMABgYDAK34m5QAAAAASUVORK5CYII=")
+	if err != nil {
+		panic(err)
+	}
+	return b
+}()
 
 // TestP2_SubmitStructuredContent pins TC-PROMPT-002 and TC-SEC-016: a non-empty
 // Content bypasses ui.BuildUserContent entirely, so a local path in Raw is never

@@ -188,10 +188,11 @@ func DetectMIME(path string, data []byte) string {
 // detected type must be a wire type, and its bytes must be a real image of that
 // type. It returns the canonical mime to store.
 //
-// The byte check is deliberately header-only (image.DecodeConfig): a full decode
-// would decompress every screenshot twice and expose pigo to decompression
-// bombs, while the header catches the failures the providers report — a file
-// that is not the format it claims, or a truncated/empty one.
+// The byte check is deliberately non-decompressing: image.DecodeConfig reads the
+// header and the structural validators (validateImageStructure) walk the
+// container (PNG chunks/CRC, JPEG markers to EOI, GIF trailer, WebP RIFF
+// chunks). That catches a truncated or mismatched file without paying for a
+// pixel decode or exposing pigo to decompression bombs.
 func CheckContent(mime string, data []byte) (string, error) {
 	canonical := CanonicalMIME(mime)
 	switch {
@@ -209,9 +210,11 @@ func CheckContent(mime string, data []byte) (string, error) {
 			canonical, sniffed)
 	}
 	if canonical == "image/webp" {
-		// Go has no WebP decoder, so the RIFF/WEBP magic above is all that can be
-		// checked cheaply. The providers decode it; if the body is truncated they
-		// will say so, and the runtime's repair handles that failure.
+		// Go has no WebP pixel decoder; the RIFF container check catches a
+		// truncated body, and the providers still own the final pixel decode.
+		if err := validateWebPData(data); err != nil {
+			return "", fmt.Errorf("not a valid %s image (%v)", strings.TrimPrefix(canonical, "image/"), err)
+		}
 		return canonical, nil
 	}
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
@@ -221,30 +224,28 @@ func CheckContent(mime string, data []byte) (string, error) {
 	if cfg.Width <= 0 || cfg.Height <= 0 {
 		return "", fmt.Errorf("not a valid %s image (empty dimensions)", strings.TrimPrefix(canonical, "image/"))
 	}
+	if err := validateImageStructure(canonical, data); err != nil {
+		return "", fmt.Errorf("not a valid %s image (%v)", strings.TrimPrefix(canonical, "image/"), err)
+	}
 	return canonical, nil
 }
 
 // CheckWire re-validates an ImageContent that is already in the conversation, for
-// the request path. It answers only what the wire cares about — a supported type
-// whose bytes agree with it — and reads a short base64 prefix rather than the
-// whole payload, so a long vision session pays nothing measurable per turn.
+// the request path. It checks the FULL base64 payload and the image container
+// (not just a 512-byte prefix) because providers reject malformed or truncated
+// payloads with a 400 that would otherwise poison every later request; validated
+// payloads are cached by content fingerprint so an unchanged image is not
+// re-decoded every turn.
 func CheckWire(img agentcore.ImageContent) error {
 	canonical := CanonicalMIME(img.MimeType)
 	if !WireMIMETypes[canonical] {
 		return fmt.Errorf("%s is not accepted by multimodal endpoints (supported: %s)",
 			shortMIME(canonical), SupportedFormats)
 	}
-	head, err := decodeHead(img.Data, 512)
-	if err != nil {
-		return fmt.Errorf("the stored %s data is not valid base64 (%v)", shortMIME(canonical), err)
-	}
-	if len(head) == 0 {
+	if img.Data == "" {
 		return fmt.Errorf("the stored %s image is empty", shortMIME(canonical))
 	}
-	if sniffed := SniffMIME(head); sniffed != "" && sniffed != canonical {
-		return fmt.Errorf("the stored image claims %s but its bytes are %s", shortMIME(canonical), shortMIME(sniffed))
-	}
-	return nil
+	return checkWirePayload(canonical, img.Data)
 }
 
 // SanitizeWire returns a copy of msgs in which every image the wire cannot carry
@@ -385,23 +386,4 @@ func head(data []byte, n int) []byte {
 		return data
 	}
 	return data[:n]
-}
-
-// decodeHead decodes at most n bytes from the front of a base64 payload. Only
-// whole 4-character groups are decoded, so a prefix never trips over padding.
-func decodeHead(encoded string, n int) ([]byte, error) {
-	groups := (n + 2) / 3
-	end := groups * 4
-	if end > len(encoded) {
-		end = len(encoded)
-	}
-	end -= end % 4
-	if end == 0 {
-		return nil, nil
-	}
-	raw, err := base64.StdEncoding.DecodeString(encoded[:end])
-	if err != nil {
-		return nil, err
-	}
-	return head(raw, n), nil
 }

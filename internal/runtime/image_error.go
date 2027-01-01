@@ -48,6 +48,18 @@ var imageErrorPhrases = []string{
 	// Gemini.
 	"unable to process input image",
 	"invalid image data",
+	// Gateways that validate the decoded payload themselves (e.g. "[400101] The
+	// image or video data in messages[354].content[1] is invalid. Please check
+	// the file, URL, or base64 encoding."). "image or video" + "base64" catch
+	// the family without matching unrelated "invalid request" text.
+	"image or video",
+	"image data",
+	"image is invalid",
+	"image could not be decoded",
+	"failed to read image",
+	"download failed for image",
+	"base64 encoding",
+	"base64",
 	// Generic validation echoes: an error that names an image mime type is about
 	// the payload, not about the conversation.
 	"image/png",

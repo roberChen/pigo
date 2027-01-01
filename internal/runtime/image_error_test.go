@@ -43,6 +43,16 @@ func TestImageRejectionError(t *testing.T) {
 			want: true,
 		},
 		{
+			name: "gateway invalid image or video data",
+			text: `transport: upstream 400: {"error":{"param":"messages[354].content[1]","type":"invalid_request_error","message":"Upstream request failed: [400101] The image or video data in messages[354].content[1] is invalid. Please check the file, URL, or base64 encoding."}}`,
+			want: true,
+		},
+		{name: "image data is invalid", text: "Upstream request failed: image data is invalid", want: true},
+		{name: "the image is invalid", text: "the image is invalid; please retry", want: true},
+		{name: "image could not be decoded", text: "the image could not be decoded", want: true},
+		{name: "failed to read image", text: "failed to read image file", want: true},
+		{name: "download failed for image", text: "download failed for image url", want: true},
+		{
 			name: "image too large",
 			text: `upstream 413: image is too large`,
 			want: true,

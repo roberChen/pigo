@@ -917,3 +917,40 @@ func TestAbnormalizeToolResultsIgnoresUnknownAndExisting(t *testing.T) {
 		t.Errorf("unlisted result changed: %q", got)
 	}
 }
+
+// TestLoopRepairsGatewayInvalidImageOrVideoError covers the exact gateway
+// wording that used to leave the session permanently stuck:
+// "[400101] The image or video data in messages[354].content[1] is invalid.
+// Please check the file, URL, or base64 encoding." The classifier must
+// recognize it so the existing strip-and-retry repair runs.
+func TestLoopRepairsGatewayInvalidImageOrVideoError(t *testing.T) {
+	gatewayErr := errors.New(`transport: upstream 400: {"error":{"param":"messages[354].content[1]","type":"invalid_request_error","message":"Upstream request failed: [400101] The image or video data in messages[354].content[1] is invalid. Please check the file, URL, or base64 encoding."}}`)
+	p := &fauxProvider{name: "faux", models: []provider.Model{{ID: "fake"}}, turns: []fauxTurn{
+		textTurn("answered after stripping the bad image"),
+	}}
+	attempts := 0
+	stream := func(ctx context.Context, model string, llm provider.LlmContext, sc provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {
+		attempts++
+		if agentcore.MessagesHaveImage(llm.Messages) {
+			return nil, gatewayErr
+		}
+		return provider.StreamFnFromProvider(p)(ctx, model, llm, sc)
+	}
+	cfg := newRunCfg(stream)
+	agentCtx := &agentcore.AgentContext{Messages: agentcore.MessageList{
+		agentcore.UserMessage{RoleField: agentcore.RoleUser, Content: agentcore.ContentList{
+			agentcore.NewTextContent("what is this?"),
+			agentcore.NewImageContent("QUJD", "image/png"),
+		}},
+	}}
+	res := drainRun(t, agentCtx, cfg)
+	if attempts != 2 {
+		t.Fatalf("provider attempts = %d, want 2 (failed request + repaired retry)", attempts)
+	}
+	if final := res.lastTurnEnd(t); final.StopReason != agentcore.StopReasonEndTurn {
+		t.Fatalf("final turn = %+v, want end_turn after repair", final)
+	}
+	if agentcore.MessagesHaveImage(agentCtx.Messages) {
+		t.Error("history still carries the rejected image after the repair")
+	}
+}

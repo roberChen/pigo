@@ -14,6 +14,7 @@ package imageload
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/binary"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -49,10 +50,20 @@ func heicBytes() []byte {
 	return append([]byte("\x00\x00\x00\x18ftypheic\x00\x00\x00\x00heic"), make([]byte, 32)...)
 }
 
-// webpBytes is a RIFF/WEBP header. Go cannot decode WebP, so the loader accepts
-// it on the magic number alone — the same thing the providers do.
+// webpBytes is a structurally valid RIFF/WEBP container (one even-length VP8
+// chunk). Go cannot decode WebP pixels, so the loader validates the container
+// only; the provider still owns the pixel decode.
 func webpBytes() []byte {
-	return append([]byte("RIFF\x00\x00\x00\x00WEBPVP8 "), make([]byte, 16)...)
+	payload := make([]byte, 16)
+	chunk := make([]byte, 8+len(payload))
+	copy(chunk, "VP8 ")
+	binary.LittleEndian.PutUint32(chunk[4:8], uint32(len(payload)))
+	copy(chunk[8:], payload)
+	out := make([]byte, 12)
+	copy(out[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(out[4:8], uint32(4+len(chunk)))
+	copy(out[8:12], "WEBP")
+	return append(out, chunk...)
 }
 
 // TestLoadRejectsUnsupportedFormat: a BMP is an image, but not one the wire

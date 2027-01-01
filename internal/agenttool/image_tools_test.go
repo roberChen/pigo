@@ -5,6 +5,7 @@
 package agenttool
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -14,15 +15,15 @@ import (
 	"github.com/roberChen/pigo/internal/agentcore"
 )
 
-// toolPNG is a minimal 1x1 PNG (signature + IHDR), enough for extension and
-// content sniffing to agree.
-var toolPNG = []byte{
-	0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
-	0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
-	0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
-	0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
-	0x89,
-}
+// toolPNG is a real 1x1 PNG (IHDR + IDAT + IEND), enough for extension,
+// content sniffing and structural validation to agree.
+var toolPNG = func() []byte {
+	b, err := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAAEUlEQVR4nAAEAPv/Av///wMABgYDAK34m5QAAAAASUVORK5CYII=")
+	if err != nil {
+		panic(err)
+	}
+	return b
+}()
 
 // writeToolPNG writes the shared PNG into dir under name and returns its path.
 func writeToolPNG(t *testing.T, dir, name string) string {
